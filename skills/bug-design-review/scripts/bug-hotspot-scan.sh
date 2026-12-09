@@ -62,7 +62,7 @@ if ((${#CODE_FILES[@]} > 0)); then
   ADDED_LINES="$(git diff -U0 "${RANGE}" -- "${CODE_FILES[@]}" 2>/dev/null | awk '
     /^\+\+\+ b\// { file = substr($0, 7); next }
     /^@@ / {
-      if (match($0, /\+([0-9]+)/, m)) { line = m[1] + 0 }
+      if (match($0, /\+[0-9]+/)) { line = substr($0, RSTART + 1, RLENGTH - 1) + 0 }
       next
     }
     /^\+/ && !/^\+\+\+/ {
