@@ -59,11 +59,15 @@ mapfile -t SYMBOLS < <(
   printf '%s\n' "${DIFF_TEXT}" | awk '
     /^[+-][^+-]/ {
       line = substr($0, 2)
-      # JS/TS/Rust/Go/Python/Bash symbol definitions
-      if (match(line, /(export[[:space:]]+)?(async[[:space:]]+)?(function|class|interface|type|const|let|def|fn|struct|enum|trait|func)[[:space:]]+([A-Za-z_][A-Za-z0-9_]{2,})/, m)) {
-        print m[4]
-      } else if (match(line, /^([A-Za-z_][A-Za-z0-9_]{2,})[[:space:]]*\(\)[[:space:]]*\{/, m)) {
-        print m[1]
+      # JS/TS/Rust/Go/Python/Bash symbol definitions (POSIX awk compatible)
+      if (match(line, /(function|class|interface|type|const|let|def|fn|struct|enum|trait|func)[[:space:]]+[A-Za-z_][A-Za-z0-9_]{2,}/)) {
+        tok = substr(line, RSTART, RLENGTH)
+        sub(/^[A-Za-z]+[[:space:]]+/, "", tok)
+        print tok
+      } else if (match(line, /^[A-Za-z_][A-Za-z0-9_]{2,}[[:space:]]*\(\)[[:space:]]*\{/)) {
+        tok = substr(line, RSTART, RLENGTH)
+        sub(/[[:space:]]*\(\)[[:space:]]*\{$/, "", tok)
+        print tok
       }
     }
   ' | awk '
@@ -71,32 +75,29 @@ mapfile -t SYMBOLS < <(
   ' | sort -u | head -n 25
 )
 
-# Search for references to each touched symbol outside the PR's changed files.
+# Search for references to each touched symbol outside the PR's changed files using git grep (portable across all runners).
 CHANGED_LOOKUP=$'\n'"$(printf '%s\n' "${CHANGED_FILES[@]}")"$'\n'
 REF_JSON="[]"
 
-if command -v rg >/dev/null 2>&1; then
-  for sym in "${SYMBOLS[@]}"; do
-    [[ -n "${sym}" ]] || continue
-    matches=()
-    while IFS= read -r hit; do
-      [[ -n "${hit}" ]] || continue
-      hit_file="${hit%%:*}"
-      if [[ "${CHANGED_LOOKUP}" != *$'\n'"${hit_file}"$'\n'* ]]; then
-        matches+=("${hit}")
-      fi
-      ((${#matches[@]} >= 10)) && break
-    done < <(rg -n --no-heading --fixed-strings -w "${sym}" \
-      --glob '!.git' --glob '!node_modules' --glob '!dist' --glob '!build' --glob '!target' \
-      --glob '!*.lock' --glob '!package-lock.json' 2>/dev/null | head -n 40 || true)
-
-    if ((${#matches[@]} > 0)); then
-      hits_json="$(printf '%s\n' "${matches[@]}" | jq -R . | jq -cs .)"
-      REF_JSON="$(jq -nc --argjson acc "${REF_JSON}" --arg s "${sym}" --argjson h "${hits_json}" \
-        '$acc + [{symbol: $s, external_hits: $h}]')"
+for sym in "${SYMBOLS[@]}"; do
+  [[ -n "${sym}" ]] || continue
+  matches=()
+  while IFS= read -r hit; do
+    [[ -n "${hit}" ]] || continue
+    hit_file="${hit%%:*}"
+    if [[ "${CHANGED_LOOKUP}" != *$'\n'"${hit_file}"$'\n'* ]]; then
+      matches+=("${hit}")
     fi
-  done
-fi
+    ((${#matches[@]} >= 10)) && break
+  done < <(git grep -n -I -F -w "${sym}" -- . \
+    ':!node_modules' ':!dist' ':!build' ':!target' ':!*.lock' ':!package-lock.json' 2>/dev/null | head -n 40 || true)
+
+  if ((${#matches[@]} > 0)); then
+    hits_json="$(printf '%s\n' "${matches[@]}" | jq -R . | jq -cs .)"
+    REF_JSON="$(jq -nc --argjson acc "${REF_JSON}" --arg s "${sym}" --argjson h "${hits_json}" \
+      '$acc + [{symbol: $s, external_hits: $h}]')"
+  fi
+done
 
 CHANGED_JSON="$(printf '%s\n' "${CHANGED_FILES[@]}" | jq -R . | jq -cs .)"
 CONTRACT_JSON="[]"

@@ -218,11 +218,14 @@ oa_post_review() {
 
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
-      printf '### OpenCode PR Review result\n\n'
-      printf -- '- **Merge Risk:** %s\n' "${risk_label}"
-      printf -- '- **Verdict:** `%s` (max severity: `%s`)\n' "${verdict}" "${max_sev}"
-      printf -- '- **Model used:** `%s`\n' "${model_used}"
-      printf -- '- **Status (%s):** `%s`\n' "${status_context}" "${status_state}"
+      cat <<EOF
+### OpenCode PR Review result
+
+- **Merge Risk:** ${risk_label}
+- **Verdict:** \`${verdict}\` (max severity: \`${max_sev}\`)
+- **Model used:** \`${model_used}\`
+- **Status (${status_context}):** \`${status_state}\`
+EOF
       [[ -n "${review_url}" ]] && printf -- '- **Review:** %s\n' "${review_url}"
       printf '\n'
     } >>"${GITHUB_STEP_SUMMARY}"

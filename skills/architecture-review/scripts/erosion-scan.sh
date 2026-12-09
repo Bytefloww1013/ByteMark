@@ -65,7 +65,7 @@ AREAS_JSON="$(printf '%s\n' "${CHANGED_FILES[@]}" | awk -F/ '
 ADDED_LINES="$(git diff -U0 "${RANGE}" -- "${CHANGED_FILES[@]}" 2>/dev/null | awk '
   /^\+\+\+ b\// { file = substr($0, 7); next }
   /^@@ / {
-    if (match($0, /\+([0-9]+)/, m)) { line = m[1] + 0 }
+    if (match($0, /\+[0-9]+/)) { line = substr($0, RSTART + 1, RLENGTH - 1) + 0 }
     next
   }
   /^\+/ && !/^\+\+\+/ {
@@ -97,8 +97,8 @@ if [[ -d docs/adr ]]; then
 fi
 
 JUDGMENT_JSON="[]"
-if [[ -d docs/directives ]] && command -v rg >/dev/null 2>&1; then
-  mapfile -t JRULES < <(rg -n --no-heading '\[judgment\]' docs/directives 2>/dev/null | head -n 40 || true)
+if [[ -d docs/directives ]]; then
+  mapfile -t JRULES < <(git grep -n -I -F '[judgment]' -- docs/directives 2>/dev/null | head -n 40 || true)
   if ((${#JRULES[@]} > 0)); then
     JUDGMENT_JSON="$(printf '%s\n' "${JRULES[@]}" | jq -R . | jq -cs .)"
   fi
