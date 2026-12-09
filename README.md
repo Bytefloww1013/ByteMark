@@ -109,7 +109,12 @@ Add an optional `.github/opencode-action.json` in a target repository to extend 
 }
 ```
 
-You can also pass `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `custom-prompt`, `workflow`, `agent`, and `model` directly via `with:` inputs in `action.yml`.
+You can also pass `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `custom-prompt`, `workflow`, `agent`, `model`, and `post-inline-comments` directly via `with:` inputs in `action.yml`.
+
+## Review style and inline comments
+
+- Reviews use ASD-STE100 writing rules: active voice, short sentences, plain words (jargon only when necessary), concrete action items, and a compact five-dimension score summary.
+- When `post-inline-comments` is `true` (default), confirmed findings whose `file` and `line` fall on changed PR lines are also attached as inline diff comments. If GitHub rejects an inline comment mapping, the action retries as a body-only review.
 
 ## Local verification
 
