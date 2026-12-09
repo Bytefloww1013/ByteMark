@@ -41,7 +41,8 @@ oa_fetch_linked_issues() {
 
   local owner="${repo%%/*}"
   local name="${repo#*/}"
-  local query='
+  local query=""
+  IFS= read -r -d '' query <<'GRAPHQL' || true
     query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) {
@@ -55,7 +56,7 @@ oa_fetch_linked_issues() {
         }
       }
     }
-  '
+GRAPHQL
   local raw
   raw="$(GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}" gh api graphql \
     -f "query=${query}" \
