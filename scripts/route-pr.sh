@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Route a pull request to the right workflow(s), skills, agent, model chain, and re-review mode.
 # Reads linked closing issues (via GraphQL), PR labels, Conventional Commit title type,
-# one-way-door / two-way-door labels, diff size, and any prior opencode-action-state comment.
+# one-way-door / two-way-door labels, diff size, and any prior bytemark-state comment.
 
 set -euo pipefail
 
@@ -9,15 +9,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-# Extract the latest <!-- opencode-action-state: {...} --> JSON object from a JSON array of comment/review bodies.
+# Extract the latest <!-- bytemark-state: {...} --> (or legacy opencode-action-state) JSON object from comment/review bodies.
 oa_extract_prior_state() {
   local bodies_json="${1:-[]}"
   jq -r '.[] // empty' <<<"${bodies_json}" | awk '
     {
       line = $0
-      while (match(line, /<!-- opencode-action-state: \{.*\} -->/)) {
+      while (match(line, /<!-- (bytemark|opencode-action)-state: \{.*\} -->/)) {
         token = substr(line, RSTART, RLENGTH)
-        sub(/^<!-- opencode-action-state: /, "", token)
+        sub(/^<!-- (bytemark|opencode-action)-state: /, "", token)
         sub(/ -->$/, "", token)
         last = token
         line = substr(line, RSTART + RLENGTH)
@@ -278,7 +278,7 @@ oa_route_pr() {
   # Optional repo-level config override (safe because untrusted forks were already skipped above).
   local repo_override=""
   if [[ "${ALLOW_REPO_CONFIG:-true}" == "true" ]]; then
-    local rel_cfg="${REPO_CONFIG_PATH:-.github/opencode-action.json}"
+    local rel_cfg="${REPO_CONFIG_PATH:-.github/bytemark.json}"
     if [[ -f "${repo_root}/${rel_cfg}" ]]; then
       repo_override="${repo_root}/${rel_cfg}"
     fi

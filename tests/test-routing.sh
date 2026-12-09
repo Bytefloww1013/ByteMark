@@ -126,19 +126,20 @@ assert_eq "true" "$(jq -r '.skip' <<<"${out}")" "draft skipped"
 make_event "${TMP}/ev-re.json" "feat: api change" '["feature"]' false false OWNER "bbbb2222"
 
 cat >"${OA_PRIOR_REVIEWS_FILE}" <<'EOF'
-["Review body\n<!-- opencode-action-state: {\"reviewed_sha\":\"aaaa1111\",\"merge_risk\":4,\"max_severity\":\"high\",\"open_findings\":[{\"id\":\"F1\",\"severity\":\"high\",\"file\":\"src/a.ts\",\"line\":10,\"title\":\"bug\"}]} -->"]
+["Review body\n<!-- bytemark-state: {\"reviewed_sha\":\"aaaa1111\",\"merge_risk\":4,\"max_severity\":\"high\",\"open_findings\":[{\"id\":\"F1\",\"severity\":\"high\",\"file\":\"src/a.ts\",\"line\":10,\"title\":\"bug\"}]} -->"]
 EOF
 out="$(OPENCODE_API_KEY="oc-key" bash -c 'source "$1/scripts/route-pr.sh"; oa_route_pr "$2" "$1" "$3"' _ "${ROOT}" "${TMP}/ev-re.json" "${TMP}")"
 assert_eq "full-rereview" "$(jq -r '.review_mode' <<<"${out}")" "risk 4 triggers full-rereview"
 
+# Legacy opencode-action-state comments remain backward-compatible during migration.
 cat >"${OA_PRIOR_REVIEWS_FILE}" <<'EOF'
 ["Review body\n<!-- opencode-action-state: {\"reviewed_sha\":\"aaaa1111\",\"merge_risk\":3,\"max_severity\":\"medium\",\"open_findings\":[]} -->"]
 EOF
 out="$(OPENCODE_API_KEY="oc-key" bash -c 'source "$1/scripts/route-pr.sh"; oa_route_pr "$2" "$1" "$3"' _ "${ROOT}" "${TMP}/ev-re.json" "${TMP}")"
-assert_eq "delta-rereview" "$(jq -r '.review_mode' <<<"${out}")" "risk 3 triggers delta-rereview"
+assert_eq "delta-rereview" "$(jq -r '.review_mode' <<<"${out}")" "legacy state risk 3 triggers delta-rereview"
 
 cat >"${OA_PRIOR_REVIEWS_FILE}" <<'EOF'
-["Review body\n<!-- opencode-action-state: {\"reviewed_sha\":\"aaaa1111\",\"merge_risk\":1,\"max_severity\":\"none\",\"open_findings\":[]} -->"]
+["Review body\n<!-- bytemark-state: {\"reviewed_sha\":\"aaaa1111\",\"merge_risk\":1,\"max_severity\":\"none\",\"open_findings\":[]} -->"]
 EOF
 out="$(OPENCODE_API_KEY="oc-key" bash -c 'source "$1/scripts/route-pr.sh"; oa_route_pr "$2" "$1" "$3"' _ "${ROOT}" "${TMP}/ev-re.json" "${TMP}")"
 assert_eq "quick-rereview" "$(jq -r '.review_mode' <<<"${out}")" "risk 1 triggers quick-rereview"

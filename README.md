@@ -1,11 +1,13 @@
-# opencode-action
+![ByteMark Automated PR Review](assets/bytemark-banner.jpg)
 
-A self-contained, Bash-first GitHub Action that installs OpenCode, reads provider API keys from GitHub Secrets, routes each PR to a workflow of bundled skills and agents based on linked issue labels, computes a **Merge Risk (1 to 5)** score anchored by Blast Radius, and adjusts re-reviews based on prior review severity.
+# ByteMark
+
+A self-contained, Bash-first GitHub Action powered by OpenCode that reads provider API keys from GitHub Secrets, routes each PR to a workflow of bundled skills and agents based on linked issue labels, computes a **Merge Risk (1 to 5)** score anchored by Blast Radius, and adjusts re-reviews based on prior review severity.
 
 ## Features
 
 - **Bundled skills, agents, and workflows.** No external skills repository clone required at runtime. Each release pins runner scripts, skills, agents, and workflow definitions together.
-- **Pure-Bash runtime.** Uses `bash`, `jq`, `rg`, `awk`, `git`, and `gh` with no Python dependency.
+- **Pure-Bash runtime.** Uses `bash`, `jq`, `awk`, `git`, and `gh` with no Python dependency.
 - **Label-driven workflow routing.** Queries the PR's closing issues via GraphQL `closingIssuesReferences`, combines issue and PR labels, and falls back to Conventional Commit PR titles.
 - **Door labels.** First-class support for `one-way-door` and `two-way-door` labels across all workflows and the Merge Risk rubric.
 - **Merge Risk from 1 to 5.** Combines Blast Radius reach and proof level, finding severity, reversibility, test verification, and scope alignment. Fails commit status and requests changes at `merge_risk >= fail-on-risk` (`4` by default).
@@ -15,7 +17,7 @@ A self-contained, Bash-first GitHub Action that installs OpenCode, reads provide
 ## Quick start
 
 ```yaml
-name: OpenCode PR review
+name: ByteMark PR review
 
 on:
   pull_request:
@@ -27,7 +29,7 @@ jobs:
   review:
     runs-on: ubuntu-latest
     concurrency:
-      group: opencode-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+      group: bytemark-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -40,7 +42,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: Bytefloww1013/opencode-action@v1
+      - uses: Bytefloww1013/ByteMark@v1
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
@@ -49,7 +51,7 @@ jobs:
           # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         with:
           fail-on-risk: "4"
-          status-context: "opencode/review"
+          status-context: "bytemark/review"
 ```
 
 ## Built-in workflows
@@ -88,7 +90,7 @@ Deterministic guardrails in `scripts/run-opencode.sh` enforce:
 
 ## Severity-driven re-reviews
 
-Each published PR review embeds a hidden `<!-- opencode-action-state: {...} -->` JSON block containing the reviewed SHA, Merge Risk, max severity, and open findings. On `synchronize` pushes:
+Each published PR review embeds a hidden `<!-- bytemark-state: {...} -->` JSON block containing the reviewed SHA, Merge Risk, max severity, and open findings. On `synchronize` pushes:
 
 - Prior Merge Risk `4` to `5`, `high`/`critical` findings, or `one-way-door`: runs `full-rereview` over `origin/<base>...HEAD` and checks every open finding.
 - Prior Merge Risk `3` or `medium` findings: runs `delta-rereview` over `<prev_sha>..HEAD` plus verification of prior medium findings.
@@ -96,7 +98,7 @@ Each published PR review embeds a hidden `<!-- opencode-action-state: {...} -->`
 
 ## Per-repo customization
 
-Add an optional `.github/opencode-action.json` in a target repository to extend or override workflows without modifying the action:
+Add an optional `.github/bytemark.json` in a target repository to extend or override workflows without modifying the action:
 
 ```json
 {
@@ -109,7 +111,22 @@ Add an optional `.github/opencode-action.json` in a target repository to extend 
 }
 ```
 
-You can also pass `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `custom-prompt`, `workflow`, `agent`, `model`, and `post-inline-comments` directly via `with:` inputs in `action.yml`.
+You can also pass `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `custom-prompt`, `workflow`, `agent`, `model`, `bot-name`, `bot-avatar-url`, and `post-inline-comments` directly via `with:` inputs in `action.yml`.
+
+## Bot identity and avatar
+
+- By default, ByteMark posts with `GITHUB_TOKEN` and renders the ByteMark logo (`assets/bytemark-avatar.jpg`) beside `ByteMark bot` in every review heading.
+- GitHub does not allow overriding the `github-actions[bot]` author name or GitHub sidebar avatar for `GITHUB_TOKEN`. To post natively as **ByteMark bot** with `assets/bytemark-avatar.jpg` as the GitHub avatar:
+  1. Create a GitHub App named `ByteMark bot` with **Contents (read)**, **Issues (read)**, **Pull requests (write)**, and **Commit statuses (write)** permissions, and upload `assets/bytemark-avatar.jpg` as its avatar.
+  2. Install the App on your target repositories and save its App ID and private key as repository or organization secrets.
+  3. Pass them to `Bytefloww1013/ByteMark@v1`:
+
+```yaml
+- uses: Bytefloww1013/ByteMark@v1
+  with:
+    github-app-id: ${{ secrets.BYTEMARK_APP_ID }}
+    github-app-private-key: ${{ secrets.BYTEMARK_APP_PRIVATE_KEY }}
+```
 
 ## Review style and inline comments
 

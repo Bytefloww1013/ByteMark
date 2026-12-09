@@ -1,8 +1,8 @@
-name: OpenCode PR Review Action
+name: ByteMark
 description: Label-routed OpenCode PR review with bundled skills, Merge Risk (1-5) scoring, Blast Radius checks, and severity-driven re-reviews.
 branding:
-  icon: shield
-  color: gray-dark
+  icon: check-circle
+  color: green
 
 inputs:
   opencode-version:
@@ -74,7 +74,7 @@ inputs:
   repo-config-path:
     description: Optional repository-relative path for per-repo workflow overrides.
     required: false
-    default: ".github/opencode-action.json"
+    default: ".github/bytemark.json"
   allow-repo-config:
     description: Whether to read repo-config-path from trusted same-repo pull requests.
     required: false
@@ -95,7 +95,15 @@ inputs:
   status-context:
     description: Commit status context name reported to GitHub.
     required: false
-    default: "opencode/review"
+    default: "bytemark/review"
+  bot-name:
+    description: Display name shown in ByteMark review headings and step summaries.
+    required: false
+    default: "ByteMark bot"
+  bot-avatar-url:
+    description: Optional avatar image URL shown beside bot-name in review headings (empty uses the bundled ByteMark logo; set "none" to omit).
+    required: false
+    default: ""
   review-event-mode:
     description: GitHub PR review event mode ("auto" posts REQUEST_CHANGES at >= fail-on-risk else COMMENT, "comment" always posts COMMENT, "approve-clean" approves <= 2).
     required: false
@@ -146,9 +154,17 @@ inputs:
     required: false
     default: "30"
   github-token:
-    description: GitHub token used for GraphQL issue lookup, PR review publication, and commit status updates.
+    description: GitHub token used for GraphQL issue lookup, PR review publication, and commit status updates when github-app-id is not set.
     required: false
     default: ${{ github.token }}
+  github-app-id:
+    description: Optional GitHub App ID (for example a "ByteMark bot" GitHub App) used with github-app-private-key to post reviews under a custom bot name and avatar.
+    required: false
+    default: ""
+  github-app-private-key:
+    description: Optional GitHub App private key paired with github-app-id.
+    required: false
+    default: ""
 
 outputs:
   skipped:
@@ -188,12 +204,20 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Mint GitHub App token (optional)
+      id: app-token
+      if: inputs.github-app-id != '' && inputs.github-app-private-key != ''
+      uses: actions/create-github-app-token@v3
+      with:
+        app-id: ${{ inputs.github-app-id }}
+        private-key: ${{ inputs.github-app-private-key }}
+
     - name: Route PR workflow, door, and re-review mode
       id: route
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ inputs.github-token }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         REPO_ROOT: ${{ github.workspace }}
         WORKFLOW_OVERRIDE: ${{ inputs.workflow }}
         AGENT_OVERRIDE: ${{ inputs.agent }}
@@ -222,7 +246,7 @@ runs:
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ inputs.github-token }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         OPENCODE_VERSION: ${{ inputs.opencode-version }}
         MINIMUM_RELEASE_AGE: ${{ inputs.minimum-release-age }}
       run: '"${ACTION_PATH}/scripts/resolve-opencode-version.sh"'
@@ -233,7 +257,7 @@ runs:
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/opencode-install-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
-        key: opencode-action-${{ runner.os }}-${{ runner.arch }}-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
+        key: bytemark-${{ runner.os }}-${{ runner.arch }}-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
 
     - name: Install OpenCode CLI
       id: install
@@ -264,7 +288,7 @@ runs:
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ inputs.github-token }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         STATUS_CONTEXT: ${{ inputs.status-context }}
         WORKFLOW_NAME: ${{ steps.route.outputs.workflow }}
@@ -291,12 +315,12 @@ runs:
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ inputs.github-token }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         STATUS_CONTEXT: ${{ inputs.status-context }}
       run: |
         source "${ACTION_PATH}/scripts/lib.sh"
-        oa_set_commit_status "error" "OpenCode review failed across all model tiers." "${STATUS_CONTEXT}"
+        oa_set_commit_status "error" "ByteMark review failed across all model tiers." "${STATUS_CONTEXT}"
 
     - name: Post PR review and update commit status
       id: post
@@ -304,7 +328,8 @@ runs:
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ inputs.github-token }}
+        ACTION_REF: ${{ github.action_ref }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         REPO_ROOT: ${{ github.workspace }}
         ROUTE_FILE: ${{ steps.route.outputs.route-file }}
         RESULT_FILE: ${{ steps.run.outputs.result-file }}
@@ -312,6 +337,8 @@ runs:
         MODEL_USED: ${{ steps.run.outputs.model-used }}
         FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
         STATUS_CONTEXT: ${{ inputs.status-context }}
+        BOT_NAME: ${{ inputs.bot-name }}
+        BOT_AVATAR_URL: ${{ inputs.bot-avatar-url }}
         REVIEW_EVENT_MODE: ${{ inputs.review-event-mode }}
         POST_PR_REVIEW: ${{ inputs.post-pr-review }}
         POST_INLINE_COMMENTS: ${{ inputs.post-inline-comments }}

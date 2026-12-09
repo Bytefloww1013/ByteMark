@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helper functions for opencode-action scripts.
+# Shared helper functions for ByteMark scripts.
 # Sourceable by action scripts and test harnesses without side effects.
 
 oa_escape_annotation() {

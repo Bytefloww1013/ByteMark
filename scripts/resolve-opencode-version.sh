@@ -36,7 +36,7 @@ oa_resolve_opencode_version() {
   local -a headers=(
     -H "Accept: application/vnd.github+json"
     -H "X-GitHub-Api-Version: 2022-11-28"
-    -H "User-Agent: Bytefloww1013-opencode-action"
+    -H "User-Agent: Bytefloww1013-ByteMark"
   )
   local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
   if [[ -n "${token}" ]]; then
