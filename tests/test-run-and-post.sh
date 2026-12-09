@@ -15,6 +15,16 @@ assert_eq() {
   fi
 }
 
+assert_contains() {
+  local needle="$1" file="$2" label="$3"
+  local content
+  content="$(cat "${file}")"
+  if [[ "${content}" != *"${needle}"* ]]; then
+    echo "ASSERT FAILED (${label}): '${needle}' not found in ${file}" >&2
+    exit 1
+  fi
+}
+
 # Build a route file for a one-way-door PR with two candidate models (tier 1 fails, tier 2 succeeds).
 ROUTE_FILE="${TMP}/route.json"
 cat >"${ROUTE_FILE}" <<'EOF'
@@ -32,7 +42,7 @@ cat >"${ROUTE_FILE}" <<'EOF'
   "diff_lines": 120,
   "changed_files": 4,
   "large_diff": false,
-  "linked_issues": [{"number": 3, "title": "Auth token schema", "labels": ["one-way-door", "feature"]}],
+  "linked_issues": [{"number": 3, "title": "Auth token schema", "body": "Keep existing refresh tokens valid during rollout.", "labels": ["one-way-door", "feature"]}],
   "labels": ["feature", "one-way-door"],
   "primary_workflow": "architecture",
   "matched_workflows": ["architecture", "feature"],
@@ -79,7 +89,7 @@ if [[ "${model}" == "anthropic/claude-opus-4-6" ]]; then
 fi
 cat <<'JSONL'
 {"type":"step_start","part":{"messageID":"msg_1","type":"step-start"}}
-{"type":"text","part":{"messageID":"msg_1","type":"text","text":"### What changed\nUpdated auth token schema.\n\n### Findings\nNone confirmed, but safety fact was not run.\n\n```opencode-review-result\n{\"merge_risk\":2,\"max_severity\":\"none\",\"blast_radius\":{\"reach\":\"contract-or-data\",\"safety_fact\":\"Existing sessions remain valid\",\"proof_step\":2,\"proven\":false},\"risk_breakdown\":{\"blast_radius\":4,\"finding_severity\":1,\"reversibility\":4,\"verification\":3,\"scope_alignment\":1},\"findings\":[],\"resolved_findings\":[],\"cleared\":[\"Token parser\"],\"not_checked\":[\"Live DB migration\"]}\n```\n"}}
+{"type":"text","part":{"messageID":"msg_1","type":"text","text":"Now I have all the evidence. Let me summarize:\n\n## Summary\nUpdated auth token schema. Fix the unproven safety check before merge.\n\n## Action items\nNone.\n\n```opencode-review-result\n{\"merge_risk\":2,\"max_severity\":\"none\",\"blast_radius\":{\"reach\":\"contract-or-data\",\"safety_fact\":\"Existing sessions remain valid\",\"proof_step\":2,\"proven\":false},\"risk_breakdown\":{\"blast_radius\":4,\"finding_severity\":1,\"reversibility\":4,\"verification\":3,\"scope_alignment\":1},\"findings\":[],\"resolved_findings\":[],\"cleared\":[\"Token parser\"],\"not_checked\":[\"Live DB migration\"]}\n```\n"}}
 JSONL
 EOF
 chmod +x "${MOCK_BIN}"
@@ -94,6 +104,11 @@ assert_eq "opencode-go/glm-5.3" "$(cat "${RUN_OUT}/model-used.txt")" "fallback m
 assert_eq "4" "$(jq -r '.merge_risk' "${RUN_OUT}/result.json")" "one-way-door unproven floor"
 assert_eq "2" "$(jq -r '.raw_merge_risk' "${RUN_OUT}/result.json")" "raw merge risk preserved"
 assert_eq "1" "$(jq -r '.guardrail_notes | length' "${RUN_OUT}/result.json")" "guardrail note recorded"
+# Prompt includes bounded linked issue body and ASD-STE100 rules.
+assert_contains "Keep existing refresh tokens valid during rollout." "${RUN_OUT}/prompt.md" "linked issue body in prompt"
+assert_contains "ASD-STE100" "${RUN_OUT}/prompt.md" "STE100 rules in prompt"
+# Pre-heading narration is stripped so review-body starts at ## Summary.
+assert_eq "## Summary" "$(head -n 1 "${RUN_OUT}/review-body.md")" "pre-heading narration trimmed"
 
 # 3. Verify post-review.sh renders state comment cleanly and fails job at risk 4 >= fail-on-risk 4.
 export OA_DRY_RUN="true"
@@ -106,13 +121,40 @@ assert_eq "1" "${rc}" "post-review exits 1 when risk >= fail-on-risk"
 # Round-trip test: route-pr's oa_extract_prior_state reads the hidden state block emitted by post-review.sh!
 FINAL_MD="${TMP}/opencode-review-final.md"
 test -f "${FINAL_MD}"
+assert_contains '| **Scores** | blast 4/5, severity 1/5, reversibility 4/5, verification 3/5, scope 1/5 |' "${FINAL_MD}" "score breakdown rendered"
 BODIES_JSON="$(jq -n --rawfile b "${FINAL_MD}" '[$b]')"
 PARSED_STATE="$(bash -c 'source "$1/scripts/route-pr.sh"; oa_extract_prior_state "$2"' _ "${ROOT}" "${BODIES_JSON}")"
 assert_eq "deadbeef1234" "$(jq -r '.reviewed_sha' <<<"${PARSED_STATE}")" "state round-trip sha"
 assert_eq "4" "$(jq -r '.merge_risk' <<<"${PARSED_STATE}")" "state round-trip merge_risk"
 assert_eq "one-way-door" "$(jq -r '.door' <<<"${PARSED_STATE}")" "state round-trip door"
 
-# 4. Verify critical finding forces merge_risk=5 even if model emitted 2.
+# 4. Verify oa_build_inline_comments maps findings on changed diff lines and skips out-of-hunk lines.
+DIFF_FILE="${TMP}/sample.diff"
+cat >"${DIFF_FILE}" <<'EOF'
+diff --git a/src/auth.ts b/src/auth.ts
+--- a/src/auth.ts
++++ b/src/auth.ts
+@@ -10,0 +11,3 @@
++export function verifyToken() {
++  return true
++}
+EOF
+FINDINGS_FILE="${TMP}/findings.json"
+cat >"${FINDINGS_FILE}" <<'EOF'
+{
+  "findings": [
+    {"id": "F1", "severity": "high", "file": "src/auth.ts", "line": 12, "title": "Always returns true", "summary": "Verify signature. Fix: Validate token signature."},
+    {"id": "F2", "severity": "low", "file": "src/auth.ts", "line": 99, "title": "Outside diff", "summary": "Should not become inline comment."}
+  ]
+}
+EOF
+INLINE_JSON="$(OA_DIFF_FILE="${DIFF_FILE}" bash -c 'source "$1/scripts/post-review.sh"; oa_build_inline_comments "$2" "main" "$3"' _ "${ROOT}" "${FINDINGS_FILE}" "${TMP}")"
+assert_eq "1" "$(jq 'length' <<<"${INLINE_JSON}")" "only in-hunk finding becomes inline comment"
+assert_eq "src/auth.ts" "$(jq -r '.[0].path' <<<"${INLINE_JSON}")" "inline comment path"
+assert_eq "12" "$(jq -r '.[0].line' <<<"${INLINE_JSON}")" "inline comment line"
+assert_eq "RIGHT" "$(jq -r '.[0].side' <<<"${INLINE_JSON}")" "inline comment side"
+
+# 5. Verify critical finding forces merge_risk=5 even if model emitted 2.
 CRIT_JSON='{"merge_risk":2,"max_severity":"low","blast_radius":{"reach":"local","safety_fact":"ok","proof_step":4,"proven":true},"findings":[{"id":"F1","severity":"critical","file":"a.sh","line":1,"title":"RCE"}]}'
 NORM_CRIT="$(bash -c 'source "$1/scripts/run-opencode.sh"; oa_validate_and_normalize_result "$2" "two-way-door"' _ "${ROOT}" "${CRIT_JSON}")"
 assert_eq "5" "$(jq -r '.merge_risk' <<<"${NORM_CRIT}")" "critical finding forces risk 5"

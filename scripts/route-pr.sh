@@ -50,6 +50,7 @@ oa_fetch_linked_issues() {
             nodes {
               number
               title
+              body
               labels(first: 50) { nodes { name } }
             }
           }
@@ -73,6 +74,7 @@ GRAPHQL
     | {
         number: .number,
         title: (.title // ""),
+        body: ((.body // "") | gsub("\r"; "") | .[0:1500]),
         labels: [(.labels.nodes // [])[].name]
       }
   ]' <<<"${raw}"

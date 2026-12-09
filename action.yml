@@ -104,6 +104,10 @@ inputs:
     description: Whether to publish the formatted review comment on the pull request.
     required: false
     default: "true"
+  post-inline-comments:
+    description: Whether to attach inline diff comments for findings whose file and line fall on changed PR lines.
+    required: false
+    default: "true"
   skip-clean-rereview:
     description: Skip re-review on synchronize pushes when the prior review had Merge Risk <= 2 and low/no findings.
     required: false
@@ -226,7 +230,7 @@ runs:
     - name: Cache OpenCode installation
       id: cache
       if: steps.route.outputs.skip != 'true'
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/opencode-install-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
         key: opencode-action-${{ runner.os }}-${{ runner.arch }}-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
@@ -301,6 +305,7 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         GH_TOKEN: ${{ inputs.github-token }}
+        REPO_ROOT: ${{ github.workspace }}
         ROUTE_FILE: ${{ steps.route.outputs.route-file }}
         RESULT_FILE: ${{ steps.run.outputs.result-file }}
         REVIEW_BODY_FILE: ${{ steps.run.outputs.review-body-file }}
@@ -309,6 +314,7 @@ runs:
         STATUS_CONTEXT: ${{ inputs.status-context }}
         REVIEW_EVENT_MODE: ${{ inputs.review-event-mode }}
         POST_PR_REVIEW: ${{ inputs.post-pr-review }}
+        POST_INLINE_COMMENTS: ${{ inputs.post-inline-comments }}
         FAIL_JOB_ON_RISK: ${{ inputs.fail-job-on-risk }}
       run: '"${ACTION_PATH}/scripts/post-review.sh"'
 
