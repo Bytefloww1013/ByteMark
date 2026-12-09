@@ -99,8 +99,16 @@ oa_render_review_markdown() {
   local state_json
   state_json="$(oa_build_state_json "${route_file}" "${result_file}" "${model_used}")"
 
+  local bot_name="${BOT_NAME:-ByteMark bot}"
+  local avatar_ref="${ACTION_REF:-main}"
+  local avatar_url="${BOT_AVATAR_URL:-https://raw.githubusercontent.com/Bytefloww1013/ByteMark/${avatar_ref}/assets/bytemark-avatar.jpg}"
+  local heading="## ${bot_name}: Merge Risk ${risk_label}"
+  if [[ -n "${avatar_url}" && "${avatar_url}" != "none" ]]; then
+    heading="## <img src=\"${avatar_url}\" width=\"24\" height=\"24\" align=\"absmiddle\" alt=\"${bot_name}\"> ${bot_name}: Merge Risk ${risk_label}"
+  fi
+
   cat <<EOF
-## OpenCode PR Review: Merge Risk ${risk_label}
+${heading}
 
 | Field | Value |
 | --- | --- |
@@ -118,7 +126,7 @@ ${guardrail_block}
 
 $(cat "${body_file}")
 
-<!-- opencode-action-state: ${state_json} -->
+<!-- bytemark-state: ${state_json} -->
 EOF
 }
 
@@ -231,7 +239,7 @@ oa_post_review() {
   local body_file="${3:?body_file required}"
   local model_used="${4:-unknown}"
   local fail_on_risk="${5:-4}"
-  local status_context="${6:-opencode/review}"
+  local status_context="${6:-bytemark/review}"
   local review_event_mode="${7:-auto}"
   local post_pr_review="${8:-true}"
   local fail_job_on_risk="${9:-true}"
@@ -326,9 +334,10 @@ oa_post_review() {
   oa_set_output "rendered-review-file" "${rendered_file}"
 
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    local bot_name="${BOT_NAME:-ByteMark bot}"
     {
       cat <<EOF
-### OpenCode PR Review result
+### ${bot_name} review result
 
 - **Merge Risk:** ${risk_label}
 - **Verdict:** \`${verdict}\` (max severity: \`${max_sev}\`)
@@ -353,7 +362,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     "${REVIEW_BODY_FILE:?REVIEW_BODY_FILE required}" \
     "${MODEL_USED:-unknown}" \
     "${FAIL_ON_RISK:-4}" \
-    "${STATUS_CONTEXT:-opencode/review}" \
+    "${STATUS_CONTEXT:-bytemark/review}" \
     "${REVIEW_EVENT_MODE:-auto}" \
     "${POST_PR_REVIEW:-true}" \
     "${FAIL_JOB_ON_RISK:-true}" \
