@@ -1,0 +1,118 @@
+# opencode-action
+
+A self-contained, Bash-first GitHub Action that installs OpenCode, reads provider API keys from GitHub Secrets, routes each PR to a workflow of bundled skills and agents based on linked issue labels, computes a **Merge Risk (1 to 5)** score anchored by Blast Radius, and adjusts re-reviews based on prior review severity.
+
+## Features
+
+- **Bundled skills, agents, and workflows.** No external skills repository clone required at runtime. Each release pins runner scripts, skills, agents, and workflow definitions together.
+- **Pure-Bash runtime.** Uses `bash`, `jq`, `rg`, `awk`, `git`, and `gh` with no Python dependency.
+- **Label-driven workflow routing.** Queries the PR's closing issues via GraphQL `closingIssuesReferences`, combines issue and PR labels, and falls back to Conventional Commit PR titles.
+- **Door labels.** First-class support for `one-way-door` and `two-way-door` labels across all workflows and the Merge Risk rubric.
+- **Merge Risk from 1 to 5.** Combines Blast Radius reach and proof level, finding severity, reversibility, test verification, and scope alignment. Fails commit status and requests changes at `merge_risk >= fail-on-risk` (`4` by default).
+- **Severity-driven re-reviews.** Persists review state in a hidden HTML comment on the PR review so follow-up commits automatically choose between full re-review, delta re-review, and quick re-review.
+- **Isolated execution.** Runs OpenCode inside an ephemeral `$RUNNER_TEMP` home with write/edit tools denied and GitHub write tokens removed from the agent environment.
+
+## Quick start
+
+```yaml
+name: OpenCode PR review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: opencode-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: Bytefloww1013/opencode-action@v1
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Optional extra providers:
+          # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        with:
+          fail-on-risk: "4"
+          status-context: "opencode/review"
+```
+
+## Built-in workflows
+
+| Workflow | Issue / PR labels | Title types | Agent | Skills | Model tier |
+| --- | --- | --- | --- | --- | --- |
+| `architecture` | `architecture`, `arch`, `breaking-change`, `migration`, `one-way-door` | none | `arch-reviewer` | `architecture-review`, `blast-radius`, `merge-risk` | `critical` |
+| `bug` | `bug`, `bugfix`, `hotfix`, `defect` | `fix` | `bug-reviewer` | `bug-design-review`, `blast-radius`, `merge-risk` | `default` |
+| `performance` | `performance`, `perf`, `optimization` | `perf` | `perf-reviewer` | `performance-review`, `blast-radius`, `merge-risk` | `default` |
+| `feature` | `feature`, `enhancement`, `feat` | `feat` | `feature-reviewer` | `feature-review`, `blast-radius`, `merge-risk` | `default` |
+| `refactor` | `refactor`, `cleanup`, `tech-debt` | `refactor` | `refactor-reviewer` | `refactor-review`, `blast-radius`, `merge-risk` | `default` |
+| `docs` | `docs`, `documentation` | `docs` | `docs-reviewer` + `docs-refuter` | `docs-drift-review`, `merge-risk` | `light` |
+| `default` | fallback when none match | `chore`, `ci`, `test` | `general-reviewer` | `correctness-review`, `blast-radius`, `merge-risk` | `default` |
+
+When multiple workflow labels match on the same PR or its closing issues, the highest-priority workflow picks the primary agent and all matched workflows contribute their skills. Whenever a code PR modifies files referenced by tracked Markdown docs, `docs-drift-review` is automatically added to catch documentation drift.
+
+### Door labels: `one-way-door` and `two-way-door`
+
+- **`one-way-door`** marks an issue or PR that is hard or impossible to reverse. It escalates to the `critical` model tier, overlays `architecture-review` and `blast-radius`, requires a full re-review on follow-up commits, and enforces a Merge Risk floor of `4` whenever the Blast Radius safety fact is unproven.
+- **`two-way-door`** marks a reversible change. It keeps the standard model tier and signals high reversibility in the Merge Risk rubric so clean, well-tested changes score `1` or `2`.
+
+## Merge Risk scale (1 to 5)
+
+| Score | Level | Default behavior |
+| --- | --- | --- |
+| `1` | Trivial | Comment, status `success` |
+| `2` | Low | Comment, status `success` |
+| `3` | Moderate | Comment with checklist, status `success` |
+| `4` | High | `REQUEST_CHANGES`, status `failure` |
+| `5` | Critical | `REQUEST_CHANGES`, status `failure` |
+
+Deterministic guardrails in `scripts/run-opencode.sh` enforce:
+- Any confirmed `critical` finding forces Merge Risk `5`.
+- Any confirmed `high` finding forces Merge Risk at least `4`.
+- Any `one-way-door` change with an unproven Blast Radius safety fact forces Merge Risk at least `4`.
+
+## Severity-driven re-reviews
+
+Each published PR review embeds a hidden `<!-- opencode-action-state: {...} -->` JSON block containing the reviewed SHA, Merge Risk, max severity, and open findings. On `synchronize` pushes:
+
+- Prior Merge Risk `4` to `5`, `high`/`critical` findings, or `one-way-door`: runs `full-rereview` over `origin/<base>...HEAD` and checks every open finding.
+- Prior Merge Risk `3` or `medium` findings: runs `delta-rereview` over `<prev_sha>..HEAD` plus verification of prior medium findings.
+- Prior Merge Risk `1` to `2` with `low`/`none` findings: runs `quick-rereview` on `<prev_sha>..HEAD` on the light tier, or skips when `skip-clean-rereview: "true"`.
+
+## Per-repo customization
+
+Add an optional `.github/opencode-action.json` in a target repository to extend or override workflows without modifying the action:
+
+```json
+{
+  "workflows": {
+    "feature": {
+      "labels": ["feature", "enhancement", "product"],
+      "skills": ["feature-review", "blast-radius"]
+    }
+  }
+}
+```
+
+You can also pass `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `custom-prompt`, `workflow`, `agent`, and `model` directly via `with:` inputs in `action.yml`.
+
+## Local verification
+
+```bash
+bash tests/run-all.sh
+```

@@ -1,0 +1,10 @@
+{
+  "name": "architecture",
+  "priority": 100,
+  "labels": ["architecture", "arch", "breaking-change", "migration", "one-way-door"],
+  "title_types": [],
+  "agent": "arch-reviewer",
+  "model_tier": "critical",
+  "skills": ["architecture-review", "blast-radius"],
+  "focus": "Prioritize structural boundaries, cross-module connascence, contract and schema evolution, ADR invariants, linked-issue scope, and irreversible one-way-door rollback safety."
+}

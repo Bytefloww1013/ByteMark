@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Bash syntax and ShellCheck
+        run: |
+          shopt -s globstar nullglob
+          scripts=(scripts/*.sh skills/**/scripts/*.sh tests/*.sh)
+          for f in "${scripts[@]}"; do
+            bash -n "${f}"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -x "${scripts[@]}"
+          fi
+
+      - name: Validate workflow JSON definitions
+        run: |
+          for f in workflows/*.json; do
+            jq -e '(.name | type == "string") and (.agent | type == "string") and (.skills | type == "array")' "${f}" >/dev/null
+          done
+
+      - name: Run Bash test suite
+        run: bash tests/run-all.sh

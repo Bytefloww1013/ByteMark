@@ -1,0 +1,320 @@
+name: OpenCode PR Review Action
+description: Label-routed OpenCode PR review with bundled skills, Merge Risk (1-5) scoring, Blast Radius checks, and severity-driven re-reviews.
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  opencode-version:
+    description: Pinned @opencode/cli semver (for example "2.4.5") or "auto" to select the latest stable v2 release honoring minimum-release-age.
+    required: false
+    default: "2.4.5"
+  minimum-release-age:
+    description: Minimum release age when opencode-version is "auto" (for example 24h, 7d, 0s).
+    required: false
+    default: "24h"
+  install-method:
+    description: How to install OpenCode ("npm" for @opencode/cli or "installer" for opencode.ai/v2/install).
+    required: false
+    default: "npm"
+
+  model:
+    description: Optional provider/model override placed at the front of the model chain.
+    required: false
+    default: ""
+  default-model:
+    description: Primary provider/model for default tier PRs (feature, bug, refactor, performance, two-way-door, large diffs).
+    required: false
+    default: "anthropic/claude-sonnet-4-5"
+  critical-model:
+    description: Primary provider/model for critical tier PRs (architecture, one-way-door, breaking-change).
+    required: false
+    default: "anthropic/claude-opus-4-6"
+  light-model:
+    description: Primary provider/model for light tier PRs (docs-only, quick re-reviews).
+    required: false
+    default: "anthropic/claude-haiku-4-5"
+  default-fallback-model:
+    description: First fallback model for default and light tiers when the primary provider fails or has no key.
+    required: false
+    default: "opencode-go/muse-spark-1.3-contributor"
+  critical-fallback-model:
+    description: First fallback model for critical tier PRs when the primary provider fails or has no key.
+    required: false
+    default: "opencode-go/glm-5.3"
+  last-fallback-model:
+    description: Final fallback model if earlier fallback tiers fail.
+    required: false
+    default: "opencode/deepseek-v4.1-flash-free"
+
+  workflow:
+    description: Optional workflow name override (architecture, docs, bug, feature, refactor, performance, default).
+    required: false
+    default: ""
+  agent:
+    description: Optional OpenCode agent override.
+    required: false
+    default: ""
+  extra-skills:
+    description: Comma-separated extra skill names to activate in addition to routed workflow skills.
+    required: false
+    default: ""
+  extra-skills-dir:
+    description: Optional directory of additional caller-owned skills (each containing SKILL.md).
+    required: false
+    default: ""
+  extra-agents-dir:
+    description: Optional directory of additional caller-owned agent markdown files.
+    required: false
+    default: ""
+  opencode-config-file:
+    description: Optional JSON file with custom OpenCode provider definitions merged under review-mode restrictions.
+    required: false
+    default: ""
+  repo-config-path:
+    description: Optional repository-relative path for per-repo workflow overrides.
+    required: false
+    default: ".github/opencode-action.json"
+  allow-repo-config:
+    description: Whether to read repo-config-path from trusted same-repo pull requests.
+    required: false
+    default: "true"
+  custom-prompt:
+    description: Optional additional instructions appended to the review prompt.
+    required: false
+    default: ""
+
+  fail-on-risk:
+    description: Merge Risk threshold (1-5) at or above which status becomes failure and REQUEST_CHANGES is posted.
+    required: false
+    default: "4"
+  fail-job-on-risk:
+    description: Whether the GitHub Actions job itself exits non-zero when Merge Risk >= fail-on-risk.
+    required: false
+    default: "true"
+  status-context:
+    description: Commit status context name reported to GitHub.
+    required: false
+    default: "opencode/review"
+  review-event-mode:
+    description: GitHub PR review event mode ("auto" posts REQUEST_CHANGES at >= fail-on-risk else COMMENT, "comment" always posts COMMENT, "approve-clean" approves <= 2).
+    required: false
+    default: "auto"
+  post-pr-review:
+    description: Whether to publish the formatted review comment on the pull request.
+    required: false
+    default: "true"
+  skip-clean-rereview:
+    description: Skip re-review on synchronize pushes when the prior review had Merge Risk <= 2 and low/no findings.
+    required: false
+    default: "false"
+  force-rereview:
+    description: Force a review even if HEAD SHA matches the last reviewed SHA.
+    required: false
+    default: "false"
+  large-diff-lines:
+    description: Changed line count above which a PR is treated as a large diff.
+    required: false
+    default: "500"
+  large-diff-files:
+    description: Changed file count above which a PR is treated as a large diff.
+    required: false
+    default: "20"
+
+  review-drafts:
+    description: Whether to review draft pull requests.
+    required: false
+    default: "false"
+  allow-untrusted:
+    description: Whether to review PRs from authors outside OWNER, MEMBER, and COLLABORATOR.
+    required: false
+    default: "false"
+  allow-bots:
+    description: Whether to review PRs opened by bot accounts.
+    required: false
+    default: "false"
+  allow-bash:
+    description: Allow read-only bash commands (git diff, bundled skill scripts, repo tests) during review.
+    required: false
+    default: "true"
+  timeout-minutes:
+    description: Maximum minutes allowed per model tier attempt.
+    required: false
+    default: "30"
+  github-token:
+    description: GitHub token used for GraphQL issue lookup, PR review publication, and commit status updates.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  skipped:
+    description: Whether the review was skipped ("true" or "false").
+    value: ${{ steps.route.outputs.skip }}
+  skip-reason:
+    description: Reason the review was skipped, if any.
+    value: ${{ steps.route.outputs.skip-reason }}
+  workflow:
+    description: Primary workflow selected for this PR.
+    value: ${{ steps.route.outputs.workflow }}
+  door:
+    description: Door classification ("one-way-door", "two-way-door", or "unspecified").
+    value: ${{ steps.route.outputs.door }}
+  review-mode:
+    description: Review mode selected ("initial", "full-rereview", "delta-rereview", "quick-rereview", or skip reason).
+    value: ${{ steps.route.outputs.review-mode }}
+  merge-risk:
+    description: Final Merge Risk score (1-5).
+    value: ${{ steps.post.outputs.merge-risk }}
+  max-severity:
+    description: Highest confirmed finding severity (none, low, medium, high, critical).
+    value: ${{ steps.post.outputs.max-severity }}
+  verdict:
+    description: Final review verdict.
+    value: ${{ steps.post.outputs.verdict }}
+  model-used:
+    description: Provider/model that produced the accepted review.
+    value: ${{ steps.run.outputs.model-used }}
+  review-url:
+    description: URL of the published PR review, if posted.
+    value: ${{ steps.post.outputs.review-url }}
+  opencode-version:
+    description: Resolved OpenCode CLI version.
+    value: ${{ steps.version.outputs.opencode-version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Route PR workflow, door, and re-review mode
+      id: route
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO_ROOT: ${{ github.workspace }}
+        WORKFLOW_OVERRIDE: ${{ inputs.workflow }}
+        AGENT_OVERRIDE: ${{ inputs.agent }}
+        EXTRA_SKILLS: ${{ inputs.extra-skills }}
+        MODEL_OVERRIDE: ${{ inputs.model }}
+        DEFAULT_MODEL: ${{ inputs.default-model }}
+        CRITICAL_MODEL: ${{ inputs.critical-model }}
+        LIGHT_MODEL: ${{ inputs.light-model }}
+        DEFAULT_FALLBACK_MODEL: ${{ inputs.default-fallback-model }}
+        CRITICAL_FALLBACK_MODEL: ${{ inputs.critical-fallback-model }}
+        LAST_FALLBACK_MODEL: ${{ inputs.last-fallback-model }}
+        ALLOW_REPO_CONFIG: ${{ inputs.allow-repo-config }}
+        REPO_CONFIG_PATH: ${{ inputs.repo-config-path }}
+        REVIEW_DRAFTS: ${{ inputs.review-drafts }}
+        ALLOW_UNTRUSTED: ${{ inputs.allow-untrusted }}
+        ALLOW_BOTS: ${{ inputs.allow-bots }}
+        SKIP_CLEAN_REREVIEW: ${{ inputs.skip-clean-rereview }}
+        FORCE_REREVIEW: ${{ inputs.force-rereview }}
+        LARGE_DIFF_LINES: ${{ inputs.large-diff-lines }}
+        LARGE_DIFF_FILES: ${{ inputs.large-diff-files }}
+      run: '"${ACTION_PATH}/scripts/route-pr.sh"'
+
+    - name: Resolve OpenCode version
+      id: version
+      if: steps.route.outputs.skip != 'true'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        OPENCODE_VERSION: ${{ inputs.opencode-version }}
+        MINIMUM_RELEASE_AGE: ${{ inputs.minimum-release-age }}
+      run: '"${ACTION_PATH}/scripts/resolve-opencode-version.sh"'
+
+    - name: Cache OpenCode installation
+      id: cache
+      if: steps.route.outputs.skip != 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/opencode-install-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
+        key: opencode-action-${{ runner.os }}-${{ runner.arch }}-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
+
+    - name: Install OpenCode CLI
+      id: install
+      if: steps.route.outputs.skip != 'true'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        OPENCODE_VERSION: ${{ steps.version.outputs.opencode-version }}
+        OPENCODE_INSTALL_DIR: ${{ runner.temp }}/opencode-install-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
+        INSTALL_METHOD: ${{ inputs.install-method }}
+      run: '"${ACTION_PATH}/scripts/install-opencode.sh"'
+
+    - name: Prepare isolated OpenCode config and workflow skills
+      id: prepare
+      if: steps.route.outputs.skip != 'true'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        EXTRA_SKILLS_DIR: ${{ inputs.extra-skills-dir }}
+        EXTRA_AGENTS_DIR: ${{ inputs.extra-agents-dir }}
+        CUSTOM_CONFIG_FILE: ${{ inputs.opencode-config-file }}
+        ALLOW_BASH: ${{ inputs.allow-bash }}
+      run: '"${ACTION_PATH}/scripts/prepare-opencode-config.sh"'
+
+    - name: Set pending commit status
+      if: steps.route.outputs.skip != 'true'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        STATUS_CONTEXT: ${{ inputs.status-context }}
+        WORKFLOW_NAME: ${{ steps.route.outputs.workflow }}
+        REVIEW_MODE: ${{ steps.route.outputs.review-mode }}
+      run: |
+        source "${ACTION_PATH}/scripts/lib.sh"
+        oa_set_commit_status "pending" "Running ${WORKFLOW_NAME} review (${REVIEW_MODE})..." "${STATUS_CONTEXT}"
+
+    - name: Run OpenCode review
+      id: run
+      if: steps.route.outputs.skip != 'true'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        OPENCODE_BIN: ${{ steps.install.outputs.opencode-bin }}
+        ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        ISOLATED_HOME: ${{ steps.prepare.outputs.isolated-home }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        CUSTOM_PROMPT: ${{ inputs.custom-prompt }}
+      run: '"${ACTION_PATH}/scripts/run-opencode.sh"'
+
+    - name: Mark commit status error if OpenCode failed
+      if: failure() && steps.route.outputs.skip != 'true' && steps.run.outcome == 'failure'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        STATUS_CONTEXT: ${{ inputs.status-context }}
+      run: |
+        source "${ACTION_PATH}/scripts/lib.sh"
+        oa_set_commit_status "error" "OpenCode review failed across all model tiers." "${STATUS_CONTEXT}"
+
+    - name: Post PR review and update commit status
+      id: post
+      if: steps.route.outputs.skip != 'true' && steps.run.outcome == 'success'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        RESULT_FILE: ${{ steps.run.outputs.result-file }}
+        REVIEW_BODY_FILE: ${{ steps.run.outputs.review-body-file }}
+        MODEL_USED: ${{ steps.run.outputs.model-used }}
+        FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
+        STATUS_CONTEXT: ${{ inputs.status-context }}
+        REVIEW_EVENT_MODE: ${{ inputs.review-event-mode }}
+        POST_PR_REVIEW: ${{ inputs.post-pr-review }}
+        FAIL_JOB_ON_RISK: ${{ inputs.fail-job-on-risk }}
+      run: '"${ACTION_PATH}/scripts/post-review.sh"'
+
+    - name: Clean up isolated OpenCode home
+      if: always() && steps.prepare.outputs.isolated-home != ''
+      shell: bash -euo pipefail {0}
+      env:
+        ISOLATED_HOME: ${{ steps.prepare.outputs.isolated-home }}
+      run: rm -rf -- "${ISOLATED_HOME}"

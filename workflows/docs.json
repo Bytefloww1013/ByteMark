@@ -1,0 +1,10 @@
+{
+  "name": "docs",
+  "priority": 20,
+  "labels": ["docs", "documentation"],
+  "title_types": ["docs"],
+  "agent": "docs-reviewer",
+  "model_tier": "light",
+  "skills": ["docs-drift-review"],
+  "focus": "Focus strictly on documentation accuracy and catching drift against the code those docs describe using docs-bundle.sh, quote-check.sh, and an independent refuter pass. Skip unrelated code architecture checks."
+}

@@ -1,0 +1,10 @@
+{
+  "name": "performance",
+  "priority": 70,
+  "labels": ["performance", "perf", "optimization"],
+  "title_types": ["perf"],
+  "agent": "perf-reviewer",
+  "model_tier": "default",
+  "skills": ["performance-review", "blast-radius"],
+  "focus": "Evaluate algorithmic complexity, I/O and query patterns, cache invalidation and concurrency safety, memory churn, and require real measurements or verifiable proof for performance claims."
+}

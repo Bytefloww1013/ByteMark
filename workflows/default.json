@@ -1,0 +1,10 @@
+{
+  "name": "default",
+  "priority": 0,
+  "labels": [],
+  "title_types": [],
+  "agent": "general-reviewer",
+  "model_tier": "default",
+  "skills": ["correctness-review", "blast-radius"],
+  "focus": "Perform a concise correctness, security hygiene, regression, and lightweight Blast Radius review grounded in exact diff evidence."
+}

@@ -1,0 +1,10 @@
+{
+  "name": "feature",
+  "priority": 60,
+  "labels": ["feature", "enhancement", "feat"],
+  "title_types": ["feat"],
+  "agent": "feature-reviewer",
+  "model_tier": "default",
+  "skills": ["feature-review", "blast-radius"],
+  "focus": "Check linked-issue requirement coverage, public API and boundary discipline, behavioral test quality, downstream Blast Radius, and documentation drift whenever modified code is cited by docs."
+}

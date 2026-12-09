@@ -1,0 +1,10 @@
+{
+  "name": "bug",
+  "priority": 80,
+  "labels": ["bug", "bugfix", "hotfix", "defect"],
+  "title_types": ["fix"],
+  "agent": "bug-reviewer",
+  "model_tier": "default",
+  "skills": ["bug-design-review", "blast-radius"],
+  "focus": "Verify the fix addresses the root cause instead of masking invalid state, audit high-risk diff hotspots and software design boundaries, inspect regression tests, and trace downstream Blast Radius callers."
+}

@@ -1,0 +1,19 @@
+# Docs drift finder brief
+
+Read the bundle JSON produced by `docs-bundle.sh` and compare every affected doc against the PR diff and the current code in the working tree.
+
+## What to look for
+
+1. **Stale claims after this PR.** Flags, commands, env vars, file paths, API shapes, defaults, workflows, or behavioral statements in a doc that contradict code changed by this PR.
+2. **Missing doc updates for new behavior.** New user-facing flags, labels, inputs, outputs, endpoints, or breaking behavior added by the PR when an existing doc explicitly enumerates that list.
+3. **Internal doc contradictions.** Newly edited doc text that contradicts another section of the same doc or the repo's documented conventions.
+
+## Evidence rules
+
+- Copy every `doc.quote` and `code.quote` verbatim from the file starting at the exact `line` number (strip line numbers and tabs from the bundle text).
+- Never quote from memory; `quote-check.sh` will drop any mismatch.
+- Skip style nitpicks that do not affect factual accuracy.
+- Classify each finding's severity honestly:
+  - `high`: Wrong command, flag, security rule, or default that causes users or CI to fail.
+  - `medium`: Stale behavior description, missing new option in an authoritative reference table, or broken file link.
+  - `low`: Minor outdated detail with low practical impact.

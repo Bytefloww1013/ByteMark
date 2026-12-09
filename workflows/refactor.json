@@ -1,0 +1,10 @@
+{
+  "name": "refactor",
+  "priority": 50,
+  "labels": ["refactor", "cleanup", "tech-debt"],
+  "title_types": ["refactor"],
+  "agent": "refactor-reviewer",
+  "model_tier": "default",
+  "skills": ["refactor-review", "blast-radius"],
+  "focus": "Prove behavioral equivalence across edge cases, verify dead legacy paths and callers were cleaned up, check that reader load decreased, and confirm test assertions were not weakened."
+}
