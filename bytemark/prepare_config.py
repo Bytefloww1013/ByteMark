@@ -135,10 +135,6 @@ def prepare_isolated_home(
             extra_skill_path = os.path.join(extra_skills_root, entry)
             _reject_symlink(extra_skill_path)
             if os.path.isdir(extra_skill_path) and os.path.isfile(os.path.join(extra_skill_path, "SKILL.md")):
-                if not _is_safe_skill_name(entry):
-                    msg = f"Invalid extra skill directory name '{entry}'; expected a single safe path segment."
-                    common.error(msg)
-                    raise ValueError(msg)
                 dest = os.path.join(skills_dir, entry)
                 if not os.path.isdir(dest):
                     _copy_tree(extra_skill_path, dest, skip_scans=False)

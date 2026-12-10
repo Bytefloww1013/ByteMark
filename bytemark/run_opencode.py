@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import subprocess
@@ -22,6 +23,7 @@ SEVERITY_RANKS: dict[str, int] = {
     "critical": 4,
 }
 RANK_TO_SEVERITY = ("none", "low", "medium", "high", "critical")
+KILL_GRACE_SECONDS = 2.0
 
 RESULT_FENCE_START_RE = re.compile(r"^```opencode-review-result[ \t]*$")
 FENCE_END_RE = re.compile(r"^```[ \t]*$")
@@ -475,6 +477,7 @@ def run_opencode_chain(
     scan_statuses: Sequence[Mapping[str, Any]] | None = None,
     scan_phase: str | None = None,
     env: Mapping[str, str] | None = None,
+    kill_grace_seconds: float = KILL_GRACE_SECONDS,
 ) -> bool:
     """Run OpenCode across the model fallback chain with the prompt on stdin (D7, D11)."""
     source = os.environ if env is None else env
@@ -512,7 +515,8 @@ def run_opencode_chain(
     with open(attempts_file, "w", encoding="utf-8"):
         pass
 
-    timeout_seconds = float(timeout_minutes) * 60.0 if timeout_minutes and float(timeout_minutes) > 0 else None
+    raw_timeout = float(timeout_minutes) if timeout_minutes is not None else 0.0
+    timeout_seconds = raw_timeout * 60.0 if math.isfinite(raw_timeout) and raw_timeout > 0 else None
     expose_gh = common.env_bool(source, "EXPOSE_GH_TOKEN_TO_AGENT", False)
 
     for idx, model in enumerate(models, start=1):
@@ -556,18 +560,23 @@ def run_opencode_chain(
                 open(raw_out, "wb") as stdout_fh,
                 open(err_out, "wb") as stderr_fh,
             ):
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     cmd,
                     stdin=stdin_fh,
                     stdout=stdout_fh,
                     stderr=stderr_fh,
                     env=sub_env,
-                    timeout=timeout_seconds,
-                    check=False,
+                    start_new_session=True,
                 )
-                rc = proc.returncode
-        except subprocess.TimeoutExpired:  # quiet-ok: converted to rc=124 and logged below
-            rc = 124
+                try:
+                    rc = proc.wait(timeout=timeout_seconds)
+                except subprocess.TimeoutExpired:  # quiet-ok: terminate process group and log exit 124 below
+                    common.terminate_process_group(proc, grace=kill_grace_seconds, label="OpenCode")
+                    rc = 124
+                except BaseException:
+                    if proc.poll() is None:
+                        common.terminate_process_group(proc, grace=kill_grace_seconds, label="OpenCode")
+                    raise
         except FileNotFoundError as exc:  # quiet-ok: converted to rc=127 and logged below
             rc = 127
             start_error_detail = str(exc)
@@ -680,6 +689,9 @@ def main(env: Mapping[str, str] | None = None) -> int:
     try:
         timeout_minutes = float(timeout_raw)
     except ValueError:
+        common.error(f"Invalid TIMEOUT_MINUTES '{timeout_raw}'.")
+        return 1
+    if not math.isfinite(timeout_minutes) or timeout_minutes < 0:
         common.error(f"Invalid TIMEOUT_MINUTES '{timeout_raw}'.")
         return 1
     custom_prompt = common.env_str(source, "CUSTOM_PROMPT", "")

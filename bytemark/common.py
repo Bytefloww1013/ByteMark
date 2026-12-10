@@ -7,8 +7,10 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -328,3 +330,97 @@ def set_commit_status(
         )
         return False
     return True
+
+
+def _process_group_exists(pgid: int) -> bool:
+    """Return True when at least one process still belongs to process group pgid."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False  # quiet-ok: process group no longer exists
+    except PermissionError:
+        return True  # quiet-ok: process group exists under another credential
+
+
+def _wait_for_process_group_exit(proc: subprocess.Popen[Any], pgid: int, timeout: float) -> bool:
+    """Reap proc and wait until process group pgid is empty, or timeout expires."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                proc.wait(timeout=min(remaining, 0.05))
+            except subprocess.TimeoutExpired:
+                pass  # quiet-ok: polling until grace deadline expires
+            if proc.poll() is None:
+                continue
+        if not _process_group_exists(pgid):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.02))
+
+
+def terminate_process_group(
+    proc: subprocess.Popen[Any],
+    grace: float = 2.0,
+    *,
+    label: str = "Child",
+) -> None:
+    """Terminate a child process group with SIGTERM, escalating to SIGKILL after grace."""
+    if not hasattr(os, "killpg"):
+        proc.terminate()
+        try:
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass  # quiet-ok: escalate from terminate to kill
+        proc.kill()
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            warn(f"{label} process {proc.pid} did not exit cleanly after kill.")
+        return
+
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = proc.pid  # quiet-ok: leader exited; signal its original process group by pid
+
+    if pgid == os.getpgrp():
+        proc.terminate()
+        try:
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass  # quiet-ok: escalate from terminate to kill
+        proc.kill()
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            warn(f"{label} process {proc.pid} did not exit cleanly after kill.")
+        return
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass  # quiet-ok: process group already exited before SIGTERM
+    except OSError as exc:
+        warn(f"Could not send SIGTERM to {label} process group {pgid}: {exc}")
+
+    if _wait_for_process_group_exit(proc, pgid, grace):
+        return
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # quiet-ok: process group exited before SIGKILL
+    except OSError as exc:
+        warn(f"Could not send SIGKILL to {label} process group {pgid}: {exc}")
+
+    if not _wait_for_process_group_exit(proc, pgid, grace):
+        warn(f"{label} process group {pgid} did not exit cleanly after SIGKILL.")

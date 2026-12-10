@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import selectors
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -394,29 +394,47 @@ def minimal_scan_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
     return out
 
 
+def _default_timeout_seconds() -> float:
+    return float(DEFAULT_TIMEOUT_SECONDS)
+
+
+def normalize_timeout_seconds(value: Any, *, raw_label: str | None = None) -> float:
+    """Return a finite positive timeout in seconds, or warn and fall back to DEFAULT_TIMEOUT_SECONDS."""
+    default = _default_timeout_seconds()
+    label = f"'{raw_label}'" if raw_label is not None else repr(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        common.warn(
+            f"Invalid SCAN_TIMEOUT_SECONDS {label}. Expected a finite positive number. Using default {default:g}s."
+        )
+        return default
+    val = float(value)
+    if not math.isfinite(val) or val <= 0:
+        common.warn(
+            f"Invalid SCAN_TIMEOUT_SECONDS {label}. Expected a finite positive number. Using default {default:g}s."
+        )
+        return default
+    return val
+
+
+def parse_timeout_seconds(env: Mapping[str, str] | None = None) -> float:
+    """Parse SCAN_TIMEOUT_SECONDS at the boundary; warn and use DEFAULT_TIMEOUT_SECONDS when invalid."""
+    default = _default_timeout_seconds()
+    raw = common.env_str(env, "SCAN_TIMEOUT_SECONDS", "")
+    if not raw:
+        return default
+    try:
+        parsed = float(raw)
+    except ValueError:
+        common.warn(
+            f"Invalid SCAN_TIMEOUT_SECONDS '{raw}'. Expected a finite positive number. Using default {default:g}s."
+        )
+        return default
+    return normalize_timeout_seconds(parsed, raw_label=raw)
+
+
 def _kill_process_group(proc: subprocess.Popen[bytes], grace: float = KILL_GRACE_SECONDS) -> None:
     """Terminate a scan's entire process group, escalating to SIGKILL if needed."""
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        return  # quiet-ok: process already exited before signal delivery
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        return  # quiet-ok: process group already exited
-    try:
-        proc.wait(timeout=grace)
-        return
-    except subprocess.TimeoutExpired:
-        pass  # quiet-ok: escalate from SIGTERM to SIGKILL
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass  # quiet-ok: process exited between wait timeout and SIGKILL
-    try:
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        common.warn(f"Scan process group {pgid} did not exit cleanly after SIGKILL.")
+    common.terminate_process_group(proc, grace=grace, label="Scan")
 
 
 def _execute_scan_process(
@@ -451,20 +469,19 @@ def _execute_scan_process(
 
         assert proc.stdout is not None
         stdout_fd = proc.stdout.fileno()
-        deadline = start + timeout_seconds if timeout_seconds > 0 else None
+        effective_timeout = normalize_timeout_seconds(timeout_seconds)
+        deadline = start + effective_timeout
         bytes_written = 0
 
         sel = selectors.DefaultSelector()
         sel.register(stdout_fd, selectors.EVENT_READ)
         try:
             while True:
-                wait_for: float | None = None
-                if deadline is not None:
-                    wait_for = deadline - time.monotonic()
-                    if wait_for <= 0:
-                        timed_out = True
-                        _kill_process_group(proc)
-                        break
+                wait_for = deadline - time.monotonic()
+                if wait_for <= 0:
+                    timed_out = True
+                    _kill_process_group(proc)
+                    break
 
                 events = sel.select(timeout=wait_for)
                 if not events:
@@ -492,7 +509,7 @@ def _execute_scan_process(
                 pass  # quiet-ok: stdout pipe already closed after child exit
 
         if not timed_out and not overflowed:
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            remaining = max(0.0, deadline - time.monotonic())
             try:
                 proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:  # quiet-ok: recorded as timeout outcome in status.json
@@ -980,13 +997,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
         common.set_output("phase", "failed", env=source)
         return 0
 
-    try:
-        timeout_seconds = float(common.env_str(source, "SCAN_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT_SECONDS)))
-        if timeout_seconds <= 0:
-            timeout_seconds = float(DEFAULT_TIMEOUT_SECONDS)
-    except ValueError as exc:
-        common.warn(f"Invalid SCAN_TIMEOUT_SECONDS ({exc}); using default {DEFAULT_TIMEOUT_SECONDS}s.")
-        timeout_seconds = float(DEFAULT_TIMEOUT_SECONDS)
+    timeout_seconds = parse_timeout_seconds(source)
 
     skills_root = os.path.join(isolated_home, ".config", "opencode", "skills") if isolated_home else ""
 

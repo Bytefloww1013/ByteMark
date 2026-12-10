@@ -16,6 +16,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from bytemark import post_review, prepare_config, route, run_opencode, scans
 
@@ -1245,6 +1246,220 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
             self.assertEqual(doc_recs[0]["exact_sources"], 0)
             self.assertEqual(doc_recs[0]["broad_refs"], 1)
             self.assertIn("src/ (1 changed file): 1", doc_recs[0]["broad"])
+
+    def test_non_finite_or_non_positive_scan_timeout_warns_and_defaults_to_120(self) -> None:
+        """Fix3 Medium: NaN, infinite, zero, and negative scan-timeout-seconds warn and default to 120s."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "t@example.com")
+            _git(repo, "config", "user.name", "Test")
+            (repo / "src").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (repo / "docs" / "guide.md").write_text("See `src/app.ts`.\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "init")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+            _git(repo, "checkout", "-q", "-b", "feat")
+            (repo / "src" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            _git(repo, "commit", "-qam", "feat: edit app")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Fake action tree with a slow scan and a copy of workflows/ so route_pr can run end-to-end.
+            fake_action = tmp / "action"
+            shutil.copytree(REPO_ROOT / "workflows", fake_action / "workflows")
+            slow_scan = fake_action / "skills" / "docs-drift-review" / "scans" / "docs-manifest.py"
+            slow_scan.parent.mkdir(parents=True)
+            slow_scan.write_text(
+                'import json, time\ntime.sleep(1.5)\nprint(json.dumps({"kind": "doc", "path": "docs/guide.md"}))\n',
+                encoding="utf-8",
+            )
+
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps(
+                    {
+                        "head_sha": head_sha,
+                        "base_ref": "main",
+                        "skills": ["docs-drift-review"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prior_file = tmp / "prior.json"
+            issues_file = tmp / "issues.json"
+            prior_file.write_text("[]", encoding="utf-8")
+            issues_file.write_text("[]", encoding="utf-8")
+            ev_file = tmp / "ev.json"
+            ev_file.write_text(
+                json.dumps(
+                    {
+                        "action": "opened",
+                        "repository": {"full_name": "o/r"},
+                        "pull_request": {
+                            "number": 9,
+                            "title": "feat: update app",
+                            "draft": False,
+                            "author_association": "OWNER",
+                            "additions": 1,
+                            "deletions": 1,
+                            "changed_files": 1,
+                            "user": {"type": "User"},
+                            "labels": [{"name": "feature"}],
+                            "base": {"ref": "main"},
+                            "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            bad_values = ("NaN", "nan", "inf", "-inf", "0", "-5", "abc")
+
+            # 1. Both entry points reject non-finite and non-positive values with a warning and pass 120.0.
+            for bad in bad_values:
+                seen_scan_timeout: list[float] = []
+                err_buf = io.StringIO()
+                gh_out = tmp / f"out-{len(seen_scan_timeout)}.txt"
+
+                def _capture_run_scans(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                    seen_scan_timeout.append(kwargs["timeout_seconds"])
+                    return []
+
+                with redirect_stderr(err_buf), mock.patch.object(scans, "run_scans", side_effect=_capture_run_scans):
+                    rc = scans.main(
+                        {
+                            "ACTION_PATH": str(fake_action),
+                            "ROUTE_FILE": str(route_file),
+                            "REPO_ROOT": str(repo),
+                            "ISOLATED_HOME": str(tmp / "iso"),
+                            "SCAN_TIMEOUT_SECONDS": bad,
+                            "GITHUB_OUTPUT": str(gh_out),
+                        }
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(seen_scan_timeout, [120.0], f"scans.main did not default to 120.0 for {bad!r}")
+                self.assertIn("::warning::", err_buf.getvalue(), f"scans.main did not warn for {bad!r}")
+                self.assertIn("120", err_buf.getvalue(), f"scans.main warning omitted default 120 for {bad!r}")
+
+                seen_route_timeout: list[float] = []
+                route_err = io.StringIO()
+
+                def _capture_docs_trigger(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                    seen_route_timeout.append(kwargs["timeout_seconds"])
+                    return {
+                        "outcome": "ok",
+                        "records": {"emitted": 0, "kept": 0, "shortened": 0, "over_budget": 0, "oversize": 0, "invalid": 0},
+                        "kinds": [],
+                    }
+
+                with redirect_stderr(route_err), mock.patch.object(
+                    route, "docs_trigger_status", side_effect=_capture_docs_trigger
+                ):
+                    route.route_pr(
+                        str(ev_file),
+                        str(fake_action),
+                        str(repo),
+                        env={
+                            "PATH": os.environ.get("PATH", ""),
+                            "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                            "OA_LINKED_ISSUES_FILE": str(issues_file),
+                            "OPENCODE_API_KEY": "oc-key",
+                            "SCANS_DIR": str(tmp / "route-scans"),
+                            "SCAN_TIMEOUT_SECONDS": bad,
+                        },
+                    )
+                self.assertEqual(seen_route_timeout, [120.0], f"route.route_pr did not default to 120.0 for {bad!r}")
+                self.assertIn("::warning::", route_err.getvalue(), f"route.route_pr did not warn for {bad!r}")
+                self.assertIn("120", route_err.getvalue(), f"route.route_pr warning omitted default 120 for {bad!r}")
+
+            # 2. Real subprocess deadline enforcement: NaN, inf, 0, and -1 must not disable the scan deadline.
+            with mock.patch.object(scans, "DEFAULT_TIMEOUT_SECONDS", 0.2):
+                for idx, bad in enumerate(("NaN", "inf", "0", "-1")):
+                    gh_out = tmp / f"real-out-{idx}.txt"
+                    iso_dir = tmp / f"real-iso-{idx}"
+                    (iso_dir / ".config" / "opencode" / "skills" / "docs-drift-review").mkdir(parents=True)
+                    scans_dir = tmp / f"real-scans-{idx}"
+                    per_route = tmp / f"real-route-{idx}.json"
+                    per_route.write_text(
+                        json.dumps(
+                            {
+                                "head_sha": head_sha,
+                                "base_ref": "main",
+                                "skills": ["docs-drift-review"],
+                                "scans_dir": str(scans_dir),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    err_buf = io.StringIO()
+                    with redirect_stderr(err_buf):
+                        rc = scans.main(
+                            {
+                                "PATH": os.environ.get("PATH", ""),
+                                "ACTION_PATH": str(fake_action),
+                                "ROUTE_FILE": str(per_route),
+                                "REPO_ROOT": str(repo),
+                                "ISOLATED_HOME": str(iso_dir),
+                                "SCAN_TIMEOUT_SECONDS": bad,
+                                "GITHUB_OUTPUT": str(gh_out),
+                            }
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertIn("::warning::", err_buf.getvalue(), f"Expected warning for {bad!r}")
+                    out_lines = dict(
+                        line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
+                    )
+                    summaries = json.loads(out_lines["statuses"])
+                    self.assertEqual(len(summaries), 1)
+                    self.assertEqual(
+                        summaries[0]["outcome"],
+                        "timeout",
+                        f"SCAN_TIMEOUT_SECONDS={bad!r} disabled deadline (got {summaries[0]['outcome']})",
+                    )
+                    self.assertEqual(summaries[0]["exit_code"], 124)
+
+                # Route entry point with NaN also enforces the default deadline on docs-manifest.
+                route_scans = tmp / "route-real-scans"
+                route_err = io.StringIO()
+                with redirect_stderr(route_err):
+                    routed = route.route_pr(
+                        str(ev_file),
+                        str(fake_action),
+                        str(repo),
+                        env={
+                            "PATH": os.environ.get("PATH", ""),
+                            "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                            "OA_LINKED_ISSUES_FILE": str(issues_file),
+                            "OPENCODE_API_KEY": "oc-key",
+                            "SCANS_DIR": str(route_scans),
+                            "SCAN_TIMEOUT_SECONDS": "NaN",
+                        },
+                    )
+                self.assertIn("::warning::", route_err.getvalue())
+                self.assertIn("docs-drift-review", routed["skills"])
+                st = json.loads((route_scans / "docs-drift-review" / "docs-manifest" / "status.json").read_text("utf-8"))
+                self.assertEqual(st["outcome"], "timeout")
+                self.assertEqual(st["exit_code"], 124)
+
+                # Direct run_scan with NaN also enforces the default deadline instead of waiting forever.
+                direct_err = io.StringIO()
+                with redirect_stderr(direct_err):
+                    direct_st = scans.run_scan(
+                        slow_scan,
+                        repo,
+                        "origin/main",
+                        head_sha,
+                        tmp / "direct-scans",
+                        timeout_seconds=float("nan"),
+                    )
+                self.assertIn("::warning::", direct_err.getvalue())
+                self.assertEqual(direct_st["outcome"], "timeout")
+                self.assertEqual(direct_st["exit_code"], 124)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import stat
 import tempfile
 import unittest
@@ -858,6 +859,202 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertEqual(len(comments), 1)
             self.assertEqual(comments[0]["path"], "src/app.ts")
             self.assertEqual(comments[0]["line"], 1)
+
+    def test_opencode_timeout_terminates_child_process_group_before_next_tier(self) -> None:
+        """Fix3 High: a timed-out OpenCode tier stops its whole child process group before the next tier runs."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_data = dict(SAMPLE_ROUTE)
+            route_data["model_chain"] = ["opencode/tier1-timeout", "opencode/tier2-ok"]
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(route_data), encoding="utf-8")
+
+            child_a_pid_file = tmp / "child_a.pid"
+            child_b_pid_file = tmp / "child_b.pid"
+            marker_a = tmp / "marker_a.txt"
+            marker_b = tmp / "marker_b.txt"
+            tier2_check = tmp / "tier2_check.json"
+
+            child_a_script = tmp / "child_a.py"
+            child_a_script.write_text(
+                f"""import os, time
+pid_tmp = {str(child_a_pid_file)!r} + ".tmp"
+with open(pid_tmp, "w", encoding="utf-8") as fh:
+    fh.write(str(os.getpid()))
+os.replace(pid_tmp, {str(child_a_pid_file)!r})
+time.sleep(1.5)
+with open({str(marker_a)!r}, "w", encoding="utf-8") as fh:
+    fh.write("child_a survived\\n")
+""",
+                encoding="utf-8",
+            )
+
+            child_b_script = tmp / "child_b.py"
+            child_b_script.write_text(
+                f"""import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pid_tmp = {str(child_b_pid_file)!r} + ".tmp"
+with open(pid_tmp, "w", encoding="utf-8") as fh:
+    fh.write(str(os.getpid()))
+os.replace(pid_tmp, {str(child_b_pid_file)!r})
+time.sleep(3.5)
+with open({str(marker_b)!r}, "w", encoding="utf-8") as fh:
+    fh.write("child_b survived\\n")
+""",
+                encoding="utf-8",
+            )
+
+            mock_bin = _write_exec(
+                tmp / "mock-opencode",
+                f"""#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+args = sys.argv[1:]
+model = args[args.index("--model") + 1] if "--model" in args else ""
+prompt = sys.stdin.read()
+if not prompt.strip():
+    raise SystemExit(51)
+
+if model == "opencode/tier1-timeout":
+    subprocess.Popen([sys.executable, {str(child_a_script)!r}])
+    subprocess.Popen([sys.executable, {str(child_b_script)!r}])
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if os.path.isfile({str(child_a_pid_file)!r}) and os.path.isfile({str(child_b_pid_file)!r}):
+            break
+        time.sleep(0.01)
+    time.sleep(10.0)
+    raise SystemExit(0)
+
+def _state(pid_path: str) -> str:
+    if not os.path.isfile(pid_path):
+        return "missing"
+    pid = int(open(pid_path, encoding="utf-8").read().strip())
+    try:
+        os.kill(pid, 0)
+        return "alive"
+    except ProcessLookupError:
+        return "dead"
+
+report = {{
+    "child_a": _state({str(child_a_pid_file)!r}),
+    "child_b": _state({str(child_b_pid_file)!r}),
+}}
+with open({str(tier2_check)!r}, "w", encoding="utf-8") as fh:
+    json.dump(report, fh)
+
+print(
+    "## Summary\\nRecovered on tier 2.\\n\\n"
+    "```opencode-review-result\\n"
+    '{{"merge_risk":1,"max_severity":"none","findings":[]}}\\n'
+    "```"
+)
+""",
+            )
+
+            run_out = tmp / "run-out"
+            try:
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    ok = run_opencode.run_opencode_chain(
+                        str(mock_bin),
+                        str(route_file),
+                        str(tmp / "iso"),
+                        str(run_out),
+                        timeout_minutes=0.5 / 60.0,
+                    )
+                self.assertTrue(ok)
+                self.assertTrue(child_a_pid_file.is_file(), "Expected tier 1 to spawn child A")
+                self.assertTrue(child_b_pid_file.is_file(), "Expected tier 1 to spawn child B")
+                self.assertTrue(tier2_check.is_file(), "Expected tier 2 to run after tier 1 timed out")
+
+                check_data = json.loads(tier2_check.read_text(encoding="utf-8"))
+                self.assertEqual(check_data["child_a"], "dead", "Normal child process survived into tier 2")
+                self.assertEqual(check_data["child_b"], "dead", "SIGTERM-ignoring child survived into tier 2")
+
+                for label, pid_path in (("child_a", child_a_pid_file), ("child_b", child_b_pid_file)):
+                    pid = int(pid_path.read_text(encoding="utf-8").strip())
+                    with self.assertRaises(ProcessLookupError, msg=f"{label} (pid {pid}) is still alive"):
+                        os.kill(pid, 0)
+
+                self.assertFalse(marker_a.exists(), "Child A wrote its marker after timeout")
+                self.assertFalse(marker_b.exists(), "Child B wrote its marker after timeout")
+
+                attempts = [
+                    json.loads(line)
+                    for line in (run_out / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(attempts[0]["exit_code"], 124)
+                self.assertEqual(attempts[0]["outcome"], "failed")
+                self.assertEqual(attempts[1]["outcome"], "success")
+                self.assertTrue((run_out / "attempt-1.raw").is_file())
+                self.assertTrue((run_out / "attempt-1.err").is_file())
+                self.assertEqual((run_out / "model-used.txt").read_text(encoding="utf-8").strip(), "opencode/tier2-ok")
+            finally:
+                for pid_path in (child_a_pid_file, child_b_pid_file):
+                    if pid_path.is_file():
+                        pid = int(pid_path.read_text(encoding="utf-8").strip())
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    @unittest.skipIf(os.altsep == "\\", "backslash is a path separator on Windows")
+    def test_prepare_auto_discovers_skill_dir_with_backslash_on_posix(self) -> None:
+        """Fix3 Medium: auto-discovered caller skill folders with a literal backslash copy cleanly as in v1."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            extra_skills = tmp / "extra-skills"
+            backslash_name = r"team\review"
+            normal_name = "normal-skill"
+            for name in (backslash_name, normal_name):
+                skill_dir = extra_skills / name
+                skill_dir.mkdir(parents=True)
+                (skill_dir / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps({**SAMPLE_ROUTE, "skills": ["merge-risk"]}), encoding="utf-8")
+
+            iso_home = tmp / "iso-home"
+            cfg = prepare_config.prepare_isolated_home(
+                str(REPO_ROOT),
+                str(route_file),
+                str(iso_home),
+                extra_skills_dir=str(extra_skills),
+            )
+            self.assertTrue(Path(cfg).is_file())
+            self.assertTrue((iso_home / ".config/opencode/skills" / backslash_name / "SKILL.md").is_file())
+            self.assertTrue((iso_home / ".config/opencode/skills" / normal_name / "SKILL.md").is_file())
+
+            # CLI entry point also succeeds without aborting preparation.
+            iso_cli = tmp / "iso-cli"
+            gh_out = tmp / "gh_out.txt"
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = prepare_config.main(
+                    {
+                        "ACTION_PATH": str(REPO_ROOT),
+                        "ROUTE_FILE": str(route_file),
+                        "ISOLATED_HOME": str(iso_cli),
+                        "EXTRA_SKILLS_DIR": str(extra_skills),
+                        "GITHUB_OUTPUT": str(gh_out),
+                    }
+                )
+            self.assertEqual(rc, 0, f"prepare_config.main failed: {err_buf.getvalue()}")
+            self.assertTrue((iso_cli / ".config/opencode/skills" / backslash_name / "SKILL.md").is_file())
+
+            # Names coming from route.json still reject backslash/traversal segments.
+            bad_route = tmp / "bad-route.json"
+            bad_route.write_text(json.dumps({**SAMPLE_ROUTE, "skills": [backslash_name]}), encoding="utf-8")
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    prepare_config.prepare_isolated_home(
+                        str(REPO_ROOT),
+                        str(bad_route),
+                        str(tmp / "iso-bad"),
+                        extra_skills_dir=str(extra_skills),
+                    )
 
 
 if __name__ == "__main__":

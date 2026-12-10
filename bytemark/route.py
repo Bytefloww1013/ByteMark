@@ -585,15 +585,7 @@ def route_pr(
                 skills_set.add("docs-drift-review")
             doc_status = None
         else:
-            try:
-                scan_timeout = float(
-                    common.env_str(source, "SCAN_TIMEOUT_SECONDS", str(scans.DEFAULT_TIMEOUT_SECONDS))
-                )
-                if scan_timeout <= 0:
-                    scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
-            except ValueError as exc:
-                common.warn(f"Invalid SCAN_TIMEOUT_SECONDS ({exc}); using default {scans.DEFAULT_TIMEOUT_SECONDS}s.")
-                scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
+            scan_timeout = scans.parse_timeout_seconds(source)
 
             try:
                 doc_status = docs_trigger_status(
