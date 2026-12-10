@@ -1,5 +1,5 @@
 name: ByteMark
-description: Label-routed OpenCode PR review with bundled skills, Merge Risk (1-5) scoring, Blast Radius checks, and severity-driven re-reviews.
+description: Label-routed OpenCode PR review with bundled skills, precomputed scans, Merge Risk (1-5) scoring, Blast Radius checks, and severity-driven re-reviews.
 branding:
   icon: check-circle
   color: green
@@ -60,7 +60,7 @@ inputs:
     required: false
     default: ""
   extra-skills-dir:
-    description: Optional directory of additional caller-owned skills (each containing SKILL.md).
+    description: Optional directory of additional caller-owned skills (each containing SKILL.md). Caller-owned scans/ directories are not executed.
     required: false
     default: ""
   extra-agents-dir:
@@ -80,7 +80,7 @@ inputs:
     required: false
     default: "true"
   custom-prompt:
-    description: Optional additional instructions appended to the review prompt.
+    description: Optional additional instructions appended to the review prompt (limited to 128 KiB by the runner environment; use custom-prompt-file for longer text).
     required: false
     default: ""
   custom-prompt-file:
@@ -154,7 +154,7 @@ inputs:
     required: false
     default: "false"
   allow-bash:
-    description: Allow read-only bash commands (git diff, bundled skill scripts, repo tests) during review.
+    description: Allow read-only shell commands (git diff, quote_check.py, repo tests) during review. Bundled scans still run before OpenCode starts even when false.
     required: false
     default: "true"
   timeout-minutes:

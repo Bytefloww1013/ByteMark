@@ -600,8 +600,11 @@ def route_pr(
                     "adding docs-drift-review so the scan failure is reported."
                 )
                 skills_set.add("docs-drift-review")
-            elif doc_hits >= 1:
-                skills_set.add("docs-drift-review")
+            else:
+                if doc_status.get("reason"):
+                    common.warn(f"docs-manifest scan used fallback range: {doc_status.get('reason')}")
+                if doc_hits >= 1:
+                    skills_set.add("docs-drift-review")
 
     skills = sorted(skills_set)
 

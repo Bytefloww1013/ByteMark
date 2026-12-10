@@ -73,7 +73,44 @@ def run_git(repo: str, args: list[str]) -> str:
     return proc.stdout
 
 
-def extract_symbols(repo: str, base: str) -> list[str]:
+def resolve_diff_range(repo: str, base: str) -> tuple[str, dict[str, object] | None]:
+    """Resolve <base>...HEAD, or visibly fall back to HEAD~1..HEAD when base is missing."""
+    check_base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", base],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if check_base.returncode == 0:
+        return f"{base}...HEAD", None
+
+    check_prev = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", "HEAD~1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if check_prev.returncode == 0:
+        return (
+            "HEAD~1..HEAD",
+            {
+                "kind": "base_fallback",
+                "requested_base": base,
+                "range": "HEAD~1..HEAD",
+                "reason": f"Base ref '{base}' did not resolve; scanned HEAD~1..HEAD instead.",
+            },
+        )
+
+    err = check_base.stderr.strip() or f"git rev-parse --verify {base} exited with status {check_base.returncode}"
+    sys.stderr.write(f"{err}\n")
+    raise SystemExit(check_base.returncode)
+
+
+def extract_symbols(repo: str, diff_range: str) -> list[str]:
     proc = subprocess.Popen(
         [
             "git",
@@ -82,7 +119,7 @@ def extract_symbols(repo: str, base: str) -> list[str]:
             "diff",
             "-U0",
             "--no-color",
-            f"{base}...HEAD",
+            diff_range,
             "--",
             ".",
             ":!package-lock.json",
@@ -220,19 +257,23 @@ def main(argv: list[str] | None = None) -> int:
     repo = os.path.abspath(args.repo)
     base = args.base
 
-    run_git(repo, ["rev-parse", "--verify", base])
-    diff_out = run_git(repo, ["diff", "--name-only", f"{base}...HEAD"])
+    diff_range, fallback_record = resolve_diff_range(repo, base)
+    diff_out = run_git(repo, ["diff", "--name-only", diff_range])
     changed_files = sorted({line.strip() for line in diff_out.splitlines() if line.strip()})
 
     if not changed_files:
         emit_record({"kind": "summary", "changed_files": 0, "symbols": 0})
+        if fallback_record is not None:
+            emit_record(fallback_record)
         return 0
 
     contract_files = [f for f in changed_files if CONTRACT_RE.search(f)]
-    symbols = extract_symbols(repo, base)
+    symbols = extract_symbols(repo, diff_range)
     references, hit_counts = find_external_references(repo, symbols, set(changed_files))
 
     emit_record({"kind": "summary", "changed_files": len(changed_files), "symbols": len(symbols)})
+    if fallback_record is not None:
+        emit_record(fallback_record)
     for path in contract_files:
         emit_record({"kind": "contract_file", "path": path})
     for ref in references:

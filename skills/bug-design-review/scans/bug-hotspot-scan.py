@@ -73,6 +73,43 @@ def run_git(repo: str, args: list[str]) -> str:
     return proc.stdout
 
 
+def resolve_diff_range(repo: str, base: str) -> tuple[str, dict[str, object] | None]:
+    """Resolve <base>...HEAD, or visibly fall back to HEAD~1..HEAD when base is missing."""
+    check_base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", base],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if check_base.returncode == 0:
+        return f"{base}...HEAD", None
+
+    check_prev = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", "HEAD~1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if check_prev.returncode == 0:
+        return (
+            "HEAD~1..HEAD",
+            {
+                "kind": "base_fallback",
+                "requested_base": base,
+                "range": "HEAD~1..HEAD",
+                "reason": f"Base ref '{base}' did not resolve; scanned HEAD~1..HEAD instead.",
+            },
+        )
+
+    err = check_base.stderr.strip() or f"git rev-parse --verify {base} exited with status {check_base.returncode}"
+    sys.stderr.write(f"{err}\n")
+    raise SystemExit(check_base.returncode)
+
+
 def collect_high_churn(repo: str, code_files: list[str]) -> list[tuple[str, int]]:
     if not code_files:
         return []
@@ -119,12 +156,14 @@ def main(argv: list[str] | None = None) -> int:
     repo = os.path.abspath(args.repo)
     base = args.base
 
-    run_git(repo, ["rev-parse", "--verify", base])
-    diff_names = run_git(repo, ["diff", "--name-only", f"{base}...HEAD"])
+    diff_range, fallback_record = resolve_diff_range(repo, base)
+    diff_names = run_git(repo, ["diff", "--name-only", diff_range])
     changed_files = sorted({line.strip() for line in diff_names.splitlines() if line.strip()})
 
     if not changed_files:
         emit_record({"kind": "summary", "code_files": 0, "test_files": 0, "tests_modified": False})
+        if fallback_record is not None:
+            emit_record(fallback_record)
         return 0
 
     code_files: list[str] = []
@@ -144,11 +183,13 @@ def main(argv: list[str] | None = None) -> int:
             "tests_modified": tests_modified,
         }
     )
+    if fallback_record is not None:
+        emit_record(fallback_record)
 
     if code_files:
         code_set = set(code_files)
         proc = subprocess.Popen(
-            ["git", "-C", repo, "diff", "-U0", "--no-color", f"{base}...HEAD"],
+            ["git", "-C", repo, "diff", "-U0", "--no-color", diff_range],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

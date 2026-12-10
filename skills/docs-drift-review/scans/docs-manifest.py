@@ -57,6 +57,43 @@ def run_git(repo: str, args: list[str]) -> str:
     return proc.stdout
 
 
+def resolve_diff_range(repo: str, base: str) -> tuple[str, dict[str, object] | None]:
+    """Resolve <base>...HEAD, or visibly fall back to HEAD~1..HEAD when base is missing."""
+    check_base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", base],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if check_base.returncode == 0:
+        return f"{base}...HEAD", None
+
+    check_prev = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", "HEAD~1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if check_prev.returncode == 0:
+        return (
+            "HEAD~1..HEAD",
+            {
+                "kind": "base_fallback",
+                "requested_base": base,
+                "range": "HEAD~1..HEAD",
+                "reason": f"Base ref '{base}' did not resolve; scanned HEAD~1..HEAD instead.",
+            },
+        )
+
+    err = check_base.stderr.strip() or f"git rev-parse --verify {base} exited with status {check_base.returncode}"
+    sys.stderr.write(f"{err}\n")
+    raise SystemExit(check_base.returncode)
+
+
 def glob_to_regex(pattern: str) -> re.Pattern[str] | None:
     """Convert a shell glob (*, ?, [...]) to an anchored regex matching Bash [[ == ]] semantics."""
     out: list[str] = ["^"]
@@ -174,12 +211,14 @@ def main(argv: list[str] | None = None) -> int:
     repo = os.path.abspath(args.repo)
     base = args.base
 
-    run_git(repo, ["rev-parse", "--verify", base])
-    diff_out = run_git(repo, ["diff", "--name-only", f"{base}...HEAD"])
+    diff_range, fallback_record = resolve_diff_range(repo, base)
+    diff_out = run_git(repo, ["diff", "--name-only", diff_range])
     changed_files = sorted({line.strip() for line in diff_out.splitlines() if line.strip()})
 
     if not changed_files:
         emit_record({"kind": "summary", "changed_files": 0, "docs_matched": 0})
+        if fallback_record is not None:
+            emit_record(fallback_record)
         return 0
 
     ls_out = run_git(repo, ["ls-files", "--", "*.md", "**/*.md"])
@@ -292,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     emit_record({"kind": "summary", "changed_files": len(changed_files), "docs_matched": len(matched_docs)})
+    if fallback_record is not None:
+        emit_record(fallback_record)
     for doc_rec in matched_docs:
         emit_record(doc_rec)
 

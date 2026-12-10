@@ -40,7 +40,7 @@ PROVIDER_KEY_VARS: dict[str, str] = {
 
 
 def env_str(env: Mapping[str, str] | None, key: str, default: str = "") -> str:
-    """Return environment value when non-empty, matching Bash ${VAR:-default}."""
+    """Return environment value when non-empty, matching default-on-empty semantics."""
     source = os.environ if env is None else env
     val = source.get(key)
     return val if val else default
@@ -188,7 +188,7 @@ def model_has_credentials(model: str, env: Mapping[str, str] | None = None) -> b
 
 
 def deep_merge(base: Any, override: Any) -> Any:
-    """Recursively merge dictionaries using jq '*' semantics where override wins."""
+    """Recursively merge dictionaries so override keys win over base keys."""
     if isinstance(base, dict) and isinstance(override, dict):
         merged = dict(base)
         for key, value in override.items():

@@ -1,0 +1,751 @@
+"""End-to-end composite action wiring test for action.yml.
+
+Parses action.yml with PyYAML, simulates GitHub Actions composite step execution (including
+`if:` expressions, `${{ ... }}` interpolation, `env:`, `shell:`, `GITHUB_OUTPUT`, and stubbed
+`uses:` steps), and exercises the real Python launcher with PATH-stubbed `gh`, `npm`, and
+`opencode`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ACTION_YML = REPO_ROOT / "action.yml"
+
+EXPR_BLOCK_RE = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
+STEP_OUT_REF_RE = re.compile(r"\bsteps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\b")
+TOKEN_RE = re.compile(
+    r"""
+    \s*(?:
+        (?P<op>&&|\|\||==|!=|[()])
+      | (?P<str>'(?:''|[^'])*')
+      | (?P<ident>[A-Za-z_][A-Za-z0-9_.-]*)
+      | (?P<bad>\S)
+    )
+    """,
+    re.VERBOSE,
+)
+
+
+def _parse_github_output(path: Path) -> dict[str, str]:
+    outputs: dict[str, str] = {}
+    if not path.is_file():
+        return outputs
+    lines = path.read_text(encoding="utf-8").splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if "<<" in line and ("=" not in line or line.index("<<") < line.index("=")):
+            key, delim = line.split("<<", 1)
+            idx += 1
+            buf: list[str] = []
+            while idx < len(lines) and lines[idx] != delim:
+                buf.append(lines[idx])
+                idx += 1
+            outputs[key] = "\n".join(buf)
+        elif "=" in line:
+            key, val = line.split("=", 1)
+            outputs[key] = val
+        idx += 1
+    return outputs
+
+
+def _is_truthy(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val != ""
+    return bool(val)
+
+
+def _to_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)
+
+
+class _ExprParser:
+    """Strict recursive-descent evaluator for the GitHub Actions expression forms in action.yml."""
+
+    def __init__(self, text: str, ctx: dict[str, Any]) -> None:
+        self.text = text
+        self.ctx = ctx
+        self.tokens: list[tuple[str, str]] = []
+        self.saw_status_func = False
+        pos = 0
+        while pos < len(text):
+            m = TOKEN_RE.match(text, pos)
+            if not m:
+                break
+            pos = m.end()
+            kind = m.lastgroup
+            if kind is None:
+                continue
+            val = m.group(kind)
+            if kind == "bad":
+                raise ValueError(f"Unsupported token {val!r} in expression: {text!r}")
+            self.tokens.append((kind, val))
+        self.idx = 0
+
+    def _peek(self) -> tuple[str, str] | None:
+        if self.idx < len(self.tokens):
+            return self.tokens[self.idx]
+        return None
+
+    def _consume(self, expected_val: str | None = None) -> tuple[str, str]:
+        tok = self._peek()
+        if tok is None:
+            raise ValueError(f"Unexpected end of expression: {self.text!r}")
+        if expected_val is not None and tok[1] != expected_val:
+            raise ValueError(f"Expected {expected_val!r} but got {tok[1]!r} in expression: {self.text!r}")
+        self.idx += 1
+        return tok
+
+    def parse(self) -> Any:
+        val = self._parse_or()
+        if self._peek() is not None:
+            raise ValueError(f"Trailing tokens starting at {self._peek()!r} in expression: {self.text!r}")
+        return val
+
+    def _parse_or(self) -> Any:
+        left = self._parse_and()
+        while self._peek() == ("op", "||"):
+            self._consume("||")
+            right = self._parse_and()
+            left = left if _is_truthy(left) else right
+        return left
+
+    def _parse_and(self) -> Any:
+        left = self._parse_cmp()
+        while self._peek() == ("op", "&&"):
+            self._consume("&&")
+            right = self._parse_cmp()
+            left = right if _is_truthy(left) else left
+        return left
+
+    def _parse_cmp(self) -> Any:
+        left = self._parse_primary()
+        tok = self._peek()
+        if tok in (("op", "=="), ("op", "!=")):
+            op = self._consume()[1]
+            right = self._parse_primary()
+            eq = _to_str(left).lower() == _to_str(right).lower()
+            return eq if op == "==" else (not eq)
+        return left
+
+    def _parse_primary(self) -> Any:
+        tok = self._peek()
+        if tok is None:
+            raise ValueError(f"Expected value in expression: {self.text!r}")
+        kind, val = tok
+        if kind == "op" and val == "(":
+            self._consume("(")
+            inner = self._parse_or()
+            self._consume(")")
+            return inner
+        if kind == "str":
+            self._consume()
+            return val[1:-1].replace("''", "'")
+        if kind == "ident":
+            self._consume()
+            if self._peek() == ("op", "("):
+                self._consume("(")
+                self._consume(")")
+                return self._eval_func(val)
+            if val == "true":
+                return True
+            if val == "false":
+                return False
+            return self._resolve_path(val)
+        raise ValueError(f"Unsupported expression form near {val!r} in: {self.text!r}")
+
+    def _eval_func(self, name: str) -> bool:
+        if name == "always":
+            self.saw_status_func = True
+            return True
+        if name == "failure":
+            self.saw_status_func = True
+            return self.ctx["job"]["status"] == "failure"
+        if name == "success":
+            self.saw_status_func = True
+            return self.ctx["job"]["status"] == "success"
+        if name == "cancelled":
+            self.saw_status_func = True
+            return self.ctx["job"]["status"] == "cancelled"
+        raise ValueError(f"Unsupported function call '{name}()' in expression: {self.text!r}")
+
+    def _resolve_path(self, path: str) -> Any:
+        parts = path.split(".")
+        root = parts[0]
+        if root not in ("inputs", "steps", "github", "runner", "job"):
+            raise ValueError(f"Unsupported context '{root}' in expression: {self.text!r}")
+
+        if root == "inputs" and len(parts) == 2:
+            if parts[1] not in self.ctx["inputs"]:
+                raise ValueError(f"Unknown input '{parts[1]}' in expression: {self.text!r}")
+            return self.ctx["inputs"][parts[1]]
+
+        if root == "steps":
+            if len(parts) == 4 and parts[2] == "outputs":
+                step_info = self.ctx["steps"].get(parts[1]) or {}
+                return (step_info.get("outputs") or {}).get(parts[3], "")
+            if len(parts) == 3 and parts[2] == "outcome":
+                step_info = self.ctx["steps"].get(parts[1]) or {}
+                return step_info.get("outcome", "")
+            raise ValueError(f"Unsupported steps reference '{path}' in expression: {self.text!r}")
+
+        cur: Any = self.ctx[root]
+        for seg in parts[1:]:
+            if isinstance(cur, dict) and seg in cur:
+                cur = cur[seg]
+            else:
+                raise ValueError(f"Unresolvable path '{path}' (missing '{seg}') in expression: {self.text!r}")
+        return cur
+
+
+def eval_expr(expr: str, ctx: dict[str, Any]) -> tuple[Any, bool]:
+    parser = _ExprParser(expr, ctx)
+    return parser.parse(), parser.saw_status_func
+
+
+def eval_if(if_expr: str | None, ctx: dict[str, Any]) -> bool:
+    if if_expr is None:
+        return ctx["job"]["status"] == "success"
+    raw = str(if_expr).strip()
+    m = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", raw)
+    inner = m.group(1) if m else raw
+    val, saw_status_func = eval_expr(inner, ctx)
+    if not saw_status_func and ctx["job"]["status"] != "success":
+        return False
+    return _is_truthy(val)
+
+
+def interpolate(value: Any, ctx: dict[str, Any]) -> str:
+    text = _to_str(value)
+
+    def _repl(match: re.Match[str]) -> str:
+        val, _ = eval_expr(match.group(1), ctx)
+        return _to_str(val)
+
+    return EXPR_BLOCK_RE.sub(_repl, text)
+
+
+def _write_exec(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _create_sample_repo(repo: Path) -> tuple[str, str]:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "wire@example.com")
+    _git(repo, "config", "user.name", "Wire")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.ts").write_text("export function runApp() { return 1; }\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "chore: init")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+    _git(repo, "checkout", "-q", "-b", "feat/wire")
+    (repo / "src" / "app.ts").write_text("export function runApp() { return 2; }\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "feat: update app")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+    return base_sha, head_sha
+
+
+def _make_stub_bin(
+    bin_dir: Path,
+    state_dir: Path,
+    *,
+    opencode_fail: bool = False,
+) -> dict[str, Path]:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    reviews_log = state_dir / "reviews.jsonl"
+    statuses_log = state_dir / "statuses.jsonl"
+    fake_opencode = state_dir / "fake-opencode"
+
+    if opencode_fail:
+        oc_body = (
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            'if "--version" in sys.argv[1:]:\n'
+            '    print("2.4.5")\n'
+            "    raise SystemExit(0)\n"
+            "sys.stderr.write('simulated model failure\\n')\n"
+            "raise SystemExit(1)\n"
+        )
+    else:
+        oc_body = (
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            'if "--version" in sys.argv[1:]:\n'
+            '    print("2.4.5")\n'
+            "    raise SystemExit(0)\n"
+            "_ = sys.stdin.read()\n"
+            'res = {\n'
+            '    "merge_risk": 2,\n'
+            '    "max_severity": "low",\n'
+            '    "verdict": "MERGE_WITH_NOTES",\n'
+            '    "blast_radius": {"reach": "local", "safety_fact": "Verified runApp.", "proof_step": 4, "proven": True},\n'
+            '    "risk_breakdown": {"blast_radius": 1, "finding_severity": 1, "reversibility": 1, "verification": 1, "scope_alignment": 1},\n'
+            '    "findings": [{"id": "F1", "severity": "low", "confidence": "high", "file": "src/app.ts", "line": 1, "title": "Note", "summary": "Check return value."}],\n'
+            '    "resolved_findings": [],\n'
+            '    "cleared": ["App"],\n'
+            '    "not_checked": [],\n'
+            '}\n'
+            'md = "## Summary\\nLooks good.\\n\\n```opencode-review-result\\n" + json.dumps(res) + "\\n```\\n"\n'
+            'print(json.dumps({"type": "text", "part": {"messageID": "m1", "type": "text", "text": md}}))\n'
+        )
+    _write_exec(fake_opencode, oc_body)
+
+    # Fake npm creates <prefix>/node_modules/.bin/opencode by copying fake_opencode
+    npm_body = (
+        f"#!{sys.executable}\n"
+        "import os, shutil, sys\n"
+        "args = sys.argv[1:]\n"
+        'if "--prefix" in args:\n'
+        '    prefix = args[args.index("--prefix") + 1]\n'
+        '    dst = os.path.join(prefix, "node_modules", ".bin", "opencode")\n'
+        "    os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
+        f"    shutil.copy2({str(fake_opencode)!r}, dst)\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(1)\n"
+    )
+    _write_exec(bin_dir / "npm", npm_body)
+
+    gh_body = (
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"REVIEWS_LOG = {str(reviews_log)!r}\n"
+        f"STATUSES_LOG = {str(statuses_log)!r}\n"
+        "args = sys.argv[1:]\n"
+        'if args[:2] == ["api", "graphql"]:\n'
+        "    _ = sys.stdin.read()\n"
+        '    print(json.dumps({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}}))\n'
+        "    raise SystemExit(0)\n"
+        'if args[:2] == ["api", "--paginate"] and any("/reviews" in a for a in args):\n'
+        '    print("[]")\n'
+        "    raise SystemExit(0)\n"
+        'if args[:3] == ["api", "--method", "POST"] and any("/reviews" in a for a in args):\n'
+        "    payload = sys.stdin.read()\n"
+        '    with open(REVIEWS_LOG, "a", encoding="utf-8") as fh:\n'
+        '        fh.write(payload + "\\n")\n'
+        '    print(json.dumps({"html_url": "https://github.com/o/r/pull/9#pullrequestreview-1"}))\n'
+        "    raise SystemExit(0)\n"
+        'if args[:3] == ["api", "--method", "POST"] and any("/statuses/" in a for a in args):\n'
+        "    payload = sys.stdin.read()\n"
+        '    with open(STATUSES_LOG, "a", encoding="utf-8") as fh:\n'
+        '        fh.write(payload + "\\n")\n'
+        '    print("{}")\n'
+        "    raise SystemExit(0)\n"
+        'sys.stderr.write(f"Unexpected gh args: {args}\\n")\n'
+        "raise SystemExit(1)\n"
+    )
+    _write_exec(bin_dir / "gh", gh_body)
+
+    return {"reviews": reviews_log, "statuses": statuses_log}
+
+
+def _run_composite_action(
+    action_doc: dict[str, Any],
+    *,
+    repo: Path,
+    event_data: dict[str, Any],
+    runner_temp: Path,
+    stub_bin: Path,
+    input_overrides: dict[str, str] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    event_file = runner_temp / "event.json"
+    event_file.write_text(json.dumps(event_data), encoding="utf-8")
+    summary_file = runner_temp / "step-summary.md"
+
+    ctx: dict[str, Any] = {
+        "github": {
+            "action_path": str(REPO_ROOT),
+            "action_ref": "v2",
+            "workspace": str(repo),
+            "token": "ghs_default_github_token",
+            "event": event_data,
+        },
+        "runner": {
+            "temp": str(runner_temp),
+            "os": "Linux",
+            "arch": "X64",
+        },
+        "inputs": {},
+        "steps": {},
+        "job": {"status": "success"},
+    }
+
+    # Resolve inputs from defaults, interpolating defaults such as ${{ github.token }}, then apply overrides
+    raw_inputs = action_doc.get("inputs") or {}
+    for inp_name, spec in raw_inputs.items():
+        default_val = spec.get("default", "") if isinstance(spec, dict) else ""
+        ctx["inputs"][inp_name] = interpolate(default_val, ctx)
+    if input_overrides:
+        for k, v in input_overrides.items():
+            ctx["inputs"][k] = v
+
+    executed_steps: list[str] = []
+    skipped_steps: list[str] = []
+    step_logs: dict[str, dict[str, Any]] = {}
+
+    base_path = f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    base_env = {
+        "PATH": base_path,
+        "HOME": str(runner_temp / "runner-home"),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_EVENT_PATH": str(event_file),
+        "GITHUB_REPOSITORY": str((event_data.get("repository") or {}).get("full_name") or "o/r"),
+        "GITHUB_STEP_SUMMARY": str(summary_file),
+        "OPENCODE_API_KEY": "oc-test-key",
+        **(extra_env or {}),
+    }
+    (runner_temp / "runner-home").mkdir(exist_ok=True)
+
+    for idx, step in enumerate(action_doc["runs"]["steps"]):
+        step_id = str(step.get("id") or f"step-{idx}")
+        step_name = str(step.get("name") or step_id)
+
+        if not eval_if(step.get("if"), ctx):
+            ctx["steps"][step_id] = {"outcome": "skipped", "outputs": {}}
+            skipped_steps.append(step_id)
+            continue
+
+        executed_steps.append(step_id)
+        gh_out = runner_temp / f"gh-output-{idx}-{step_id}.txt"
+        gh_out.write_text("", encoding="utf-8")
+
+        if "uses" in step:
+            uses = str(step["uses"])
+            # Interpolate `with:` values to validate all expressions inside `uses:` steps too
+            for w_val in (step.get("with") or {}).values():
+                interpolate(w_val, ctx)
+            outputs: dict[str, str] = {}
+            if uses.startswith("actions/setup-python@"):
+                outputs["python-version"] = "3.12"
+            elif uses.startswith("actions/create-github-app-token@"):
+                outputs["token"] = "ghs_minted_app_token"
+            elif uses.startswith("actions/cache@"):
+                outputs["cache-hit"] = "false"
+            else:
+                raise AssertionError(f"Unhandled uses: action '{uses}' in action.yml")
+            ctx["steps"][step_id] = {"outcome": "success", "outputs": outputs}
+            step_logs[step_id] = {"name": step_name, "rc": 0, "outputs": outputs}
+            continue
+
+        step_env = dict(base_env)
+        step_env["GITHUB_OUTPUT"] = str(gh_out)
+        for env_k, env_v in (step.get("env") or {}).items():
+            step_env[str(env_k)] = interpolate(env_v, ctx)
+
+        shell_spec = str(step.get("shell") or "bash -e {0}")
+        run_body = interpolate(step["run"], ctx)
+        script_file = runner_temp / f"step-{idx}-{step_id}.sh"
+        script_file.write_text(run_body, encoding="utf-8")
+
+        shell_parts = shell_spec.split()
+        cmd = [str(script_file) if part == "{0}" else part for part in shell_parts]
+        if "{0}" not in shell_parts:
+            cmd.append(str(script_file))
+
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo),
+            env=step_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        outputs = _parse_github_output(gh_out)
+        outcome = "success" if proc.returncode == 0 else "failure"
+        if outcome == "failure":
+            ctx["job"]["status"] = "failure"
+        ctx["steps"][step_id] = {"outcome": outcome, "outputs": outputs}
+        step_logs[step_id] = {
+            "name": step_name,
+            "rc": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "outputs": outputs,
+        }
+
+    # Evaluate composite action outputs
+    action_outputs: dict[str, str] = {}
+    for out_name, out_spec in (action_doc.get("outputs") or {}).items():
+        action_outputs[out_name] = interpolate(out_spec["value"], ctx)
+
+    return {
+        "ctx": ctx,
+        "executed": executed_steps,
+        "skipped": skipped_steps,
+        "step_logs": step_logs,
+        "action_outputs": action_outputs,
+        "job_status": ctx["job"]["status"],
+    }
+
+
+def _collect_all_step_output_refs(action_doc: dict[str, Any]) -> set[tuple[str, str]]:
+    refs: set[tuple[str, str]] = set()
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, str):
+            for m in STEP_OUT_REF_RE.finditer(obj):
+                refs.add((m.group(1), m.group(2)))
+
+    _walk(action_doc)
+    return refs
+
+
+class TestActionWiring(unittest.TestCase):
+    """Simulate action.yml end to end across happy path, model failure, route skip, and output refs."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.action_doc = yaml.safe_load(ACTION_YML.read_text(encoding="utf-8"))
+
+    def test_expression_evaluator_rejects_unknown_forms(self) -> None:
+        ctx: dict[str, Any] = {
+            "inputs": {},
+            "steps": {},
+            "github": {},
+            "runner": {},
+            "job": {"status": "success"},
+        }
+        self.assertFalse(eval_if("failure()", ctx))
+        ctx_fail = {**ctx, "job": {"status": "failure"}}
+        self.assertTrue(eval_if("failure()", ctx_fail))
+        with self.assertRaises(ValueError):
+            eval_if("unknownFunc()", ctx)
+        with self.assertRaises(ValueError):
+            eval_if("secrets.FOO != ''", ctx)
+
+    def test_action_wiring_cases_1_through_4(self) -> None:
+        written_step_outputs: set[tuple[str, str]] = set()
+
+        def record_outputs(run_result: dict[str, Any]) -> None:
+            for sid, info in run_result["ctx"]["steps"].items():
+                for key in (info.get("outputs") or {}):
+                    written_step_outputs.add((sid, key))
+
+        # --- Case 1: Happy path (with app-token configured so app-token output is also exercised) ---
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            _, head_sha = _create_sample_repo(repo)
+            stub_bin = tmp / "bin"
+            state_dir = tmp / "state"
+            logs = _make_stub_bin(stub_bin, state_dir, opencode_fail=False)
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+
+            event = {
+                "action": "opened",
+                "repository": {"full_name": "o/r"},
+                "pull_request": {
+                    "number": 9,
+                    "title": "feat: update app",
+                    "draft": False,
+                    "author_association": "OWNER",
+                    "additions": 1,
+                    "deletions": 1,
+                    "changed_files": 1,
+                    "user": {"type": "User"},
+                    "labels": [{"name": "feature"}, {"name": "two-way-door"}],
+                    "base": {"ref": "main"},
+                    "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                },
+            }
+            res1 = _run_composite_action(
+                self.action_doc,
+                repo=repo,
+                event_data=event,
+                runner_temp=runner_temp,
+                stub_bin=stub_bin,
+                input_overrides={
+                    "github-app-id": "12345",
+                    "github-app-private-key": "dummy-key",
+                },
+            )
+            record_outputs(res1)
+
+            self.assertEqual(res1["job_status"], "success", msg=str(res1["step_logs"]))
+            for expected_step in ("python-check", "app-token", "route", "version", "cache", "install", "prepare", "scans", "run", "post"):
+                self.assertIn(expected_step, res1["executed"], f"Expected step '{expected_step}' to run")
+            # finalize must be skipped because post set status-set=true
+            self.assertIn("finalize", res1["skipped"])
+
+            # Review posted
+            self.assertTrue(logs["reviews"].is_file(), "Expected PR review to be posted")
+            posted_reviews = [json.loads(line) for line in logs["reviews"].read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(posted_reviews), 1)
+            self.assertIn("ByteMark bot: Merge Risk 2/5 (Low)", posted_reviews[0]["body"])
+            self.assertIn("| **Scans** |", posted_reviews[0]["body"])
+
+            # Commit statuses: pending + success from post, and finalize did NOT overwrite it with error
+            statuses = [json.loads(line) for line in logs["statuses"].read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual([s["state"] for s in statuses], ["pending", "success"])
+
+            # Every action output is populated (skip-reason is legitimately empty on non-skip)
+            outs1 = res1["action_outputs"]
+            self.assertEqual(set(outs1.keys()), set(self.action_doc["outputs"].keys()))
+            self.assertEqual(outs1["skipped"], "false")
+            self.assertEqual(outs1["workflow"], "feature")
+            self.assertEqual(outs1["door"], "two-way-door")
+            self.assertEqual(outs1["review-mode"], "initial")
+            self.assertEqual(outs1["merge-risk"], "2")
+            self.assertEqual(outs1["max-severity"], "low")
+            self.assertEqual(outs1["verdict"], "MERGE_WITH_NOTES")
+            self.assertTrue(bool(outs1["model-used"]))
+            self.assertEqual(outs1["review-url"], "https://github.com/o/r/pull/9#pullrequestreview-1")
+            self.assertEqual(outs1["opencode-version"], "2.4.5")
+
+            # Isolated home cleaned up by final step
+            iso_home = res1["ctx"]["steps"]["prepare"]["outputs"]["isolated-home"]
+            self.assertFalse(Path(iso_home).exists())
+
+        # --- Case 2: Model chain fails -> post is skipped and finalize sets error commit status ---
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            _, head_sha = _create_sample_repo(repo)
+            stub_bin = tmp / "bin"
+            state_dir = tmp / "state"
+            logs = _make_stub_bin(stub_bin, state_dir, opencode_fail=True)
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+
+            event = {
+                "action": "opened",
+                "repository": {"full_name": "o/r"},
+                "pull_request": {
+                    "number": 10,
+                    "title": "feat: fail models",
+                    "draft": False,
+                    "author_association": "OWNER",
+                    "additions": 1,
+                    "deletions": 1,
+                    "changed_files": 1,
+                    "user": {"type": "User"},
+                    "labels": [{"name": "feature"}],
+                    "base": {"ref": "main"},
+                    "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                },
+            }
+            res2 = _run_composite_action(
+                self.action_doc,
+                repo=repo,
+                event_data=event,
+                runner_temp=runner_temp,
+                stub_bin=stub_bin,
+            )
+            record_outputs(res2)
+
+            self.assertEqual(res2["job_status"], "failure")
+            self.assertEqual(res2["ctx"]["steps"]["run"]["outcome"], "failure")
+            self.assertIn("post", res2["skipped"])
+            self.assertIn("finalize", res2["executed"])
+            self.assertEqual(res2["ctx"]["steps"]["finalize"]["outcome"], "success")
+            self.assertFalse(logs["reviews"].exists(), "No PR review should be posted when model chain fails")
+
+            statuses = [json.loads(line) for line in logs["statuses"].read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual([s["state"] for s in statuses], ["pending", "error"])
+            self.assertIn("failed across all model tiers", statuses[-1]["description"])
+
+        # --- Case 3: Route skips (draft PR) -> no later step runs ---
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            _, head_sha = _create_sample_repo(repo)
+            stub_bin = tmp / "bin"
+            state_dir = tmp / "state"
+            logs = _make_stub_bin(stub_bin, state_dir, opencode_fail=False)
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+
+            event = {
+                "action": "opened",
+                "repository": {"full_name": "o/r"},
+                "pull_request": {
+                    "number": 11,
+                    "title": "feat: draft pr",
+                    "draft": True,
+                    "author_association": "OWNER",
+                    "additions": 1,
+                    "deletions": 1,
+                    "changed_files": 1,
+                    "user": {"type": "User"},
+                    "labels": [{"name": "feature"}],
+                    "base": {"ref": "main"},
+                    "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                },
+            }
+            res3 = _run_composite_action(
+                self.action_doc,
+                repo=repo,
+                event_data=event,
+                runner_temp=runner_temp,
+                stub_bin=stub_bin,
+            )
+            record_outputs(res3)
+
+            self.assertEqual(res3["job_status"], "success")
+            self.assertEqual(res3["executed"], ["python-check", "route"])
+            self.assertEqual(res3["action_outputs"]["skipped"], "true")
+            self.assertEqual(res3["action_outputs"]["skip-reason"], "draft PR")
+            self.assertFalse(logs["reviews"].exists())
+            self.assertFalse(logs["statuses"].exists())
+
+        # --- Case 4: Every steps.<id>.outputs.<name> reference in action.yml was written in at least one case ---
+        all_refs = _collect_all_step_output_refs(self.action_doc)
+        self.assertGreater(len(all_refs), 0)
+        missing_refs = sorted(all_refs - written_step_outputs)
+        self.assertEqual(
+            missing_refs,
+            [],
+            f"action.yml references step outputs never written in any simulated case: {missing_refs}",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -59,7 +59,7 @@ SAMPLE_ROUTE = {
 
 
 class TestRunAndPostPortedScenarios(unittest.TestCase):
-    """Direct 1:1 port of every scenario in tests/test-run-and-post.sh."""
+    """Core run and post scenarios covering isolation, fallback chains, guardrails, inline comments, and posting."""
 
     def test_01_prepare_isolates_skills_and_enforces_deny(self) -> None:
         with tempfile.TemporaryDirectory() as td:

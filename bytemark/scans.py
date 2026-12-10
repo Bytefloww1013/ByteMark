@@ -319,9 +319,26 @@ def bound_records(
     return body_lines, records_counts, kinds_summary
 
 
+def _extract_fallback_reason(body_lines: Sequence[str]) -> str:
+    """Extract a sanitized fallback reason when a scan emitted a base_fallback record."""
+    for line in body_lines:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # quiet-ok: body_lines are already validated JSON; guard direct callers
+        if isinstance(obj, dict) and obj.get("kind") == "base_fallback":
+            raw_reason = str(obj.get("reason") or "")
+            if raw_reason:
+                return sanitize_reason(raw_reason)
+            scanned_range = str(obj.get("range") or "HEAD~1..HEAD")
+            return sanitize_reason(f"Base ref did not resolve; scanned {scanned_range} instead.")
+    return ""
+
+
 def derive_grade(status: Mapping[str, Any]) -> str:
-    """Derive complete, partial, or failed from outcome and records (never stored in status.json)."""
+    """Derive complete, partial, or failed from outcome, reason, and records (never stored in status.json)."""
     outcome = str(status.get("outcome") or "failed")
+    reason = sanitize_reason(str(status.get("reason") or ""))
     rec = status.get("records") or {}
     kept = int(rec.get("kept") or 0)
     shortened = int(rec.get("shortened") or 0)
@@ -329,7 +346,14 @@ def derive_grade(status: Mapping[str, Any]) -> str:
     oversize = int(rec.get("oversize") or 0)
     invalid = int(rec.get("invalid") or 0)
 
-    if outcome == "ok" and shortened == 0 and over_budget == 0 and oversize == 0 and invalid == 0:
+    if (
+        outcome == "ok"
+        and not reason
+        and shortened == 0
+        and over_budget == 0
+        and oversize == 0
+        and invalid == 0
+    ):
         return "complete"
     if outcome != "ok" and kept == 0:
         return "failed"
@@ -474,7 +498,7 @@ def _execute_scan_process(
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired:  # quiet-ok: recorded as timeout outcome in status.json
                 timed_out = True
                 _kill_process_group(proc)
 
@@ -632,10 +656,13 @@ def run_scan(
         except OSError as exc:
             common.warn(f"Could not remove temporary raw scan file '{raw_path}': {exc}")
 
+        fallback_reason = _extract_fallback_reason(body_lines)
         reason = ""
         if outcome != "ok":
             stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
-            reason = sanitize_reason(stderr_text)
+            reason = sanitize_reason(stderr_text) or fallback_reason
+        else:
+            reason = fallback_reason
 
         status = {
             "version": 1,
@@ -824,7 +851,9 @@ def format_status_detail(status: Mapping[str, Any]) -> str:
         parts.append(f"Exit code {exit_code}.")
 
     if grade == "partial":
-        if emitted > 0:
+        if emitted > 0 and (
+            kept < emitted or shortened > 0 or over_budget > 0 or oversize > 0 or invalid > 0 or outcome != "ok"
+        ):
             parts.append(f"Kept {kept:,} of {emitted:,} records.")
         if over_budget > 0:
             parts.append(f"{over_budget:,} did not fit one page.")

@@ -69,6 +69,43 @@ def run_git(repo: str, args: list[str]) -> str:
     return proc.stdout
 
 
+def resolve_diff_range(repo: str, base: str) -> tuple[str, dict[str, object] | None]:
+    """Resolve <base>...HEAD, or visibly fall back to HEAD~1..HEAD when base is missing."""
+    check_base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", base],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if check_base.returncode == 0:
+        return f"{base}...HEAD", None
+
+    check_prev = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", "HEAD~1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if check_prev.returncode == 0:
+        return (
+            "HEAD~1..HEAD",
+            {
+                "kind": "base_fallback",
+                "requested_base": base,
+                "range": "HEAD~1..HEAD",
+                "reason": f"Base ref '{base}' did not resolve; scanned HEAD~1..HEAD instead.",
+            },
+        )
+
+    err = check_base.stderr.strip() or f"git rev-parse --verify {base} exited with status {check_base.returncode}"
+    sys.stderr.write(f"{err}\n")
+    raise SystemExit(check_base.returncode)
+
+
 def area_for_path(rel_path: str) -> str:
     parts = rel_path.split("/")
     if len(parts) >= 2 and parts[0] in TWO_SEGMENT_ROOTS:
@@ -141,8 +178,8 @@ def main(argv: list[str] | None = None) -> int:
     repo = os.path.abspath(args.repo)
     base = args.base
 
-    run_git(repo, ["rev-parse", "--verify", base])
-    diff_names = run_git(repo, ["diff", "--name-only", f"{base}...HEAD"])
+    diff_range, fallback_record = resolve_diff_range(repo, base)
+    diff_names = run_git(repo, ["diff", "--name-only", diff_range])
     changed_files = sorted(
         {
             line.strip()
@@ -153,16 +190,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if not changed_files:
         emit_record({"kind": "summary", "changed_files": 0, "areas": []})
+        if fallback_record is not None:
+            emit_record(fallback_record)
         return 0
 
     areas = sorted({area_for_path(f) for f in changed_files})
     included_set = set(changed_files)
 
     emit_record({"kind": "summary", "changed_files": len(changed_files), "areas": areas})
+    if fallback_record is not None:
+        emit_record(fallback_record)
 
     # Stream git diff without passing changed paths in argv (D8).
     proc = subprocess.Popen(
-        ["git", "-C", repo, "diff", "-U0", "--no-color", f"{base}...HEAD"],
+        ["git", "-C", repo, "diff", "-U0", "--no-color", diff_range],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

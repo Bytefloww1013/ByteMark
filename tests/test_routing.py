@@ -61,7 +61,7 @@ def _make_event(
 
 
 class TestRoutingPortedScenarios(unittest.TestCase):
-    """Direct 1:1 port of every scenario in tests/test-routing.sh."""
+    """Core routing scenarios covering workflow matching, door labels, trust guards, and re-review modes."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

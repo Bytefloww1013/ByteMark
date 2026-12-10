@@ -51,7 +51,7 @@ def _commit_all(repo: Path, msg: str) -> str:
 
 
 def _build_sample_skills_repo(repo: Path) -> tuple[str, str]:
-    """Replicate the miniature repository from tests/test-skills-scripts.sh."""
+    """Build a miniature repository with docs citations, contracts, erosion, and hotspot patterns."""
     _init_repo(repo)
     (repo / "src" / "auth").mkdir(parents=True)
     (repo / "src" / "api").mkdir(parents=True)
@@ -129,7 +129,7 @@ def _assert_one_read_page(tc: unittest.TestCase, result_path: Path) -> list[dict
 
 
 class TestSkillsScriptsPortedScenarios(unittest.TestCase):
-    """Direct 1:1 port of every scenario in tests/test-skills-scripts.sh."""
+    """Core skill scan and quote_check scenarios on a miniature git repository."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -793,6 +793,100 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
                 self.assertEqual(scans.derive_grade(st), "partial")
                 res_file = scans_dir / st["skill"] / st["scan"] / "result.ndjson"
                 _assert_one_read_page(self, res_file)
+
+    def test_base_ref_fallback_visible_partial_and_unresolvable_failure(self) -> None:
+        """Missing base ref falls back visibly to HEAD~1..HEAD (partial); fails when neither resolves."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Case 1: 2-commit repo without origin/missing-base -> HEAD~1..HEAD fallback, graded partial
+            repo2 = tmp / "repo-two-commits"
+            _base_sha, head_sha = _build_sample_skills_repo(repo2)
+            scans_dir = tmp / "scans-fallback"
+
+            summaries: list[dict[str, Any]] = []
+            for scan_path in (DOCS_MANIFEST, BLAST_SCAN, EROSION_SCAN, BUG_HOTSPOT_SCAN):
+                st = scans.run_scan(scan_path, repo2, "origin/missing-base", head_sha, scans_dir)
+                self.assertEqual(st["outcome"], "ok", msg=f"{scan_path.name} should fall back to HEAD~1..HEAD: {st}")
+                self.assertEqual(scans.derive_grade(st), "partial", msg=f"{scan_path.name} fallback must grade partial")
+                self.assertIn("HEAD~1..HEAD", st["reason"])
+                self.assertIn("origin/missing-base", st["reason"])
+                res_file = scans_dir / st["skill"] / st["scan"] / "result.ndjson"
+                recs = _assert_one_read_page(self, res_file)
+                self.assertEqual(recs[0]["grade"], "partial")
+                fb = [r for r in recs if r["kind"] == "base_fallback"]
+                self.assertEqual(len(fb), 1)
+                self.assertEqual(fb[0]["range"], "HEAD~1..HEAD")
+                self.assertEqual(fb[0]["requested_base"], "origin/missing-base")
+                summaries.append(scans.summarize_status(st))
+
+            # Review scan block shows partial grade and fallback reason
+            row, block = scans.render_scan_status(summaries, "done")
+            self.assertIn("4 partial", row)
+            self.assertIn("HEAD~1..HEAD", block)
+            self.assertIn("origin/missing-base", block)
+
+            # Route's docs trigger also uses the fallback and routes docs-drift-review with partial cached status
+            prior_file = tmp / "prior.json"
+            issues_file = tmp / "issues.json"
+            prior_file.write_text("[]", encoding="utf-8")
+            issues_file.write_text("[]", encoding="utf-8")
+            ev_file = tmp / "ev.json"
+            ev_file.write_text(
+                json.dumps(
+                    {
+                        "action": "opened",
+                        "repository": {"full_name": "o/r"},
+                        "pull_request": {
+                            "number": 12,
+                            "title": "feat: fallback docs trigger",
+                            "draft": False,
+                            "author_association": "OWNER",
+                            "additions": 5,
+                            "deletions": 2,
+                            "changed_files": 1,
+                            "user": {"type": "User"},
+                            "labels": [{"name": "feature"}],
+                            "base": {"ref": "missing-base"},
+                            "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            route_scans_dir = tmp / "route-scans"
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                routed = route.route_pr(
+                    str(ev_file),
+                    str(REPO_ROOT),
+                    str(repo2),
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                        "OA_LINKED_ISSUES_FILE": str(issues_file),
+                        "OPENCODE_API_KEY": "oc-key",
+                        "SCANS_DIR": str(route_scans_dir),
+                    },
+                )
+            self.assertIn("docs-drift-review", routed["skills"])
+            self.assertIn("::warning::", err_buf.getvalue())
+            self.assertIn("HEAD~1..HEAD", err_buf.getvalue())
+            cached_st = json.loads((route_scans_dir / "docs-drift-review/docs-manifest/status.json").read_text())
+            self.assertEqual(cached_st["outcome"], "ok")
+            self.assertEqual(scans.derive_grade(cached_st), "partial")
+
+            # Case 2: 1-commit repo where neither base ref nor HEAD~1 resolves -> fails loudly
+            repo1 = tmp / "repo-one-commit"
+            _init_repo(repo1)
+            (repo1 / "a.txt").write_text("hello\n", encoding="utf-8")
+            only_sha = _commit_all(repo1, "init")
+            scans_fail_dir = tmp / "scans-fail"
+            for scan_path in (DOCS_MANIFEST, BLAST_SCAN, EROSION_SCAN, BUG_HOTSPOT_SCAN):
+                st = scans.run_scan(scan_path, repo1, "origin/missing-base", only_sha, scans_fail_dir)
+                self.assertEqual(st["outcome"], "failed", msg=f"{scan_path.name} must fail when neither resolves")
+                self.assertNotEqual(st["exit_code"], 0)
+                self.assertEqual(scans.derive_grade(st), "failed")
+                self.assertTrue(bool(st["reason"]))
 
     def test_d8_bad_base_ref_fails_loudly_without_silent_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -543,6 +543,7 @@ def run_opencode_chain(
         sub_env["XDG_CACHE_HOME"] = os.path.join(isolated_home, ".cache")
         sub_env["XDG_STATE_HOME"] = os.path.join(isolated_home, ".local", "state")
         sub_env["OPENCODE_CONFIG"] = os.path.join(isolated_home, ".config", "opencode", "opencode.json")
+        sub_env.pop("CUSTOM_PROMPT", None)
         if not expose_gh:
             sub_env.pop("GH_TOKEN", None)
             sub_env.pop("GITHUB_TOKEN", None)
@@ -565,12 +566,12 @@ def run_opencode_chain(
                     check=False,
                 )
                 rc = proc.returncode
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired:  # quiet-ok: converted to rc=124 and logged below
             rc = 124
-        except FileNotFoundError as exc:
+        except FileNotFoundError as exc:  # quiet-ok: converted to rc=127 and logged below
             rc = 127
             start_error_detail = str(exc)
-        except OSError as exc:
+        except OSError as exc:  # quiet-ok: converted to rc=126/127 and logged below
             rc = 127 if exc.errno == errno.ENOENT else 126
             start_error_detail = str(exc)
 
