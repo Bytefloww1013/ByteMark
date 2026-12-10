@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -16,7 +17,26 @@ from bytemark import common, scans
 
 MAX_REVIEW_BODY_CHARS = 65536
 TRUNCATION_NOTICE = "\n\n*(Review body truncated to fit GitHub's 65,536-character limit.)*"
+FIELD_TRUNCATION_MARKER = "... [truncated]"
 HUNK_NEW_RANGE_RE = re.compile(r"\+(\d+)(?:,(\d+))?")
+SINGLE_LINE_RE = re.compile(r"[\r\n]+")
+
+# Per-field bounds for model-supplied values placed into fixed review sections.
+MAX_SHORT_FIELD_CHARS = 64
+MAX_VERDICT_CHARS = 64
+MAX_SCORE_VALUE_CHARS = 24
+MAX_REACH_CHARS = 64
+MAX_PROOF_STEP_CHARS = 24
+MAX_SAFETY_FACT_CHARS = 500
+MAX_GUARDRAIL_NOTES = 10
+MAX_GUARDRAIL_NOTE_CHARS = 300
+
+# Bounds for model-supplied values placed into the hidden bytemark-state JSON block.
+MAX_STATE_JSON_CHARS = 8192
+MAX_STATE_OPEN_FINDINGS = 50
+MAX_FINDING_ID_CHARS = 64
+MAX_FINDING_FILE_CHARS = 256
+MAX_FINDING_TITLE_CHARS = 200
 
 RISK_LABELS: dict[int, str] = {
     1: "1/5 (Trivial)",
@@ -27,34 +47,99 @@ RISK_LABELS: dict[int, str] = {
 }
 
 
+def _bound_field(
+    value: Any,
+    max_chars: int,
+    *,
+    marker: str = FIELD_TRUNCATION_MARKER,
+    single_line: bool = True,
+) -> str:
+    """Convert a model-supplied value to text and cap its length with a visible marker."""
+    text = "" if value is None else str(value)
+    if single_line and ("\n" in text or "\r" in text):
+        text = SINGLE_LINE_RE.sub(" ", text)
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 0:
+        return ""
+    if max_chars <= len(marker):
+        return marker[:max_chars]
+    keep = max_chars - len(marker)
+    return f"{text[:keep]}{marker}"
+
+
+def _normalize_finding_line(value: Any) -> int:
+    """Return a bounded integer line number for hidden review state, or 0 for non-integer values."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value if -1_000_000_000 <= value <= 1_000_000_000 else 0
+    if isinstance(value, float) and math.isfinite(value) and int(value) == value:
+        as_int = int(value)
+        return as_int if -1_000_000_000 <= as_int <= 1_000_000_000 else 0
+    return 0
+
+
+def _serialize_state(obj: Any) -> str:
+    """Serialize compact JSON and escape HTML comment terminators without changing decoded values."""
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).replace("-->", r"--\u003e")
+
+
 def risk_label(risk: int | str) -> str:
     """Return the human-readable Merge Risk label for score 1..5."""
     try:
         num = int(risk)
-    except (TypeError, ValueError):  # quiet-ok: non-numeric risk formats literally as "<risk>/5"
-        return f"{risk}/5"
-    return RISK_LABELS.get(num, f"{num}/5")
+    except (TypeError, ValueError, OverflowError):  # quiet-ok: non-numeric risk formats literally as "<risk>/5"
+        return _bound_field(f"{risk}/5", MAX_SHORT_FIELD_CHARS)
+    if num in RISK_LABELS:
+        return RISK_LABELS[num]
+    return _bound_field(f"{num}/5", MAX_SHORT_FIELD_CHARS)
 
 
 def build_state_json(
     route: Mapping[str, Any],
     result: Mapping[str, Any],
     model_used: str = "unknown",
+    *,
+    max_chars: int = MAX_STATE_JSON_CHARS,
 ) -> str:
     """Build the compact hidden state JSON stored inside the PR review body."""
-    br = result.get("blast_radius") or {}
-    open_findings = [
+    raw_br = result.get("blast_radius")
+    br: Mapping[str, Any] = raw_br if isinstance(raw_br, Mapping) else {}
+
+    raw_risk = result.get("merge_risk")
+    if raw_risk is None:
+        state_risk: Any = None
+    elif isinstance(raw_risk, int) and not isinstance(raw_risk, bool) and -1_000_000_000 <= raw_risk <= 1_000_000_000:
+        state_risk = raw_risk
+    else:
+        state_risk = _bound_field(raw_risk, MAX_SHORT_FIELD_CHARS)
+
+    raw_max_sev = result.get("max_severity")
+    state_max_sev = None if raw_max_sev is None else _bound_field(raw_max_sev, MAX_SHORT_FIELD_CHARS)
+
+    raw_verdict = result.get("verdict")
+    state_verdict = None if raw_verdict is None else _bound_field(raw_verdict, MAX_VERDICT_CHARS)
+
+    raw_findings = result.get("findings")
+    finding_dicts = (
+        [f for f in raw_findings if isinstance(f, Mapping)]
+        if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes))
+        else []
+    )
+    total_findings = len(finding_dicts)
+    candidate_findings = [
         {
-            "id": str(f.get("id") or ""),
-            "severity": str(f.get("severity") or "low"),
-            "file": str(f.get("file") or ""),
-            "line": f.get("line") if f.get("line") is not None else 0,
-            "title": str(f.get("title") or ""),
+            "id": _bound_field(f.get("id") or "", MAX_FINDING_ID_CHARS, single_line=False),
+            "severity": _bound_field(f.get("severity") or "low", MAX_SHORT_FIELD_CHARS, single_line=False),
+            "file": _bound_field(f.get("file") or "", MAX_FINDING_FILE_CHARS, single_line=False),
+            "line": _normalize_finding_line(f.get("line")),
+            "title": _bound_field(f.get("title") or "", MAX_FINDING_TITLE_CHARS, single_line=False),
         }
-        for f in (result.get("findings") or [])
-        if isinstance(f, dict)
+        for f in finding_dicts[:MAX_STATE_OPEN_FINDINGS]
     ]
-    state = {
+
+    state: dict[str, Any] = {
         "version": 1,
         "reviewed_sha": route.get("head_sha") or "",
         "workflow": route.get("primary_workflow") or "",
@@ -62,13 +147,32 @@ def build_state_json(
         "door": route.get("door") or "unspecified",
         "review_mode": route.get("review_mode") or "initial",
         "model": model_used,
-        "merge_risk": result.get("merge_risk"),
-        "max_severity": result.get("max_severity"),
-        "verdict": result.get("verdict"),
+        "merge_risk": state_risk,
+        "max_severity": state_max_sev,
+        "verdict": state_verdict,
         "blast_radius_proven": br.get("proven") is True,
-        "open_findings": open_findings,
+        "open_findings": [],
     }
-    return json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+    base_len = len(_serialize_state(state))
+    kept_findings: list[dict[str, Any]] = []
+    current_len = base_len
+
+    for idx, item in enumerate(candidate_findings):
+        item_len = len(_serialize_state(item)) + (1 if kept_findings else 0)
+        remaining_after = total_findings - (idx + 1)
+        trunc_overhead = len(f',"open_findings_truncated":{remaining_after}') if remaining_after > 0 else 0
+        if current_len + item_len + trunc_overhead > max_chars:
+            break
+        kept_findings.append(item)
+        current_len += item_len
+
+    omitted = total_findings - len(kept_findings)
+    state["open_findings"] = kept_findings
+    if omitted > 0:
+        trunc_overhead = len(f',"open_findings_truncated":{omitted}')
+        if current_len + trunc_overhead <= max_chars:
+            state["open_findings_truncated"] = omitted
+    return _serialize_state(state)
 
 
 def fit_review_body(
@@ -84,7 +188,9 @@ def fit_review_body(
         return full
 
     fixed_len = len(header_section) + len(footer_section)
-    if fixed_len >= max_chars:
+    if fixed_len > max_chars:
+        raise ValueError(f"Fixed review sections ({fixed_len} chars) exceed max_chars ({max_chars}).")
+    if fixed_len == max_chars:
         return f"{header_section}{footer_section}"
 
     budget = max_chars - fixed_len - len(TRUNCATION_NOTICE)
@@ -121,18 +227,20 @@ def render_review_markdown(
 
     risk = result.get("merge_risk")
     r_label = risk_label(risk)
-    verdict = str(result.get("verdict") or "")
-    max_sev = str(result.get("max_severity") or "")
+    verdict = _bound_field(result.get("verdict") or "", MAX_VERDICT_CHARS)
+    max_sev = _bound_field(result.get("max_severity") or "", MAX_SHORT_FIELD_CHARS)
     workflow = str(route.get("primary_workflow") or "")
     matched = ", ".join(str(w) for w in (route.get("matched_workflows") or []))
     door = str(route.get("door") or "")
     mode = str(route.get("review_mode") or "")
 
-    br = result.get("blast_radius") or {}
-    br_reach = str(br.get("reach") or "unknown")
-    br_step = br.get("proof_step") if br.get("proof_step") is not None else 1
+    raw_br = result.get("blast_radius")
+    br: Mapping[str, Any] = raw_br if isinstance(raw_br, Mapping) else {}
+    br_reach = _bound_field(br.get("reach") or "unknown", MAX_REACH_CHARS)
+    br_step_val = br.get("proof_step") if br.get("proof_step") is not None else 1
+    br_step = _bound_field(br_step_val, MAX_PROOF_STEP_CHARS)
     br_proven = "proven" if br.get("proven") is True else "unproven"
-    br_fact = str(br.get("safety_fact") or "unproven")
+    br_fact = _bound_field(br.get("safety_fact") or "unproven", MAX_SAFETY_FACT_CHARS)
 
     rb = result.get("risk_breakdown") or {}
     score_parts: list[str] = []
@@ -145,13 +253,24 @@ def render_review_markdown(
             ("scope_alignment", "scope"),
         ):
             if rb.get(field) is not None:
-                score_parts.append(f"{label} {rb[field]}/5")
+                score_val = _bound_field(rb[field], MAX_SCORE_VALUE_CHARS)
+                score_parts.append(f"{label} {score_val}/5")
     scores_row = f"| **Scores** | {', '.join(score_parts)} |\n" if score_parts else ""
 
-    guardrail_notes = result.get("guardrail_notes") or []
+    raw_notes = result.get("guardrail_notes")
+    guardrail_notes = (
+        raw_notes if isinstance(raw_notes, Sequence) and not isinstance(raw_notes, (str, bytes)) else []
+    )
     guardrail_block = ""
     if guardrail_notes:
-        bullet_lines = "\n".join(f"- {note}" for note in guardrail_notes)
+        bounded_notes = [
+            f"- {_bound_field(note, MAX_GUARDRAIL_NOTE_CHARS)}"
+            for note in guardrail_notes[:MAX_GUARDRAIL_NOTES]
+        ]
+        omitted_notes = len(guardrail_notes) - MAX_GUARDRAIL_NOTES
+        if omitted_notes > 0:
+            bounded_notes.append(f"- {FIELD_TRUNCATION_MARKER} ({omitted_notes} more guardrail notes omitted)")
+        bullet_lines = "\n".join(bounded_notes)
         guardrail_block = f"\n**Risk guardrails applied:**\n{bullet_lines}\n"
 
     # Scan status comes strictly from step outputs (SCAN_STATUSES / SCAN_PHASE), never disk or model text (I4).
@@ -166,8 +285,6 @@ def render_review_markdown(
         effective_statuses = list(scan_statuses or [])
         effective_phase = scan_phase
     scans_row, scans_block = scans.render_scan_status(effective_statuses, effective_phase)
-
-    state_json = build_state_json(route, result, model_used)
 
     bot_name = common.env_str(source, "BOT_NAME", "ByteMark bot")
     avatar_ref = common.env_str(source, "ACTION_REF", "main")
@@ -199,6 +316,9 @@ def render_review_markdown(
         f"{scans_block}\n"
         "---\n\n"
     )
+    footer_wrapper_len = len("\n\n<!-- bytemark-state:  -->\n")
+    state_max_chars = min(MAX_STATE_JSON_CHARS, max(0, max_chars - len(header_section) - footer_wrapper_len))
+    state_json = build_state_json(route, result, model_used, max_chars=state_max_chars)
     footer_section = f"\n\n<!-- bytemark-state: {state_json} -->\n"
 
     return fit_review_body(header_section, model_body, footer_section, max_chars=max_chars)
@@ -387,12 +507,22 @@ def post_review(
     head_sha = str(route["head_sha"])
     base_ref = str(route.get("base_ref") or "main")
     merge_risk = int(result["merge_risk"])
-    max_sev = str(result["max_severity"])
-    verdict = str(result["verdict"])
+    max_sev = _bound_field(result["max_severity"], MAX_SHORT_FIELD_CHARS)
+    verdict = _bound_field(result["verdict"], MAX_VERDICT_CHARS)
 
     base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
     rendered_file = os.path.join(base_tmp, "opencode-review-final.md")
-    rendered_body = render_review_markdown(route_file, result_file, body_file, model_used, env=source)
+    try:
+        rendered_body = render_review_markdown(route_file, result_file, body_file, model_used, env=source)
+    except ValueError as exc:
+        common.error(str(exc))
+        return False
+    if len(rendered_body) > MAX_REVIEW_BODY_CHARS:
+        common.error(
+            f"Rendered review body ({len(rendered_body)} chars) exceeds GitHub's "
+            f"{MAX_REVIEW_BODY_CHARS}-character limit."
+        )
+        return False
     with open(rendered_file, "w", encoding="utf-8") as fh:
         fh.write(rendered_body)
 

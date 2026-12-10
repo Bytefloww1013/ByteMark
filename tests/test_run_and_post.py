@@ -1056,6 +1056,340 @@ print(
                         extra_skills_dir=str(extra_skills),
                     )
 
+    def test_oversized_model_fields_stay_within_github_limit_and_preserve_fixed_sections(self) -> None:
+        """Fix4 E2: oversized model-supplied values in every fixed section are visibly cut so the review always fits."""
+        scan_statuses = [
+            {
+                "skill": "blast-radius",
+                "scan": "blast-scan",
+                "outcome": "failed",
+                "exit_code": 2,
+                "seconds": 1,
+                "reason": "base ref missing",
+                "records": {
+                    "emitted": 0,
+                    "kept": 0,
+                    "shortened": 0,
+                    "over_budget": 0,
+                    "oversize": 0,
+                    "invalid": 0,
+                },
+            }
+        ]
+        oversize = 70000
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            short_body = tmp / "short-body.md"
+            short_body.write_text("## Summary\nShort model body stays intact.\n", encoding="utf-8")
+
+            # Part 1: Each model-supplied field individually oversized through the normalizer + renderer.
+            normalized_cases: list[tuple[str, dict[str, object]]] = [
+                (
+                    "verdict",
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "VERDICT_" + ("V" * oversize),
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "findings": [],
+                    },
+                ),
+                (
+                    "blast_radius.reach",
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {
+                            "reach": "reach_" + ("R" * oversize),
+                            "safety_fact": "ok",
+                            "proof_step": 4,
+                            "proven": True,
+                        },
+                        "findings": [],
+                    },
+                ),
+                (
+                    "blast_radius.safety_fact",
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {
+                            "reach": "local",
+                            "safety_fact": "Safety fact " + ("S" * oversize),
+                            "proof_step": 4,
+                            "proven": True,
+                        },
+                        "findings": [],
+                    },
+                ),
+                (
+                    "blast_radius.proof_step",
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {
+                            "reach": "local",
+                            "safety_fact": "ok",
+                            "proof_step": "step_" + ("P" * oversize),
+                            "proven": True,
+                        },
+                        "findings": [],
+                    },
+                ),
+                (
+                    "risk_breakdown",
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "risk_breakdown": {
+                            "blast_radius": "B" * 20000,
+                            "finding_severity": "F" * 20000,
+                            "reversibility": "E" * 20000,
+                            "verification": "C" * 20000,
+                            "scope_alignment": "A" * 20000,
+                        },
+                        "findings": [],
+                    },
+                ),
+                (
+                    "findings.fields",
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "findings": [
+                            {
+                                "id": "ID_" + ("I" * 25000),
+                                "severity": "low",
+                                "file": "src/" + ("d/" * 15000) + "a.py",
+                                "line": "L" * 25000,
+                                "title": "Close --> " + ("T" * 25000),
+                                "summary": "U" * 25000,
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "findings.many",
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "findings": [
+                            {
+                                "id": f"F{i}",
+                                "severity": "low",
+                                "file": f"src/module_{i:04d}/component.py",
+                                "line": i + 1,
+                                "title": f"Finding number {i} with enough text to exceed the body limit across many rows.",
+                            }
+                            for i in range(600)
+                        ],
+                    },
+                ),
+            ]
+
+            for case_name, raw_result in normalized_cases:
+                with self.subTest(case=case_name):
+                    norm = run_opencode.validate_and_normalize_result(raw_result, door="two-way-door")
+                    res_file = tmp / f"result-{case_name}.json"
+                    res_file.write_text(json.dumps(norm), encoding="utf-8")
+                    rendered = post_review.render_review_markdown(
+                        route_file,
+                        res_file,
+                        short_body,
+                        "opencode/test",
+                        scan_statuses=scan_statuses,
+                        scan_phase="done",
+                        env={},
+                    )
+                    self.assertLessEqual(
+                        len(rendered),
+                        post_review.MAX_REVIEW_BODY_CHARS,
+                        f"{case_name} exceeded GitHub body limit ({len(rendered)})",
+                    )
+                    self.assertIn("| **Merge Risk** | **2/5 (Low)** |", rendered)
+                    self.assertIn("| **Verdict** |", rendered)
+                    self.assertIn("| **Blast Radius** |", rendered)
+                    self.assertIn("| **Scans** | 1 failed |", rendered)
+                    self.assertIn("**Scan status**", rendered)
+                    self.assertIn("`blast-radius/blast-scan`: failed. Exit code 2. `base ref missing`", rendered)
+                    self.assertIn("Short model body stays intact.", rendered)
+                    self.assertNotIn("truncated to fit GitHub's 65,536-character limit", rendered)
+                    if case_name != "findings.many":
+                        self.assertIn("... [truncated]", rendered)
+                    parsed = route.extract_prior_state([rendered])
+                    self.assertIsNotNone(parsed, f"{case_name} state block must parse cleanly")
+                    assert parsed is not None
+                    self.assertEqual(parsed["reviewed_sha"], SAMPLE_ROUTE["head_sha"])
+                    self.assertEqual(parsed["merge_risk"], 2)
+                    if case_name == "findings.fields":
+                        self.assertEqual(len(parsed["open_findings"]), 1)
+                        finding_state = parsed["open_findings"][0]
+                        self.assertEqual(finding_state["line"], 0)
+                        self.assertTrue(finding_state["title"].startswith("Close --> "))
+                        self.assertTrue(finding_state["title"].endswith("... [truncated]"))
+                    if case_name == "findings.many":
+                        self.assertGreater(parsed.get("open_findings_truncated", 0), 0)
+
+            # Part 2: Direct unnormalized result with oversized merge_risk, max_severity, and guardrail_notes.
+            direct_res = tmp / "result-direct.json"
+            direct_res.write_text(
+                json.dumps(
+                    {
+                        "merge_risk": "9" * oversize,
+                        "max_severity": "SEV_" + ("M" * oversize),
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "guardrail_notes": [f"Note {i}: " + ("G" * 5000) for i in range(20)],
+                        "findings": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rendered_direct = post_review.render_review_markdown(
+                route_file,
+                direct_res,
+                short_body,
+                "opencode/test",
+                scan_statuses=scan_statuses,
+                scan_phase="done",
+                env={},
+            )
+            self.assertLessEqual(len(rendered_direct), post_review.MAX_REVIEW_BODY_CHARS)
+            self.assertIn("| **Merge Risk** |", rendered_direct)
+            self.assertIn("**Risk guardrails applied:**", rendered_direct)
+            self.assertIn("10 more guardrail notes omitted", rendered_direct)
+            self.assertIn("... [truncated]", rendered_direct)
+            self.assertIn("**Scan status**", rendered_direct)
+            self.assertIsNotNone(route.extract_prior_state([rendered_direct]))
+
+            # Part 3: Combined oversized model fields + oversized model body posted through post_review and fake gh.
+            combined_raw = {
+                "merge_risk": 3,
+                "max_severity": "medium",
+                "verdict": "CUSTOM_VERDICT_" + ("V" * oversize),
+                "blast_radius": {
+                    "reach": "cross-module-" + ("R" * oversize),
+                    "safety_fact": "Safety fact detail " + ("S" * oversize),
+                    "proof_step": "step-" + ("P" * oversize),
+                    "proven": False,
+                },
+                "risk_breakdown": {
+                    "blast_radius": "4-" + ("B" * 20000),
+                    "finding_severity": "2-" + ("F" * 20000),
+                    "reversibility": "4-" + ("E" * 20000),
+                    "verification": "3-" + ("C" * 20000),
+                    "scope_alignment": "1-" + ("A" * 20000),
+                },
+                "findings": [
+                    {
+                        "id": f"F{i}-" + ("I" * 2000),
+                        "severity": "medium",
+                        "file": f"src/{'nested/' * 200}f{i}.py",
+                        "line": "L" * 2000,
+                        "title": f"Issue {i} --> " + ("T" * 3000),
+                        "summary": "Summary " + ("U" * 2000),
+                    }
+                    for i in range(80)
+                ],
+            }
+            combined_norm = run_opencode.validate_and_normalize_result(combined_raw, door="one-way-door")
+            combined_res_file = tmp / "combined-result.json"
+            combined_res_file.write_text(json.dumps(combined_norm), encoding="utf-8")
+            huge_body_file = tmp / "huge-body.md"
+            huge_body_file.write_text("## Summary\n" + ("Free text review line.\n" * 4000), encoding="utf-8")
+
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            calls_log = tmp / "gh-calls.jsonl"
+            _write_exec(
+                bin_dir / "gh",
+                f"""#!/usr/bin/env python3
+import json, sys
+payload = json.loads(sys.stdin.read())
+args = sys.argv[1:]
+with open({str(calls_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"args": args, "payload": payload}}) + "\\n")
+if any("statuses/" in a for a in args):
+    print("{{}}")
+    raise SystemExit(0)
+if len(payload.get("body", "")) > 65536:
+    sys.stderr.write("Validation Failed: body is too long (maximum is 65536 characters)\\n")
+    raise SystemExit(1)
+print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pullrequestreview-99"}}))
+""",
+            )
+            gh_out = tmp / "gh-out.txt"
+            post_env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "tok",
+                "RUNNER_TEMP": str(tmp),
+                "GITHUB_OUTPUT": str(gh_out),
+                "SCAN_STATUSES": json.dumps(scan_statuses),
+                "SCAN_PHASE": "done",
+            }
+            with redirect_stderr(io.StringIO()):
+                ok = post_review.post_review(
+                    str(route_file),
+                    str(combined_res_file),
+                    str(huge_body_file),
+                    model_used="opencode/test",
+                    fail_job_on_risk=False,
+                    post_inline_comments=False,
+                    env=post_env,
+                )
+            self.assertTrue(ok)
+            calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 2, "Expected 1 review POST and 1 status POST with no retry needed")
+            posted_body = calls[0]["payload"]["body"]
+            self.assertLessEqual(len(posted_body), post_review.MAX_REVIEW_BODY_CHARS)
+            self.assertIn("| **Merge Risk** | **4/5 (High)** |", posted_body)
+            self.assertIn("| **Verdict** | `CUSTOM_VERDICT_", posted_body)
+            self.assertIn("| **Scores** | blast 4-", posted_body)
+            self.assertIn("| **Blast Radius** | reach: `cross-module-", posted_body)
+            self.assertIn("| **Scans** | 1 failed |", posted_body)
+            self.assertIn("**Safety fact:** Safety fact detail ", posted_body)
+            self.assertIn("one-way-door change has an unproven Blast Radius safety fact", posted_body)
+            self.assertIn("**Scan status**", posted_body)
+            self.assertIn("`blast-radius/blast-scan`: failed. Exit code 2. `base ref missing`", posted_body)
+            self.assertIn("... [truncated]", posted_body)
+            self.assertIn(post_review.TRUNCATION_NOTICE.strip(), posted_body)
+
+            parsed_posted = route.extract_prior_state([posted_body])
+            self.assertIsNotNone(parsed_posted)
+            assert parsed_posted is not None
+            self.assertEqual(parsed_posted["reviewed_sha"], SAMPLE_ROUTE["head_sha"])
+            self.assertEqual(parsed_posted["merge_risk"], 4)
+            self.assertEqual(parsed_posted["max_severity"], "medium")
+            self.assertIn("... [truncated]", parsed_posted["verdict"])
+            self.assertGreater(parsed_posted.get("open_findings_truncated", 0), 0)
+            self.assertTrue(all(f["line"] == 0 for f in parsed_posted["open_findings"]))
+
+            outputs = dict(
+                line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
+            )
+            self.assertLessEqual(len(outputs["verdict"]), 64)
+            self.assertIn("... [truncated]", outputs["verdict"])
+
+    def test_fit_review_body_rejects_fixed_sections_exceeding_max_chars(self) -> None:
+        """fit_review_body must never silently return a body longer than max_chars."""
+        with self.assertRaises(ValueError):
+            post_review.fit_review_body("H" * 60, "body text", "F" * 60, max_chars=100)
+        exact = post_review.fit_review_body("H" * 50, "body text", "F" * 50, max_chars=100)
+        self.assertEqual(exact, ("H" * 50) + ("F" * 50))
+        self.assertEqual(len(exact), 100)
+
 
 if __name__ == "__main__":
     unittest.main()
