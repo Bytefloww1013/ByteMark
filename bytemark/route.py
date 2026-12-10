@@ -1,0 +1,619 @@
+"""Route a pull request to workflows, skills, agent, model chain, and re-review mode."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+from bytemark import common
+
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+STATE_COMMENT_RE = re.compile(r"<!-- (?:bytemark|opencode-action)-state: (\{[^\n]*?\}) -->")
+DIGITS_RE = re.compile(r"^[0-9]+$")
+
+CLOSING_ISSUES_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      closingIssuesReferences(first: 20) {
+        nodes {
+          number
+          title
+          body
+          labels(first: 50) { nodes { name } }
+        }
+      }
+    }
+  }
+}"""
+
+
+def is_trusted_review_author(review: Mapping[str, Any]) -> bool:
+    """Return True when a PR review was posted by a Bot or by OWNER, MEMBER, or COLLABORATOR (D13)."""
+    user = review.get("user")
+    if isinstance(user, Mapping) and (user.get("type") or "") == "Bot":
+        return True
+    assoc = str(review.get("author_association") or "")
+    return assoc in TRUSTED_ASSOCIATIONS
+
+
+def extract_prior_state(bodies: Iterable[str]) -> dict[str, Any] | None:
+    """Extract the last <!-- bytemark-state: {...} --> (or legacy opencode-action-state) JSON object."""
+    last_token = ""
+    for body in bodies:
+        if not isinstance(body, str) or not body:
+            continue
+        for line in body.splitlines():
+            for match in STATE_COMMENT_RE.finditer(line):
+                last_token = match.group(1)
+
+    if not last_token:
+        return None
+    try:
+        parsed = json.loads(last_token)
+    except json.JSONDecodeError as exc:
+        common.warn(f"Ignoring malformed bytemark-state JSON in prior review: {exc}")
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def fetch_linked_issues(
+    repo: str,
+    pr_number: int,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch linked closing issues via GraphQL (or OA_LINKED_ISSUES_FILE in tests)."""
+    source = os.environ if env is None else env
+    override_file = common.env_str(source, "OA_LINKED_ISSUES_FILE", "")
+    if override_file and os.path.isfile(override_file):
+        data = common.read_json_file(override_file)
+        return data if isinstance(data, list) else []
+
+    if "/" not in repo:
+        common.warn(f"Invalid repository name '{repo}'; continuing with PR labels only.")
+        return []
+    owner, name = repo.split("/", 1)
+    payload = {
+        "query": CLOSING_ISSUES_QUERY,
+        "variables": {"owner": owner, "name": name, "number": int(pr_number)},
+    }
+    sub_env = dict(source)
+    token = common.github_token(source)
+    if token:
+        sub_env["GH_TOKEN"] = token
+
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "graphql", "--input", "-"],
+            input=json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=sub_env,
+            check=False,
+        )
+    except OSError as exc:
+        common.warn(
+            f"Could not query closingIssuesReferences for {repo}#{pr_number} ({exc}); "
+            "continuing with PR labels only."
+        )
+        return []
+
+    if proc.returncode != 0:
+        common.warn(
+            f"Could not query closingIssuesReferences for {repo}#{pr_number}; "
+            "continuing with PR labels only."
+        )
+        return []
+
+    try:
+        parsed = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        common.warn(
+            f"Could not parse closingIssuesReferences response for {repo}#{pr_number} ({exc}); "
+            "continuing with PR labels only."
+        )
+        return []
+
+    nodes = (
+        (((parsed.get("data") or {}).get("repository") or {}).get("pullRequest") or {})
+        .get("closingIssuesReferences")
+        or {}
+    ).get("nodes") or []
+
+    issues: list[dict[str, Any]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        labels_nodes = ((node.get("labels") or {}).get("nodes")) or []
+        labels = [lbl["name"] for lbl in labels_nodes if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)]
+        issues.append(
+            {
+                "number": node.get("number"),
+                "title": node.get("title") or "",
+                "body": str(node.get("body") or "").replace("\r", "")[:1500],
+                "labels": labels,
+            }
+        )
+    return issues
+
+
+def fetch_prior_bodies(
+    repo: str,
+    pr_number: int,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Fetch trusted PR review bodies streamed via a temp file (D6, D13; or OA_PRIOR_REVIEWS_FILE)."""
+    source = os.environ if env is None else env
+    override_file = common.env_str(source, "OA_PRIOR_REVIEWS_FILE", "")
+    if override_file and os.path.isfile(override_file):
+        data = common.read_json_file(override_file)
+        if not isinstance(data, list):
+            return []
+        bodies: list[str] = []
+        for item in data:
+            if isinstance(item, str):
+                bodies.append(item)
+            elif isinstance(item, dict) and is_trusted_review_author(item):
+                bodies.append(str(item.get("body") or ""))
+        return bodies
+
+    sub_env = dict(source)
+    token = common.github_token(source)
+    if token:
+        sub_env["GH_TOKEN"] = token
+
+    base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
+    with tempfile.NamedTemporaryFile(
+        mode="w+b", prefix="bytemark-reviews.", suffix=".json", dir=base_tmp, delete=True
+    ) as tmp_out:
+        try:
+            proc = subprocess.run(
+                ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr_number}/reviews"],
+                stdout=tmp_out,
+                stderr=subprocess.PIPE,
+                env=sub_env,
+                check=False,
+            )
+        except OSError as exc:
+            common.warn(
+                f"Could not fetch prior PR reviews for {repo}#{pr_number} ({exc}); "
+                "continuing as an initial review."
+            )
+            return []
+
+        if proc.returncode != 0:
+            err_msg = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            detail = f": {err_msg[0][:160]}" if err_msg else ""
+            common.warn(
+                f"Could not fetch prior PR reviews for {repo}#{pr_number} "
+                f"(exit {proc.returncode}{detail}); continuing as an initial review."
+            )
+            return []
+
+        tmp_out.seek(0)
+        raw_text = tmp_out.read().decode("utf-8", errors="replace")
+
+    if not raw_text.strip():
+        return []
+
+    try:
+        pages = common.decode_json_stream(raw_text)
+    except json.JSONDecodeError as exc:
+        common.warn(
+            f"Could not parse prior PR reviews JSON for {repo}#{pr_number} ({exc}); "
+            "continuing as an initial review."
+        )
+        return []
+
+    trusted_bodies: list[str] = []
+    for page in pages:
+        items = page if isinstance(page, list) else [page]
+        for review in items:
+            if isinstance(review, dict) and is_trusted_review_author(review):
+                trusted_bodies.append(str(review.get("body") or ""))
+    return trusted_bodies
+
+
+def check_skip_reason(
+    event: Mapping[str, Any],
+    review_drafts: bool = False,
+    allow_untrusted: bool = False,
+    allow_bots: bool = False,
+) -> str:
+    """Return a non-empty skip reason if the PR should be skipped for trust or draft reasons."""
+    pr = event.get("pull_request") or {}
+    base_repo = (event.get("repository") or {}).get("full_name") or ""
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or ""
+
+    if pr.get("draft") is True and not review_drafts:
+        return "draft PR"
+    if not head_repo or head_repo != base_repo:
+        return "PR from a fork: GitHub Actions withholds secrets and untrusted fork code is not executed"
+    if ((pr.get("user") or {}).get("type") or "") == "Bot" and not allow_bots:
+        return "PR opened by a bot"
+    assoc = str(pr.get("author_association") or "")
+    if not allow_untrusted and assoc not in TRUSTED_ASSOCIATIONS:
+        return f"author association {assoc or 'NONE'} is not trusted"
+    return ""
+
+
+def build_model_chain(
+    tier: str,
+    primary_override: str = "",
+    default_model: str = "",
+    critical_model: str = "",
+    light_model: str = "",
+    default_fallback: str = "",
+    critical_fallback: str = "",
+    last_fallback: str = "",
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Build the ordered, deduplicated model fallback chain filtered by available credentials."""
+    candidates: list[str] = []
+    if primary_override:
+        candidates.append(primary_override)
+
+    if tier == "critical":
+        candidates.extend([critical_model, critical_fallback, default_fallback, last_fallback])
+    elif tier == "light":
+        candidates.extend([light_model, default_fallback, default_model, last_fallback])
+    else:
+        candidates.extend([default_model, default_fallback, last_fallback])
+
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for model in candidates:
+        if not model or model in seen:
+            continue
+        if common.model_has_credentials(model, env=env):
+            filtered.append(model)
+            seen.add(model)
+    return filtered
+
+
+def load_workflows(action_path: str, repo_override_file: str = "") -> dict[str, dict[str, Any]]:
+    """Load bundled workflow JSON files and merge optional repository overrides."""
+    wf_dir = Path(action_path) / "workflows"
+    bundled: dict[str, dict[str, Any]] = {}
+    for wf_path in sorted(wf_dir.glob("*.json")):
+        wf = common.read_json_file(wf_path)
+        if isinstance(wf, dict) and isinstance(wf.get("name"), str):
+            bundled[wf["name"]] = wf
+
+    if repo_override_file and os.path.isfile(repo_override_file):
+        try:
+            override_data = common.read_json_file(repo_override_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            common.warn(f"Could not parse repo workflow config '{repo_override_file}': {exc}")
+            return bundled
+        override_wfs = override_data.get("workflows") if isinstance(override_data, dict) else None
+        if isinstance(override_wfs, dict):
+            for wf_name, wf_override in override_wfs.items():
+                if isinstance(wf_override, dict):
+                    bundled[wf_name] = common.deep_merge(bundled.get(wf_name, {}), wf_override)
+
+    return bundled
+
+
+def _wf_matches(wf: Mapping[str, Any], labels_set: set[str], title_type: str) -> bool:
+    wf_labels = [str(lbl).lower() for lbl in (wf.get("labels") or [])]
+    if any(lbl in labels_set for lbl in wf_labels):
+        return True
+    if title_type:
+        wf_types = [str(t).lower() for t in (wf.get("title_types") or [])]
+        if title_type in wf_types:
+            return True
+    return False
+
+
+def _interim_docs_trigger(action_path: str, repo_root: str, base_ref: str) -> bool:
+    """Interim v1 docs trigger until slice B replaces it with docs-manifest; warns on failure (D9)."""
+    script = os.path.join(action_path, "skills", "docs-drift-review", "scripts", "docs-bundle.sh")
+    if not os.path.isdir(os.path.join(repo_root, ".git")):
+        return False
+    if not (os.path.isfile(script) and os.access(script, os.X_OK)):
+        return False
+
+    try:
+        proc = subprocess.run(
+            [script, "--repo", repo_root, "--base", f"origin/{base_ref}", "--count-only"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        common.warn(f"docs-bundle.sh --count-only failed to run: {exc}")
+        return False
+
+    if proc.returncode != 0:
+        err_line = (proc.stderr.strip().splitlines() or [""])[0][:160]
+        detail = f": {err_line}" if err_line else ""
+        common.warn(f"docs-bundle.sh --count-only failed with exit code {proc.returncode}{detail}")
+        return False
+
+    raw = proc.stdout.strip()
+    if not DIGITS_RE.match(raw):
+        common.warn(f"docs-bundle.sh --count-only returned non-numeric output: {raw!r}")
+        return False
+    return int(raw) >= 1
+
+
+def route_pr(
+    event_file: str,
+    action_path: str,
+    repo_root: str = ".",
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Compute the complete routing decision for a pull request event JSON file."""
+    source = os.environ if env is None else env
+    event = common.read_json_file(event_file)
+
+    skip_reason = check_skip_reason(
+        event,
+        review_drafts=common.env_bool(source, "REVIEW_DRAFTS", False),
+        allow_untrusted=common.env_bool(source, "ALLOW_UNTRUSTED", False),
+        allow_bots=common.env_bool(source, "ALLOW_BOTS", False),
+    )
+    if skip_reason:
+        return {
+            "skip": True,
+            "skip_reason": skip_reason,
+            "door": "unspecified",
+            "primary_workflow": "none",
+            "matched_workflows": [],
+            "agent": "",
+            "skills": [],
+            "model_tier": "none",
+            "model_chain": [],
+            "review_mode": "skip",
+            "prior_state": None,
+        }
+
+    pr = event.get("pull_request") or {}
+    repo = str((event.get("repository") or {}).get("full_name") or "")
+    pr_number = int(pr["number"])
+    pr_title = str(pr.get("title") or "")
+    pr_head_sha = str((pr.get("head") or {}).get("sha") or "")
+    pr_base_ref = str((pr.get("base") or {}).get("ref") or "main")
+    additions = int(pr.get("additions") or 0)
+    deletions = int(pr.get("deletions") or 0)
+    changed_files = int(pr.get("changed_files") or 0)
+    event_action = str(event.get("action") or "opened")
+
+    diff_lines = additions + deletions
+    large_lines = common.env_int(source, "LARGE_DIFF_LINES", 500)
+    large_files = common.env_int(source, "LARGE_DIFF_FILES", 20)
+    large_diff = (diff_lines > large_lines) or (changed_files > large_files)
+
+    title_type = common.title_commit_type(pr_title)
+    linked_issues = fetch_linked_issues(repo, pr_number, env=source)
+
+    pr_labels = [
+        str(lbl["name"])
+        for lbl in (pr.get("labels") or [])
+        if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
+    ]
+    issue_labels = [
+        str(lbl)
+        for issue in linked_issues
+        for lbl in (issue.get("labels") or [])
+    ]
+    all_labels = sorted({lbl.lower() for lbl in (pr_labels + issue_labels)})
+    labels_set = set(all_labels)
+
+    if "one-way-door" in labels_set:
+        door = "one-way-door"
+    elif "two-way-door" in labels_set:
+        door = "two-way-door"
+    else:
+        door = "unspecified"
+
+    repo_override = ""
+    if common.env_bool(source, "ALLOW_REPO_CONFIG", True):
+        rel_cfg = common.env_str(source, "REPO_CONFIG_PATH", ".github/bytemark.json")
+        resolved_cfg = common.resolve_in_repo(repo_root, rel_cfg)
+        if resolved_cfg and os.path.isfile(resolved_cfg):
+            repo_override = resolved_cfg
+
+    workflows = load_workflows(action_path, repo_override)
+    sorted_wfs = sorted(
+        (workflows[k] for k in sorted(workflows.keys())),
+        key=lambda w: -(w.get("priority") or 0),
+    )
+
+    forced_workflow = common.env_str(source, "WORKFLOW_OVERRIDE", "")
+    if forced_workflow and forced_workflow in workflows:
+        direct_matches = [workflows[forced_workflow]]
+    else:
+        direct_matches = [
+            wf for wf in sorted_wfs if wf.get("name") != "default" and _wf_matches(wf, labels_set, title_type)
+        ]
+
+    if (
+        door == "one-way-door"
+        and "architecture" in workflows
+        and all(wf.get("name") != "architecture" for wf in direct_matches)
+    ):
+        matches_raw = [workflows["architecture"]] + direct_matches
+    else:
+        matches_raw = direct_matches
+
+    if not matches_raw:
+        matched = [workflows["default"]]
+    else:
+        matched = sorted(matches_raw, key=lambda w: -(w.get("priority") or 0))
+
+    primary = matched[0]
+    skills_set = {str(s) for wf in matched for s in (wf.get("skills") or [])}
+    skills_set.add("merge-risk")
+
+    if door == "one-way-door":
+        tier = "critical"
+    elif any(wf.get("model_tier") == "critical" for wf in matched):
+        tier = "critical"
+    elif len(matched) == 1 and primary.get("model_tier") == "light" and not large_diff:
+        tier = "light"
+    elif any(wf.get("model_tier") == "default" for wf in matched) or large_diff:
+        tier = "default"
+    else:
+        tier = str(primary.get("model_tier") or "default")
+
+    primary_wf = str(primary["name"])
+    matched_names = [str(wf["name"]) for wf in matched]
+    agent = str(primary.get("agent") or "")
+    prompt_focus = "\n".join(
+        str(wf["focus"]) for wf in matched if wf.get("focus") is not None and wf.get("focus") is not False
+    )
+
+    if primary_wf != "docs" and _interim_docs_trigger(action_path, repo_root, pr_base_ref):
+        skills_set.add("docs-drift-review")
+
+    extra_skills_raw = common.env_str(source, "EXTRA_SKILLS", "")
+    if extra_skills_raw:
+        for item in extra_skills_raw.split(","):
+            cleaned = item.strip()
+            if cleaned:
+                skills_set.add(cleaned)
+
+    agent_override = common.env_str(source, "AGENT_OVERRIDE", "")
+    if agent_override:
+        agent = agent_override
+
+    skills = sorted(skills_set)
+
+    prior_bodies = fetch_prior_bodies(repo, pr_number, env=source)
+    prior_state = extract_prior_state(prior_bodies)
+
+    review_mode = "initial"
+    effective_tier = tier
+
+    if prior_state is not None:
+        prior_risk = int(prior_state.get("merge_risk") or 0)
+        prior_sev = str(prior_state.get("max_severity") or "none").lower()
+        prior_sha = str(prior_state.get("reviewed_sha") or "")
+        force_rereview = common.env_bool(source, "FORCE_REREVIEW", False)
+        skip_clean = common.env_bool(source, "SKIP_CLEAN_REREVIEW", False)
+
+        if prior_sha == pr_head_sha and not force_rereview:
+            review_mode = "skip-same-sha"
+        elif door == "one-way-door" or prior_risk >= 4 or prior_sev in ("high", "critical"):
+            review_mode = "full-rereview"
+        elif prior_risk == 3 or prior_sev == "medium":
+            review_mode = "delta-rereview"
+        else:
+            if skip_clean:
+                review_mode = "skip-clean"
+            else:
+                review_mode = "quick-rereview"
+                if effective_tier == "default" and not large_diff:
+                    effective_tier = "light"
+
+    model_chain = build_model_chain(
+        effective_tier,
+        primary_override=common.env_str(source, "MODEL_OVERRIDE", ""),
+        default_model=common.env_str(source, "DEFAULT_MODEL", "anthropic/claude-sonnet-5-5#high"),
+        critical_model=common.env_str(source, "CRITICAL_MODEL", "anthropic/claude-opus-5-5#high"),
+        light_model=common.env_str(source, "LIGHT_MODEL", "opencode-go/muse-ember-1.1-free#max"),
+        default_fallback=common.env_str(
+            source, "DEFAULT_FALLBACK_MODEL", "opencode-go/muse-spark-1.3-contributor#xhigh"
+        ),
+        critical_fallback=common.env_str(source, "CRITICAL_FALLBACK_MODEL", "opencode-go/glm-5.3#max"),
+        last_fallback=common.env_str(source, "LAST_FALLBACK_MODEL", "opencode/deepseek-v4.1-flash-free#max"),
+        env=source,
+    )
+
+    skip_final = False
+    skip_final_reason = ""
+    if review_mode == "skip-same-sha":
+        skip_final = True
+        skip_final_reason = f"HEAD {pr_head_sha[:7]} was already reviewed"
+    elif review_mode == "skip-clean":
+        skip_final = True
+        skip_final_reason = "prior review was low risk and skip-clean-rereview is enabled"
+
+    return {
+        "skip": skip_final,
+        "skip_reason": skip_final_reason,
+        "repository": repo,
+        "pr_number": pr_number,
+        "pr_title": pr_title,
+        "head_sha": pr_head_sha,
+        "base_ref": pr_base_ref,
+        "event_action": event_action,
+        "door": door,
+        "title_type": title_type,
+        "diff_lines": diff_lines,
+        "changed_files": changed_files,
+        "large_diff": large_diff,
+        "linked_issues": linked_issues,
+        "labels": all_labels,
+        "primary_workflow": primary_wf,
+        "matched_workflows": matched_names,
+        "agent": agent,
+        "skills": skills,
+        "prompt_focus": prompt_focus,
+        "model_tier": effective_tier,
+        "model_chain": model_chain,
+        "review_mode": review_mode,
+        "prior_state": prior_state,
+    }
+
+
+def _format_step_summary(route: Mapping[str, Any]) -> str:
+    lines = ["### OpenCode Action route", ""]
+    if route.get("skip"):
+        lines.append(f"- **Skipped:** {route.get('skip_reason', '')}")
+    else:
+        matched_fmt = ", ".join(f"`{w}`" for w in (route.get("matched_workflows") or []))
+        skills_fmt = ", ".join(f"`{s}`" for s in (route.get("skills") or []))
+        chain_fmt = " -> ".join(f"`{m}`" for m in (route.get("model_chain") or []))
+        lines.append(f"- **Workflow:** `{route['primary_workflow']}` (matched: {matched_fmt})")
+        lines.append(f"- **Door:** `{route['door']}`")
+        lines.append(f"- **Review mode:** `{route['review_mode']}`")
+        lines.append(f"- **Agent:** `{route['agent']}`")
+        lines.append(f"- **Skills:** {skills_fmt}")
+        lines.append(f"- **Model tier:** `{route['model_tier']}` (candidates: {chain_fmt})")
+    lines.append("")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(env: Mapping[str, str] | None = None) -> int:
+    """CLI entry point for the route command."""
+    source = os.environ if env is None else env
+    event_path = common.env_str(source, "GITHUB_EVENT_PATH")
+    action_path = common.env_str(source, "ACTION_PATH")
+    repo_root = common.env_str(source, "REPO_ROOT", ".")
+    if not event_path:
+        common.error("GITHUB_EVENT_PATH is required.")
+        return 1
+    if not action_path:
+        common.error("ACTION_PATH is required.")
+        return 1
+
+    route = route_pr(event_path, action_path, repo_root, env=source)
+    base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
+    out_file = common.env_str(source, "ROUTE_OUTPUT_FILE") or os.path.join(base_tmp, "opencode-route.json")
+    common.write_json_file(out_file, route, compact=True)
+
+    common.set_output("route-file", out_file, env=source)
+    common.set_output("skip", "true" if route["skip"] else "false", env=source)
+    common.set_output("skip-reason", str(route["skip_reason"]), env=source)
+    common.set_output("workflow", str(route["primary_workflow"]), env=source)
+    common.set_output("door", str(route["door"]), env=source)
+    common.set_output("review-mode", str(route["review_mode"]), env=source)
+    common.set_output("agent", str(route["agent"]), env=source)
+    common.set_output("model-tier", str(route["model_tier"]), env=source)
+
+    common.append_step_summary(_format_step_summary(route), env=source)
+    return 0

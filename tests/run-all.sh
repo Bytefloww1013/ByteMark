@@ -19,7 +19,19 @@ for f in workflows/*.json; do
 done
 echo "    Workflows OK"
 
+echo "==> Checking Python syntax"
+python3 -m py_compile bytemark/*.py scripts/bytemark.py tests/*.py
+echo "    Python syntax OK"
+
 failed=0
+echo "==> Running Python unittest suite"
+if python3 -m unittest discover -s tests -t .; then
+  echo "    PASS Python unittest suite"
+else
+  echo "    FAIL Python unittest suite" >&2
+  failed=1
+fi
+
 for test_file in tests/test-*.sh; do
   echo "==> Running ${test_file}"
   if bash "${test_file}"; then

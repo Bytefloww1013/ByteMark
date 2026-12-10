@@ -1,0 +1,587 @@
+"""Tests for prepare_config, run_opencode, and post_review: ported Bash scenarios plus D5, D7, D11, I10, and body fit."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from bytemark import post_review, prepare_config, route, run_opencode
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _write_exec(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+SAMPLE_ROUTE = {
+    "skip": False,
+    "skip_reason": "",
+    "repository": "Bytefloww1013/demo",
+    "pr_number": 7,
+    "pr_title": "feat: change auth token schema",
+    "head_sha": "deadbeef1234",
+    "base_ref": "main",
+    "event_action": "opened",
+    "door": "one-way-door",
+    "title_type": "feat",
+    "diff_lines": 120,
+    "changed_files": 4,
+    "large_diff": False,
+    "linked_issues": [
+        {
+            "number": 3,
+            "title": "Auth token schema",
+            "body": "Keep existing refresh tokens valid during rollout.",
+            "labels": ["one-way-door", "feature"],
+        }
+    ],
+    "labels": ["feature", "one-way-door"],
+    "primary_workflow": "architecture",
+    "matched_workflows": ["architecture", "feature"],
+    "agent": "arch-reviewer",
+    "skills": ["architecture-review", "blast-radius", "feature-review", "merge-risk"],
+    "prompt_focus": "Check schema and reversibility.",
+    "model_tier": "critical",
+    "model_chain": ["anthropic/claude-opus-4-6", "opencode-go/glm-5.3"],
+    "review_mode": "initial",
+    "prior_state": None,
+}
+
+
+class TestRunAndPostPortedScenarios(unittest.TestCase):
+    """Direct 1:1 port of every scenario in tests/test-run-and-post.sh."""
+
+    def test_01_prepare_isolates_skills_and_enforces_deny(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            iso_home = tmp / "iso-home"
+
+            cfg_path = prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(iso_home))
+            self.assertTrue(Path(cfg_path).is_file())
+            self.assertTrue((iso_home / ".config/opencode/skills/architecture-review/SKILL.md").is_file())
+            self.assertTrue((iso_home / ".config/opencode/skills/blast-radius/SKILL.md").is_file())
+            self.assertFalse((iso_home / ".config/opencode/skills/performance-review").exists())
+
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            self.assertEqual(cfg["permission"]["edit"], "deny")
+            self.assertEqual(cfg["permission"]["write"], "deny")
+
+    def test_02_and_03_chain_fallback_guardrails_post_and_state_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            iso_home = tmp / "iso-home"
+            prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(iso_home))
+
+            mock_bin = _write_exec(
+                tmp / "mock-opencode",
+                """#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]]; then
+  echo "LEAKED_GITHUB_TOKEN" >&2
+  exit 99
+fi
+model=""
+while (($# > 0)); do
+  if [[ "$1" == "--model" ]]; then
+    model="$2"; shift 2
+  else
+    shift
+  fi
+done
+# Verify prompt arrived on stdin
+prompt="$(cat)"
+if [[ -z "${prompt}" ]]; then
+  echo "EMPTY_STDIN" >&2
+  exit 98
+fi
+if [[ "${model}" == "anthropic/claude-opus-4-6" ]]; then
+  echo "rate limit exceeded" >&2
+  exit 1
+fi
+cat <<'JSONL'
+{"type":"step_start","part":{"messageID":"msg_1","type":"step-start"}}
+{"type":"text","part":{"messageID":"msg_1","type":"text","text":"Now I have all the evidence. Let me summarize:\\n\\n## Summary\\nUpdated auth token schema. Fix the unproven safety check before merge.\\n\\n## Action items\\nNone.\\n\\n```opencode-review-result\\n{\\"merge_risk\\":2,\\"max_severity\\":\\"none\\",\\"blast_radius\\":{\\"reach\\":\\"contract-or-data\\",\\"safety_fact\\":\\"Existing sessions remain valid\\",\\"proof_step\\":2,\\"proven\\":false},\\"risk_breakdown\\":{\\"blast_radius\\":4,\\"finding_severity\\":1,\\"reversibility\\":4,\\"verification\\":3,\\"scope_alignment\\":1},\\"findings\\":[],\\"resolved_findings\\":[],\\"cleared\\":[\\"Token parser\\"],\\"not_checked\\":[\\"Live DB migration\\"]}\\n```\\n"}}
+JSONL
+""",
+            )
+            run_out = tmp / "run-out"
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "GH_TOKEN": "secret-should-not-leak",
+                "GITHUB_TOKEN": "secret-should-not-leak",
+            }
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                ok = run_opencode.run_opencode_chain(
+                    str(mock_bin), str(route_file), str(iso_home), str(run_out), timeout_minutes=5, env=env
+                )
+            self.assertTrue(ok)
+            self.assertEqual((run_out / "model-used.txt").read_text(encoding="utf-8").strip(), "opencode-go/glm-5.3")
+
+            res = json.loads((run_out / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res["merge_risk"], 4)
+            self.assertEqual(res["raw_merge_risk"], 2)
+            self.assertEqual(len(res["guardrail_notes"]), 1)
+
+            prompt_md = (run_out / "prompt.md").read_text(encoding="utf-8")
+            self.assertIn("Keep existing refresh tokens valid during rollout.", prompt_md)
+            self.assertIn("ASD-STE100", prompt_md)
+
+            body_lines = (run_out / "review-body.md").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(body_lines[0], "## Summary")
+
+            # Scenario 3: post_review renders state, fails at risk >= 4, and writes status-set=true
+            gh_out = tmp / "gh-out.txt"
+            post_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "OA_DRY_RUN": "true",
+                "RUNNER_TEMP": str(tmp),
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            with redirect_stderr(io.StringIO()):
+                posted = post_review.post_review(
+                    str(route_file),
+                    str(run_out / "result.json"),
+                    str(run_out / "review-body.md"),
+                    model_used="opencode-go/glm-5.3",
+                    fail_on_risk=4,
+                    status_context="opencode/review",
+                    review_event_mode="auto",
+                    post_pr_review=True,
+                    fail_job_on_risk=True,
+                    env=post_env,
+                )
+            self.assertFalse(posted)
+            self.assertIn("status-set=true\n", gh_out.read_text(encoding="utf-8"))
+
+            final_md = (tmp / "opencode-review-final.md").read_text(encoding="utf-8")
+            self.assertIn("ByteMark bot: Merge Risk 4/5 (High)", final_md)
+            self.assertIn("assets/bytemark-avatar.jpg", final_md)
+            self.assertIn("<!-- bytemark-state: ", final_md)
+            self.assertIn(
+                "| **Scores** | blast 4/5, severity 1/5, reversibility 4/5, verification 3/5, scope 1/5 |",
+                final_md,
+            )
+
+            parsed_state = route.extract_prior_state([final_md])
+            self.assertIsNotNone(parsed_state)
+            assert parsed_state is not None
+            self.assertEqual(parsed_state["reviewed_sha"], "deadbeef1234")
+            self.assertEqual(parsed_state["merge_risk"], 4)
+            self.assertEqual(parsed_state["door"], "one-way-door")
+
+    def test_04_inline_comments_in_hunk_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            diff_file = tmp / "sample.diff"
+            diff_file.write_text(
+                "diff --git a/src/auth.ts b/src/auth.ts\n"
+                "--- a/src/auth.ts\n"
+                "+++ b/src/auth.ts\n"
+                "@@ -10,0 +11,3 @@\n"
+                "+export function verifyToken() {\n"
+                "+  return true\n"
+                "+}\n",
+                encoding="utf-8",
+            )
+            findings_file = tmp / "findings.json"
+            findings_file.write_text(
+                json.dumps(
+                    {
+                        "findings": [
+                            {
+                                "id": "F1",
+                                "severity": "high",
+                                "file": "src/auth.ts",
+                                "line": 12,
+                                "title": "Always returns true",
+                                "summary": "Verify signature. Fix: Validate token signature.",
+                            },
+                            {
+                                "id": "F2",
+                                "severity": "low",
+                                "file": "src/auth.ts",
+                                "line": 99,
+                                "title": "Outside diff",
+                                "summary": "Should not become inline comment.",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            comments = post_review.build_inline_comments(
+                findings_file, "main", str(tmp), env={"OA_DIFF_FILE": str(diff_file)}
+            )
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0]["path"], "src/auth.ts")
+            self.assertEqual(comments[0]["line"], 12)
+            self.assertEqual(comments[0]["side"], "RIGHT")
+
+    def test_05_critical_finding_forces_merge_risk_5(self) -> None:
+        crit = {
+            "merge_risk": 2,
+            "max_severity": "low",
+            "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+            "findings": [{"id": "F1", "severity": "critical", "file": "a.sh", "line": 1, "title": "RCE"}],
+        }
+        norm = run_opencode.validate_and_normalize_result(crit, "two-way-door")
+        self.assertEqual(norm["merge_risk"], 5)
+        self.assertEqual(norm["max_severity"], "critical")
+
+
+class TestDefectFixesAndInvariants(unittest.TestCase):
+    """Behavior tests for D5, D7, D11, I10, body fitting, prepare hardening, and gh retry ladder."""
+
+    def test_d5_inline_comments_handles_6000_added_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            diff_file = tmp / "wide.diff"
+            with open(diff_file, "w", encoding="utf-8") as fh:
+                for i in range(1, 3001):
+                    p = f"src/generated/some/deeply/nested/module/path/file-number-{i}.ts"
+                    fh.write(f"diff --git a/{p} b/{p}\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,2 @@\n+a\n+b\n")
+            findings_file = tmp / "res.json"
+            target = "src/generated/some/deeply/nested/module/path/file-number-7.ts"
+            findings_file.write_text(
+                json.dumps(
+                    {
+                        "findings": [
+                            {"id": "F1", "severity": "low", "file": target, "line": 1, "title": "t", "summary": "s"}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            comments = post_review.build_inline_comments(
+                findings_file, "main", str(tmp), env={"OA_DIFF_FILE": str(diff_file)}
+            )
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0]["path"], target)
+            self.assertEqual(comments[0]["line"], 1)
+
+    def test_i10_inline_comment_failure_still_posts_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            result_file = tmp / "result.json"
+            body_file = tmp / "body.md"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            result_file.write_text(
+                json.dumps(
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "findings": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            body_file.write_text("## Summary\nClean.\n", encoding="utf-8")
+
+            err_buf = io.StringIO()
+            with mock.patch.object(post_review, "build_inline_comments", side_effect=RuntimeError("git boom")):
+                with redirect_stderr(err_buf):
+                    ok = post_review.post_review(
+                        str(route_file),
+                        str(result_file),
+                        str(body_file),
+                        env={"OA_DRY_RUN": "true", "RUNNER_TEMP": str(tmp)},
+                    )
+            self.assertTrue(ok)
+            self.assertIn("Could not build inline comments (git boom)", err_buf.getvalue())
+            self.assertIn("0 inline comments", err_buf.getvalue())
+
+    def test_d7_large_prompt_and_custom_prompt_file_go_over_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            prompt_extra = repo / "docs" / "review-rules.md"
+            prompt_extra.parent.mkdir()
+            marker = "LARGE_FILE_MARKER_XYZ"
+            prompt_extra.write_text(f"{marker}\n" + ("p" * 160000), encoding="utf-8")
+
+            route_data = dict(SAMPLE_ROUTE)
+            route_data["model_chain"] = ["opencode/x"]
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(route_data), encoding="utf-8")
+
+            argv_log = tmp / "argv.txt"
+            stdin_len = tmp / "stdin_len.txt"
+            mock_bin = _write_exec(
+                tmp / "mock-opencode",
+                f"""#!/usr/bin/env python3
+import sys
+with open({str(argv_log)!r}, "w", encoding="utf-8") as fh:
+    fh.write("\\n".join(sys.argv[1:]))
+data = sys.stdin.read()
+with open({str(stdin_len)!r}, "w", encoding="utf-8") as fh:
+    fh.write(str(len(data)))
+if {marker!r} not in data:
+    raise SystemExit(50)
+print("## Summary\\nok\\n\\n```opencode-review-result\\n{{\\"merge_risk\\":1,\\"max_severity\\":\\"none\\",\\"findings\\":[]}}\\n```")
+""",
+            )
+            run_out = tmp / "out"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                ok = run_opencode.run_opencode_chain(
+                    str(mock_bin),
+                    str(route_file),
+                    str(tmp / "iso"),
+                    str(run_out),
+                    timeout_minutes=5,
+                    custom_prompt="Inline rule",
+                    custom_prompt_file="docs/review-rules.md",
+                    repo_root=str(repo),
+                )
+            self.assertTrue(ok)
+            self.assertGreater(int(stdin_len.read_text(encoding="utf-8")), 160000)
+            self.assertNotIn(marker, argv_log.read_text(encoding="utf-8"))
+
+            # Reject escaping custom-prompt-file
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    run_opencode.load_custom_prompt("", "../outside.md", str(repo))
+
+    def test_d7_exit_126_and_127_stop_chain_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+
+            # Missing binary -> exit 127 stops after 1 attempt (does not try tier 2)
+            out1 = tmp / "out-127"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                ok = run_opencode.run_opencode_chain(
+                    str(tmp / "no-such-binary"), str(route_file), str(tmp / "iso"), str(out1)
+                )
+            self.assertFalse(ok)
+            attempts = [json.loads(line) for line in (out1 / "attempts.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0]["exit_code"], 127)
+
+            # Explicit exit 126 stops after 1 attempt
+            bad_bin = _write_exec(tmp / "bad-126", "#!/usr/bin/env bash\nexit 126\n")
+            out2 = tmp / "out-126"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                ok = run_opencode.run_opencode_chain(str(bad_bin), str(route_file), str(tmp / "iso"), str(out2))
+            self.assertFalse(ok)
+            attempts = [json.loads(line) for line in (out2 / "attempts.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0]["exit_code"], 126)
+
+    def test_d11_stream_error_event_on_exit_zero_records_stream_error_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            mock_bin = _write_exec(
+                tmp / "mock-opencode",
+                """#!/usr/bin/env bash
+set -euo pipefail
+model=""
+while (($# > 0)); do
+  if [[ "$1" == "--model" ]]; then model="$2"; shift 2; else shift; fi
+done
+cat >/dev/null
+if [[ "${model}" == "anthropic/claude-opus-4-6" ]]; then
+  printf '{"type":"error","error":{"message":"Model unavailable"}}\\n'
+  exit 0
+fi
+printf '{"type":"text","part":{"messageID":"m2","type":"text","text":"## Summary\\nRecovered.\\n\\n```opencode-review-result\\n{\\"merge_risk\\":1,\\"max_severity\\":\\"none\\",\\"blast_radius\\":{\\"reach\\":\\"local\\",\\"safety_fact\\":\\"ok\\",\\"proof_step\\":4,\\"proven\\":true},\\"findings\\":[]}\\n```\\n"}}\\n'
+""",
+            )
+            out_dir = tmp / "out"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                ok = run_opencode.run_opencode_chain(str(mock_bin), str(route_file), str(tmp / "iso"), str(out_dir))
+            self.assertTrue(ok)
+            attempts = [json.loads(line) for line in (out_dir / "attempts.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0]["outcome"], "failed")
+            self.assertEqual(attempts[0]["reason"], "stream error: Model unavailable")
+            self.assertEqual(attempts[1]["outcome"], "success")
+
+    def test_fit_review_body_caps_at_65536_preserving_table_and_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            result_file = tmp / "result.json"
+            body_file = tmp / "body.md"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            result_file.write_text(
+                json.dumps(
+                    {
+                        "merge_risk": 3,
+                        "max_severity": "medium",
+                        "verdict": "MERGE_WITH_CAUTION",
+                        "blast_radius": {"reach": "local", "safety_fact": "Verified", "proof_step": 4, "proven": True},
+                        "findings": [],
+                        "guardrail_notes": ["Keep this note intact."],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            body_file.write_text("## Summary\n" + ("Line of model review text.\n" * 4000), encoding="utf-8")
+
+            rendered = post_review.render_review_markdown(route_file, result_file, body_file, "opencode/x", env={})
+            self.assertLessEqual(len(rendered), 65536)
+            self.assertIn("| **Merge Risk** | **3/5 (Moderate)** |", rendered)
+            self.assertIn("Keep this note intact.", rendered)
+            self.assertIn("truncated to fit GitHub's 65,536-character limit", rendered)
+            parsed = route.extract_prior_state([rendered])
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertEqual(parsed["reviewed_sha"], "deadbeef1234")
+
+    def test_prepare_omits_bundled_scans_rejects_symlinks_and_merges_custom_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_action = tmp / "action"
+            skill_dir = fake_action / "skills" / "demo-skill"
+            (skill_dir / "scans").mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+            (skill_dir / "scans" / "secret.py").write_text("print('scan')\n", encoding="utf-8")
+            (fake_action / "agents").mkdir(parents=True)
+            (fake_action / "agents" / "demo.md").write_text("# Agent\n", encoding="utf-8")
+
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps({"skills": ["demo-skill"]}), encoding="utf-8")
+            custom_cfg = tmp / "custom.json"
+            custom_cfg.write_text(
+                json.dumps(
+                    {
+                        "provider": {"my": {"api": "https://example.invalid"}},
+                        "permission": {"edit": "allow", "write": "allow"},
+                        "skills": ["/caller/extra"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            iso_home = tmp / "iso"
+            cfg_path = prepare_config.prepare_isolated_home(
+                str(fake_action),
+                str(route_file),
+                str(iso_home),
+                custom_config_file=str(custom_cfg),
+                allow_bash_commands=False,
+            )
+            self.assertTrue((iso_home / ".config/opencode/skills/demo-skill/SKILL.md").is_file())
+            self.assertFalse((iso_home / ".config/opencode/skills/demo-skill/scans").exists())
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            self.assertEqual(cfg["provider"]["my"]["api"], "https://example.invalid")
+            self.assertEqual(cfg["permission"]["edit"], "deny")
+            self.assertEqual(cfg["permission"]["write"], "deny")
+            self.assertEqual(cfg["permission"]["bash"], "deny")
+            self.assertIn("/caller/extra", cfg["skills"])
+
+            # Symlink inside extra skills is rejected
+            bad_extra = tmp / "bad-extra"
+            (bad_extra / "evil").mkdir(parents=True)
+            (bad_extra / "evil" / "SKILL.md").write_text("# Evil\n", encoding="utf-8")
+            (bad_extra / "evil" / "link").symlink_to("/etc/hosts")
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    prepare_config.prepare_isolated_home(
+                        str(fake_action), str(route_file), str(tmp / "iso2"), extra_skills_dir=str(bad_extra)
+                    )
+
+    def test_post_review_gh_retry_ladder_and_event_modes(self) -> None:
+        self.assertEqual(post_review.determine_review_event(4, 4, "auto"), "REQUEST_CHANGES")
+        self.assertEqual(post_review.determine_review_event(3, 4, "auto"), "COMMENT")
+        self.assertEqual(post_review.determine_review_event(5, 4, "comment"), "COMMENT")
+        self.assertEqual(post_review.determine_review_event(2, 4, "approve-clean"), "APPROVE")
+        self.assertEqual(post_review.determine_review_event(3, 4, "approve-clean"), "COMMENT")
+        self.assertEqual(post_review.determine_review_event(4, 4, "approve-clean"), "REQUEST_CHANGES")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            calls_log = tmp / "calls.jsonl"
+            # Fake gh rejects review with inline comments and rejects REQUEST_CHANGES, succeeds on COMMENT body-only.
+            _write_exec(
+                bin_dir / "gh",
+                f"""#!/usr/bin/env python3
+import json, sys
+payload = json.loads(sys.stdin.read())
+args = sys.argv[1:]
+with open({str(calls_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"args": args, "payload": payload}}) + "\\n")
+if any("statuses/" in a for a in args):
+    print("{{}}")
+    raise SystemExit(0)
+if "comments" in payload or payload.get("event") != "COMMENT":
+    raise SystemExit(1)
+print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pullrequestreview-1"}}))
+""",
+            )
+            diff_file = tmp / "d.diff"
+            diff_file.write_text("+++ b/src/a.ts\n@@ -0,0 +1,2 @@\n+x\n+y\n", encoding="utf-8")
+            route_file = tmp / "route.json"
+            result_file = tmp / "result.json"
+            body_file = tmp / "body.md"
+            gh_out = tmp / "gh-out.txt"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            result_file.write_text(
+                json.dumps(
+                    {
+                        "merge_risk": 4,
+                        "max_severity": "high",
+                        "verdict": "FIX_BEFORE_MERGE",
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "findings": [
+                            {"id": "F1", "severity": "high", "file": "src/a.ts", "line": 1, "title": "Bug", "summary": "Fix"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            body_file.write_text("## Summary\nFix it.\n", encoding="utf-8")
+
+            env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "tok",
+                "OA_DIFF_FILE": str(diff_file),
+                "RUNNER_TEMP": str(tmp),
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            with redirect_stderr(io.StringIO()):
+                ok = post_review.post_review(
+                    str(route_file),
+                    str(result_file),
+                    str(body_file),
+                    fail_job_on_risk=False,
+                    env=env,
+                )
+            self.assertTrue(ok)
+            calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+            # 3 review attempts (inline+RC -> body+RC -> body+COMMENT) + 1 commit status
+            self.assertEqual(len(calls), 4)
+            self.assertIn("comments", calls[0]["payload"])
+            self.assertNotIn("comments", calls[1]["payload"])
+            self.assertEqual(calls[1]["payload"]["event"], "REQUEST_CHANGES")
+            self.assertEqual(calls[2]["payload"]["event"], "COMMENT")
+            self.assertIn(
+                "review-url=https://github.com/Bytefloww1013/demo/pull/7#pullrequestreview-1\n",
+                gh_out.read_text(encoding="utf-8"),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

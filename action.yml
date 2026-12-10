@@ -83,6 +83,14 @@ inputs:
     description: Optional additional instructions appended to the review prompt.
     required: false
     default: ""
+  custom-prompt-file:
+    description: Optional repository-relative path to a file of additional instructions appended to the review prompt (supports any size).
+    required: false
+    default: ""
+  scan-timeout-seconds:
+    description: Maximum seconds allowed per bundled skill scan.
+    required: false
+    default: "120"
 
   fail-on-risk:
     description: Merge Risk threshold (1-5) at or above which status becomes failure and REQUEST_CHANGES is posted.
@@ -204,6 +212,22 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Check Python 3.10+
+      id: python-check
+      shell: bash -euo pipefail {0}
+      run: |
+        if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+          echo "ok=true" >> "${GITHUB_OUTPUT}"
+        else
+          echo "ok=false" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Set up Python 3.12
+      if: steps.python-check.outputs.ok != 'true'
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+
     - name: Mint GitHub App token (optional)
       id: app-token
       if: inputs.github-app-id != '' && inputs.github-app-private-key != ''
@@ -238,7 +262,7 @@ runs:
         FORCE_REREVIEW: ${{ inputs.force-rereview }}
         LARGE_DIFF_LINES: ${{ inputs.large-diff-lines }}
         LARGE_DIFF_FILES: ${{ inputs.large-diff-files }}
-      run: '"${ACTION_PATH}/scripts/route-pr.sh"'
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" route
 
     - name: Resolve OpenCode version
       id: version
@@ -249,7 +273,7 @@ runs:
         GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         OPENCODE_VERSION: ${{ inputs.opencode-version }}
         MINIMUM_RELEASE_AGE: ${{ inputs.minimum-release-age }}
-      run: '"${ACTION_PATH}/scripts/resolve-opencode-version.sh"'
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" version
 
     - name: Cache OpenCode installation
       id: cache
@@ -268,7 +292,7 @@ runs:
         OPENCODE_VERSION: ${{ steps.version.outputs.opencode-version }}
         OPENCODE_INSTALL_DIR: ${{ runner.temp }}/opencode-install-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
         INSTALL_METHOD: ${{ inputs.install-method }}
-      run: '"${ACTION_PATH}/scripts/install-opencode.sh"'
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" install
 
     - name: Prepare isolated OpenCode config and workflow skills
       id: prepare
@@ -281,7 +305,7 @@ runs:
         EXTRA_AGENTS_DIR: ${{ inputs.extra-agents-dir }}
         CUSTOM_CONFIG_FILE: ${{ inputs.opencode-config-file }}
         ALLOW_BASH: ${{ inputs.allow-bash }}
-      run: '"${ACTION_PATH}/scripts/prepare-opencode-config.sh"'
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" prepare
 
     - name: Set pending commit status
       if: steps.route.outputs.skip != 'true'
@@ -293,9 +317,20 @@ runs:
         STATUS_CONTEXT: ${{ inputs.status-context }}
         WORKFLOW_NAME: ${{ steps.route.outputs.workflow }}
         REVIEW_MODE: ${{ steps.route.outputs.review-mode }}
-      run: |
-        source "${ACTION_PATH}/scripts/lib.sh"
-        oa_set_commit_status "pending" "Running ${WORKFLOW_NAME} review (${REVIEW_MODE})..." "${STATUS_CONTEXT}"
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" pending
+
+    - name: Run skill scans
+      id: scans
+      if: steps.route.outputs.skip != 'true'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        REPO_ROOT: ${{ github.workspace }}
+        ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        ISOLATED_HOME: ${{ steps.prepare.outputs.isolated-home }}
+        EXTRA_SKILLS_DIR: ${{ inputs.extra-skills-dir }}
+        SCAN_TIMEOUT_SECONDS: ${{ inputs.scan-timeout-seconds }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" scans
 
     - name: Run OpenCode review
       id: run
@@ -303,24 +338,16 @@ runs:
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
+        REPO_ROOT: ${{ github.workspace }}
         OPENCODE_BIN: ${{ steps.install.outputs.opencode-bin }}
         ROUTE_FILE: ${{ steps.route.outputs.route-file }}
         ISOLATED_HOME: ${{ steps.prepare.outputs.isolated-home }}
         TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         CUSTOM_PROMPT: ${{ inputs.custom-prompt }}
-      run: '"${ACTION_PATH}/scripts/run-opencode.sh"'
-
-    - name: Mark commit status error if OpenCode failed
-      if: failure() && steps.route.outputs.skip != 'true' && steps.run.outcome == 'failure'
-      shell: bash -euo pipefail {0}
-      env:
-        ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
-        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        STATUS_CONTEXT: ${{ inputs.status-context }}
-      run: |
-        source "${ACTION_PATH}/scripts/lib.sh"
-        oa_set_commit_status "error" "ByteMark review failed across all model tiers." "${STATUS_CONTEXT}"
+        CUSTOM_PROMPT_FILE: ${{ inputs.custom-prompt-file }}
+        SCAN_STATUSES: ${{ steps.scans.outputs.statuses }}
+        SCAN_PHASE: ${{ steps.scans.outputs.phase }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" run
 
     - name: Post PR review and update commit status
       id: post
@@ -343,7 +370,25 @@ runs:
         POST_PR_REVIEW: ${{ inputs.post-pr-review }}
         POST_INLINE_COMMENTS: ${{ inputs.post-inline-comments }}
         FAIL_JOB_ON_RISK: ${{ inputs.fail-job-on-risk }}
-      run: '"${ACTION_PATH}/scripts/post-review.sh"'
+        SCAN_STATUSES: ${{ steps.scans.outputs.statuses }}
+        SCAN_PHASE: ${{ steps.scans.outputs.phase }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" post
+
+    - name: Finalize commit status if review did not finish
+      id: finalize
+      if: always() && steps.route.outputs.skip != 'true' && steps.post.outputs.status-set != 'true'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        STATUS_CONTEXT: ${{ inputs.status-context }}
+        ROUTE_SKIP: ${{ steps.route.outputs.skip }}
+        POST_STATUS_SET: ${{ steps.post.outputs.status-set }}
+        RUN_OUTCOME: ${{ steps.run.outcome }}
+        POST_OUTCOME: ${{ steps.post.outcome }}
+        JOB_STATUS: ${{ job.status }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" finalize
 
     - name: Clean up isolated OpenCode home
       if: always() && steps.prepare.outputs.isolated-home != ''
