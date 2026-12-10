@@ -13,8 +13,17 @@ from typing import Any
 from bytemark import common
 
 
+def _reject_symlink(path: str) -> None:
+    """Reject a symbolic link path before copying from it."""
+    if path and os.path.islink(path):
+        msg = f"Refusing symlinked skills or agents path '{path}'."
+        common.error(msg)
+        raise ValueError(msg)
+
+
 def _copy_tree(src: str, dst: str, *, skip_scans: bool = False) -> None:
     """Copy a directory tree preserving symlinks so the symlink check can reject them."""
+    _reject_symlink(src)
     ignore = shutil.ignore_patterns("scans") if skip_scans else None
     shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True, ignore=ignore)
 
@@ -59,6 +68,9 @@ def prepare_isolated_home(
     ):
         os.makedirs(directory, exist_ok=True)
 
+    _reject_symlink(extra_skills_dir)
+    _reject_symlink(extra_agents_dir)
+
     route = common.read_json_file(route_file)
     skills = route.get("skills") or []
 
@@ -66,8 +78,14 @@ def prepare_isolated_home(
     for skill in skills:
         if not skill:
             continue
+        if not isinstance(skill, str) or not common.is_valid_segment(skill):
+            msg = f"Invalid skill name '{skill}'; expected a single safe path segment."
+            common.error(msg)
+            raise ValueError(msg)
         bundled_src = os.path.join(action_path, "skills", skill)
         extra_src = os.path.join(extra_skills_dir, skill) if extra_skills_dir else ""
+        _reject_symlink(bundled_src)
+        _reject_symlink(extra_src)
         dest = os.path.join(skills_dir, skill)
         if os.path.isdir(bundled_src):
             _copy_tree(bundled_src, dest, skip_scans=True)
@@ -80,13 +98,19 @@ def prepare_isolated_home(
     if extra_skills_dir and os.path.isdir(extra_skills_dir):
         for entry in sorted(os.listdir(extra_skills_dir)):
             extra_skill_path = os.path.join(extra_skills_dir, entry)
+            _reject_symlink(extra_skill_path)
             if os.path.isdir(extra_skill_path) and os.path.isfile(os.path.join(extra_skill_path, "SKILL.md")):
+                if not common.is_valid_segment(entry):
+                    msg = f"Invalid extra skill directory name '{entry}'; expected a single safe path segment."
+                    common.error(msg)
+                    raise ValueError(msg)
                 dest = os.path.join(skills_dir, entry)
                 if not os.path.isdir(dest):
                     _copy_tree(extra_skill_path, dest, skip_scans=False)
 
     # Copy bundled agents, then overlay optional caller agents.
     bundled_agents = os.path.join(action_path, "agents")
+    _reject_symlink(bundled_agents)
     if os.path.isdir(bundled_agents):
         _copy_tree(bundled_agents, agents_dir, skip_scans=False)
     if extra_agents_dir and os.path.isdir(extra_agents_dir):
@@ -176,6 +200,9 @@ def main(env: Mapping[str, str] | None = None) -> int:
             custom_config_file=custom_config_file,
             allow_bash_commands=allow_bash,
         )
+    except json.JSONDecodeError as exc:
+        common.error(f"Failed to parse route file '{route_file}': {exc}")
+        return 1
     except ValueError:  # quiet-ok: prepare_isolated_home already emitted ::error::
         return 1
     except OSError as exc:

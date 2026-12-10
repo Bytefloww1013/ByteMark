@@ -25,7 +25,7 @@ A blast-radius narrative sounds convincing whether it is true or false. Identify
 
    `<this-skill-dir>/scan-results/blast-scan.ndjson`
 
-   Each line is one JSON object. Line 1 is the ByteMark header with the scan's grade. Subsequent lines carry `summary`, `contract_file`, `reference` (external callers outside the diff), and `symbol` records, plus `scan-left-out` lines if any kind exceeded one read page.
+   Each line is one JSON object. Line 1 is the ByteMark header with the scan's grade. Subsequent lines carry `summary`, `contract_file`, `reference` (external callers outside the diff), and `symbol` records, plus a `base_fallback` line if the base ref did not resolve and the scan ran on `HEAD~1..HEAD`, and `scan-left-out` lines if any kind exceeded one read page.
    - Grade `partial`: review the listed records and add `"blast scan partial"` to `not_checked`.
    - Grade `failed`: inspect callers directly from the checkout and add `"blast scan failed"` to `not_checked`.
 

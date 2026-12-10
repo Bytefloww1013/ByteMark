@@ -216,7 +216,7 @@ runs:
       id: python-check
       shell: bash -euo pipefail {0}
       run: |
-        if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
           echo "ok=true" >> "${GITHUB_OUTPUT}"
         else
           echo "ok=false" >> "${GITHUB_OUTPUT}"
@@ -262,6 +262,7 @@ runs:
         FORCE_REREVIEW: ${{ inputs.force-rereview }}
         LARGE_DIFF_LINES: ${{ inputs.large-diff-lines }}
         LARGE_DIFF_FILES: ${{ inputs.large-diff-files }}
+        SCAN_TIMEOUT_SECONDS: ${{ inputs.scan-timeout-seconds }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" route
 
     - name: Resolve OpenCode version

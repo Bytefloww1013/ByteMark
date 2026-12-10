@@ -17,7 +17,7 @@ Every finding must quote the diff hunk (`file:line`) and name the structural pri
 
    `<this-skill-dir>/scan-results/erosion-scan.ndjson`
 
-   Each line is one JSON object. Line 1 is the ByteMark header with the scan's grade. Subsequent lines carry `summary`, `suppression`, `swallowed_error`, `weakened_test`, `deep_import`, `adr`, and `judgment_rule` records, plus `scan-left-out` lines if any kind exceeded one read page.
+   Each line is one JSON object. Line 1 is the ByteMark header with the scan's grade. Subsequent lines carry `summary`, `suppression`, `swallowed_error`, `weakened_test`, `deep_import`, `adr`, and `judgment_rule` records, plus a `base_fallback` line if the base ref did not resolve and the scan ran on `HEAD~1..HEAD`, and `scan-left-out` lines if any kind exceeded one read page.
    - Grade `partial`: review the listed records and add `"erosion scan partial"` to `not_checked`.
    - Grade `failed`: inspect the diff and `docs/adr/` directly and add `"erosion scan failed"` to `not_checked`.
 

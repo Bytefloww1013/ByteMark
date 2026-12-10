@@ -27,7 +27,7 @@ HEADER_RESERVE_BYTES = 2000
 REASON_MAX_LEN = 200
 KILL_GRACE_SECONDS = 2.0
 
-VALID_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+VALID_SEGMENT_RE = common.VALID_SEGMENT_RE
 VALID_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 _EMPTY_RECORDS: dict[str, int] = {
@@ -39,10 +39,7 @@ _EMPTY_RECORDS: dict[str, int] = {
     "invalid": 0,
 }
 
-
-def is_valid_segment(name: str) -> bool:
-    """Return True when name is a short, safe single path segment."""
-    return bool(name) and name not in (".", "..") and bool(VALID_SEGMENT_RE.match(name))
+is_valid_segment = common.is_valid_segment
 
 
 def _count_line(kind: str, emitted: int, kept: int) -> str:
@@ -533,7 +530,7 @@ def _publish_temp_dir(tmp_dir: Path, target_dir: Path) -> None:
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
-def _read_cached_status(target_dir: Path, head_sha: str) -> dict[str, Any] | None:
+def _read_cached_status(target_dir: Path, head_sha: str, base_ref: str = "") -> dict[str, Any] | None:
     if not head_sha:
         return None
     status_path = target_dir / "status.json"
@@ -545,7 +542,11 @@ def _read_cached_status(target_dir: Path, head_sha: str) -> dict[str, Any] | Non
     except (OSError, json.JSONDecodeError) as exc:
         common.warn(f"Ignoring unreadable cached scan status '{status_path}': {exc}")
         return None
-    if isinstance(cached, dict) and cached.get("head_sha") == head_sha:
+    if (
+        isinstance(cached, dict)
+        and cached.get("head_sha") == head_sha
+        and (not base_ref or cached.get("base") == base_ref)
+    ):
         return cached
     return None
 
@@ -601,7 +602,7 @@ def run_scan(
     skill_out_dir.mkdir(parents=True, exist_ok=True)
     target_dir = skill_out_dir / resolved_scan_id
 
-    cached = _read_cached_status(target_dir, head_sha)
+    cached = _read_cached_status(target_dir, head_sha, base_ref)
     if cached is not None:
         return cached
 
@@ -780,7 +781,8 @@ def run_scans(
     if not scans_dir:
         source = os.environ if env is None else env
         base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
-        scans_dir = os.path.join(base_tmp, "bytemark-scans")
+        os.makedirs(base_tmp, exist_ok=True)
+        scans_dir = tempfile.mkdtemp(prefix="bytemark-scans.", dir=base_tmp)
 
     _notice_ignored_caller_scans(action_path, extra_skills_dir=extra_skills_dir, skills_root=str(skills_root))
 
@@ -963,8 +965,19 @@ def main(env: Mapping[str, str] | None = None) -> int:
     extra_skills_dir = common.env_str(source, "EXTRA_SKILLS_DIR")
 
     if not route_file:
+        common.warn("ROUTE_FILE is required for the scans step.")
         common.set_output("statuses", "[]", env=source)
-        common.set_output("phase", "done", env=source)
+        common.set_output("phase", "failed", env=source)
+        return 0
+    if not action_path:
+        common.warn("ACTION_PATH is required for the scans step.")
+        common.set_output("statuses", "[]", env=source)
+        common.set_output("phase", "failed", env=source)
+        return 0
+    if not os.path.isdir(action_path):
+        common.warn(f"ACTION_PATH '{action_path}' does not exist for the scans step.")
+        common.set_output("statuses", "[]", env=source)
+        common.set_output("phase", "failed", env=source)
         return 0
 
     try:

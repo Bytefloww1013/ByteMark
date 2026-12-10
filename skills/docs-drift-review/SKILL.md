@@ -14,7 +14,7 @@ Verify documentation claims against the code they describe, with focus on catchi
    `<this-skill-dir>/scan-results/docs-manifest.ndjson`
 
    Each line is one JSON object. Line 1 is the ByteMark header with the scan's grade.
-   A `doc` line names an affected doc with its byte size, line count, and whether the PR edits it directly. Its `cites` field lists each changed source file the doc names, with the line numbers where it names it. Its `broad` field lists folder or pattern references that cover changed files, with their line numbers. A `convention` line names a repository doc-convention file. The manifest has no doc text.
+   A `doc` line names an affected doc with its byte size, line count, and whether the PR edits it directly. Its `cites` field lists each changed source file the doc names, with the line numbers where it names it. Its `broad` field lists folder or pattern references that cover changed files, with their line numbers. A `convention` line names a repository doc-convention file. A `base_fallback` line appears when the base ref did not resolve and the scan ran on `HEAD~1..HEAD` instead. The manifest has no doc text.
    Read each affected doc from the checkout, starting at the `cites` lines. Check a doc that has only `broad` references after the others, and only where those lines make a claim the diff could change.
    - Grade `complete` and no `doc` line: note "No affected documentation files found for this PR" under Cleared and stop.
    - Grade `partial`: review the listed docs and add `"docs manifest partial"` to `not_checked`.
@@ -40,7 +40,7 @@ Verify documentation claims against the code they describe, with focus on catchi
 4. **Word-for-word quote check.** Drop any candidate whose quotes do not match the repository files by piping candidates to `quote_check.py` on stdin:
 
    ```bash
-   python3 "<this-skill-dir>/scripts/quote_check.py" --repo . <<'CANDIDATES'
+   python3 -I "<this-skill-dir>/scripts/quote_check.py" --repo . <<'CANDIDATES'
    [ { "doc": {"file": "docs/example.md", "line": 14, "quote": "..."}, "code": {"file": "src/example.ts", "line": 42, "quote": "..."} } ]
    CANDIDATES
    ```

@@ -6,6 +6,8 @@ import io
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -888,7 +890,7 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
                 self.assertEqual(scans.derive_grade(st), "failed")
                 self.assertTrue(bool(st["reason"]))
 
-    def test_d8_bad_base_ref_fails_loudly_without_silent_fallback(self) -> None:
+    def test_d8_unresolvable_base_without_parent_fails_loudly_and_requires_base_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             repo = tmp / "repo"
@@ -899,7 +901,11 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
 
             for scan_path in (DOCS_MANIFEST, BLAST_SCAN, EROSION_SCAN, BUG_HOTSPOT_SCAN):
                 st = scans.run_scan(scan_path, repo, "origin/does-not-exist", head_sha, scans_dir)
-                self.assertEqual(st["outcome"], "failed", msg=f"{scan_path.name} must fail on bad base ref (I9)")
+                self.assertEqual(
+                    st["outcome"],
+                    "failed",
+                    msg=f"{scan_path.name} must fail when neither base ref nor HEAD~1 resolves",
+                )
                 self.assertNotEqual(st["exit_code"], 0)
                 self.assertEqual(scans.derive_grade(st), "failed")
                 self.assertTrue(bool(st["reason"]))
@@ -913,6 +919,146 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(proc.returncode, 2)
+
+    def test_route_adds_docs_skill_on_multi_commit_base_fallback_with_zero_hits(self) -> None:
+        """Gemini F4: when docs-manifest falls back to HEAD~1..HEAD with 0 doc hits, route still adds docs-drift-review."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo-multi"
+            _init_repo(repo)
+            (repo / "src").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (repo / "src" / "other.ts").write_text("export const y = 1;\n", encoding="utf-8")
+            (repo / "docs" / "guide.md").write_text("See `src/app.ts`.\n", encoding="utf-8")
+            _commit_all(repo, "init")
+
+            # Commit 2 modifies the doc-cited file
+            (repo / "src" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            _commit_all(repo, "feat: edit doc-cited file")
+
+            # Commit 3 (HEAD) modifies only an unrelated file -> HEAD~1..HEAD has 0 doc hits!
+            (repo / "src" / "other.ts").write_text("export const y = 2;\n", encoding="utf-8")
+            head_sha = _commit_all(repo, "chore: edit unrelated file")
+
+            prior_file = tmp / "prior.json"
+            issues_file = tmp / "issues.json"
+            prior_file.write_text("[]", encoding="utf-8")
+            issues_file.write_text("[]", encoding="utf-8")
+            ev_file = tmp / "ev.json"
+            ev_file.write_text(
+                json.dumps(
+                    {
+                        "action": "opened",
+                        "repository": {"full_name": "o/r"},
+                        "pull_request": {
+                            "number": 22,
+                            "title": "feat: multi-commit pr",
+                            "draft": False,
+                            "author_association": "OWNER",
+                            "additions": 2,
+                            "deletions": 2,
+                            "changed_files": 2,
+                            "user": {"type": "User"},
+                            "labels": [{"name": "feature"}],
+                            "base": {"ref": "missing-base"},
+                            "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            scans_dir = tmp / "scans"
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                routed = route.route_pr(
+                    str(ev_file),
+                    str(REPO_ROOT),
+                    str(repo),
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                        "OA_LINKED_ISSUES_FILE": str(issues_file),
+                        "OPENCODE_API_KEY": "oc-key",
+                        "SCANS_DIR": str(scans_dir),
+                    },
+                )
+            self.assertIn("docs-drift-review", routed["skills"])
+            self.assertIn("HEAD~1..HEAD", err_buf.getvalue())
+
+            # Publish via scans.run_scans and verify review status discloses the partial fallback
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(routed), encoding="utf-8")
+            skills_root = tmp / "iso-skills"
+            summaries = scans.run_scans(route_file, REPO_ROOT, repo, skills_root)
+            row, block = scans.render_scan_status(summaries, "done")
+            self.assertIn("partial", row)
+            self.assertIn("docs-drift-review/docs-manifest", block)
+            self.assertIn("HEAD~1..HEAD", block)
+
+            # All four bundled SKILL.md files document the base_fallback record kind.
+            for skill_name in ("docs-drift-review", "blast-radius", "architecture-review", "bug-design-review"):
+                text = (REPO_ROOT / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
+                self.assertIn("base_fallback", text, msg=f"skills/{skill_name}/SKILL.md must document base_fallback")
+
+    def test_blast_scan_streams_references_before_git_grep_finishes(self) -> None:
+        """Gemini F7: blast-scan streams summary, contract_file, and reference records while git grep is running."""
+        real_git = shutil.which("git")
+        assert real_git is not None
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            _init_repo(repo)
+            (repo / "src").mkdir()
+            (repo / "src" / "auth.ts").write_text("export function verifyToken() { return 1; }\n", encoding="utf-8")
+            (repo / "schema.sql").write_text("CREATE TABLE t (id INT);\n", encoding="utf-8")
+            _commit_all(repo, "init")
+            _git(repo, "checkout", "-q", "-b", "feat")
+            (repo / "src" / "auth.ts").write_text("export function verifyToken() { return 2; }\n", encoding="utf-8")
+            (repo / "schema.sql").write_text("CREATE TABLE t (id BIGINT);\n", encoding="utf-8")
+            head_sha = _commit_all(repo, "feat: change verifyToken and schema")
+
+            shim_dir = tmp / "shims"
+            shim_dir.mkdir()
+            git_shim = shim_dir / "git"
+            git_shim.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                'if "grep" in sys.argv[1:]:\n'
+                "    for i in range(1, 501):\n"
+                '        sys.stdout.write(f"src/caller.ts:{i}:const r = verifyToken({i}); // " + ("x" * 60) + "\\n")\n'
+                "    sys.stdout.flush()\n"
+                "    time.sleep(5)\n"
+                "    raise SystemExit(0)\n"
+                f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            git_shim.chmod(git_shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            scans_dir = tmp / "scans"
+            st = scans.run_scan(
+                BLAST_SCAN,
+                repo,
+                "main",
+                head_sha,
+                scans_dir,
+                timeout_seconds=1.5,
+                raw_cap_bytes=16384,
+                env={"PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"},
+            )
+            self.assertEqual(
+                st["outcome"],
+                "overflow",
+                msg=f"blast-scan should stream references and hit overflow before git grep finishes: {st}",
+            )
+            self.assertEqual(scans.derive_grade(st), "partial")
+            self.assertGreater(st["records"]["kept"], 2)
+            res_file = scans_dir / "blast-radius" / "blast-scan" / "result.ndjson"
+            recs = _assert_one_read_page(self, res_file)
+            kinds = {r["kind"] for r in recs}
+            self.assertIn("summary", kinds)
+            self.assertIn("contract_file", kinds)
+            self.assertIn("reference", kinds)
 
     def test_d10_quote_check_streams_over_150kb_and_rejects_oversize_candidate_line(self) -> None:
         with tempfile.TemporaryDirectory() as td:

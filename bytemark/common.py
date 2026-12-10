@@ -15,6 +15,12 @@ from typing import Any
 
 DURATION_RE = re.compile(r"^(0|[1-9][0-9]*)([smhdw])$")
 TITLE_TYPE_RE = re.compile(r"^([a-zA-Z]+)(?:\([^)]*\))?!?:[ \t\r\n\v\f]")
+VALID_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+
+def is_valid_segment(name: str) -> bool:
+    """Return True when name is a short, safe single path segment."""
+    return isinstance(name, str) and bool(name) and name not in (".", "..") and bool(VALID_SEGMENT_RE.match(name))
 
 DURATION_MULTIPLIERS: dict[str, int] = {
     "s": 1,
@@ -244,6 +250,18 @@ def decode_json_stream(text: str) -> list[Any]:
     return values
 
 
+def format_stderr_detail(stderr: bytes | str | None, max_len: int = 160) -> str:
+    """Return ': <first non-empty stderr line>' truncated to max_len, or empty string."""
+    if not stderr:
+        return ""
+    text = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return f": {stripped[:max_len]}"
+    return ""
+
+
 def github_token(env: Mapping[str, str] | None = None) -> str:
     """Return GH_TOKEN or GITHUB_TOKEN from the environment."""
     return env_str(env, "GH_TOKEN") or env_str(env, "GITHUB_TOKEN")
@@ -303,9 +321,10 @@ def set_commit_status(
         return False
 
     if proc.returncode != 0:
+        detail = format_stderr_detail(proc.stderr)
         warn(
-            f"Could not update commit status '{context}' on {effective_repo}@{effective_sha}. "
-            "Ensure the workflow has 'statuses: write' permission."
+            f"Could not update commit status '{context}' on {effective_repo}@{effective_sha} "
+            f"(exit {proc.returncode}{detail}). Ensure the workflow has 'statuses: write' permission."
         )
         return False
     return True

@@ -14,7 +14,7 @@ Review bug-fix PRs by checking whether the fix addresses the root cause cleanly,
    - `<this-skill-dir>/scan-results/bug-hotspot-scan.ndjson`
    - `<skills-dir>/blast-radius/scan-results/blast-scan.ndjson`
 
-   Each file holds one JSON object per line, with the ByteMark header on line 1. `bug-hotspot-scan.ndjson` lists `summary` (`code_files`, `test_files`, `tests_modified`), `error_path`, `concurrency`, `state_mutation`, `boundary_op`, and `high_churn_file` records.
+   Each file holds one JSON object per line, with the ByteMark header on line 1. `bug-hotspot-scan.ndjson` lists `summary` (`code_files`, `test_files`, `tests_modified`), `error_path`, `concurrency`, `state_mutation`, `boundary_op`, and `high_churn_file` records, plus a `base_fallback` line if the base ref did not resolve and the scan ran on `HEAD~1..HEAD`.
    - Grade `partial`: review the listed records and add `"bug hotspot scan partial"` to `not_checked`.
    - Grade `failed`: inspect the diff directly and add `"bug hotspot scan failed"` to `not_checked`.
 

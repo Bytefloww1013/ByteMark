@@ -55,6 +55,7 @@ STOPWORDS = frozenset(
 def emit_record(record: dict[str, object]) -> None:
     sys.stdout.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False))
     sys.stdout.write("\n")
+    sys.stdout.flush()
 
 
 def run_git(repo: str, args: list[str]) -> str:
@@ -166,21 +167,20 @@ def find_external_references(
     repo: str,
     symbols: list[str],
     changed_set: set[str],
-) -> tuple[list[dict[str, object]], dict[str, int]]:
-    """Run one git grep -f pass across all symbols and collect external references."""
+) -> dict[str, int]:
+    """Run one git grep -f pass across all symbols, streaming reference records as hits arrive."""
     if not symbols:
-        return [], {}
+        return {}
 
     symbols_set = set(symbols)
     hit_counts: dict[str, int] = {sym: 0 for sym in symbols}
-    references: list[dict[str, object]] = []
 
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="blast-syms.", suffix=".txt", delete=True) as pf:
         for sym in symbols:
             pf.write(f"{sym}\n")
         pf.flush()
 
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             [
                 "git",
                 "-C",
@@ -205,47 +205,47 @@ def find_external_references(
             stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-        )
-        assert proc.stdout is not None
-        assert proc.stderr is not None
+        ) as proc:
+            assert proc.stdout is not None
+            assert proc.stderr is not None
 
-        for raw_line in proc.stdout:
-            line = raw_line.rstrip("\r\n")
-            first_colon = line.find(":")
-            if first_colon <= 0:
-                continue
-            second_colon = line.find(":", first_colon + 1)
-            if second_colon <= first_colon + 1:
-                continue
-            hit_file = line[:first_colon]
-            if hit_file in changed_set:
-                continue
-            line_num_str = line[first_colon + 1 : second_colon]
-            if not line_num_str.isdigit():
-                continue
-            line_num = int(line_num_str)
-            text = line[second_colon + 1 :]
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                first_colon = line.find(":")
+                if first_colon <= 0:
+                    continue
+                second_colon = line.find(":", first_colon + 1)
+                if second_colon <= first_colon + 1:
+                    continue
+                hit_file = line[:first_colon]
+                if hit_file in changed_set:
+                    continue
+                line_num_str = line[first_colon + 1 : second_colon]
+                if not line_num_str.isdigit():
+                    continue
+                line_num = int(line_num_str)
+                text = line[second_colon + 1 :]
 
-            matched_syms = sorted(set(IDENT_RE.findall(text)) & symbols_set)
-            for sym in matched_syms:
-                hit_counts[sym] += 1
-                references.append(
-                    {
-                        "kind": "reference",
-                        "symbol": sym,
-                        "file": hit_file,
-                        "line": line_num,
-                        "text": text,
-                    }
-                )
+                matched_syms = sorted(set(IDENT_RE.findall(text)) & symbols_set)
+                for sym in matched_syms:
+                    hit_counts[sym] += 1
+                    emit_record(
+                        {
+                            "kind": "reference",
+                            "symbol": sym,
+                            "file": hit_file,
+                            "line": line_num,
+                            "text": text,
+                        }
+                    )
 
-        err_text = proc.stderr.read()
-        rc = proc.wait()
-        if rc not in (0, 1):
-            sys.stderr.write(f"{err_text.strip() or f'git grep exited with status {rc}'}\n")
-            raise SystemExit(rc)
+            err_text = proc.stderr.read()
+            rc = proc.wait()
+            if rc not in (0, 1):
+                sys.stderr.write(f"{err_text.strip() or f'git grep exited with status {rc}'}\n")
+                raise SystemExit(rc)
 
-    return references, hit_counts
+    return hit_counts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -269,15 +269,15 @@ def main(argv: list[str] | None = None) -> int:
 
     contract_files = [f for f in changed_files if CONTRACT_RE.search(f)]
     symbols = extract_symbols(repo, diff_range)
-    references, hit_counts = find_external_references(repo, symbols, set(changed_files))
 
     emit_record({"kind": "summary", "changed_files": len(changed_files), "symbols": len(symbols)})
     if fallback_record is not None:
         emit_record(fallback_record)
     for path in contract_files:
         emit_record({"kind": "contract_file", "path": path})
-    for ref in references:
-        emit_record(ref)
+
+    hit_counts = find_external_references(repo, symbols, set(changed_files))
+
     for sym in sorted(symbols, key=lambda s: (-hit_counts.get(s, 0), s)):
         emit_record({"kind": "symbol", "name": sym, "external_hits": hit_counts.get(sym, 0)})
 

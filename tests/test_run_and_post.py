@@ -582,6 +582,160 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                 gh_out.read_text(encoding="utf-8"),
             )
 
+    def test_prepare_rejects_top_level_symlinks_and_skill_traversal(self) -> None:
+        """Gemini F1: reject top-level symlinks in extra dirs and path-traversal skill names."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            outside = tmp / "outside-secret"
+            outside.mkdir()
+            (outside / "SKILL.md").write_text("# Secret\n", encoding="utf-8")
+            (outside / "secret.txt").write_text("TOP_SECRET\n", encoding="utf-8")
+            (outside / "agent.md").write_text("# Outside agent\n", encoding="utf-8")
+
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps({**SAMPLE_ROUTE, "skills": ["merge-risk"]}), encoding="utf-8")
+
+            # Case A: extra_skills_dir itself is a symlink to outside
+            symlink_skills_root = tmp / "link-skills-root"
+            symlink_skills_root.symlink_to(outside)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                with self.assertRaises(ValueError):
+                    prepare_config.prepare_isolated_home(
+                        str(REPO_ROOT), str(route_file), str(tmp / "iso-a"), extra_skills_dir=str(symlink_skills_root)
+                    )
+            self.assertIn("::error::", err_buf.getvalue())
+
+            # Case B: top-level symlinked skill directory inside extra_skills_dir
+            extra_skills = tmp / "extra-skills"
+            extra_skills.mkdir()
+            (extra_skills / "linked-skill").symlink_to(outside)
+            iso_b = tmp / "iso-b"
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                with self.assertRaises(ValueError):
+                    prepare_config.prepare_isolated_home(
+                        str(REPO_ROOT), str(route_file), str(iso_b), extra_skills_dir=str(extra_skills)
+                    )
+            self.assertIn("::error::", err_buf.getvalue())
+            self.assertFalse((iso_b / ".config/opencode/skills/linked-skill/secret.txt").exists())
+
+            # Case C: extra_agents_dir itself is a symlink to outside
+            symlink_agents = tmp / "link-agents"
+            symlink_agents.symlink_to(outside)
+            iso_c = tmp / "iso-c"
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                with self.assertRaises(ValueError):
+                    prepare_config.prepare_isolated_home(
+                        str(REPO_ROOT), str(route_file), str(iso_c), extra_agents_dir=str(symlink_agents)
+                    )
+            self.assertIn("::error::", err_buf.getvalue())
+            self.assertFalse((iso_c / ".config/opencode/agents/secret.txt").exists())
+
+            # Case D: traversal skill name in route.json
+            trav_route = tmp / "trav-route.json"
+            trav_route.write_text(json.dumps({**SAMPLE_ROUTE, "skills": ["../workflows"]}), encoding="utf-8")
+            iso_d = tmp / "iso-d"
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                with self.assertRaises(ValueError):
+                    prepare_config.prepare_isolated_home(str(REPO_ROOT), str(trav_route), str(iso_d))
+            self.assertIn("::error::", err_buf.getvalue())
+            self.assertFalse((iso_d / ".config/opencode/workflows").exists())
+
+    def test_prepare_and_run_main_emit_error_on_invalid_route_json(self) -> None:
+        """Gemini F8: malformed route.json emits ::error:: in prepare_config.main and run_opencode.main."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bad_route = tmp / "bad-route.json"
+            bad_route.write_text("{not valid json", encoding="utf-8")
+
+            prep_err = io.StringIO()
+            with redirect_stderr(prep_err):
+                rc_prep = prepare_config.main(
+                    {
+                        "ACTION_PATH": str(REPO_ROOT),
+                        "ROUTE_FILE": str(bad_route),
+                        "ISOLATED_HOME": str(tmp / "iso"),
+                    }
+                )
+            self.assertEqual(rc_prep, 1)
+            self.assertIn("::error::", prep_err.getvalue())
+
+            run_err = io.StringIO()
+            with redirect_stderr(run_err):
+                rc_run = run_opencode.main(
+                    {
+                        "OPENCODE_BIN": "/bin/true",
+                        "ROUTE_FILE": str(bad_route),
+                        "ISOLATED_HOME": str(tmp / "iso"),
+                        "RUN_OUTPUT_DIR": str(tmp / "run-out"),
+                    }
+                )
+            self.assertEqual(rc_run, 1)
+            self.assertIn("::error::", run_err.getvalue())
+
+    def test_worktree_git_file_enables_docs_trigger_and_inline_comments(self) -> None:
+        """Gemini F10: git worktrees have a .git file (not dir) and must still run docs_trigger and inline comments."""
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            main_repo = tmp / "main-repo"
+            main_repo.mkdir()
+            subprocess.run(["git", "-C", str(main_repo), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(main_repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(main_repo), "config", "user.name", "Test"], check=True)
+            (main_repo / "src").mkdir()
+            (main_repo / "docs").mkdir()
+            (main_repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (main_repo / "docs" / "guide.md").write_text("See `src/app.ts`.\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(main_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(main_repo), "commit", "-q", "-m", "init"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(main_repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(
+                ["git", "-C", str(main_repo), "update-ref", "refs/remotes/origin/main", base_sha], check=True
+            )
+
+            wt = tmp / "wt-branch"
+            subprocess.run(
+                ["git", "-C", str(main_repo), "worktree", "add", "-q", "-b", "feat/wt", str(wt)], check=True
+            )
+            self.assertTrue((wt / ".git").is_file(), "Expected worktree .git to be a regular file")
+            (wt / "src" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt), "commit", "-qam", "feat: edit in worktree"], check=True)
+            head_sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+
+            scans_dir = tmp / "scans"
+            st = route.docs_trigger_status(str(REPO_ROOT), str(wt), "main", head_sha, str(scans_dir))
+            self.assertIsNotNone(st, "docs_trigger_status must run inside a git worktree")
+            assert st is not None
+            self.assertEqual(st["outcome"], "ok")
+
+            findings_file = tmp / "findings.json"
+            findings_file.write_text(
+                json.dumps(
+                    {
+                        "findings": [
+                            {
+                                "id": "F1",
+                                "severity": "medium",
+                                "file": "src/app.ts",
+                                "line": 1,
+                                "title": "Changed value",
+                                "summary": "Verify x=2.",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            comments = post_review.build_inline_comments(findings_file, "main", str(wt), env={"PATH": os.environ.get("PATH", "")})
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0]["path"], "src/app.ts")
+            self.assertEqual(comments[0]["line"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

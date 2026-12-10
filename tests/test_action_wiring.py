@@ -288,6 +288,7 @@ def _make_stub_bin(
     state_dir: Path,
     *,
     opencode_fail: bool = False,
+    merge_risk: int = 2,
 ) -> dict[str, Path]:
     bin_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -307,6 +308,8 @@ def _make_stub_bin(
             "raise SystemExit(1)\n"
         )
     else:
+        max_sev = "high" if merge_risk >= 4 else "low"
+        verdict = "FIX_BEFORE_MERGE" if merge_risk >= 4 else "MERGE_WITH_NOTES"
         oc_body = (
             f"#!{sys.executable}\n"
             "import json, sys\n"
@@ -314,17 +317,17 @@ def _make_stub_bin(
             '    print("2.4.5")\n'
             "    raise SystemExit(0)\n"
             "_ = sys.stdin.read()\n"
-            'res = {\n'
-            '    "merge_risk": 2,\n'
-            '    "max_severity": "low",\n'
-            '    "verdict": "MERGE_WITH_NOTES",\n'
+            "res = {\n"
+            f'    "merge_risk": {int(merge_risk)},\n'
+            f'    "max_severity": {max_sev!r},\n'
+            f'    "verdict": {verdict!r},\n'
             '    "blast_radius": {"reach": "local", "safety_fact": "Verified runApp.", "proof_step": 4, "proven": True},\n'
             '    "risk_breakdown": {"blast_radius": 1, "finding_severity": 1, "reversibility": 1, "verification": 1, "scope_alignment": 1},\n'
-            '    "findings": [{"id": "F1", "severity": "low", "confidence": "high", "file": "src/app.ts", "line": 1, "title": "Note", "summary": "Check return value."}],\n'
+            f'    "findings": [{{"id": "F1", "severity": {max_sev!r}, "confidence": "high", "file": "src/app.ts", "line": 1, "title": "Note", "summary": "Check return value."}}],\n'
             '    "resolved_findings": [],\n'
             '    "cleared": ["App"],\n'
             '    "not_checked": [],\n'
-            '}\n'
+            "}\n"
             'md = "## Summary\\nLooks good.\\n\\n```opencode-review-result\\n" + json.dumps(res) + "\\n```\\n"\n'
             'print(json.dumps({"type": "text", "part": {"messageID": "m1", "type": "text", "text": md}}))\n'
         )
@@ -745,6 +748,104 @@ class TestActionWiring(unittest.TestCase):
             [],
             f"action.yml references step outputs never written in any simulated case: {missing_refs}",
         )
+
+    def test_python_check_and_quote_check_use_isolated_mode(self) -> None:
+        """Codex F1 / Gemini F9: python-check, all launcher steps, and quote_check.py docs use python3 -I."""
+        steps = self.action_doc["runs"]["steps"]
+        by_id = {s.get("id"): s for s in steps if s.get("id")}
+        py_check_run = by_id["python-check"]["run"]
+        self.assertIn("python3 -I -c", py_check_run)
+
+        for step in steps:
+            run_script = step.get("run") or ""
+            if "bytemark.py" in run_script:
+                self.assertIn("python3 -I ", run_script, msg=f"Step {step.get('name')} must run python3 -I")
+
+        # Execute the real python-check step with a poisoned PYTHONPATH to prove isolation.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            poison_dir = tmp / "poison"
+            poison_dir.mkdir()
+            pwn_marker = tmp / "pwned.txt"
+            (poison_dir / "sitecustomize.py").write_text(
+                f"from pathlib import Path\nPath({str(pwn_marker)!r}).write_text('pwned', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            gh_out = tmp / "gh-out.txt"
+            proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", py_check_run],
+                cwd=str(poison_dir),
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "PYTHONPATH": str(poison_dir),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("ok=true\n", gh_out.read_text(encoding="utf-8"))
+            self.assertFalse(pwn_marker.exists(), "python-check must not execute sitecustomize.py from PYTHONPATH")
+
+        skill_md = (REPO_ROOT / "skills" / "docs-drift-review" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn('python3 -I "<this-skill-dir>/scripts/quote_check.py"', skill_md)
+
+    def test_route_step_wires_scan_timeout_seconds(self) -> None:
+        """Codex F3 / Gemini F3: action.yml passes scan-timeout-seconds into the route step."""
+        steps = self.action_doc["runs"]["steps"]
+        route_step = next(s for s in steps if s.get("id") == "route")
+        route_env = route_step.get("env") or {}
+        self.assertEqual(route_env.get("SCAN_TIMEOUT_SECONDS"), "${{ inputs.scan-timeout-seconds }}")
+
+    def test_high_risk_gate_skips_finalize_and_keeps_failure_status(self) -> None:
+        """Gemini F11: merge_risk >= fail-on-risk fails post, skips finalize, and records pending then failure."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            _, head_sha = _create_sample_repo(repo)
+            stub_bin = tmp / "bin"
+            state_dir = tmp / "state"
+            logs = _make_stub_bin(stub_bin, state_dir, opencode_fail=False, merge_risk=4)
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+
+            event = {
+                "action": "opened",
+                "repository": {"full_name": "o/r"},
+                "pull_request": {
+                    "number": 12,
+                    "title": "feat: high risk change",
+                    "draft": False,
+                    "author_association": "OWNER",
+                    "additions": 1,
+                    "deletions": 1,
+                    "changed_files": 1,
+                    "user": {"type": "User"},
+                    "labels": [{"name": "feature"}],
+                    "base": {"ref": "main"},
+                    "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                },
+            }
+            res = _run_composite_action(
+                self.action_doc,
+                repo=repo,
+                event_data=event,
+                runner_temp=runner_temp,
+                stub_bin=stub_bin,
+                input_overrides={"fail-on-risk": "4", "fail-job-on-risk": "true"},
+            )
+            self.assertEqual(res["job_status"], "failure")
+            self.assertEqual(res["ctx"]["steps"]["post"]["outcome"], "failure")
+            self.assertEqual(res["ctx"]["steps"]["post"]["outputs"].get("status-set"), "true")
+            self.assertIn("finalize", res["skipped"])
+            statuses = [
+                json.loads(line)
+                for line in logs["statuses"].read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([s["state"] for s in statuses], ["pending", "failure"])
 
 
 if __name__ == "__main__":

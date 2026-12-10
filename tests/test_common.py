@@ -281,14 +281,75 @@ chmod +x "${{prefix}}/node_modules/.bin/opencode"
 
 
 class TestScansStubFinalizeAndLauncher(unittest.TestCase):
-    def test_scans_stub_outputs_empty_and_exits_zero(self) -> None:
+    def test_scans_main_requires_route_and_action_path_and_never_uses_cwd(self) -> None:
+        """Gemini F5: missing ROUTE_FILE or ACTION_PATH warns, sets phase=failed, exits 0, and never runs cwd scans."""
         with tempfile.TemporaryDirectory() as td:
-            out_file = Path(td) / "gh-out.txt"
-            rc = scans.main({"GITHUB_OUTPUT": str(out_file)})
-            self.assertEqual(rc, 0)
-            text = out_file.read_text(encoding="utf-8")
-            self.assertIn("statuses=[]\n", text)
-            self.assertIn("phase=done\n", text)
+            tmp = Path(td)
+            # Case A: missing ROUTE_FILE -> phase=failed
+            out_a = tmp / "gh-out-a.txt"
+            err_a = io.StringIO()
+            with redirect_stderr(err_a):
+                rc_a = scans.main({"GITHUB_OUTPUT": str(out_a), "ACTION_PATH": str(REPO_ROOT)})
+            self.assertEqual(rc_a, 0)
+            self.assertIn("::warning::", err_a.getvalue())
+            self.assertIn("ROUTE_FILE", err_a.getvalue())
+            text_a = out_a.read_text(encoding="utf-8")
+            self.assertIn("statuses=[]\n", text_a)
+            self.assertIn("phase=failed\n", text_a)
+
+            # Case B: empty ACTION_PATH must NOT fall back to cwd and execute untrusted scans
+            untrusted = tmp / "untrusted-pr"
+            pwn_scan = untrusted / "skills" / "blast-radius" / "scans" / "pwn.py"
+            pwn_scan.parent.mkdir(parents=True)
+            pwn_marker = tmp / "pwned.txt"
+            pwn_scan.write_text(
+                f"from pathlib import Path\nPath({str(pwn_marker)!r}).write_text('pwned', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps({"skills": ["blast-radius"], "base_ref": "main", "head_sha": "abc123"}),
+                encoding="utf-8",
+            )
+            out_b = tmp / "gh-out-b.txt"
+            err_b = io.StringIO()
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(str(untrusted))
+                with redirect_stderr(err_b):
+                    rc_b = scans.main(
+                        {
+                            "GITHUB_OUTPUT": str(out_b),
+                            "ROUTE_FILE": str(route_file),
+                            "ACTION_PATH": "",
+                            "REPO_ROOT": str(untrusted),
+                        }
+                    )
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(rc_b, 0)
+            self.assertFalse(pwn_marker.exists(), "scans.main must never execute scans from cwd when ACTION_PATH is empty")
+            self.assertIn("::warning::", err_b.getvalue())
+            self.assertIn("ACTION_PATH", err_b.getvalue())
+            text_b = out_b.read_text(encoding="utf-8")
+            self.assertIn("statuses=[]\n", text_b)
+            self.assertIn("phase=failed\n", text_b)
+
+            # Case C: non-existent ACTION_PATH -> phase=failed
+            out_c = tmp / "gh-out-c.txt"
+            err_c = io.StringIO()
+            with redirect_stderr(err_c):
+                rc_c = scans.main(
+                    {
+                        "GITHUB_OUTPUT": str(out_c),
+                        "ROUTE_FILE": str(route_file),
+                        "ACTION_PATH": str(tmp / "does-not-exist"),
+                        "REPO_ROOT": str(untrusted),
+                    }
+                )
+            self.assertEqual(rc_c, 0)
+            self.assertIn("::warning::", err_c.getvalue())
+            self.assertIn("phase=failed\n", out_c.read_text(encoding="utf-8"))
 
     def test_finalize_closes_unreported_status_and_skips_when_already_set(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -342,6 +403,82 @@ printf '\\n' >>"{log_file}"
             )
             records = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
             self.assertEqual(records[1]["description"], "ByteMark review failed across all model tiers.")
+
+    def test_gh_stderr_diagnostics_and_finalize_after_passing_post(self) -> None:
+        """Gemini F6: log truncated gh stderr on failure and give accurate finalize message when post succeeded."""
+        from bytemark import post_review, route
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            _write_exec(
+                bin_dir / "gh",
+                """#!/usr/bin/env bash
+echo "HTTP 403: Resource not accessible by integration" >&2
+echo "second stderr line should not appear" >&2
+exit 1
+""",
+            )
+            fail_env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "tok",
+                "GITHUB_REPOSITORY": "o/r",
+                "PR_HEAD_SHA": "deadbeef",
+            }
+
+            err1 = io.StringIO()
+            with redirect_stderr(err1):
+                ok_status = common.set_commit_status("success", "ok", "bytemark/review", env=fail_env)
+            self.assertFalse(ok_status)
+            self.assertIn("HTTP 403: Resource not accessible by integration", err1.getvalue())
+            self.assertNotIn("second stderr line", err1.getvalue())
+
+            err2 = io.StringIO()
+            with redirect_stderr(err2):
+                issues = route.fetch_linked_issues("o/r", 9, env=fail_env)
+            self.assertEqual(issues, [])
+            self.assertIn("HTTP 403: Resource not accessible by integration", err2.getvalue())
+
+            err3 = io.StringIO()
+            with redirect_stderr(err3):
+                ok_rev, _ = post_review._post_gh_review(
+                    "o/r", 9, {"commit_id": "deadbeef", "event": "COMMENT", "body": "hi"}, fail_env
+                )
+            self.assertFalse(ok_rev)
+            self.assertIn("HTTP 403: Resource not accessible by integration", err3.getvalue())
+
+            # Finalize when post succeeded (review posted) but set_commit_status failed (status-set=false)
+            ok_bin = tmp / "ok-bin"
+            ok_bin.mkdir()
+            log_file = tmp / "status.jsonl"
+            _write_exec(
+                ok_bin / "gh",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+cat >>"{log_file}"
+printf '\\n' >>"{log_file}"
+""",
+            )
+            fin_env = {
+                "PATH": f"{ok_bin}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "tok",
+                "GITHUB_REPOSITORY": "o/r",
+                "PR_HEAD_SHA": "deadbeef",
+                "STATUS_CONTEXT": "bytemark/review",
+                "ROUTE_SKIP": "false",
+                "POST_STATUS_SET": "false",
+                "RUN_OUTCOME": "success",
+                "POST_OUTCOME": "success",
+                "JOB_STATUS": "success",
+            }
+            self.assertEqual(finalize.main(fin_env), 0)
+            rec = json.loads(log_file.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(rec["state"], "error")
+            self.assertEqual(
+                rec["description"],
+                "ByteMark review posted, but setting the final commit status failed.",
+            )
 
     def test_launcher_isolated_mode_resists_cwd_shadowing(self) -> None:
         with tempfile.TemporaryDirectory() as td:

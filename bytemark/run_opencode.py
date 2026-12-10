@@ -698,6 +698,9 @@ def main(env: Mapping[str, str] | None = None) -> int:
             repo_root=repo_root,
             env=source,
         )
+    except json.JSONDecodeError as exc:
+        common.error(f"Failed to parse route file '{route_file}': {exc}")
+        return 1
     except ValueError:  # quiet-ok: run_opencode_chain already emitted ::error::
         return 1
     except OSError as exc:

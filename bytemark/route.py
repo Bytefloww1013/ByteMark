@@ -104,9 +104,10 @@ def fetch_linked_issues(
         return []
 
     if proc.returncode != 0:
+        detail = common.format_stderr_detail(proc.stderr)
         common.warn(
-            f"Could not query closingIssuesReferences for {repo}#{pr_number}; "
-            "continuing with PR labels only."
+            f"Could not query closingIssuesReferences for {repo}#{pr_number} "
+            f"(exit {proc.returncode}{detail}); continuing with PR labels only."
         )
         return []
 
@@ -188,8 +189,7 @@ def fetch_prior_bodies(
             return []
 
         if proc.returncode != 0:
-            err_msg = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
-            detail = f": {err_msg[0][:160]}" if err_msg else ""
+            detail = common.format_stderr_detail(proc.stderr)
             common.warn(
                 f"Could not fetch prior PR reviews for {repo}#{pr_number} "
                 f"(exit {proc.returncode}{detail}); continuing as an initial review."
@@ -324,7 +324,7 @@ def docs_trigger_status(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Run docs-manifest through the scan runner and return its status, or None outside a git checkout."""
-    if not os.path.isdir(os.path.join(repo_root, ".git")):
+    if not os.path.exists(os.path.join(repo_root, ".git")):
         return None
     scan_file = os.path.join(action_path, "skills", "docs-drift-review", "scans", "docs-manifest.py")
     if not os.path.isfile(scan_file):
@@ -563,10 +563,15 @@ def route_pr(
     scans_dir = common.env_str(source, "SCANS_DIR")
     if not scans_dir:
         runner_tmp = common.env_str(source, "RUNNER_TEMP")
-        if runner_tmp:
-            scans_dir = os.path.join(runner_tmp, "bytemark-scans")
-        else:
-            scans_dir = tempfile.mkdtemp(prefix="bytemark-scans.")
+        try:
+            if runner_tmp:
+                os.makedirs(runner_tmp, exist_ok=True)
+                scans_dir = tempfile.mkdtemp(prefix="bytemark-scans.", dir=runner_tmp)
+            else:
+                scans_dir = tempfile.mkdtemp(prefix="bytemark-scans.")
+        except OSError as exc:
+            common.warn(f"Could not create scan directory ({exc}); falling back to default temp path.")
+            scans_dir = os.path.join(runner_tmp or tempfile.gettempdir(), "bytemark-scans")
 
     if not skip_final and primary_wf != "docs" and "docs-drift-review" not in skills_set:
         try:
@@ -579,32 +584,46 @@ def route_pr(
             common.warn(f"Invalid SCAN_TIMEOUT_SECONDS ({exc}); using default {scans.DEFAULT_TIMEOUT_SECONDS}s.")
             scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
 
-        doc_status = docs_trigger_status(
-            action_path,
-            repo_root,
-            pr_base_ref,
-            pr_head_sha,
-            scans_dir,
-            timeout_seconds=scan_timeout,
-            env=source,
-        )
+        try:
+            doc_status = docs_trigger_status(
+                action_path,
+                repo_root,
+                pr_base_ref,
+                pr_head_sha,
+                scans_dir,
+                timeout_seconds=scan_timeout,
+                env=source,
+            )
+        except OSError as exc:
+            common.warn(
+                f"docs-manifest scan could not write results during routing ({exc}); "
+                "adding docs-drift-review so the scans step retries and reports status."
+            )
+            skills_set.add("docs-drift-review")
+            doc_status = None
+
         if doc_status is not None:
             doc_hits = 0
             for entry in doc_status.get("kinds") or []:
                 if isinstance(entry, Mapping) and entry.get("kind") == "doc":
                     doc_hits = int(entry.get("emitted") or 0)
                     break
+            grade = scans.derive_grade(doc_status)
             if doc_status.get("outcome") != "ok":
                 common.warn(
                     f"docs-manifest scan did not succeed ({doc_status.get('outcome')}); "
                     "adding docs-drift-review so the scan failure is reported."
                 )
                 skills_set.add("docs-drift-review")
-            else:
-                if doc_status.get("reason"):
-                    common.warn(f"docs-manifest scan used fallback range: {doc_status.get('reason')}")
-                if doc_hits >= 1:
-                    skills_set.add("docs-drift-review")
+            elif grade != "complete":
+                detail = doc_status.get("reason") or f"grade={grade}"
+                common.warn(
+                    f"docs-manifest scan was incomplete ({detail}); "
+                    "adding docs-drift-review so the partial scan status is reported."
+                )
+                skills_set.add("docs-drift-review")
+            elif doc_hits >= 1:
+                skills_set.add("docs-drift-review")
 
     skills = sorted(skills_set)
 

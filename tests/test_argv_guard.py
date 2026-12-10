@@ -33,14 +33,24 @@ def _write_exec(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def _guard_preamble() -> str:
+def _guard_preamble(
+    *,
+    content_canary: str = CONTENT_CANARY,
+    path_canary: str = PATH_CANARY,
+    log_file: str = "",
+    calls_log: str = "",
+) -> str:
     return (
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
-        'CONTENT = os.environ.get("ARGV_CONTENT_CANARY", "")\n'
-        'PATH_MARK = os.environ.get("ARGV_PATH_CANARY", "")\n'
-        'LOG_FILE = os.environ.get("ARGV_GUARD_LOG", "")\n'
+        f'CONTENT = os.environ.get("ARGV_CONTENT_CANARY") or {content_canary!r}\n'
+        f'PATH_MARK = os.environ.get("ARGV_PATH_CANARY") or {path_canary!r}\n'
+        f'LOG_FILE = os.environ.get("ARGV_GUARD_LOG") or {log_file!r}\n'
+        f"CALLS_LOG = {calls_log!r}\n"
         'TOOL = os.path.basename(sys.argv[0])\n'
+        "if CALLS_LOG:\n"
+        '    with open(CALLS_LOG, "a", encoding="utf-8") as cfh:\n'
+        '        cfh.write(TOOL + "\\n")\n'
         "violations = []\n"
         "for idx, arg in enumerate(sys.argv[1:], start=1):\n"
         "    if CONTENT and CONTENT in arg:\n"
@@ -71,10 +81,19 @@ def _make_guard_shims(
     *,
     state_dir: Path,
     changed_file_rel: str,
+    log_file: Path | None = None,
+    calls_log: Path | None = None,
 ) -> dict[str, Path]:
     shim_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
-    preamble = _guard_preamble()
+    effective_log = log_file if log_file is not None else state_dir / "violations.log"
+    effective_calls = calls_log if calls_log is not None else state_dir / "calls.log"
+    preamble = _guard_preamble(
+        content_canary=CONTENT_CANARY,
+        path_canary=PATH_CANARY,
+        log_file=str(effective_log),
+        calls_log=str(effective_calls),
+    )
 
     real_git = shutil.which("git")
     assert real_git is not None, "git must be installed"
@@ -226,6 +245,8 @@ sys.stdout.write(json.dumps(ev) + "\\n")
         "posted_review": posted_review_file,
         "posted_statuses": posted_statuses_file,
         "opencode_stdin": opencode_stdin_file,
+        "violations_log": effective_log,
+        "calls_log": effective_calls,
     }
 
 
@@ -314,6 +335,65 @@ class TestArgvGuardFF1(unittest.TestCase):
             logged = log_file.read_text(encoding="utf-8")
             self.assertIn("content marker in argv", logged)
             self.assertIn("content marker in env LEAKED_VAR", logged)
+            self.assertIn("path marker appeared 2 times", logged)
+
+    def test_ff1_guard_catches_leaky_scan_under_minimal_scan_env(self) -> None:
+        """Gemini F2: shims must still reject argv violations when scans.run_scan strips custom env vars."""
+        from bytemark import scans
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            shim_dir = tmp / "shims"
+            log_file = tmp / "violations.log"
+            _make_guard_shims(shim_dir, state_dir=tmp / "state", changed_file_rel="src/a.ts", log_file=log_file)
+
+            repo = tmp / "repo"
+            repo.mkdir()
+            leaky_content = tmp / "leaky-content.py"
+            leaky_content.write_text(
+                "import subprocess, sys\n"
+                f"p = subprocess.run(['git', 'status', {CONTENT_CANARY!r}], check=False)\n"
+                "raise SystemExit(p.returncode)\n",
+                encoding="utf-8",
+            )
+            leaky_paths = tmp / "leaky-paths.py"
+            leaky_paths.write_text(
+                "import subprocess, sys\n"
+                f"p = subprocess.run(['git', 'diff', 'src/{PATH_CANARY}_1.ts', 'src/{PATH_CANARY}_2.ts'], check=False)\n"
+                "raise SystemExit(p.returncode)\n",
+                encoding="utf-8",
+            )
+            scans_dir = tmp / "scans"
+            st_content = scans.run_scan(
+                leaky_content,
+                repo,
+                "main",
+                "sha-leaky-content",
+                scans_dir,
+                skill="blast-radius",
+                scan_id="leaky-content",
+                env={"PATH": str(shim_dir)},
+            )
+            self.assertEqual(
+                st_content["exit_code"], 97, msg=f"Expected FF-1 shim exit 97 under minimal_scan_env: {st_content}"
+            )
+            self.assertEqual(st_content["outcome"], "failed")
+
+            st_paths = scans.run_scan(
+                leaky_paths,
+                repo,
+                "main",
+                "sha-leaky-paths",
+                scans_dir,
+                skill="blast-radius",
+                scan_id="leaky-paths",
+                env={"PATH": str(shim_dir)},
+            )
+            self.assertEqual(
+                st_paths["exit_code"], 97, msg=f"Expected FF-1 shim exit 97 for duplicate path markers: {st_paths}"
+            )
+            logged = log_file.read_text(encoding="utf-8")
+            self.assertIn("content marker in argv", logged)
             self.assertIn("path marker appeared 2 times", logged)
 
     def test_ff1_end_to_end_pipeline_never_passes_content_in_argv_or_env(self) -> None:
@@ -420,7 +500,14 @@ class TestArgvGuardFF1(unittest.TestCase):
             shim_dir = tmp / "shims"
             state_dir = tmp / "state"
             log_file = tmp / "violations.log"
-            artifacts = _make_guard_shims(shim_dir, state_dir=state_dir, changed_file_rel=file_a)
+            calls_log = tmp / "calls.log"
+            artifacts = _make_guard_shims(
+                shim_dir,
+                state_dir=state_dir,
+                changed_file_rel=file_a,
+                log_file=log_file,
+                calls_log=calls_log,
+            )
 
             runner_temp = tmp / "runner-temp"
             runner_temp.mkdir()
@@ -478,6 +565,9 @@ class TestArgvGuardFF1(unittest.TestCase):
             )
 
             # 4. scans (runs all 4 routed bundled scans under the PATH shims!)
+            git_calls_before_scans = (
+                calls_log.read_text(encoding="utf-8").splitlines().count("git") if calls_log.exists() else 0
+            )
             scans_out = run_step(
                 "scans",
                 {
@@ -491,6 +581,12 @@ class TestArgvGuardFF1(unittest.TestCase):
             self.assertGreaterEqual(len(scan_list), 4, f"Expected all 4 bundled scans to run: {scan_list}")
             for st in scan_list:
                 self.assertEqual(st["outcome"], "ok", f"Scan failed under FF-1 guard: {st}")
+            git_calls_after_scans = calls_log.read_text(encoding="utf-8").splitlines().count("git")
+            self.assertGreater(
+                git_calls_after_scans,
+                git_calls_before_scans,
+                "Expected bundled scans to invoke the guarded git shim",
+            )
 
             # 5. run (both inline CUSTOM_PROMPT and CUSTOM_PROMPT_FILE carry the content marker!)
             run_out = run_step(
@@ -569,6 +665,11 @@ class TestArgvGuardFF1(unittest.TestCase):
             self.assertIn(CONTENT_CANARY, posted["body"])
             self.assertEqual(len(posted.get("comments") or []), 1)
             self.assertIn(CONTENT_CANARY, posted["comments"][0]["body"])
+
+            # Verify guarded git, gh, and opencode shims all executed
+            invoked_tools = set(calls_log.read_text(encoding="utf-8").splitlines()) if calls_log.exists() else set()
+            for required_tool in ("git", "gh", "opencode"):
+                self.assertIn(required_tool, invoked_tools, f"Expected guarded {required_tool} shim to run")
 
             # Verify ZERO FF-1 guard violations were logged
             self.assertFalse(

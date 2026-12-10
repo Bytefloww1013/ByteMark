@@ -423,6 +423,108 @@ print(json.dumps(reviews))
             st = json.loads((d9_scans_dir / "docs-drift-review" / "docs-manifest" / "status.json").read_text())
             self.assertEqual(st["outcome"], "failed")
 
+    def test_route_survives_docs_scan_io_error_and_adds_docs_skill(self) -> None:
+        """Codex F2: I/O error in docs scan bookkeeping warns, adds docs-drift-review, and still returns route."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "src").mkdir()
+            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", base_sha], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feat"], check=True)
+            (repo / "src" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "feat: edit"], check=True)
+            head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            prior_file = tmp / "prior.json"
+            issues_file = tmp / "issues.json"
+            prior_file.write_text("[]", encoding="utf-8")
+            issues_file.write_text("[]", encoding="utf-8")
+            ev = _make_event(tmp / "ev.json", "feat: edit app", ["feature"], sha=head_sha)
+
+            # Point SCANS_DIR at a regular file so mkdir inside run_scan fails with OSError.
+            blocking_file = tmp / "not-a-dir"
+            blocking_file.write_text("blocker\n", encoding="utf-8")
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                "OA_LINKED_ISSUES_FILE": str(issues_file),
+                "OPENCODE_API_KEY": "oc-key",
+                "SCANS_DIR": str(blocking_file),
+            }
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                out = route.route_pr(ev, str(REPO_ROOT), str(repo), env=env)
+            self.assertFalse(out["skip"])
+            self.assertIn("docs-drift-review", out["skills"])
+            self.assertIn("::warning::", err_buf.getvalue())
+
+    def test_route_scopes_scan_cache_per_invocation_and_base(self) -> None:
+        """Codex F4: two route calls with same HEAD and RUNNER_TEMP but different bases do not share cache."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "src").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (repo / "src" / "other.ts").write_text("export const y = 1;\n", encoding="utf-8")
+            (repo / "docs" / "guide.md").write_text("See `src/app.ts`.\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c1"], check=True)
+            c1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/base-a", c1], check=True)
+
+            (repo / "src" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "c2"], check=True)
+            c2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/base-b", c2], check=True)
+
+            (repo / "src" / "other.ts").write_text("export const y = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "c3"], check=True)
+            head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            prior_file = tmp / "prior.json"
+            issues_file = tmp / "issues.json"
+            prior_file.write_text("[]", encoding="utf-8")
+            issues_file.write_text("[]", encoding="utf-8")
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+
+            def write_ev(name: str, base_ref: str) -> str:
+                p = tmp / name
+                data = json.loads(Path(_make_event(p, "feat: change", ["feature"], sha=head_sha)).read_text("utf-8"))
+                data["pull_request"]["base"]["ref"] = base_ref
+                p.write_text(json.dumps(data), encoding="utf-8")
+                return str(p)
+
+            base_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                "OA_LINKED_ISSUES_FILE": str(issues_file),
+                "OPENCODE_API_KEY": "oc-key",
+                "RUNNER_TEMP": str(runner_temp),
+            }
+
+            # First call: base-a..HEAD includes src/app.ts -> docs-drift-review added
+            out_a = route.route_pr(write_ev("ev-a.json", "base-a"), str(REPO_ROOT), str(repo), env=base_env)
+            self.assertIn("docs-drift-review", out_a["skills"])
+
+            # Second call: same HEAD and RUNNER_TEMP, base-b..HEAD only touched src/other.ts -> NO docs-drift-review
+            out_b = route.route_pr(write_ev("ev-b.json", "base-b"), str(REPO_ROOT), str(repo), env=base_env)
+            self.assertNotIn("docs-drift-review", out_b["skills"])
+            self.assertNotEqual(out_a["scans_dir"], out_b["scans_dir"])
+
     def test_route_overrides_bot_skip_and_repo_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

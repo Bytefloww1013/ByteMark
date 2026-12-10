@@ -39,6 +39,8 @@ def finalize_status(
         description = "ByteMark review failed across all model tiers."
     elif post_outcome == "failure":
         description = "ByteMark review finished but failed while posting the review."
+    elif post_outcome == "success":
+        description = "ByteMark review posted, but setting the final commit status failed."
     elif job_status == "cancelled" or run_outcome == "cancelled" or post_outcome == "cancelled":
         description = "ByteMark review was cancelled before completion."
     else:

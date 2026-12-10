@@ -277,19 +277,19 @@ def build_inline_comments(
     if diff_file and os.path.isfile(diff_file):
         with open(diff_file, "r", encoding="utf-8", errors="replace") as fh:
             valid_pairs = _match_diff_stream(fh, wanted_by_file)
-    elif os.path.isdir(os.path.join(repo_root, ".git")):
-        proc = subprocess.Popen(
+    elif os.path.exists(os.path.join(repo_root, ".git")):
+        with subprocess.Popen(
             ["git", "-C", repo_root, "diff", "-U0", "--no-color", f"origin/{base_ref}...HEAD"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-        )
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-        valid_pairs = _match_diff_stream(proc.stdout, wanted_by_file)
-        err_output = proc.stderr.read()
-        rc = proc.wait()
+        ) as proc:
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            valid_pairs = _match_diff_stream(proc.stdout, wanted_by_file)
+            err_output = proc.stderr.read()
+            rc = proc.wait()
         if rc != 0:
             err_line = (err_output.strip().splitlines() or [""])[0][:160]
             detail = f": {err_line}" if err_line else ""
@@ -357,6 +357,8 @@ def _post_gh_review(
         common.warn(f"Failed to invoke gh api for PR review: {exc}")
         return False, ""
     if proc.returncode != 0:
+        detail = common.format_stderr_detail(proc.stderr)
+        common.warn(f"gh api POST repos/{repo}/pulls/{pr_number}/reviews failed (exit {proc.returncode}{detail}).")
         return False, ""
     return True, proc.stdout.decode("utf-8", errors="replace")
 
