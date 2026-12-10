@@ -12,8 +12,9 @@ import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
-from bytemark import route
+from bytemark import route, scans
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -524,6 +525,94 @@ print(json.dumps(reviews))
             out_b = route.route_pr(write_ev("ev-b.json", "base-b"), str(REPO_ROOT), str(repo), env=base_env)
             self.assertNotIn("docs-drift-review", out_b["skills"])
             self.assertNotEqual(out_a["scans_dir"], out_b["scans_dir"])
+
+    def test_route_temp_alloc_failure_leaves_scans_dir_unset_and_skips_shared_cache(self) -> None:
+        """Codex F4: temp-dir allocation failure leaves scans_dir unset instead of reusing a shared cache."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "src").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (repo / "docs" / "guide.md").write_text("See `src/app.ts`.\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", base_sha], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feat"], check=True)
+            (repo / "src" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "feat: edit app"], check=True)
+            head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            runner_temp = tmp / "runner-temp"
+            stale_dir = runner_temp / "bytemark-scans" / "docs-drift-review" / "docs-manifest"
+            stale_dir.mkdir(parents=True)
+            stale_status = {
+                "version": 1,
+                "skill": "docs-drift-review",
+                "scan": "docs-manifest",
+                "head_sha": head_sha,
+                "base": "origin/main",
+                "outcome": "ok",
+                "exit_code": 0,
+                "seconds": 0,
+                "reason": "",
+                "records": {
+                    "emitted": 0,
+                    "kept": 0,
+                    "shortened": 0,
+                    "over_budget": 0,
+                    "oversize": 0,
+                    "invalid": 0,
+                },
+                "kinds": [],
+            }
+            (stale_dir / "status.json").write_text(json.dumps(stale_status), encoding="utf-8")
+            (stale_dir / "result.ndjson").write_text(
+                '{"kind":"scan-result","skill":"docs-drift-review","scan":"docs-manifest","grade":"complete","outcome":"ok","records":{"emitted":0,"kept":0,"shortened":0,"over_budget":0,"oversize":0,"invalid":0}}\n',
+                encoding="utf-8",
+            )
+
+            prior_file = tmp / "prior.json"
+            issues_file = tmp / "issues.json"
+            prior_file.write_text("[]", encoding="utf-8")
+            issues_file.write_text("[]", encoding="utf-8")
+            ev = _make_event(tmp / "ev.json", "feat: edit app", ["feature"], sha=head_sha)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                "OA_LINKED_ISSUES_FILE": str(issues_file),
+                "OPENCODE_API_KEY": "oc-key",
+                "RUNNER_TEMP": str(runner_temp),
+            }
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf), mock.patch(
+                "bytemark.route.tempfile.mkdtemp", side_effect=OSError("temp allocation failed")
+            ):
+                out = route.route_pr(ev, str(REPO_ROOT), str(repo), env=env)
+
+            self.assertEqual(out["scans_dir"], "")
+            self.assertIn("docs-drift-review", out["skills"])
+            self.assertIn("::warning::", err_buf.getvalue())
+
+            # When the scans step runs next, empty scans_dir allocates fresh storage instead of reading stale cache.
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(out), encoding="utf-8")
+            skills_root = tmp / "skills-root"
+            skills_root.mkdir()
+            summaries = scans.run_scans(route_file, REPO_ROOT, repo, skills_root, env=env)
+            docs_summary = next(s for s in summaries if s["scan"] == "docs-manifest")
+            self.assertEqual(docs_summary["outcome"], "ok")
+            self.assertGreaterEqual(docs_summary["records"]["kept"], 1)
+            published = (skills_root / "docs-drift-review" / "scan-results" / "docs-manifest.ndjson").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("docs/guide.md", published)
 
     def test_route_overrides_bot_skip_and_repo_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:

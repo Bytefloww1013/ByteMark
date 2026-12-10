@@ -13,9 +13,39 @@ from typing import Any
 from bytemark import common
 
 
+def _normalize_root_for_link_check(path: str) -> str:
+    """Strip trailing separators and trailing '/.' segments without resolving symlinks."""
+    seps = os.sep + (os.altsep or "")
+    cur = path
+    while True:
+        stripped = cur.rstrip(seps)
+        if not stripped:
+            return cur[:1] if cur else ""
+        if stripped == ".":
+            return "."
+        if len(stripped) >= 2 and stripped[-1] == "." and stripped[-2] in seps:
+            cur = stripped[:-1]
+            continue
+        return stripped
+
+
+def _is_safe_skill_name(name: Any) -> bool:
+    """Return True when name is a single relative path segment without traversal or separators."""
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or "\x00" in name:
+        return False
+    if os.path.isabs(name) or os.path.dirname(name) != "" or os.path.basename(name) != name:
+        return False
+    return True
+
+
 def _reject_symlink(path: str) -> None:
-    """Reject a symbolic link path before copying from it."""
-    if path and os.path.islink(path):
+    """Reject a symbolic link path (including with trailing separators) before copying from it."""
+    if not path:
+        return
+    check_path = _normalize_root_for_link_check(path)
+    if check_path and os.path.islink(check_path):
         msg = f"Refusing symlinked skills or agents path '{path}'."
         common.error(msg)
         raise ValueError(msg)
@@ -24,16 +54,18 @@ def _reject_symlink(path: str) -> None:
 def _copy_tree(src: str, dst: str, *, skip_scans: bool = False) -> None:
     """Copy a directory tree preserving symlinks so the symlink check can reject them."""
     _reject_symlink(src)
+    src_root = _normalize_root_for_link_check(src)
     ignore = shutil.ignore_patterns("scans") if skip_scans else None
-    shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True, ignore=ignore)
+    shutil.copytree(src_root, dst, symlinks=True, dirs_exist_ok=True, ignore=ignore)
 
 
 def _contains_symlink(roots: list[str]) -> bool:
     """Return True if any entry under roots is a symbolic link."""
     for root in roots:
-        if os.path.islink(root):
+        check_root = _normalize_root_for_link_check(root)
+        if check_root and os.path.islink(check_root):
             return True
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(check_root, followlinks=False):
             for name in dirnames + filenames:
                 if os.path.islink(os.path.join(dirpath, name)):
                     return True
@@ -50,26 +82,29 @@ def prepare_isolated_home(
     allow_bash_commands: bool = True,
 ) -> str:
     """Build isolated OpenCode config, copy routed skills and agents, and return opencode.json path."""
-    if os.path.islink(isolated_home):
+    isolated_home_root = _normalize_root_for_link_check(isolated_home)
+    if isolated_home_root and os.path.islink(isolated_home_root):
         msg = f"Isolated home path '{isolated_home}' is a symlink; refusing to proceed."
         common.error(msg)
         raise ValueError(msg)
 
-    config_dir = os.path.join(isolated_home, ".config", "opencode")
+    _reject_symlink(extra_skills_dir)
+    _reject_symlink(extra_agents_dir)
+    extra_skills_root = _normalize_root_for_link_check(extra_skills_dir) if extra_skills_dir else ""
+    extra_agents_root = _normalize_root_for_link_check(extra_agents_dir) if extra_agents_dir else ""
+
+    config_dir = os.path.join(isolated_home_root, ".config", "opencode")
     skills_dir = os.path.join(config_dir, "skills")
     agents_dir = os.path.join(config_dir, "agents")
 
     for directory in (
         skills_dir,
         agents_dir,
-        os.path.join(isolated_home, ".local", "share", "opencode"),
-        os.path.join(isolated_home, ".cache", "opencode"),
-        os.path.join(isolated_home, ".local", "state", "opencode"),
+        os.path.join(isolated_home_root, ".local", "share", "opencode"),
+        os.path.join(isolated_home_root, ".cache", "opencode"),
+        os.path.join(isolated_home_root, ".local", "state", "opencode"),
     ):
         os.makedirs(directory, exist_ok=True)
-
-    _reject_symlink(extra_skills_dir)
-    _reject_symlink(extra_agents_dir)
 
     route = common.read_json_file(route_file)
     skills = route.get("skills") or []
@@ -78,12 +113,12 @@ def prepare_isolated_home(
     for skill in skills:
         if not skill:
             continue
-        if not isinstance(skill, str) or not common.is_valid_segment(skill):
+        if not _is_safe_skill_name(skill):
             msg = f"Invalid skill name '{skill}'; expected a single safe path segment."
             common.error(msg)
             raise ValueError(msg)
         bundled_src = os.path.join(action_path, "skills", skill)
-        extra_src = os.path.join(extra_skills_dir, skill) if extra_skills_dir else ""
+        extra_src = os.path.join(extra_skills_root, skill) if extra_skills_root else ""
         _reject_symlink(bundled_src)
         _reject_symlink(extra_src)
         dest = os.path.join(skills_dir, skill)
@@ -95,12 +130,12 @@ def prepare_isolated_home(
             common.warn(f"Requested skill '{skill}' was not found in bundled or extra skills directories.")
 
     # Copy any additional skills supplied by the caller's extra-skills-dir.
-    if extra_skills_dir and os.path.isdir(extra_skills_dir):
-        for entry in sorted(os.listdir(extra_skills_dir)):
-            extra_skill_path = os.path.join(extra_skills_dir, entry)
+    if extra_skills_root and os.path.isdir(extra_skills_root):
+        for entry in sorted(os.listdir(extra_skills_root)):
+            extra_skill_path = os.path.join(extra_skills_root, entry)
             _reject_symlink(extra_skill_path)
             if os.path.isdir(extra_skill_path) and os.path.isfile(os.path.join(extra_skill_path, "SKILL.md")):
-                if not common.is_valid_segment(entry):
+                if not _is_safe_skill_name(entry):
                     msg = f"Invalid extra skill directory name '{entry}'; expected a single safe path segment."
                     common.error(msg)
                     raise ValueError(msg)
@@ -113,8 +148,8 @@ def prepare_isolated_home(
     _reject_symlink(bundled_agents)
     if os.path.isdir(bundled_agents):
         _copy_tree(bundled_agents, agents_dir, skip_scans=False)
-    if extra_agents_dir and os.path.isdir(extra_agents_dir):
-        _copy_tree(extra_agents_dir, agents_dir, skip_scans=False)
+    if extra_agents_root and os.path.isdir(extra_agents_root):
+        _copy_tree(extra_agents_root, agents_dir, skip_scans=False)
 
     # Reject symlinks anywhere inside the isolated skills/agents trees.
     if _contains_symlink([skills_dir, agents_dir]):

@@ -570,37 +570,48 @@ def route_pr(
             else:
                 scans_dir = tempfile.mkdtemp(prefix="bytemark-scans.")
         except OSError as exc:
-            common.warn(f"Could not create scan directory ({exc}); falling back to default temp path.")
-            scans_dir = os.path.join(runner_tmp or tempfile.gettempdir(), "bytemark-scans")
+            common.warn(
+                f"Could not create scan directory ({exc}). Leaving scans_dir unset so the scans step retries."
+            )
+            scans_dir = ""
 
     if not skip_final and primary_wf != "docs" and "docs-drift-review" not in skills_set:
-        try:
-            scan_timeout = float(
-                common.env_str(source, "SCAN_TIMEOUT_SECONDS", str(scans.DEFAULT_TIMEOUT_SECONDS))
-            )
-            if scan_timeout <= 0:
-                scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
-        except ValueError as exc:
-            common.warn(f"Invalid SCAN_TIMEOUT_SECONDS ({exc}); using default {scans.DEFAULT_TIMEOUT_SECONDS}s.")
-            scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
-
-        try:
-            doc_status = docs_trigger_status(
-                action_path,
-                repo_root,
-                pr_base_ref,
-                pr_head_sha,
-                scans_dir,
-                timeout_seconds=scan_timeout,
-                env=source,
-            )
-        except OSError as exc:
-            common.warn(
-                f"docs-manifest scan could not write results during routing ({exc}); "
-                "adding docs-drift-review so the scans step retries and reports status."
-            )
-            skills_set.add("docs-drift-review")
+        if not scans_dir:
+            if os.path.exists(os.path.join(repo_root, ".git")):
+                common.warn(
+                    "Scan directory was unavailable during routing. "
+                    "Adding docs-drift-review so the scans step retries."
+                )
+                skills_set.add("docs-drift-review")
             doc_status = None
+        else:
+            try:
+                scan_timeout = float(
+                    common.env_str(source, "SCAN_TIMEOUT_SECONDS", str(scans.DEFAULT_TIMEOUT_SECONDS))
+                )
+                if scan_timeout <= 0:
+                    scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
+            except ValueError as exc:
+                common.warn(f"Invalid SCAN_TIMEOUT_SECONDS ({exc}); using default {scans.DEFAULT_TIMEOUT_SECONDS}s.")
+                scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
+
+            try:
+                doc_status = docs_trigger_status(
+                    action_path,
+                    repo_root,
+                    pr_base_ref,
+                    pr_head_sha,
+                    scans_dir,
+                    timeout_seconds=scan_timeout,
+                    env=source,
+                )
+            except OSError as exc:
+                common.warn(
+                    f"docs-manifest scan could not write results during routing ({exc}); "
+                    "adding docs-drift-review so the scans step retries and reports status."
+                )
+                skills_set.add("docs-drift-review")
+                doc_status = None
 
         if doc_status is not None:
             doc_hits = 0

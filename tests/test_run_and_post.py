@@ -644,6 +644,129 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertIn("::error::", err_buf.getvalue())
             self.assertFalse((iso_d / ".config/opencode/workflows").exists())
 
+    def test_prepare_rejects_trailing_slash_symlinks_on_extra_dirs(self) -> None:
+        """Gemini F1: trailing separators or '/.' must not bypass symlink rejection on extra dirs or isolated_home."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            outside = tmp / "outside-secret"
+            outside.mkdir()
+            (outside / "SKILL.md").write_text("# Secret\n", encoding="utf-8")
+            (outside / "secret.txt").write_text("TOP_SECRET\n", encoding="utf-8")
+            (outside / "agent.md").write_text("# Outside agent\n", encoding="utf-8")
+            nested_skill = outside / "nested-skill"
+            nested_skill.mkdir()
+            (nested_skill / "SKILL.md").write_text("# Nested Secret\n", encoding="utf-8")
+            (nested_skill / "secret.txt").write_text("TOP_SECRET\n", encoding="utf-8")
+
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps({**SAMPLE_ROUTE, "skills": ["merge-risk"]}), encoding="utf-8")
+
+            symlink_skills_root = tmp / "link-skills-root"
+            symlink_skills_root.symlink_to(outside)
+            for suffix in ("/", "///", "/."):
+                iso_s = tmp / f"iso-skills-{len(suffix)}-{suffix.count('.')}"
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError for extra_skills_dir suffix {suffix!r}"):
+                        prepare_config.prepare_isolated_home(
+                            str(REPO_ROOT),
+                            str(route_file),
+                            str(iso_s),
+                            extra_skills_dir=f"{symlink_skills_root}{suffix}",
+                        )
+                self.assertIn("::error::", err_buf.getvalue())
+                self.assertFalse((iso_s / ".config/opencode/skills/nested-skill/secret.txt").exists())
+
+            symlink_agents = tmp / "link-agents"
+            symlink_agents.symlink_to(outside)
+            for suffix in ("/", "/."):
+                iso_a = tmp / f"iso-agents-{len(suffix)}-{suffix.count('.')}"
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError for extra_agents_dir suffix {suffix!r}"):
+                        prepare_config.prepare_isolated_home(
+                            str(REPO_ROOT),
+                            str(route_file),
+                            str(iso_a),
+                            extra_agents_dir=f"{symlink_agents}{suffix}",
+                        )
+                self.assertIn("::error::", err_buf.getvalue())
+                self.assertFalse((iso_a / ".config/opencode/agents/secret.txt").exists())
+
+            symlink_iso = tmp / "link-iso"
+            symlink_iso.symlink_to(outside)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                with self.assertRaises(ValueError):
+                    prepare_config.prepare_isolated_home(
+                        str(REPO_ROOT), str(route_file), f"{symlink_iso}/"
+                    )
+            self.assertIn("::error::", err_buf.getvalue())
+
+            # Positive control: real non-symlink directories with trailing slashes still succeed.
+            real_skills = tmp / "real-skills"
+            (real_skills / "caller-ok").mkdir(parents=True)
+            (real_skills / "caller-ok" / "SKILL.md").write_text("# OK\n", encoding="utf-8")
+            real_agents = tmp / "real-agents"
+            real_agents.mkdir()
+            (real_agents / "custom.md").write_text("# Custom Agent\n", encoding="utf-8")
+            iso_ok = tmp / "iso-ok"
+            cfg = prepare_config.prepare_isolated_home(
+                str(REPO_ROOT),
+                str(route_file),
+                f"{iso_ok}/",
+                extra_skills_dir=f"{real_skills}/",
+                extra_agents_dir=f"{real_agents}/",
+            )
+            self.assertTrue(Path(cfg).is_file())
+            self.assertTrue((iso_ok / ".config/opencode/skills/caller-ok/SKILL.md").is_file())
+            self.assertTrue((iso_ok / ".config/opencode/agents/custom.md").is_file())
+
+    def test_prepare_accepts_v1_caller_skill_directory_names_and_rejects_traversal(self) -> None:
+        """Regression 2: preserve v1 caller skill directory naming (e.g. >64 chars, leading '_', symbols) while rejecting traversal."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            extra_skills = tmp / "extra-skills"
+            long_name = "s" * 65
+            underscore_name = "_team_internal_skill"
+            symbol_name = "team@review c++"
+
+            for name in (long_name, underscore_name, symbol_name):
+                skill_dir = extra_skills / name
+                skill_dir.mkdir(parents=True)
+                (skill_dir / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps({**SAMPLE_ROUTE, "skills": ["merge-risk", symbol_name]}),
+                encoding="utf-8",
+            )
+            iso_home = tmp / "iso-ok"
+            cfg = prepare_config.prepare_isolated_home(
+                str(REPO_ROOT),
+                str(route_file),
+                str(iso_home),
+                extra_skills_dir=str(extra_skills),
+            )
+            self.assertTrue(Path(cfg).is_file())
+            for name in (long_name, underscore_name, symbol_name):
+                self.assertTrue(
+                    (iso_home / ".config/opencode/skills" / name / "SKILL.md").is_file(),
+                    f"Expected caller skill '{name}' to be copied",
+                )
+
+            # Traversal and multi-segment routed skill names must still be rejected.
+            for bad_name in ("../workflows", "..", ".", "nested/skill", "nested\\skill", "/abs"):
+                bad_route = tmp / "bad-route.json"
+                bad_route.write_text(json.dumps({**SAMPLE_ROUTE, "skills": [bad_name]}), encoding="utf-8")
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError for bad skill name {bad_name!r}"):
+                        prepare_config.prepare_isolated_home(
+                            str(REPO_ROOT), str(bad_route), str(tmp / "iso-bad"), extra_skills_dir=str(extra_skills)
+                        )
+                self.assertIn("::error::", err_buf.getvalue())
+
     def test_prepare_and_run_main_emit_error_on_invalid_route_json(self) -> None:
         """Gemini F8: malformed route.json emits ::error:: in prepare_config.main and run_opencode.main."""
         with tempfile.TemporaryDirectory() as td:

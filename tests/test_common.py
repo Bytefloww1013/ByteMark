@@ -448,7 +448,7 @@ exit 1
             self.assertFalse(ok_rev)
             self.assertIn("HTTP 403: Resource not accessible by integration", err3.getvalue())
 
-            # Finalize when post succeeded (review posted) but set_commit_status failed (status-set=false)
+            # Finalize when post succeeded but set_commit_status failed (status-set=false)
             ok_bin = tmp / "ok-bin"
             ok_bin.mkdir()
             log_file = tmp / "status.jsonl"
@@ -477,7 +477,109 @@ printf '\\n' >>"{log_file}"
             self.assertEqual(rec["state"], "error")
             self.assertEqual(
                 rec["description"],
-                "ByteMark review posted, but setting the final commit status failed.",
+                "ByteMark review finished, but setting the final commit status failed.",
+            )
+
+    def test_finalize_after_passing_post_with_posting_disabled_does_not_claim_posted(self) -> None:
+        """Gemini F6 / Regression 1: finalize must not claim a review was posted when post-pr-review is false."""
+        from bytemark import post_review
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fail_bin = tmp / "fail-bin"
+            fail_bin.mkdir()
+            post_calls = tmp / "post-calls.log"
+            _write_exec(
+                fail_bin / "gh",
+                f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >>"{post_calls}"
+echo "HTTP 403: Resource not accessible by integration" >&2
+exit 1
+""",
+            )
+            route_file = tmp / "route.json"
+            result_file = tmp / "result.json"
+            body_file = tmp / "body.md"
+            gh_out = tmp / "gh-out.txt"
+            route_file.write_text(
+                json.dumps(
+                    {
+                        "repository": "o/r",
+                        "pr_number": 9,
+                        "head_sha": "deadbeef",
+                        "base_ref": "main",
+                        "primary_workflow": "feature",
+                        "matched_workflows": ["feature"],
+                        "door": "two-way-door",
+                        "review_mode": "initial",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result_file.write_text(
+                json.dumps(
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "approve",
+                        "blast_radius": {"reach": "local", "proof_step": 1, "proven": True, "safety_fact": "ok"},
+                        "findings": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            body_file.write_text("All good.\n", encoding="utf-8")
+
+            post_env = {
+                "PATH": f"{fail_bin}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "tok",
+                "RUNNER_TEMP": str(tmp),
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            with redirect_stderr(io.StringIO()):
+                ok = post_review.post_review(
+                    str(route_file),
+                    str(result_file),
+                    str(body_file),
+                    post_pr_review=False,
+                    fail_job_on_risk=True,
+                    post_inline_comments=False,
+                    env=post_env,
+                )
+            self.assertTrue(ok)
+            self.assertIn("status-set=false\n", gh_out.read_text(encoding="utf-8"))
+            self.assertNotIn("/reviews", post_calls.read_text(encoding="utf-8"))
+
+            ok_bin = tmp / "ok-bin"
+            ok_bin.mkdir()
+            log_file = tmp / "status.jsonl"
+            _write_exec(
+                ok_bin / "gh",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+cat >>"{log_file}"
+printf '\\n' >>"{log_file}"
+""",
+            )
+            fin_env = {
+                "PATH": f"{ok_bin}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "tok",
+                "GITHUB_REPOSITORY": "o/r",
+                "PR_HEAD_SHA": "deadbeef",
+                "STATUS_CONTEXT": "bytemark/review",
+                "ROUTE_SKIP": "false",
+                "POST_STATUS_SET": "false",
+                "RUN_OUTCOME": "success",
+                "POST_OUTCOME": "success",
+                "JOB_STATUS": "success",
+            }
+            self.assertEqual(finalize.main(fin_env), 0)
+            rec = json.loads(log_file.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(rec["state"], "error")
+            self.assertNotIn("posted", rec["description"].lower())
+            self.assertEqual(
+                rec["description"],
+                "ByteMark review finished, but setting the final commit status failed.",
             )
 
     def test_launcher_isolated_mode_resists_cwd_shadowing(self) -> None:
