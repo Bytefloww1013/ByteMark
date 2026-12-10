@@ -21,13 +21,15 @@ A blast-radius narrative sounds convincing whether it is true or false. Identify
 
 ## Steps
 
-1. Run the bundled helper script to map changed symbols, contract files, and external references:
+1. Read the precomputed Blast Radius scan that ByteMark wrote before you started:
 
-   ```bash
-   bash "<this-skill-dir>/scripts/blast-scan.sh" --repo . --base "origin/<base_ref>"
-   ```
+   `<this-skill-dir>/scan-results/blast-scan.ndjson`
 
-2. Read the diff and every external caller or contract consumer surfaced by `blast-scan.sh`. Look beyond symbol names: check JSON/SQL/schema contracts, CLI flags, env vars, event payloads, and cross-language readers.
+   Each line is one JSON object. Line 1 is the ByteMark header with the scan's grade. Subsequent lines carry `summary`, `contract_file`, `reference` (external callers outside the diff), and `symbol` records, plus a `base_fallback` line if the base ref did not resolve and the scan ran on `HEAD~1..HEAD`, and `scan-left-out` lines if any kind exceeded one read page.
+   - Grade `partial`: review the listed records and add `"blast scan partial"` to `not_checked`.
+   - Grade `failed`: inspect callers directly from the checkout and add `"blast scan failed"` to `not_checked`.
+
+2. Read the diff and every external caller or contract consumer surfaced in `blast-scan.ndjson`. Look beyond symbol names: check JSON/SQL/schema contracts, CLI flags, env vars, event payloads, and cross-language readers.
 3. Name the single key safety fact that makes the change safe (for example: "the removed field is no longer read by any server handler or migration, and older payloads ignore unknown keys").
 4. Attempt to prove that safety fact at step 4 or 5 by running existing targeted tests or a read-only check command. Never edit repo files.
 5. Classify reach:

@@ -2,17 +2,18 @@
 
 # ByteMark
 
-A self-contained, Bash-first GitHub Action powered by OpenCode that reads provider API keys from GitHub Secrets, routes each PR to a workflow of bundled skills and agents based on linked issue labels, computes a **Merge Risk (1 to 5)** score anchored by Blast Radius, and adjusts re-reviews based on prior review severity.
+ByteMark is a self-contained GitHub Action powered by OpenCode. It reads provider API keys from GitHub Secrets, routes each pull request to a workflow of bundled skills and agents based on linked issue labels, runs deterministic scans before the model starts, computes a **Merge Risk (1 to 5)** score anchored by Blast Radius, and adjusts re-reviews based on prior review severity.
 
-## Features
+## What ByteMark includes
 
-- **Bundled skills, agents, and workflows.** No external skills repository clone required at runtime. Each release pins runner scripts, skills, agents, and workflow definitions together.
-- **Pure-Bash runtime.** Uses `bash`, `jq`, `awk`, `git`, and `gh` with no Python dependency.
-- **Label-driven workflow routing.** Queries the PR's closing issues via GraphQL `closingIssuesReferences`, combines issue and PR labels, and falls back to Conventional Commit PR titles.
+- **Bundled skills, agents, and workflows.** Each release pins runner code, skills, agents, and workflow definitions together with no external skills checkout at runtime.
+- **Python 3.10+ standard library runtime.** ByteMark runs on Python 3.10 or newer with zero third-party runtime packages and no `jq` dependency. If the runner lacks Python 3.10+, the action installs Python 3.12 with `actions/setup-python@v7`.
+- **Label-driven workflow routing.** ByteMark queries closing issues via GraphQL `closingIssuesReferences`, merges issue and PR labels, and falls back to Conventional Commit PR titles.
 - **Door labels.** First-class support for `one-way-door` and `two-way-door` labels across all workflows and the Merge Risk rubric.
-- **Merge Risk from 1 to 5.** Combines Blast Radius reach and proof level, finding severity, reversibility, test verification, and scope alignment. Fails commit status and requests changes at `merge_risk >= fail-on-risk` (`4` by default).
-- **Severity-driven re-reviews.** Persists review state in a hidden HTML comment on the PR review so follow-up commits automatically choose between full re-review, delta re-review, and quick re-review.
-- **Isolated execution.** Runs OpenCode inside an ephemeral `$RUNNER_TEMP` home with write/edit tools denied and GitHub write tokens removed from the agent environment.
+- **Precomputed scans with visible status.** ByteMark runs bundled scans before OpenCode starts, bounds every result to one read page, and reports scan completion status directly in the review.
+- **Merge Risk from 1 to 5.** Combines Blast Radius reach and proof level, finding severity, reversibility, test verification, and scope alignment. Fails commit status and requests changes when `merge_risk >= fail-on-risk` (`4` by default).
+- **Severity-driven re-reviews.** Stores review state in a hidden HTML comment on the PR review so follow-up commits pick full re-review, delta re-review, or quick re-review automatically.
+- **Isolated execution.** Runs OpenCode inside an ephemeral `$RUNNER_TEMP` home with write and edit tools denied and GitHub tokens removed from the model environment.
 
 ## Quick start
 
@@ -42,7 +43,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: Bytefloww1013/ByteMark@v1
+      - uses: Bytefloww1013/ByteMark@v2
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
@@ -54,9 +55,26 @@ jobs:
           status-context: "bytemark/review"
 ```
 
+## How review data moves
+
+ByteMark keeps PR-sized content out of command arguments and environment strings so large documents, diffs, comments, and prompts never hit Linux `MAX_ARG_STRLEN` (128 KiB) or `ARG_MAX` limits.
+
+- **Stdin and files only.** ByteMark sends GraphQL queries, review payloads, and commit statuses to `gh api --input -`. It sends the review prompt to `opencode run` on stdin and reads prior reviews and diffs as streams. Only short identifiers (file paths, git refs, numbers, and enums) cross process arguments.
+- **Isolated Python invocation.** Every action step runs `python3 -I scripts/bytemark.py <command>` so PR workspace files and `PYTHON*` environment variables cannot shadow ByteMark modules.
+- **Precomputed scans run by ByteMark.** Before OpenCode starts, ByteMark runs every routed bundled scan in a token-free environment (no `GH_TOKEN`, `GITHUB_TOKEN`, or provider API keys), capped by `scan-timeout-seconds` (default `120`) and a 64 MiB raw output limit. Bundled scans run even when `allow-bash` is `false`.
+- **One read page per scan result.** ByteMark writes each scan output to `<isolated-skills>/<skill>/scan-results/<scan>.ndjson` bounded to at most 2,000 lines, 51,200 bytes, and 2,000 characters per line. Line 1 is the ByteMark header with the scan grade and counts; any omitted records are counted in `scan-left-out` lines.
+- **Docs manifest without doc text.** The `docs-drift-review` scan emits a manifest listing affected docs, exact changed-file line citations, and broad folder or glob matches, with no embedded doc text. The model reads docs from the checkout and verifies quotes by piping candidate JSON to `quote_check.py` on stdin.
+- **Fallback visibility.** If a base ref does not resolve and `HEAD~1` does, bundled scans fall back to `HEAD~1..HEAD`, emit a `base_fallback` record explaining the range, and grade `partial`. If neither resolves, the scan exits non-zero and grades `failed`.
+
+## Scan status in the review
+
+Each posted review includes a **Scans** row in the summary table showing how many bundled scans finished `complete`, `partial`, or `failed`. When any scan is `partial` or `failed`, or when the scan step did not finish, ByteMark adds a **Scan status** block listing each non-complete scan, its record counts, and its sanitized reason.
+
+ByteMark renders the **Scans** row and **Scan status** block strictly from step outputs recorded before OpenCode ran, never from model output or files on disk. A failed or partial scan does not change the Merge Risk score.
+
 ## Built-in workflows
 
-| Workflow | Issue / PR labels | Title types | Agent | Skills | Model tier |
+| Workflow | Issue or PR labels | Title types | Agent | Skills | Model tier |
 | --- | --- | --- | --- | --- | --- |
 | `architecture` | `architecture`, `arch`, `breaking-change`, `migration`, `one-way-door` | none | `arch-reviewer` | `architecture-review`, `blast-radius`, `merge-risk` | `critical` |
 | `bug` | `bug`, `bugfix`, `hotfix`, `defect` | `fix` | `bug-reviewer` | `bug-design-review`, `blast-radius`, `merge-risk` | `default` |
@@ -66,12 +84,12 @@ jobs:
 | `docs` | `docs`, `documentation` | `docs` | `docs-reviewer` + `docs-refuter` | `docs-drift-review`, `merge-risk` | `light` |
 | `default` | fallback when none match | `chore`, `ci`, `test` | `general-reviewer` | `correctness-review`, `blast-radius`, `merge-risk` | `default` |
 
-When multiple workflow labels match on the same PR or its closing issues, the highest-priority workflow picks the primary agent and all matched workflows contribute their skills. Whenever a code PR modifies files referenced by tracked Markdown docs, `docs-drift-review` is automatically added to catch documentation drift.
+When multiple workflow labels match on the same PR or its closing issues, the highest-priority workflow picks the primary agent and every matched workflow contributes its skills. Whenever a code PR modifies files cited by tracked Markdown docs (exact path, folder prefix, or glob), ByteMark adds `docs-drift-review` automatically.
 
 ### Door labels: `one-way-door` and `two-way-door`
 
-- **`one-way-door`** marks an issue or PR that is hard or impossible to reverse. It escalates to the `critical` model tier, overlays `architecture-review` and `blast-radius`, requires a full re-review on follow-up commits, and enforces a Merge Risk floor of `4` whenever the Blast Radius safety fact is unproven.
-- **`two-way-door`** marks a reversible change. It keeps the standard model tier and signals high reversibility in the Merge Risk rubric so clean, well-tested changes score `1` or `2`.
+- **`one-way-door`** marks a change that is hard or impossible to reverse. It escalates to the `critical` model tier, overlays `architecture-review` and `blast-radius`, requires a full re-review on follow-up commits, and enforces a Merge Risk floor of `4` whenever the Blast Radius safety fact is unproven.
+- **`two-way-door`** marks a reversible change. It keeps the standard model tier and signals high reversibility in the Merge Risk rubric so clean, verified changes score `1` or `2`.
 
 ## Merge Risk scale (1 to 5)
 
@@ -83,18 +101,21 @@ When multiple workflow labels match on the same PR or its closing issues, the hi
 | `4` | High | `REQUEST_CHANGES`, status `failure` |
 | `5` | Critical | `REQUEST_CHANGES`, status `failure` |
 
-Deterministic guardrails in `scripts/run-opencode.sh` enforce:
+Deterministic guardrails in `bytemark/run_opencode.py` enforce these floors:
+
 - Any confirmed `critical` finding forces Merge Risk `5`.
 - Any confirmed `high` finding forces Merge Risk at least `4`.
 - Any `one-way-door` change with an unproven Blast Radius safety fact forces Merge Risk at least `4`.
 
 ## Severity-driven re-reviews
 
-Each published PR review embeds a hidden `<!-- bytemark-state: {...} -->` JSON block containing the reviewed SHA, Merge Risk, max severity, and open findings. On `synchronize` pushes:
+Each published PR review embeds a hidden `<!-- bytemark-state: {...} -->` JSON block containing the reviewed SHA, Merge Risk, max severity, and open findings. ByteMark reads prior state only from PR reviews authored by a Bot or by an `OWNER`, `MEMBER`, or `COLLABORATOR`. Issue comments are ignored.
 
-- Prior Merge Risk `4` to `5`, `high`/`critical` findings, or `one-way-door`: runs `full-rereview` over `origin/<base>...HEAD` and checks every open finding.
-- Prior Merge Risk `3` or `medium` findings: runs `delta-rereview` over `<prev_sha>..HEAD` plus verification of prior medium findings.
-- Prior Merge Risk `1` to `2` with `low`/`none` findings: runs `quick-rereview` on `<prev_sha>..HEAD` on the light tier, or skips when `skip-clean-rereview: "true"`.
+On `synchronize` pushes:
+
+- Prior Merge Risk `4` to `5`, `high` or `critical` findings, or `one-way-door`: runs `full-rereview` over `origin/<base>...HEAD` and checks every open finding.
+- Prior Merge Risk `3` or `medium` findings: runs `delta-rereview` over `<prev_sha>..HEAD` and verifies prior medium findings.
+- Prior Merge Risk `1` to `2` with `low` or no findings: runs `quick-rereview` over `<prev_sha>..HEAD` on the `light` tier, or skips when `skip-clean-rereview` is `"true"`.
 
 ## Per-repo customization
 
@@ -111,11 +132,16 @@ Add an optional `.github/bytemark.json` in a target repository to extend or over
 }
 ```
 
-You can also pass `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `custom-prompt`, `workflow`, `agent`, `model`, `bot-name`, `bot-avatar-url`, and `post-inline-comments` directly via `with:` inputs in `action.yml`.
+Pass additional options directly under `with:` in your workflow (see [action.yml](action.yml) for the complete input list):
+
+- `custom-prompt`: inline instructions appended to the review prompt. GitHub Actions passes step inputs through environment strings, so Linux caps `custom-prompt` at 128 KiB.
+- `custom-prompt-file`: repository-relative path to a prompt file of any size, appended to the review prompt.
+- `scan-timeout-seconds`: maximum seconds allowed for each bundled skill scan (default `"120"`).
+- `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `workflow`, `agent`, `model`, `bot-name`, `bot-avatar-url`, and `post-inline-comments`.
 
 ## Model tiers and reasoning effort
 
-Each tier tries its models in order. ByteMark skips a model when its provider key is missing and moves to the next model when a run fails.
+Each tier tries its models in order. ByteMark skips a model when its provider key is missing and moves to the next model when a run fails or emits a stream error event.
 
 | Input | Default | Tried by |
 | --- | --- | --- |
@@ -126,18 +152,20 @@ Each tier tries its models in order. ByteMark skips a model when its provider ke
 | `default-fallback-model` | `opencode-go/muse-spark-1.3-contributor#xhigh` | all tiers |
 | `last-fallback-model` | `opencode/deepseek-v4.1-flash-free#max` | all tiers |
 
-The text after `#` sets the reasoning effort (OpenCode calls it the model variant). Leave it out to use the provider's default effort. A model accepts only the variants that the OpenCode catalog lists for it. For example, `opencode-go/glm-5.3` takes `low`, `high` and `max` but not `xhigh`. OpenCode rejects an unlisted variant with `Variant unavailable`, and ByteMark then moves to the next model.
+The text after `#` sets the reasoning effort (OpenCode calls it the model variant). Leave it out to use the provider's default effort. A model accepts only the variants listed in the OpenCode catalog for that model. For example, `opencode-go/glm-5.3` accepts `low`, `high`, and `max`, not `xhigh`. OpenCode rejects an unlisted variant with `Variant unavailable`, and ByteMark moves to the next model.
 
 ## Bot identity and avatar
 
-- By default, ByteMark posts with `GITHUB_TOKEN` and renders the ByteMark logo (`assets/bytemark-avatar.jpg`) beside `ByteMark bot` in every review heading.
-- GitHub does not allow overriding the `github-actions[bot]` author name or GitHub sidebar avatar for `GITHUB_TOKEN`. To post natively as **ByteMark bot** with `assets/bytemark-avatar.jpg` as the GitHub avatar:
-  1. Create a GitHub App named `ByteMark bot` with **Contents (read)**, **Issues (read)**, **Pull requests (write)**, and **Commit statuses (write)** permissions, and upload `assets/bytemark-avatar.jpg` as its avatar.
-  2. Install the App on your target repositories and save its App ID and private key as repository or organization secrets.
-  3. Pass them to `Bytefloww1013/ByteMark@v1`:
+By default, ByteMark posts with `GITHUB_TOKEN` and renders the ByteMark logo (`assets/bytemark-avatar.jpg`) beside `ByteMark bot` in every review heading.
+
+GitHub does not allow overriding the `github-actions[bot]` author name or sidebar avatar when using `GITHUB_TOKEN`. To post natively as **ByteMark bot** with `assets/bytemark-avatar.jpg` as the GitHub avatar:
+
+1. Create a GitHub App named `ByteMark bot` with **Contents (read)**, **Issues (read)**, **Pull requests (write)**, and **Commit statuses (write)** permissions, and upload `assets/bytemark-avatar.jpg` as its avatar.
+2. Install the App on your target repositories and save its App ID and private key as repository or organization secrets.
+3. Pass them to `Bytefloww1013/ByteMark@v2`:
 
 ```yaml
-- uses: Bytefloww1013/ByteMark@v1
+- uses: Bytefloww1013/ByteMark@v2
   with:
     github-app-id: ${{ secrets.BYTEMARK_APP_ID }}
     github-app-private-key: ${{ secrets.BYTEMARK_APP_PRIVATE_KEY }}
@@ -145,11 +173,28 @@ The text after `#` sets the reasoning effort (OpenCode calls it the model varian
 
 ## Review style and inline comments
 
-- Reviews use ASD-STE100 writing rules: active voice, short sentences, plain words (jargon only when necessary), concrete action items, and a compact five-dimension score summary.
-- When `post-inline-comments` is `true` (default), confirmed findings whose `file` and `line` fall on changed PR lines are also attached as inline diff comments. If GitHub rejects an inline comment mapping, the action retries as a body-only review.
+Reviews follow ASD-STE100 writing rules: active voice, short sentences, plain words, concrete action items, and a five-dimension score summary.
+
+When `post-inline-comments` is `"true"` (default), confirmed findings whose `file` and `line` fall on changed PR lines are attached as inline diff comments. If building inline comments fails or GitHub rejects an inline comment mapping, ByteMark logs a warning and posts the body-only review. A finalizer step runs under `if: always()` so a failed or interrupted run never leaves the commit status stuck at `pending`.
+
+## Upgrading from v1
+
+Change your workflow pin from `Bytefloww1013/ByteMark@v1` to `Bytefloww1013/ByteMark@v2`. Existing workflow files keep working with no breaking input or output changes.
+
+What changed in v2:
+
+- **Existing contracts stay intact.** Every v1 input, output, default, commit status context, and `<!-- bytemark-state: {...} -->` block keeps working.
+- **New inputs.** Add `custom-prompt-file` when custom instructions exceed 128 KiB, and `scan-timeout-seconds` (default `"120"`) to adjust the per-scan time limit.
+- **Python 3.10+ runtime.** ByteMark now runs on the Python 3.10+ standard library and installs Python 3.12 automatically when the runner lacks it. `jq` is no longer required.
+- **Precomputed scans.** Bundled scans now run in a dedicated step before OpenCode starts (including when `allow-bash` is `"false"`), and models read bounded NDJSON files under `scan-results/`. If you maintain custom prompts or caller-owned skills that told the model to execute removed v1 scan scripts (`docs-bundle.sh`, `blast-scan.sh`, `erosion-scan.sh`, `bug-hotspot-scan.sh`, or `quote-check.sh`), update them to read `scan-results/` and call `quote_check.py`.
+- **Trusted prior reviews only.** Re-review state is now read only from PR reviews authored by a Bot or by an `OWNER`, `MEMBER`, or `COLLABORATOR`. Issue comments are no longer inspected for prior state.
+- **Caller-owned `scans/` folders are not executed.** ByteMark runs bundled scans only and logs a notice naming any `scans/` directory found inside `extra-skills-dir`.
 
 ## Local verification
 
+Run the compile check and full Python test suite (PyYAML is required only for `tests/test_action_wiring.py`):
+
 ```bash
-bash tests/run-all.sh
+python3 -m compileall -q bytemark scripts skills tests
+python3 -m unittest discover -s tests -t .
 ```

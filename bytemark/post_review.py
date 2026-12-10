@@ -1,0 +1,743 @@
+"""Format and publish the PR review, inline diff comments, commit status, and step summary."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from bytemark import common, scans
+
+MAX_REVIEW_BODY_CHARS = 65536
+TRUNCATION_NOTICE = "\n\n*(Review body truncated to fit GitHub's 65,536-character limit.)*"
+FIELD_TRUNCATION_MARKER = "... [truncated]"
+HUNK_NEW_RANGE_RE = re.compile(r"\+(\d+)(?:,(\d+))?")
+SINGLE_LINE_RE = re.compile(r"[\r\n]+")
+
+# Per-field bounds for model-supplied values placed into fixed review sections.
+MAX_SHORT_FIELD_CHARS = 64
+MAX_VERDICT_CHARS = 64
+MAX_SCORE_VALUE_CHARS = 24
+MAX_REACH_CHARS = 64
+MAX_PROOF_STEP_CHARS = 24
+MAX_SAFETY_FACT_CHARS = 500
+MAX_GUARDRAIL_NOTES = 10
+MAX_GUARDRAIL_NOTE_CHARS = 300
+
+# Per-field bounds for harness- and route-supplied values placed into fixed review sections.
+MAX_BOT_NAME_CHARS = 128
+MAX_AVATAR_URL_CHARS = 1024
+MAX_WORKFLOW_NAME_CHARS = 128
+MAX_MODEL_NAME_CHARS = 256
+MAX_SHA_CHARS = 128
+MAX_MATCHED_WORKFLOWS_DISPLAY = 20
+MAX_MATCHED_WORKFLOWS_DISPLAY_CHARS = 512
+
+# Bounds for hidden bytemark-state JSON block (route metadata budget is independent of findings budget).
+MAX_STATE_JSON_CHARS = 8192
+MAX_STATE_MATCHED_WORKFLOWS = 20
+MAX_STATE_MATCHED_WORKFLOWS_CHARS = 1024
+MAX_STATE_OPEN_FINDINGS = 50
+MAX_FINDING_ID_CHARS = 64
+MAX_FINDING_FILE_CHARS = 256
+MAX_FINDING_TITLE_CHARS = 200
+
+RISK_LABELS: dict[int, str] = {
+    1: "1/5 (Trivial)",
+    2: "2/5 (Low)",
+    3: "3/5 (Moderate)",
+    4: "4/5 (High)",
+    5: "5/5 (Critical)",
+}
+
+
+def _bound_field(
+    value: Any,
+    max_chars: int,
+    *,
+    marker: str = FIELD_TRUNCATION_MARKER,
+    single_line: bool = True,
+) -> str:
+    """Convert a model-supplied value to text and cap its length with a visible marker."""
+    text = "" if value is None else str(value)
+    if single_line and ("\n" in text or "\r" in text):
+        text = SINGLE_LINE_RE.sub(" ", text)
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 0:
+        return ""
+    if max_chars <= len(marker):
+        return marker[:max_chars]
+    keep = max_chars - len(marker)
+    return f"{text[:keep]}{marker}"
+
+
+def _normalize_finding_line(value: Any) -> int:
+    """Return a bounded integer line number for hidden review state, or 0 for non-integer values."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value if -1_000_000_000 <= value <= 1_000_000_000 else 0
+    if isinstance(value, float) and math.isfinite(value) and int(value) == value:
+        as_int = int(value)
+        return as_int if -1_000_000_000 <= as_int <= 1_000_000_000 else 0
+    return 0
+
+
+def _format_bounded_list(
+    items: Any,
+    *,
+    max_items: int,
+    max_item_chars: int,
+    max_total_chars: int,
+) -> str:
+    """Join bounded single-line items within max_items and max_total_chars, appending '+N more' when cut."""
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        return ""
+    total = len(items)
+    if total == 0:
+        return ""
+
+    kept: list[str] = []
+    used = 0
+    for idx, raw_item in enumerate(items):
+        if len(kept) >= max_items:
+            break
+        bounded = _bound_field(raw_item, max_item_chars)
+        remaining_after = total - (idx + 1)
+        sep_len = 2 if kept else 0
+        suffix_len = len(f", +{remaining_after} more") if remaining_after > 0 else 0
+        if used + sep_len + len(bounded) + suffix_len > max_total_chars:
+            if not kept:
+                avail = max_total_chars - suffix_len
+                if avail > 0:
+                    kept.append(_bound_field(raw_item, min(max_item_chars, avail)))
+            break
+        kept.append(bounded)
+        used += sep_len + len(bounded)
+
+    omitted = total - len(kept)
+    if omitted > 0:
+        return f"{', '.join(kept)}, +{omitted} more" if kept else f"+{omitted} more"
+    return ", ".join(kept)
+
+
+def _serialize_state(obj: Any) -> str:
+    """Serialize compact JSON and escape HTML comment terminators and Unicode line separators."""
+    raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    return (
+        common.sanitize_utf8(raw)
+        .replace("-->", r"--\u003e")
+        .replace("\u0085", r"\u0085")
+        .replace("\u2028", r"\u2028")
+        .replace("\u2029", r"\u2029")
+    )
+
+
+def risk_label(risk: int | str) -> str:
+    """Return the human-readable Merge Risk label for score 1..5."""
+    try:
+        num = int(risk)
+    except (TypeError, ValueError, OverflowError):  # quiet-ok: non-numeric risk formats literally as "<risk>/5"
+        return _bound_field(f"{risk}/5", MAX_SHORT_FIELD_CHARS)
+    if num in RISK_LABELS:
+        return RISK_LABELS[num]
+    return _bound_field(f"{num}/5", MAX_SHORT_FIELD_CHARS)
+
+
+def build_state_json(
+    route: Mapping[str, Any],
+    result: Mapping[str, Any],
+    model_used: str = "unknown",
+    *,
+    max_chars: int = MAX_STATE_JSON_CHARS,
+) -> str:
+    """Build the compact hidden state JSON stored inside the PR review body."""
+    raw_br = result.get("blast_radius")
+    br: Mapping[str, Any] = raw_br if isinstance(raw_br, Mapping) else {}
+
+    raw_risk = result.get("merge_risk")
+    if raw_risk is None:
+        state_risk: Any = None
+    elif isinstance(raw_risk, int) and not isinstance(raw_risk, bool) and -1_000_000_000 <= raw_risk <= 1_000_000_000:
+        state_risk = raw_risk
+    else:
+        state_risk = _bound_field(raw_risk, MAX_SHORT_FIELD_CHARS)
+
+    raw_max_sev = result.get("max_severity")
+    state_max_sev = None if raw_max_sev is None else _bound_field(raw_max_sev, MAX_SHORT_FIELD_CHARS)
+
+    raw_verdict = result.get("verdict")
+    state_verdict = None if raw_verdict is None else _bound_field(raw_verdict, MAX_VERDICT_CHARS)
+
+    raw_findings = result.get("findings")
+    finding_dicts = (
+        [f for f in raw_findings if isinstance(f, Mapping)]
+        if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes))
+        else []
+    )
+    total_findings = len(finding_dicts)
+    candidate_findings = [
+        {
+            "id": _bound_field(f.get("id") or "", MAX_FINDING_ID_CHARS, single_line=False),
+            "severity": _bound_field(f.get("severity") or "low", MAX_SHORT_FIELD_CHARS, single_line=False),
+            "file": _bound_field(f.get("file") or "", MAX_FINDING_FILE_CHARS, single_line=False),
+            "line": _normalize_finding_line(f.get("line")),
+            "title": _bound_field(f.get("title") or "", MAX_FINDING_TITLE_CHARS, single_line=False),
+        }
+        for f in finding_dicts[:MAX_STATE_OPEN_FINDINGS]
+    ]
+
+    raw_matched = route.get("matched_workflows")
+    matched_seq = (
+        raw_matched if isinstance(raw_matched, Sequence) and not isinstance(raw_matched, (str, bytes)) else []
+    )
+    total_workflows = len(matched_seq)
+
+    state: dict[str, Any] = {
+        "version": 1,
+        "reviewed_sha": _bound_field(route.get("head_sha") or "", MAX_SHA_CHARS),
+        "workflow": _bound_field(route.get("primary_workflow") or "", MAX_WORKFLOW_NAME_CHARS),
+        "matched_workflows": [],
+        "door": _bound_field(route.get("door") or "unspecified", MAX_SHORT_FIELD_CHARS),
+        "review_mode": _bound_field(route.get("review_mode") or "initial", MAX_SHORT_FIELD_CHARS),
+        "model": _bound_field(model_used, MAX_MODEL_NAME_CHARS),
+        "merge_risk": state_risk,
+        "max_severity": state_max_sev,
+        "verdict": state_verdict,
+        "blast_radius_proven": br.get("proven") is True,
+        "open_findings": [],
+    }
+    base_len = len(_serialize_state(state))
+
+    # Bound matched_workflows within its own budget independently of the findings budget.
+    wf_budget = min(MAX_STATE_MATCHED_WORKFLOWS_CHARS, max(0, max_chars - base_len))
+    kept_workflows: list[str] = []
+    wf_used = 0
+    for idx, raw_wf in enumerate(matched_seq[:MAX_STATE_MATCHED_WORKFLOWS]):
+        wf_name = _bound_field(raw_wf, MAX_WORKFLOW_NAME_CHARS)
+        item_len = len(_serialize_state(wf_name)) + (1 if kept_workflows else 0)
+        remaining_after = total_workflows - (idx + 1)
+        trunc_overhead = len(f',"matched_workflows_truncated":{remaining_after}') if remaining_after > 0 else 0
+        if wf_used + item_len + trunc_overhead > wf_budget:
+            break
+        kept_workflows.append(wf_name)
+        wf_used += item_len
+
+    omitted_workflows = total_workflows - len(kept_workflows)
+    state["matched_workflows"] = kept_workflows
+    if omitted_workflows > 0:
+        trunc_overhead = len(f',"matched_workflows_truncated":{omitted_workflows}')
+        if base_len + wf_used + trunc_overhead <= max_chars:
+            state["matched_workflows_truncated"] = omitted_workflows
+
+    current_len = len(_serialize_state(state))
+    kept_findings: list[dict[str, Any]] = []
+
+    for idx, item in enumerate(candidate_findings):
+        item_len = len(_serialize_state(item)) + (1 if kept_findings else 0)
+        remaining_after = total_findings - (idx + 1)
+        trunc_overhead = len(f',"open_findings_truncated":{remaining_after}') if remaining_after > 0 else 0
+        if current_len + item_len + trunc_overhead > max_chars:
+            break
+        kept_findings.append(item)
+        current_len += item_len
+
+    omitted = total_findings - len(kept_findings)
+    state["open_findings"] = kept_findings
+    if omitted > 0:
+        trunc_overhead = len(f',"open_findings_truncated":{omitted}')
+        if current_len + trunc_overhead <= max_chars:
+            state["open_findings_truncated"] = omitted
+    return _serialize_state(state)
+
+
+def fit_review_body(
+    header_section: str,
+    model_body: str,
+    footer_section: str,
+    *,
+    max_chars: int = MAX_REVIEW_BODY_CHARS,
+) -> str:
+    """Fit rendered review within max_chars by cutting only model_body, never header or footer."""
+    full = f"{header_section}{model_body}{footer_section}"
+    if len(full) <= max_chars:
+        return full
+
+    fixed_len = len(header_section) + len(footer_section)
+    if fixed_len > max_chars:
+        raise ValueError(f"Fixed review sections ({fixed_len} chars) exceed max_chars ({max_chars}).")
+    if fixed_len == max_chars:
+        return f"{header_section}{footer_section}"
+
+    budget = max_chars - fixed_len - len(TRUNCATION_NOTICE)
+    if budget <= 0:
+        avail = max_chars - fixed_len
+        return f"{header_section}{model_body[:avail]}{footer_section}"
+
+    trimmed = model_body[:budget]
+    last_nl = trimmed.rfind("\n")
+    if last_nl >= int(budget * 0.8):
+        trimmed = trimmed[:last_nl]
+    return f"{header_section}{trimmed}{TRUNCATION_NOTICE}{footer_section}"
+
+
+def render_review_markdown(
+    route_file: str | Path,
+    result_file: str | Path,
+    body_file: str | Path,
+    model_used: str = "unknown",
+    *,
+    scan_statuses: Sequence[Mapping[str, Any]] | None = None,
+    scan_phase: str | None = None,
+    env: Mapping[str, str] | None = None,
+    max_chars: int = MAX_REVIEW_BODY_CHARS,
+) -> str:
+    """Render the final PR review Markdown document fitted to GitHub's character limit."""
+    source = os.environ if env is None else env
+    route = common.read_json_file(route_file)
+    result = common.read_json_file(result_file)
+    with open(body_file, "r", encoding="utf-8", errors="replace") as fh:
+        model_body = fh.read()
+    if model_body.endswith("\n"):
+        model_body = model_body[:-1]
+
+    risk = result.get("merge_risk")
+    r_label = risk_label(risk)
+    verdict = _bound_field(result.get("verdict") or "", MAX_VERDICT_CHARS)
+    max_sev = _bound_field(result.get("max_severity") or "", MAX_SHORT_FIELD_CHARS)
+    workflow = _bound_field(route.get("primary_workflow") or "", MAX_WORKFLOW_NAME_CHARS)
+    matched = _format_bounded_list(
+        route.get("matched_workflows"),
+        max_items=MAX_MATCHED_WORKFLOWS_DISPLAY,
+        max_item_chars=MAX_WORKFLOW_NAME_CHARS,
+        max_total_chars=MAX_MATCHED_WORKFLOWS_DISPLAY_CHARS,
+    )
+    door = _bound_field(route.get("door") or "", MAX_SHORT_FIELD_CHARS)
+    mode = _bound_field(route.get("review_mode") or "", MAX_SHORT_FIELD_CHARS)
+    bounded_model = _bound_field(model_used, MAX_MODEL_NAME_CHARS)
+
+    raw_br = result.get("blast_radius")
+    br: Mapping[str, Any] = raw_br if isinstance(raw_br, Mapping) else {}
+    br_reach = _bound_field(br.get("reach") or "unknown", MAX_REACH_CHARS)
+    br_step_val = br.get("proof_step") if br.get("proof_step") is not None else 1
+    br_step = _bound_field(br_step_val, MAX_PROOF_STEP_CHARS)
+    br_proven = "proven" if br.get("proven") is True else "unproven"
+    br_fact = _bound_field(br.get("safety_fact") or "unproven", MAX_SAFETY_FACT_CHARS)
+
+    rb = result.get("risk_breakdown") or {}
+    score_parts: list[str] = []
+    if isinstance(rb, Mapping):
+        for field, label in (
+            ("blast_radius", "blast"),
+            ("finding_severity", "severity"),
+            ("reversibility", "reversibility"),
+            ("verification", "verification"),
+            ("scope_alignment", "scope"),
+        ):
+            if rb.get(field) is not None:
+                score_val = _bound_field(rb[field], MAX_SCORE_VALUE_CHARS)
+                score_parts.append(f"{label} {score_val}/5")
+    scores_row = f"| **Scores** | {', '.join(score_parts)} |\n" if score_parts else ""
+
+    raw_notes = result.get("guardrail_notes")
+    guardrail_notes = (
+        raw_notes if isinstance(raw_notes, Sequence) and not isinstance(raw_notes, (str, bytes)) else []
+    )
+    guardrail_block = ""
+    if guardrail_notes:
+        bounded_notes = [
+            f"- {_bound_field(note, MAX_GUARDRAIL_NOTE_CHARS)}"
+            for note in guardrail_notes[:MAX_GUARDRAIL_NOTES]
+        ]
+        omitted_notes = len(guardrail_notes) - MAX_GUARDRAIL_NOTES
+        if omitted_notes > 0:
+            bounded_notes.append(f"- {FIELD_TRUNCATION_MARKER} ({omitted_notes} more guardrail notes omitted)")
+        bullet_lines = "\n".join(bounded_notes)
+        guardrail_block = f"\n**Risk guardrails applied:**\n{bullet_lines}\n"
+
+    # Scan status comes strictly from step outputs (SCAN_STATUSES / SCAN_PHASE), never disk or model text (I4).
+    if scan_statuses is None and scan_phase is None:
+        if "SCAN_STATUSES" in source or "SCAN_PHASE" in source:
+            effective_statuses = scans.parse_statuses_json(source.get("SCAN_STATUSES", ""))
+            effective_phase = source.get("SCAN_PHASE") if "SCAN_PHASE" in source else "done"
+        else:
+            effective_statuses = []
+            effective_phase = None
+    else:
+        effective_statuses = list(scan_statuses or [])
+        effective_phase = scan_phase
+    scans_row, scans_block = scans.render_scan_status(effective_statuses, effective_phase)
+
+    bot_name = _bound_field(common.env_str(source, "BOT_NAME", "ByteMark bot"), MAX_BOT_NAME_CHARS)
+    avatar_ref = _bound_field(common.env_str(source, "ACTION_REF", "main"), MAX_SHORT_FIELD_CHARS)
+    default_avatar = f"https://raw.githubusercontent.com/Bytefloww1013/ByteMark/{avatar_ref}/assets/bytemark-avatar.jpg"
+    avatar_url = SINGLE_LINE_RE.sub("", common.env_str(source, "BOT_AVATAR_URL", default_avatar))
+    if avatar_url and avatar_url != "none" and len(avatar_url) <= MAX_AVATAR_URL_CHARS:
+        heading = (
+            f'## <img src="{avatar_url}" width="24" height="24" align="absmiddle" alt="{bot_name}"> '
+            f"{bot_name}: Merge Risk {r_label}"
+        )
+    else:
+        heading = f"## {bot_name}: Merge Risk {r_label}"
+
+    header_section = (
+        f"{heading}\n\n"
+        "| Field | Value |\n"
+        "| --- | --- |\n"
+        f"| **Merge Risk** | **{r_label}** |\n"
+        f"| **Verdict** | `{verdict}` (max severity: `{max_sev}`) |\n"
+        f"{scores_row}"
+        f"| **Workflow** | `{workflow}` (matched: `{matched}`) |\n"
+        f"| **Door** | `{door}` |\n"
+        f"| **Review mode** | `{mode}` |\n"
+        f"| **Blast Radius** | reach: `{br_reach}`, safety fact: {br_proven} (step {br_step}/5) |\n"
+        f"| **Model** | `{bounded_model}` |\n"
+        f"{scans_row}\n"
+        f"**Safety fact:** {br_fact}\n"
+        f"{guardrail_block}"
+        f"{scans_block}\n"
+        "---\n\n"
+    )
+    footer_wrapper_len = len("\n\n<!-- bytemark-state:  -->\n")
+    state_max_chars = min(MAX_STATE_JSON_CHARS, max(0, max_chars - len(header_section) - footer_wrapper_len))
+    state_json = build_state_json(route, result, model_used, max_chars=state_max_chars)
+    footer_section = f"\n\n<!-- bytemark-state: {state_json} -->\n"
+
+    return fit_review_body(header_section, model_body, footer_section, max_chars=max_chars)
+
+
+def _match_diff_stream(
+    lines: Iterable[str],
+    wanted_by_file: Mapping[str, set[int]],
+) -> set[tuple[str, int]]:
+    """Stream unified diff lines and return the subset of wanted (file, line) pairs on added/modified lines."""
+    matched: set[tuple[str, int]] = set()
+    current_file = ""
+    wanted_lines: set[int] | None = None
+
+    for raw_line in lines:
+        if raw_line.startswith("+++ b/"):
+            current_file = raw_line[6:].rstrip("\r\n")
+            wanted_lines = wanted_by_file.get(current_file)
+            continue
+        if raw_line.startswith("+++ /dev/null"):
+            current_file = ""
+            wanted_lines = None
+            continue
+        if wanted_lines and raw_line.startswith("@@ "):
+            match = HUNK_NEW_RANGE_RE.search(raw_line)
+            if not match:
+                continue
+            start = int(match.group(1))
+            count = int(match.group(2)) if match.group(2) is not None else 1
+            if count <= 0:
+                continue
+            end = start + count
+            for line_no in wanted_lines:
+                if start <= line_no < end:
+                    matched.add((current_file, line_no))
+    return matched
+
+
+def build_inline_comments(
+    result_file: str | Path,
+    base_ref: str = "main",
+    repo_root: str = ".",
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build inline PR comments by streaming the diff against wanted finding lines (D5)."""
+    source = os.environ if env is None else env
+    result = common.read_json_file(result_file)
+    findings = result.get("findings") or []
+
+    candidates: list[tuple[str, int, dict[str, Any]]] = []
+    wanted_by_file: dict[str, set[int]] = {}
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        raw_path = finding.get("file")
+        raw_line = finding.get("line")
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        if (
+            isinstance(raw_line, bool)
+            or not isinstance(raw_line, (int, float))
+            or raw_line <= 0
+            or int(raw_line) != raw_line
+        ):
+            continue
+        norm_path = raw_path[2:] if raw_path.startswith("./") else raw_path
+        line_no = int(raw_line)
+        candidates.append((norm_path, line_no, finding))
+        wanted_by_file.setdefault(norm_path, set()).add(line_no)
+
+    if not candidates:
+        return []
+
+    diff_file = common.env_str(source, "OA_DIFF_FILE", "")
+    if diff_file and os.path.isfile(diff_file):
+        with open(diff_file, "r", encoding="utf-8", errors="replace") as fh:
+            valid_pairs = _match_diff_stream(fh, wanted_by_file)
+    elif os.path.exists(os.path.join(repo_root, ".git")):
+        with subprocess.Popen(
+            ["git", "-C", repo_root, "diff", "-U0", "--no-color", f"origin/{base_ref}...HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        ) as proc:
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            valid_pairs = _match_diff_stream(proc.stdout, wanted_by_file)
+            err_output = proc.stderr.read()
+            rc = proc.wait()
+        if rc != 0:
+            err_line = (err_output.strip().splitlines() or [""])[0][:160]
+            detail = f": {err_line}" if err_line else ""
+            common.warn(f"git diff failed while building inline comments (exit {rc}{detail}); skipping inline comments.")
+            return []
+    else:
+        return []
+
+    comments: list[dict[str, Any]] = []
+    for norm_path, line_no, finding in candidates:
+        if (norm_path, line_no) not in valid_pairs:
+            continue
+        sev = str(finding.get("severity") or "low").lower()
+        title = str(finding.get("title") or "Finding")
+        summary = str(finding.get("summary") or "")
+        body = f"**[{sev}] {title}**" + (f"\n\n{summary}" if summary else "")
+        comments.append(
+            {
+                "path": norm_path,
+                "line": line_no,
+                "side": "RIGHT",
+                "body": body,
+            }
+        )
+    return comments
+
+
+def determine_review_event(merge_risk: int, fail_on_risk: int = 4, event_mode: str = "auto") -> str:
+    """Choose the GitHub PR review event (COMMENT, REQUEST_CHANGES, or APPROVE)."""
+    if event_mode == "comment":
+        return "COMMENT"
+    if event_mode == "auto":
+        return "REQUEST_CHANGES" if merge_risk >= fail_on_risk else "COMMENT"
+    if event_mode == "approve-clean":
+        if merge_risk >= fail_on_risk:
+            return "REQUEST_CHANGES"
+        if merge_risk <= 2:
+            return "APPROVE"
+        return "COMMENT"
+    return "COMMENT"
+
+
+def _post_gh_review(
+    repo: str,
+    pr_number: int,
+    payload: Mapping[str, Any],
+    env: Mapping[str, str],
+) -> tuple[bool, str]:
+    """Post a PR review payload to GitHub via gh api --input -."""
+    sub_env = dict(env)
+    token = common.github_token(env)
+    if token:
+        sub_env["GH_TOKEN"] = token
+    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8", errors="replace")
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "--method", "POST", f"repos/{repo}/pulls/{pr_number}/reviews", "--input", "-"],
+            input=payload_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=sub_env,
+            check=False,
+        )
+    except OSError as exc:
+        common.warn(f"Failed to invoke gh api for PR review: {exc}")
+        return False, ""
+    if proc.returncode != 0:
+        detail = common.format_stderr_detail(proc.stderr)
+        common.warn(f"gh api POST repos/{repo}/pulls/{pr_number}/reviews failed (exit {proc.returncode}{detail}).")
+        return False, ""
+    return True, proc.stdout.decode("utf-8", errors="replace")
+
+
+def post_review(
+    route_file: str,
+    result_file: str,
+    body_file: str,
+    model_used: str = "unknown",
+    fail_on_risk: int = 4,
+    status_context: str = "bytemark/review",
+    review_event_mode: str = "auto",
+    post_pr_review: bool = True,
+    fail_job_on_risk: bool = True,
+    post_inline_comments: bool = True,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Render and publish the PR review, set commit status, write outputs, and enforce risk gate."""
+    source = os.environ if env is None else env
+    route = common.read_json_file(route_file)
+    result = common.read_json_file(result_file)
+
+    repo = str(route["repository"])
+    pr_number = int(route["pr_number"])
+    head_sha = str(route["head_sha"])
+    base_ref = str(route.get("base_ref") or "main")
+    merge_risk = int(result["merge_risk"])
+    max_sev = _bound_field(result["max_severity"], MAX_SHORT_FIELD_CHARS)
+    verdict = _bound_field(result["verdict"], MAX_VERDICT_CHARS)
+
+    base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
+    rendered_file = os.path.join(base_tmp, "opencode-review-final.md")
+    try:
+        rendered_body = render_review_markdown(route_file, result_file, body_file, model_used, env=source)
+    except ValueError as exc:
+        common.error(str(exc))
+        return False
+    if len(rendered_body) > MAX_REVIEW_BODY_CHARS:
+        common.error(
+            f"Rendered review body ({len(rendered_body)} chars) exceeds GitHub's "
+            f"{MAX_REVIEW_BODY_CHARS}-character limit."
+        )
+        return False
+    with open(rendered_file, "w", encoding="utf-8", errors="replace") as fh:
+        fh.write(rendered_body)
+
+    # Inline comments are optional work (I10): never block posting the review.
+    inline_comments: list[dict[str, Any]] = []
+    if post_inline_comments:
+        repo_root = common.env_str(source, "REPO_ROOT", ".")
+        try:
+            inline_comments = build_inline_comments(result_file, base_ref, repo_root, env=source)
+        except Exception as exc:
+            common.warn(f"Could not build inline comments ({exc}); posting review without inline comments.")
+            inline_comments = []
+
+    review_event = determine_review_event(merge_risk, fail_on_risk, review_event_mode)
+    review_url = ""
+
+    if post_pr_review:
+        if common.env_bool(source, "OA_DRY_RUN", False):
+            sys.stderr.write(
+                common.sanitize_utf8(
+                    f"[dry-run] post PR review ({review_event}, {len(inline_comments)} inline comments) "
+                    f"to {repo}#{pr_number}\n"
+                )
+            )
+            sys.stderr.flush()
+            review_url = f"https://github.com/{repo}/pull/{pr_number}#dry-run"
+        else:
+            payload: dict[str, Any] = {
+                "commit_id": head_sha,
+                "event": review_event,
+                "body": rendered_body,
+            }
+            if inline_comments:
+                payload["comments"] = inline_comments
+
+            ok, response_text = _post_gh_review(repo, pr_number, payload, source)
+            if not ok:
+                if inline_comments:
+                    common.warn(
+                        f"GitHub rejected PR review with {len(inline_comments)} inline comment(s); retrying body-only."
+                    )
+                    body_only = {"commit_id": head_sha, "event": review_event, "body": rendered_body}
+                    ok, response_text = _post_gh_review(repo, pr_number, body_only, source)
+                if not ok:
+                    if review_event != "COMMENT":
+                        common.warn(f"GitHub rejected review event '{review_event}'; retrying as COMMENT.")
+                        comment_payload = {"commit_id": head_sha, "event": "COMMENT", "body": rendered_body}
+                        ok, response_text = _post_gh_review(repo, pr_number, comment_payload, source)
+                    if not ok:
+                        common.error(f"Failed to publish PR review to {repo}#{pr_number}.")
+                        return False
+
+            if response_text.strip():
+                try:
+                    resp_obj = json.loads(response_text)
+                    if isinstance(resp_obj, dict):
+                        review_url = str(resp_obj.get("html_url") or "")
+                except json.JSONDecodeError as exc:
+                    common.warn(f"Could not parse review response JSON for html_url: {exc}")
+
+    r_label = risk_label(merge_risk)
+    status_state = "failure" if merge_risk >= fail_on_risk else "success"
+    status_desc = f"Merge Risk {r_label} ({verdict}, max severity: {max_sev})"
+    status_ok = common.set_commit_status(
+        status_state, status_desc, status_context, review_url, head_sha, repo, env=source
+    )
+
+    common.set_output("merge-risk", str(merge_risk), env=source)
+    common.set_output("max-severity", max_sev, env=source)
+    common.set_output("verdict", verdict, env=source)
+    common.set_output("review-event", review_event, env=source)
+    common.set_output("review-url", review_url, env=source)
+    common.set_output("rendered-review-file", rendered_file, env=source)
+    common.set_output("status-set", "true" if status_ok else "false", env=source)
+
+    bot_name = _bound_field(common.env_str(source, "BOT_NAME", "ByteMark bot"), MAX_BOT_NAME_CHARS)
+    bounded_model = _bound_field(model_used, MAX_MODEL_NAME_CHARS)
+    summary_lines = [
+        f"### {bot_name} review result",
+        "",
+        f"- **Merge Risk:** {r_label}",
+        f"- **Verdict:** `{verdict}` (max severity: `{max_sev}`)",
+        f"- **Model used:** `{bounded_model}`",
+        f"- **Status ({status_context}):** `{status_state}`",
+    ]
+    if review_url:
+        summary_lines.append(f"- **Review:** {review_url}")
+    summary_lines.append("")
+    summary_lines.append("")
+    common.append_step_summary("\n".join(summary_lines), env=source)
+
+    if fail_job_on_risk and merge_risk >= fail_on_risk:
+        common.error(f"Merge Risk {merge_risk}/5 meets or exceeds fail-on-risk threshold ({fail_on_risk}).")
+        return False
+    return True
+
+
+def main(env: Mapping[str, str] | None = None) -> int:
+    """CLI entry point for the post command."""
+    source = os.environ if env is None else env
+    route_file = common.env_str(source, "ROUTE_FILE")
+    result_file = common.env_str(source, "RESULT_FILE")
+    body_file = common.env_str(source, "REVIEW_BODY_FILE")
+    if not route_file:
+        common.error("ROUTE_FILE is required.")
+        return 1
+    if not result_file:
+        common.error("RESULT_FILE is required.")
+        return 1
+    if not body_file:
+        common.error("REVIEW_BODY_FILE is required.")
+        return 1
+
+    ok = post_review(
+        route_file,
+        result_file,
+        body_file,
+        model_used=common.env_str(source, "MODEL_USED", "unknown"),
+        fail_on_risk=common.env_int(source, "FAIL_ON_RISK", 4),
+        status_context=common.env_str(source, "STATUS_CONTEXT", "bytemark/review"),
+        review_event_mode=common.env_str(source, "REVIEW_EVENT_MODE", "auto"),
+        post_pr_review=common.env_bool(source, "POST_PR_REVIEW", True),
+        fail_job_on_risk=common.env_bool(source, "FAIL_JOB_ON_RISK", True),
+        post_inline_comments=common.env_bool(source, "POST_INLINE_COMMENTS", True),
+        env=source,
+    )
+    return 0 if ok else 1
