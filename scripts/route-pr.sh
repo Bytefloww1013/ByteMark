@@ -406,12 +406,12 @@ oa_route_pr() {
   model_chain_json="$(oa_build_model_chain \
     "${effective_tier}" \
     "${MODEL_OVERRIDE:-}" \
-    "${DEFAULT_MODEL:-anthropic/claude-sonnet-4-5}" \
-    "${CRITICAL_MODEL:-anthropic/claude-opus-4-6}" \
-    "${LIGHT_MODEL:-anthropic/claude-haiku-4-5}" \
-    "${DEFAULT_FALLBACK_MODEL:-opencode-go/muse-spark-1.3-contributor}" \
-    "${CRITICAL_FALLBACK_MODEL:-opencode-go/glm-5.3}" \
-    "${LAST_FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}")"
+    "${DEFAULT_MODEL:-anthropic/claude-sonnet-5-5#high}" \
+    "${CRITICAL_MODEL:-anthropic/claude-opus-5-5#high}" \
+    "${LIGHT_MODEL:-opencode-go/muse-ember-1.1-free#max}" \
+    "${DEFAULT_FALLBACK_MODEL:-opencode-go/muse-spark-1.3-contributor#xhigh}" \
+    "${CRITICAL_FALLBACK_MODEL:-opencode-go/glm-5.3#max}" \
+    "${LAST_FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free#max}")"
 
   local skip_final=false
   local skip_final_reason=""

@@ -19,33 +19,33 @@ inputs:
     default: "npm"
 
   model:
-    description: Optional provider/model override placed at the front of the model chain.
+    description: Optional provider/model[#variant] override placed at the front of the model chain.
     required: false
     default: ""
   default-model:
-    description: Primary provider/model for default tier PRs (feature, bug, refactor, performance, two-way-door, large diffs).
+    description: Primary provider/model[#variant] for default tier PRs (feature, bug, refactor, performance, two-way-door, large diffs).
     required: false
-    default: "anthropic/claude-sonnet-4-5"
+    default: "anthropic/claude-sonnet-5-5#high"
   critical-model:
-    description: Primary provider/model for critical tier PRs (architecture, one-way-door, breaking-change).
+    description: Primary provider/model[#variant] for critical tier PRs (architecture, one-way-door, breaking-change).
     required: false
-    default: "anthropic/claude-opus-4-6"
+    default: "anthropic/claude-opus-5-5#high"
   light-model:
-    description: Primary provider/model for light tier PRs (docs-only, quick re-reviews).
+    description: Primary provider/model[#variant] for light tier PRs (docs-only, quick re-reviews).
     required: false
-    default: "anthropic/claude-haiku-4-5"
+    default: "opencode-go/muse-ember-1.1-free#max"
   default-fallback-model:
-    description: First fallback model for default and light tiers when the primary provider fails or has no key.
+    description: First fallback provider/model[#variant] for default and light tiers when the primary model fails or has no key.
     required: false
-    default: "opencode-go/muse-spark-1.3-contributor"
+    default: "opencode-go/muse-spark-1.3-contributor#xhigh"
   critical-fallback-model:
-    description: First fallback model for critical tier PRs when the primary provider fails or has no key.
+    description: First fallback provider/model[#variant] for critical tier PRs when the primary model fails or has no key.
     required: false
-    default: "opencode-go/glm-5.3"
+    default: "opencode-go/glm-5.3#max"
   last-fallback-model:
-    description: Final fallback model if earlier fallback tiers fail.
+    description: Final fallback provider/model[#variant] if earlier tiers fail.
     required: false
-    default: "opencode/deepseek-v4.1-flash-free"
+    default: "opencode/deepseek-v4.1-flash-free#max"
 
   workflow:
     description: Optional workflow name override (architecture, docs, bug, feature, refactor, performance, default).

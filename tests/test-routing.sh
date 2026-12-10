@@ -97,7 +97,10 @@ assert_eq "bug" "$(jq -r '.primary_workflow' <<<"${out}")" "twd primary workflow
 assert_eq "bug-reviewer" "$(jq -r '.agent' <<<"${out}")" "twd agent"
 assert_eq "default" "$(jq -r '.model_tier' <<<"${out}")" "twd model tier"
 # Without ANTHROPIC_API_KEY, model_chain should skip Anthropic and start with opencode fallback.
-assert_eq "opencode-go/muse-spark-1.3-contributor" "$(jq -r '.model_chain[0]' <<<"${out}")" "fallback without anthropic key"
+assert_eq "opencode-go/muse-spark-1.3-contributor#xhigh" "$(jq -r '.model_chain[0]' <<<"${out}")" "fallback without anthropic key"
+# The #variant (reasoning effort) suffix must survive credential filtering unchanged.
+assert_eq "opencode-go/muse-spark-1.3-contributor#xhigh,opencode/deepseek-v4.1-flash-free#max" \
+  "$(jq -r '.model_chain | join(",")' <<<"${out}")" "default chain keeps variants"
 
 # 4. Performance and refactor title fallback + unlabeled default fallback.
 echo '[]' >"${OA_LINKED_ISSUES_FILE}"
