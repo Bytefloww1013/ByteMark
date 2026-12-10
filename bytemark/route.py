@@ -90,7 +90,7 @@ def fetch_linked_issues(
     try:
         proc = subprocess.run(
             ["gh", "api", "graphql", "--input", "-"],
-            input=json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+            input=json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8", errors="replace"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=sub_env,
@@ -112,8 +112,8 @@ def fetch_linked_issues(
         return []
 
     try:
-        parsed = json.loads(proc.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
         common.warn(
             f"Could not parse closingIssuesReferences response for {repo}#{pr_number} ({exc}); "
             "continuing with PR labels only."

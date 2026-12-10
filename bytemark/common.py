@@ -68,9 +68,14 @@ def env_int(env: Mapping[str, str] | None, key: str, default: int) -> int:
     return int(raw)
 
 
+def sanitize_utf8(text: str) -> str:
+    """Replace any unencodable Unicode surrogates so UTF-8 encoding cannot fail."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def escape_annotation(msg: str) -> str:
     """Escape percent signs and line breaks for GitHub Actions workflow commands."""
-    return msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return sanitize_utf8(msg).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def error(msg: str) -> None:
@@ -115,7 +120,7 @@ def set_output(key: str, value: str, env: Mapping[str, str] | None = None) -> No
         line = f"{key}<<{delim}\n{value}\n{delim}\n"
     else:
         line = f"{key}={value}\n"
-    with open(out_path, "a", encoding="utf-8") as fh:
+    with open(out_path, "a", encoding="utf-8", errors="replace") as fh:
         fh.write(line)
 
 
@@ -124,7 +129,7 @@ def append_step_summary(markdown: str, env: Mapping[str, str] | None = None) -> 
     summary_path = env_str(env, "GITHUB_STEP_SUMMARY", "")
     if not summary_path:
         return
-    with open(summary_path, "a", encoding="utf-8") as fh:
+    with open(summary_path, "a", encoding="utf-8", errors="replace") as fh:
         fh.write(markdown)
 
 
@@ -210,7 +215,7 @@ def deep_merge(base: Any, override: Any) -> Any:
 
 def read_json_file(path: str | Path) -> Any:
     """Read and parse a UTF-8 JSON file."""
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
         return json.load(fh)
 
 
@@ -218,7 +223,7 @@ def write_json_file(path: str | Path, data: Any, *, compact: bool = True) -> Non
     """Write data as UTF-8 JSON with a trailing newline."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with open(target, "w", encoding="utf-8") as fh:
+    with open(target, "w", encoding="utf-8", errors="replace") as fh:
         if compact:
             json.dump(data, fh, separators=(",", ":"), ensure_ascii=False)
         else:
@@ -230,7 +235,7 @@ def append_ndjson_line(path: str | Path, record: Any) -> None:
     """Append one compact JSON record line to an NDJSON file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with open(target, "a", encoding="utf-8") as fh:
+    with open(target, "a", encoding="utf-8", errors="replace") as fh:
         fh.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False))
         fh.write("\n")
 
@@ -256,7 +261,7 @@ def format_stderr_detail(stderr: bytes | str | None, max_len: int = 160) -> str:
     """Return ': <first non-empty stderr line>' truncated to max_len, or empty string."""
     if not stderr:
         return ""
-    text = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr
+    text = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else sanitize_utf8(stderr)
     for line in text.splitlines():
         stripped = line.strip()
         if stripped:
@@ -285,7 +290,9 @@ def set_commit_status(
 
     if env_bool(source, "OA_DRY_RUN", False):
         sys.stderr.write(
-            f"[dry-run] status {state} ({context}) on {effective_repo}@{effective_sha}: {description}\n"
+            sanitize_utf8(
+                f"[dry-run] status {state} ({context}) on {effective_repo}@{effective_sha}: {description}\n"
+            )
         )
         sys.stderr.flush()
         return True
@@ -304,7 +311,7 @@ def set_commit_status(
 
     sub_env = dict(source)
     sub_env["GH_TOKEN"] = token
-    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8", errors="replace")
 
     try:
         proc = subprocess.run(

@@ -60,9 +60,9 @@ def stream_error(raw_file: str | Path) -> str | None:
         if ev.get("type") == "error":
             err_obj = ev.get("error")
             if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str) and err_obj["message"]:
-                return err_obj["message"]
+                return common.sanitize_utf8(err_obj["message"])
             if isinstance(ev.get("message"), str) and ev["message"]:
-                return ev["message"]
+                return common.sanitize_utf8(ev["message"])
             return "opencode error"
     return None
 
@@ -85,7 +85,7 @@ def extract_assistant_text(raw_file: str | Path) -> str:
                     if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str) and err_obj["message"]
                     else (ev.get("message") if isinstance(ev.get("message"), str) and ev["message"] else "opencode error")
                 )
-                raise StreamError(msg)
+                raise StreamError(common.sanitize_utf8(msg))
             part = ev.get("part")
             if (
                 ev_type in ("step_start", "text")
@@ -254,6 +254,10 @@ def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: s
             "guardrail_notes": notes,
         }
     )
+    try:
+        json.dumps(normalized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"result contains invalid Unicode: {exc.reason}") from exc
     return normalized
 
 
@@ -499,7 +503,7 @@ def run_opencode_chain(
         scan_statuses=effective_statuses,
         scan_phase=effective_phase,
     )
-    with open(prompt_file, "w", encoding="utf-8") as fh:
+    with open(prompt_file, "w", encoding="utf-8", errors="replace") as fh:
         fh.write(prompt_text)
 
     route = common.read_json_file(route_file)
@@ -512,7 +516,7 @@ def run_opencode_chain(
         return False
 
     attempts_file = os.path.join(out_dir, "attempts.jsonl")
-    with open(attempts_file, "w", encoding="utf-8"):
+    with open(attempts_file, "w", encoding="utf-8", errors="replace"):
         pass
 
     raw_timeout = float(timeout_minutes) if timeout_minutes is not None else 0.0
@@ -622,8 +626,23 @@ def run_opencode_chain(
             )
             continue
 
-        with open(text_out, "w", encoding="utf-8") as fh:
+        with open(text_out, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(assistant_text)
+
+        try:
+            assistant_text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            common.warn(f"Model '{model}' emitted invalid Unicode ({exc.reason}); trying next tier.")
+            common.append_ndjson_line(
+                attempts_file,
+                {
+                    "model": model,
+                    "outcome": "failed",
+                    "exit_code": 1,
+                    "reason": f"invalid Unicode in model output: {exc.reason}",
+                },
+            )
+            continue
 
         raw_result = extract_result_json(assistant_text)
         if not raw_result:
@@ -643,7 +662,7 @@ def run_opencode_chain(
             normalized = validate_and_normalize_result(raw_result, door)
         except ValueError as exc:
             validate_err = os.path.join(out_dir, f"validate-{idx}.err")
-            with open(validate_err, "w", encoding="utf-8") as fh:
+            with open(validate_err, "w", encoding="utf-8", errors="replace") as fh:
                 fh.write(f"{exc}\n")
             common.warn(f"Model '{model}' emitted invalid review result JSON: {exc}; trying next tier.")
             common.append_ndjson_line(
@@ -653,9 +672,9 @@ def run_opencode_chain(
             continue
 
         common.write_json_file(os.path.join(out_dir, "result.json"), normalized, compact=True)
-        with open(os.path.join(out_dir, "review-body.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(out_dir, "review-body.md"), "w", encoding="utf-8", errors="replace") as fh:
             fh.write(strip_result_block(assistant_text))
-        with open(os.path.join(out_dir, "model-used.txt"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(out_dir, "model-used.txt"), "w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"{model}\n")
         common.append_ndjson_line(
             attempts_file,
@@ -722,7 +741,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
     if not ok:
         return 1
 
-    with open(os.path.join(out_dir, "model-used.txt"), "r", encoding="utf-8") as fh:
+    with open(os.path.join(out_dir, "model-used.txt"), "r", encoding="utf-8", errors="replace") as fh:
         model_used = fh.read().strip()
 
     common.set_output("result-file", os.path.join(out_dir, "result.json"), env=source)

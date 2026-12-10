@@ -1390,6 +1390,319 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
         self.assertEqual(exact, ("H" * 50) + ("F" * 50))
         self.assertEqual(len(exact), 100)
 
+    def test_extreme_routed_metadata_and_scan_statuses_stay_within_github_limit(self) -> None:
+        """Fix5 High: extreme matched workflows, skills, scan statuses, and harness fields stay bounded under 65,536 chars."""
+        import re
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            cfg_file = repo / ".github" / "bytemark.json"
+            cfg_file.parent.mkdir(parents=True)
+
+            workflow_names = [f"custom-workflow-{i:04d}-" + ("w" * 60) for i in range(850)]
+            workflow_names[0] = "primary-workflow-" + ("p" * 2000)
+            workflows_cfg = {
+                name: {
+                    "name": name,
+                    "priority": 1000 if idx == 0 else 1,
+                    "agent": "feature-reviewer",
+                    "skills": [f"custom-skill-{idx:04d}"],
+                    "labels": ["review-all"],
+                    "model_tier": "default",
+                }
+                for idx, name in enumerate(workflow_names)
+            }
+            cfg_file.write_text(json.dumps({"workflows": workflows_cfg}), encoding="utf-8")
+
+            fixtures = tmp / "empty.json"
+            fixtures.write_text("[]", encoding="utf-8")
+            event_file = tmp / "event.json"
+            event_file.write_text(
+                json.dumps(
+                    {
+                        "action": "opened",
+                        "repository": {"full_name": "example/project"},
+                        "pull_request": {
+                            "number": 12,
+                            "title": "Extreme workflow metadata test",
+                            "author_association": "OWNER",
+                            "labels": [{"name": "review-all"}],
+                            "user": {"type": "User"},
+                            "base": {"ref": "main"},
+                            "head": {"sha": "a" * 40, "repo": {"full_name": "example/project"}},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            route_env = {
+                "OA_LINKED_ISSUES_FILE": str(fixtures),
+                "OA_PRIOR_REVIEWS_FILE": str(fixtures),
+                "RUNNER_TEMP": str(tmp),
+            }
+            routed = route.route_pr(str(event_file), str(REPO_ROOT), str(repo), env=route_env)
+            # Routing and prompt construction must retain the complete lists.
+            self.assertEqual(len(routed["matched_workflows"]), len(workflow_names))
+            self.assertGreaterEqual(len(routed["skills"]), len(workflow_names))
+
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(routed), encoding="utf-8")
+            prompt_text = run_opencode.build_prompt(route_file, str(tmp / "iso"))
+            self.assertIn(workflow_names[-1], prompt_text)
+            self.assertIn("custom-skill-0849", prompt_text)
+
+            findings = [
+                {
+                    "id": f"F{i}",
+                    "severity": "low",
+                    "file": f"src/mod_{i}.py",
+                    "line": i + 10,
+                    "title": f"Keep finding {i} in state",
+                }
+                for i in range(5)
+            ]
+            result_file = tmp / "result.json"
+            result_file.write_text(
+                json.dumps(
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "MERGE_WITH_NOTES",
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "findings": findings,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            body_file = tmp / "body.md"
+            body_file.write_text("## Summary\nModel body text stays visible.\n", encoding="utf-8")
+
+            extreme_scans = [
+                {
+                    "skill": f"skill-{i:04d}-" + ("s" * 200),
+                    "scan": f"scan-{i:04d}-" + ("c" * 200),
+                    "outcome": "failed",
+                    "exit_code": 2,
+                    "seconds": 1,
+                    "reason": f"failure detail {i}: " + ("r" * 180),
+                    "records": {
+                        "emitted": 0,
+                        "kept": 0,
+                        "shortened": 0,
+                        "over_budget": 0,
+                        "oversize": 0,
+                        "invalid": 0,
+                    },
+                }
+                for i in range(300)
+            ]
+            post_env = {
+                "RUNNER_TEMP": str(tmp),
+                "OA_DRY_RUN": "true",
+                "SCAN_STATUSES": json.dumps(extreme_scans),
+                "SCAN_PHASE": "failed",
+                "BOT_NAME": "Bot-" + ("B" * 5000),
+                "BOT_AVATAR_URL": "https://example.invalid/" + ("a" * 5000),
+            }
+            with redirect_stderr(io.StringIO()):
+                published = post_review.post_review(
+                    str(route_file),
+                    str(result_file),
+                    str(body_file),
+                    model_used="provider/" + ("m" * 5000),
+                    fail_job_on_risk=False,
+                    post_inline_comments=False,
+                    env=post_env,
+                )
+            self.assertTrue(published, "post_review must succeed even with extreme routed metadata and scan statuses")
+            final_file = tmp / "opencode-review-final.md"
+            self.assertTrue(final_file.is_file(), "Expected rendered review file to be written")
+            rendered = final_file.read_text(encoding="utf-8")
+
+            self.assertLessEqual(len(rendered), post_review.MAX_REVIEW_BODY_CHARS)
+            self.assertIn("Model body text stays visible.", rendered)
+            self.assertIn("| **Merge Risk** | **2/5 (Low)** |", rendered)
+            self.assertIn("| **Workflow** |", rendered)
+            self.assertIn("| **Scans** | 300 failed; scan phase did not finish |", rendered)
+            self.assertIn("**Scan status**", rendered)
+            self.assertIn("- The scan phase did not finish.", rendered)
+
+            workflow_line = next(line for line in rendered.splitlines() if line.startswith("| **Workflow** |"))
+            self.assertRegex(workflow_line, r"\+\d+ more")
+            scan_block = rendered.split("**Scan status**", 1)[1].split("---", 1)[0]
+            self.assertRegex(scan_block, r"\+\d+ more")
+
+            parsed = route.extract_prior_state([rendered])
+            self.assertIsNotNone(parsed, "Hidden state block must remain parseable for the next run")
+            assert parsed is not None
+            self.assertEqual(parsed["reviewed_sha"], "a" * 40)
+            self.assertEqual(parsed["merge_risk"], 2)
+            self.assertGreater(len(parsed["matched_workflows"]), 0)
+            self.assertLess(len(parsed["matched_workflows"]), len(workflow_names))
+            self.assertEqual(
+                parsed["matched_workflows_truncated"],
+                len(workflow_names) - len(parsed["matched_workflows"]),
+            )
+            # Variable workflow metadata budget must not crowd out open_findings.
+            self.assertEqual(len(parsed["open_findings"]), 5)
+
+            # Combined with a huge model body, the body still fits and retains some model text plus all fixed sections.
+            huge_body = tmp / "huge-body.md"
+            huge_body.write_text("## Summary\nKEEP_MODEL_LEAD\n" + ("Detail line.\n" * 6000), encoding="utf-8")
+            rendered_huge = post_review.render_review_markdown(
+                route_file,
+                result_file,
+                huge_body,
+                model_used="provider/" + ("m" * 5000),
+                scan_statuses=extreme_scans,
+                scan_phase="failed",
+                env=post_env,
+            )
+            self.assertLessEqual(len(rendered_huge), post_review.MAX_REVIEW_BODY_CHARS)
+            self.assertIn("KEEP_MODEL_LEAD", rendered_huge)
+            self.assertIn(post_review.TRUNCATION_NOTICE.strip(), rendered_huge)
+            self.assertIsNotNone(route.extract_prior_state([rendered_huge]))
+
+    def test_unpaired_unicode_surrogate_in_model_and_scan_output_never_aborts_chain(self) -> None:
+        """Fix5 Medium: unpaired Unicode surrogates in model output fall back to the next tier; scans tolerate them."""
+        import sys
+        from bytemark import scans
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            # Part 1: Tier 1 emits an escaped unpaired surrogate in structured result JSON -> tier 2 runs and succeeds.
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps({**SAMPLE_ROUTE, "model_chain": ["stub/bad-result", "stub/good"]}),
+                encoding="utf-8",
+            )
+            bad_plain = (
+                "## Summary\nFirst tier output.\n\n```opencode-review-result\n"
+                + json.dumps({"merge_risk": 1, "verdict": "\ud800"})
+                + "\n```\n"
+            )
+            good_plain = (
+                "## Summary\nSecond tier clean.\n\n```opencode-review-result\n"
+                + json.dumps({"merge_risk": 1, "verdict": "CLEAN"})
+                + "\n```\n"
+            )
+            fake_bin = _write_exec(
+                tmp / "fake-opencode-1",
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sys.stdin.read()\n"
+                f"print({bad_plain!r} if 'stub/bad-result' in sys.argv else {good_plain!r})\n",
+            )
+            out1 = tmp / "out-1"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                ok = run_opencode.run_opencode_chain(
+                    str(fake_bin), str(route_file), str(tmp / "iso-1"), str(out1), env=os.environ
+                )
+            self.assertTrue(ok, "Chain must recover on tier 2 after tier 1 emits an unpaired surrogate in result JSON")
+            self.assertTrue((out1 / "attempt-2.raw").is_file(), "Tier 2 must be attempted")
+            self.assertEqual((out1 / "model-used.txt").read_text(encoding="utf-8").strip(), "stub/good")
+            attempts = [
+                json.loads(line)
+                for line in (out1 / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0]["outcome"], "failed")
+            self.assertEqual(attempts[1]["outcome"], "success")
+            res1 = json.loads((out1 / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res1["verdict"], "CLEAN")
+
+            # Part 2: JSON event stream with surrogate in error event (tier 1) and assistant text (tier 2) -> tier 3 succeeds.
+            route_file_2 = tmp / "route-2.json"
+            route_file_2.write_text(
+                json.dumps(
+                    {
+                        **SAMPLE_ROUTE,
+                        "model_chain": ["stub/err-surrogate", "stub/text-surrogate", "stub/good"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            err_event = json.dumps({"type": "error", "error": {"message": "upstream \ud800 failure"}})
+            text_event = json.dumps(
+                {
+                    "type": "text",
+                    "part": {
+                        "messageID": "m1",
+                        "type": "text",
+                        "text": "## Summary\nBad char \ud800 here.\n\n```opencode-review-result\n"
+                        '{"merge_risk":1,"verdict":"CLEAN"}\n```\n',
+                    },
+                }
+            )
+            good_event = json.dumps(
+                {
+                    "type": "text",
+                    "part": {
+                        "messageID": "m2",
+                        "type": "text",
+                        "text": "## Summary\nTier 3 recovered.\n\n```opencode-review-result\n"
+                        '{"merge_risk":1,"verdict":"CLEAN"}\n```\n',
+                    },
+                }
+            )
+            fake_bin_2 = _write_exec(
+                tmp / "fake-opencode-2",
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sys.stdin.read()\n"
+                "args = sys.argv\n"
+                f"if 'stub/err-surrogate' in args:\n    print({err_event!r})\n"
+                f"elif 'stub/text-surrogate' in args:\n    print({text_event!r})\n"
+                f"else:\n    print({good_event!r})\n",
+            )
+            out2 = tmp / "out-2"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                ok2 = run_opencode.run_opencode_chain(
+                    str(fake_bin_2), str(route_file_2), str(tmp / "iso-2"), str(out2), env=os.environ
+                )
+            self.assertTrue(ok2, "Chain must recover on tier 3 after surrogates in error and text events")
+            self.assertEqual((out2 / "model-used.txt").read_text(encoding="utf-8").strip(), "stub/good")
+            attempts2 = [
+                json.loads(line)
+                for line in (out2 / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([a["outcome"] for a in attempts2], ["failed", "failed", "success"])
+            self.assertTrue((out2 / "attempt-2.md").is_file())
+
+            # Part 3: Scan output containing an escaped unpaired surrogate in NDJSON is tolerated without crashing.
+            scan_script = _write_exec(
+                tmp / "surrogate-scan.py",
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                r'sys.stdout.write("{\"kind\":\"finding\",\"text\":\"bad \\ud800 surrogate\"}\n")'
+                "\n"
+                "sys.stdout.flush()\n",
+            )
+            status = scans.run_scan(
+                scan_script,
+                tmp,
+                "origin/main",
+                "b" * 40,
+                tmp / "scans-out",
+                skill="demo-skill",
+                scan_id="surrogate-scan",
+            )
+            self.assertEqual(status["outcome"], "ok")
+            self.assertEqual(status["records"]["kept"], 1)
+            ndjson_lines = (tmp / "scans-out" / "demo-skill" / "surrogate-scan" / "result.ndjson").read_text(
+                encoding="utf-8"
+            ).splitlines()
+            self.assertEqual(len(ndjson_lines), 2)
+            record = json.loads(ndjson_lines[1])
+            self.assertNotIn("\ud800", record["text"])
+            self.assertTrue(record["text"].startswith("bad "))
+            self.assertTrue(record["text"].endswith(" surrogate"))
+            record["text"].encode("utf-8")
+
 
 if __name__ == "__main__":
     unittest.main()

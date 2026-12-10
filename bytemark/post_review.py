@@ -31,8 +31,19 @@ MAX_SAFETY_FACT_CHARS = 500
 MAX_GUARDRAIL_NOTES = 10
 MAX_GUARDRAIL_NOTE_CHARS = 300
 
-# Bounds for model-supplied values placed into the hidden bytemark-state JSON block.
+# Per-field bounds for harness- and route-supplied values placed into fixed review sections.
+MAX_BOT_NAME_CHARS = 128
+MAX_AVATAR_URL_CHARS = 1024
+MAX_WORKFLOW_NAME_CHARS = 128
+MAX_MODEL_NAME_CHARS = 256
+MAX_SHA_CHARS = 128
+MAX_MATCHED_WORKFLOWS_DISPLAY = 20
+MAX_MATCHED_WORKFLOWS_DISPLAY_CHARS = 512
+
+# Bounds for hidden bytemark-state JSON block (route metadata budget is independent of findings budget).
 MAX_STATE_JSON_CHARS = 8192
+MAX_STATE_MATCHED_WORKFLOWS = 20
+MAX_STATE_MATCHED_WORKFLOWS_CHARS = 1024
 MAX_STATE_OPEN_FINDINGS = 50
 MAX_FINDING_ID_CHARS = 64
 MAX_FINDING_FILE_CHARS = 256
@@ -80,9 +91,54 @@ def _normalize_finding_line(value: Any) -> int:
     return 0
 
 
+def _format_bounded_list(
+    items: Any,
+    *,
+    max_items: int,
+    max_item_chars: int,
+    max_total_chars: int,
+) -> str:
+    """Join bounded single-line items within max_items and max_total_chars, appending '+N more' when cut."""
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        return ""
+    total = len(items)
+    if total == 0:
+        return ""
+
+    kept: list[str] = []
+    used = 0
+    for idx, raw_item in enumerate(items):
+        if len(kept) >= max_items:
+            break
+        bounded = _bound_field(raw_item, max_item_chars)
+        remaining_after = total - (idx + 1)
+        sep_len = 2 if kept else 0
+        suffix_len = len(f", +{remaining_after} more") if remaining_after > 0 else 0
+        if used + sep_len + len(bounded) + suffix_len > max_total_chars:
+            if not kept:
+                avail = max_total_chars - suffix_len
+                if avail > 0:
+                    kept.append(_bound_field(raw_item, min(max_item_chars, avail)))
+            break
+        kept.append(bounded)
+        used += sep_len + len(bounded)
+
+    omitted = total - len(kept)
+    if omitted > 0:
+        return f"{', '.join(kept)}, +{omitted} more" if kept else f"+{omitted} more"
+    return ", ".join(kept)
+
+
 def _serialize_state(obj: Any) -> str:
-    """Serialize compact JSON and escape HTML comment terminators without changing decoded values."""
-    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).replace("-->", r"--\u003e")
+    """Serialize compact JSON and escape HTML comment terminators and Unicode line separators."""
+    raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    return (
+        common.sanitize_utf8(raw)
+        .replace("-->", r"--\u003e")
+        .replace("\u0085", r"\u0085")
+        .replace("\u2028", r"\u2028")
+        .replace("\u2029", r"\u2029")
+    )
 
 
 def risk_label(risk: int | str) -> str:
@@ -139,14 +195,20 @@ def build_state_json(
         for f in finding_dicts[:MAX_STATE_OPEN_FINDINGS]
     ]
 
+    raw_matched = route.get("matched_workflows")
+    matched_seq = (
+        raw_matched if isinstance(raw_matched, Sequence) and not isinstance(raw_matched, (str, bytes)) else []
+    )
+    total_workflows = len(matched_seq)
+
     state: dict[str, Any] = {
         "version": 1,
-        "reviewed_sha": route.get("head_sha") or "",
-        "workflow": route.get("primary_workflow") or "",
-        "matched_workflows": route.get("matched_workflows") or [],
-        "door": route.get("door") or "unspecified",
-        "review_mode": route.get("review_mode") or "initial",
-        "model": model_used,
+        "reviewed_sha": _bound_field(route.get("head_sha") or "", MAX_SHA_CHARS),
+        "workflow": _bound_field(route.get("primary_workflow") or "", MAX_WORKFLOW_NAME_CHARS),
+        "matched_workflows": [],
+        "door": _bound_field(route.get("door") or "unspecified", MAX_SHORT_FIELD_CHARS),
+        "review_mode": _bound_field(route.get("review_mode") or "initial", MAX_SHORT_FIELD_CHARS),
+        "model": _bound_field(model_used, MAX_MODEL_NAME_CHARS),
         "merge_risk": state_risk,
         "max_severity": state_max_sev,
         "verdict": state_verdict,
@@ -154,8 +216,30 @@ def build_state_json(
         "open_findings": [],
     }
     base_len = len(_serialize_state(state))
+
+    # Bound matched_workflows within its own budget independently of the findings budget.
+    wf_budget = min(MAX_STATE_MATCHED_WORKFLOWS_CHARS, max(0, max_chars - base_len))
+    kept_workflows: list[str] = []
+    wf_used = 0
+    for idx, raw_wf in enumerate(matched_seq[:MAX_STATE_MATCHED_WORKFLOWS]):
+        wf_name = _bound_field(raw_wf, MAX_WORKFLOW_NAME_CHARS)
+        item_len = len(_serialize_state(wf_name)) + (1 if kept_workflows else 0)
+        remaining_after = total_workflows - (idx + 1)
+        trunc_overhead = len(f',"matched_workflows_truncated":{remaining_after}') if remaining_after > 0 else 0
+        if wf_used + item_len + trunc_overhead > wf_budget:
+            break
+        kept_workflows.append(wf_name)
+        wf_used += item_len
+
+    omitted_workflows = total_workflows - len(kept_workflows)
+    state["matched_workflows"] = kept_workflows
+    if omitted_workflows > 0:
+        trunc_overhead = len(f',"matched_workflows_truncated":{omitted_workflows}')
+        if base_len + wf_used + trunc_overhead <= max_chars:
+            state["matched_workflows_truncated"] = omitted_workflows
+
+    current_len = len(_serialize_state(state))
     kept_findings: list[dict[str, Any]] = []
-    current_len = base_len
 
     for idx, item in enumerate(candidate_findings):
         item_len = len(_serialize_state(item)) + (1 if kept_findings else 0)
@@ -229,10 +313,16 @@ def render_review_markdown(
     r_label = risk_label(risk)
     verdict = _bound_field(result.get("verdict") or "", MAX_VERDICT_CHARS)
     max_sev = _bound_field(result.get("max_severity") or "", MAX_SHORT_FIELD_CHARS)
-    workflow = str(route.get("primary_workflow") or "")
-    matched = ", ".join(str(w) for w in (route.get("matched_workflows") or []))
-    door = str(route.get("door") or "")
-    mode = str(route.get("review_mode") or "")
+    workflow = _bound_field(route.get("primary_workflow") or "", MAX_WORKFLOW_NAME_CHARS)
+    matched = _format_bounded_list(
+        route.get("matched_workflows"),
+        max_items=MAX_MATCHED_WORKFLOWS_DISPLAY,
+        max_item_chars=MAX_WORKFLOW_NAME_CHARS,
+        max_total_chars=MAX_MATCHED_WORKFLOWS_DISPLAY_CHARS,
+    )
+    door = _bound_field(route.get("door") or "", MAX_SHORT_FIELD_CHARS)
+    mode = _bound_field(route.get("review_mode") or "", MAX_SHORT_FIELD_CHARS)
+    bounded_model = _bound_field(model_used, MAX_MODEL_NAME_CHARS)
 
     raw_br = result.get("blast_radius")
     br: Mapping[str, Any] = raw_br if isinstance(raw_br, Mapping) else {}
@@ -286,11 +376,11 @@ def render_review_markdown(
         effective_phase = scan_phase
     scans_row, scans_block = scans.render_scan_status(effective_statuses, effective_phase)
 
-    bot_name = common.env_str(source, "BOT_NAME", "ByteMark bot")
-    avatar_ref = common.env_str(source, "ACTION_REF", "main")
+    bot_name = _bound_field(common.env_str(source, "BOT_NAME", "ByteMark bot"), MAX_BOT_NAME_CHARS)
+    avatar_ref = _bound_field(common.env_str(source, "ACTION_REF", "main"), MAX_SHORT_FIELD_CHARS)
     default_avatar = f"https://raw.githubusercontent.com/Bytefloww1013/ByteMark/{avatar_ref}/assets/bytemark-avatar.jpg"
-    avatar_url = common.env_str(source, "BOT_AVATAR_URL", default_avatar)
-    if avatar_url and avatar_url != "none":
+    avatar_url = SINGLE_LINE_RE.sub("", common.env_str(source, "BOT_AVATAR_URL", default_avatar))
+    if avatar_url and avatar_url != "none" and len(avatar_url) <= MAX_AVATAR_URL_CHARS:
         heading = (
             f'## <img src="{avatar_url}" width="24" height="24" align="absmiddle" alt="{bot_name}"> '
             f"{bot_name}: Merge Risk {r_label}"
@@ -309,7 +399,7 @@ def render_review_markdown(
         f"| **Door** | `{door}` |\n"
         f"| **Review mode** | `{mode}` |\n"
         f"| **Blast Radius** | reach: `{br_reach}`, safety fact: {br_proven} (step {br_step}/5) |\n"
-        f"| **Model** | `{model_used}` |\n"
+        f"| **Model** | `{bounded_model}` |\n"
         f"{scans_row}\n"
         f"**Safety fact:** {br_fact}\n"
         f"{guardrail_block}"
@@ -403,6 +493,7 @@ def build_inline_comments(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             errors="replace",
         ) as proc:
             assert proc.stdout is not None
@@ -463,7 +554,7 @@ def _post_gh_review(
     token = common.github_token(env)
     if token:
         sub_env["GH_TOKEN"] = token
-    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8", errors="replace")
     try:
         proc = subprocess.run(
             ["gh", "api", "--method", "POST", f"repos/{repo}/pulls/{pr_number}/reviews", "--input", "-"],
@@ -523,7 +614,7 @@ def post_review(
             f"{MAX_REVIEW_BODY_CHARS}-character limit."
         )
         return False
-    with open(rendered_file, "w", encoding="utf-8") as fh:
+    with open(rendered_file, "w", encoding="utf-8", errors="replace") as fh:
         fh.write(rendered_body)
 
     # Inline comments are optional work (I10): never block posting the review.
@@ -542,8 +633,10 @@ def post_review(
     if post_pr_review:
         if common.env_bool(source, "OA_DRY_RUN", False):
             sys.stderr.write(
-                f"[dry-run] post PR review ({review_event}, {len(inline_comments)} inline comments) "
-                f"to {repo}#{pr_number}\n"
+                common.sanitize_utf8(
+                    f"[dry-run] post PR review ({review_event}, {len(inline_comments)} inline comments) "
+                    f"to {repo}#{pr_number}\n"
+                )
             )
             sys.stderr.flush()
             review_url = f"https://github.com/{repo}/pull/{pr_number}#dry-run"
@@ -596,13 +689,14 @@ def post_review(
     common.set_output("rendered-review-file", rendered_file, env=source)
     common.set_output("status-set", "true" if status_ok else "false", env=source)
 
-    bot_name = common.env_str(source, "BOT_NAME", "ByteMark bot")
+    bot_name = _bound_field(common.env_str(source, "BOT_NAME", "ByteMark bot"), MAX_BOT_NAME_CHARS)
+    bounded_model = _bound_field(model_used, MAX_MODEL_NAME_CHARS)
     summary_lines = [
         f"### {bot_name} review result",
         "",
         f"- **Merge Risk:** {r_label}",
         f"- **Verdict:** `{verdict}` (max severity: `{max_sev}`)",
-        f"- **Model used:** `{model_used}`",
+        f"- **Model used:** `{bounded_model}`",
         f"- **Status ({status_context}):** `{status_state}`",
     ]
     if review_url:

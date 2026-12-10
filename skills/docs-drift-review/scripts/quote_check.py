@@ -150,9 +150,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.findings == "-":
-            raw_text = sys.stdin.read()
+            if hasattr(sys.stdin, "buffer"):
+                raw_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+            else:
+                raw_text = sys.stdin.read()
         else:
-            with open(args.findings, "r", encoding="utf-8") as fh:
+            with open(args.findings, "r", encoding="utf-8", errors="replace") as fh:
                 raw_text = fh.read()
     except OSError as exc:
         sys.stderr.write(f"quote_check.py: cannot read '{args.findings}': {exc}\n")
@@ -176,7 +179,11 @@ def main(argv: list[str] | None = None) -> int:
     for idx, item in enumerate(items):
         reason = verify_candidate(root_real, item)
         if not reason:
-            line = json.dumps(item, separators=(",", ":"), ensure_ascii=False)
+            line = (
+                json.dumps(item, separators=(",", ":"), ensure_ascii=False)
+                .encode("utf-8", errors="replace")
+                .decode("utf-8")
+            )
             if len(line) > MAX_OUTPUT_LINE_CHARS:
                 reason = "verified, resubmit with a shorter quote"
             else:
@@ -188,7 +195,12 @@ def main(argv: list[str] | None = None) -> int:
 
         dropped_count += 1
         dropped_details.append(f"  dropped item {idx}: {reason}")
-        sys.stdout.write(json.dumps({"dropped": idx, "reason": reason}, separators=(",", ":"), ensure_ascii=False))
+        dropped_line = (
+            json.dumps({"dropped": idx, "reason": reason}, separators=(",", ":"), ensure_ascii=False)
+            .encode("utf-8", errors="replace")
+            .decode("utf-8")
+        )
+        sys.stdout.write(dropped_line)
         sys.stdout.write("\n")
         sys.stdout.flush()
 

@@ -53,7 +53,8 @@ PER_FILE_REVLIST_LIMIT = 20
 
 
 def emit_record(record: dict[str, object]) -> None:
-    sys.stdout.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False))
+    line = json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8")
+    sys.stdout.write(line)
     sys.stdout.write("\n")
 
 
@@ -63,6 +64,7 @@ def run_git(repo: str, args: list[str]) -> str:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         errors="replace",
         check=False,
     )
@@ -80,6 +82,7 @@ def resolve_diff_range(repo: str, base: str) -> tuple[str, dict[str, object] | N
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         errors="replace",
         check=False,
     )
@@ -91,6 +94,7 @@ def resolve_diff_range(repo: str, base: str) -> tuple[str, dict[str, object] | N
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         errors="replace",
         check=False,
     )

@@ -26,6 +26,12 @@ LINE_MAX_CHARS = 2000
 HEADER_RESERVE_BYTES = 2000
 REASON_MAX_LEN = 200
 KILL_GRACE_SECONDS = 2.0
+MAX_SCAN_LABEL_CHARS = 64
+MAX_SCAN_STATUS_LINE_CHARS = 512
+MAX_SCAN_STATUS_LINES = 20
+MAX_SCAN_STATUS_BLOCK_CHARS = 4096
+SCAN_TRUNCATION_MARKER = "... [truncated]"
+SINGLE_LINE_RE = re.compile(r"[\r\n]+")
 
 VALID_SEGMENT_RE = common.VALID_SEGMENT_RE
 VALID_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
@@ -63,6 +69,7 @@ def sanitize_reason(raw: str, max_len: int = REASON_MAX_LEN) -> str:
     """Reduce stderr or refusal text to one safe line without control chars or angle brackets."""
     if not raw:
         return ""
+    raw = common.sanitize_utf8(raw)
     first_line = ""
     for line in raw.splitlines():
         stripped = line.strip()
@@ -173,7 +180,7 @@ def fit_record(raw_line: str, *, line_max: int = LINE_MAX_CHARS) -> tuple[str, s
         return ("invalid", "", "")
     assert isinstance(kind, str)
 
-    compact = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
+    compact = common.sanitize_utf8(json.dumps(parsed, separators=(",", ":"), ensure_ascii=False))
     if len(compact) <= line_max:
         return ("kept", kind, compact)
 
@@ -182,7 +189,7 @@ def fit_record(raw_line: str, *, line_max: int = LINE_MAX_CHARS) -> tuple[str, s
         return ("oversize", kind, "")
 
     empty_copy = _transform_strings(parsed, lambda _s: "", skip_top_kind=True)
-    overhead = len(json.dumps(empty_copy, separators=(",", ":"), ensure_ascii=False))
+    overhead = len(common.sanitize_utf8(json.dumps(empty_copy, separators=(",", ":"), ensure_ascii=False)))
     if overhead >= line_max:
         return ("oversize", kind, "")
 
@@ -192,7 +199,7 @@ def fit_record(raw_line: str, *, line_max: int = LINE_MAX_CHARS) -> tuple[str, s
 
     while cap >= 1:
         candidate = _transform_strings(parsed, lambda s, c=cap: _clip_string(s, c), skip_top_kind=True)
-        rendered = json.dumps(candidate, separators=(",", ":"), ensure_ascii=False)
+        rendered = common.sanitize_utf8(json.dumps(candidate, separators=(",", ":"), ensure_ascii=False))
         if len(rendered) <= line_max:
             return ("clipped", kind, rendered)
         cap //= 2
@@ -237,12 +244,12 @@ def bound_records(
             if state == "oversize":
                 oversize[kind] += 1
                 continue
-            line_bytes = len(compact.encode("utf-8")) + 1
+            line_bytes = len(compact.encode("utf-8", errors="replace")) + 1
             if len(buffered[kind]) < max_lines and bytes_buf[kind] <= max_bytes:
                 buffered[kind].append((compact, state == "clipped", line_bytes))
                 bytes_buf[kind] += line_bytes
 
-    rest_cost = len(_count_line("*", 99999999999, 0).encode("utf-8")) + 1
+    rest_cost = len(_count_line("*", 99999999999, 0).encode("utf-8", errors="replace")) + 1
     used_lines = 1
     used_bytes = rest_cost
     take: dict[str, int] = {k: 0 for k in order}
@@ -261,7 +268,7 @@ def bound_records(
             _compact, _was_cut, cost = buffered[k][idx]
             extra_lines = 1
             if idx == 0:
-                cost += len(_count_line(k, emitted[k], emitted[k]).encode("utf-8")) + 1
+                cost += len(_count_line(k, emitted[k], emitted[k]).encode("utf-8", errors="replace")) + 1
                 extra_lines = 2
             if used_lines + extra_lines > max_lines or used_bytes + cost > max_bytes:
                 is_open[k] = False
@@ -582,8 +589,8 @@ def _write_result_file(
         "outcome": status["outcome"],
         "records": status["records"],
     }
-    header_line = json.dumps(header, separators=(",", ":"), ensure_ascii=False)
-    with open(result_path, "w", encoding="utf-8") as fh:
+    header_line = common.sanitize_utf8(json.dumps(header, separators=(",", ":"), ensure_ascii=False))
+    with open(result_path, "w", encoding="utf-8", errors="replace") as fh:
         fh.write(header_line)
         fh.write("\n")
         for line in body_lines:
@@ -632,7 +639,7 @@ def run_scan(
 
         if not scan_path.is_file() or scan_path.is_symlink():
             reason = sanitize_reason(f"Scan file '{scan_path.name}' is missing or a symlink.")
-            stderr_path.write_text(f"{reason}\n", encoding="utf-8")
+            stderr_path.write_text(f"{reason}\n", encoding="utf-8", errors="replace")
             status = {
                 "version": 1,
                 "skill": resolved_skill,
@@ -913,6 +920,20 @@ def render_scan_prompt(
     return "\n".join(lines) + "\n"
 
 
+def _bound_scan_text(value: Any, max_chars: int) -> str:
+    """Reduce a scan label or rendered status line to bounded single-line valid UTF-8 text."""
+    text = common.sanitize_utf8("" if value is None else str(value))
+    if "\n" in text or "\r" in text:
+        text = SINGLE_LINE_RE.sub(" ", text)
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 0:
+        return ""
+    if max_chars <= len(SCAN_TRUNCATION_MARKER):
+        return SCAN_TRUNCATION_MARKER[:max_chars]
+    return f"{text[: max_chars - len(SCAN_TRUNCATION_MARKER)]}{SCAN_TRUNCATION_MARKER}"
+
+
 def render_scan_status(
     statuses: Sequence[Mapping[str, Any]],
     phase: str | None = "done",
@@ -936,13 +957,22 @@ def render_scan_status(
             complete += 1
         elif grade == "partial":
             partial += 1
-            non_complete_lines.append(f"- `{st.get('skill', '')}/{st.get('scan', '')}`: {format_status_detail(st)}")
+            skill_lbl = _bound_scan_text(st.get("skill", ""), MAX_SCAN_LABEL_CHARS)
+            scan_lbl = _bound_scan_text(st.get("scan", ""), MAX_SCAN_LABEL_CHARS)
+            line = _bound_scan_text(
+                f"- `{skill_lbl}/{scan_lbl}`: {format_status_detail(st)}",
+                MAX_SCAN_STATUS_LINE_CHARS,
+            )
+            non_complete_lines.append(line)
         else:
             failed += 1
-            non_complete_lines.append(f"- `{st.get('skill', '')}/{st.get('scan', '')}`: {format_status_detail(st)}")
-
-    if phase_incomplete:
-        non_complete_lines.append("- The scan phase did not finish.")
+            skill_lbl = _bound_scan_text(st.get("skill", ""), MAX_SCAN_LABEL_CHARS)
+            scan_lbl = _bound_scan_text(st.get("scan", ""), MAX_SCAN_LABEL_CHARS)
+            line = _bound_scan_text(
+                f"- `{skill_lbl}/{scan_lbl}`: {format_status_detail(st)}",
+                MAX_SCAN_STATUS_LINE_CHARS,
+            )
+            non_complete_lines.append(line)
 
     counts: list[str] = []
     if complete:
@@ -962,12 +992,35 @@ def render_scan_status(
     table_row = f"| **Scans** | {row_value} |\n"
 
     status_block = ""
-    if non_complete_lines:
-        status_block = (
-            "\n**Scan status** (recorded by ByteMark before the model ran):\n"
-            + "\n".join(non_complete_lines)
-            + "\n"
-        )
+    if non_complete_lines or phase_incomplete:
+        header = "\n**Scan status** (recorded by ByteMark before the model ran):\n"
+        phase_line = "- The scan phase did not finish."
+        used_chars = len(header) + 1  # trailing newline
+        if phase_incomplete:
+            used_chars += len(phase_line) + 1
+
+        kept_lines: list[str] = []
+        total_entries = len(non_complete_lines)
+        for idx, line in enumerate(non_complete_lines):
+            if len(kept_lines) >= MAX_SCAN_STATUS_LINES:
+                break
+            remaining_after = total_entries - (idx + 1)
+            omitted_reserve = (
+                len(f"- +{remaining_after} more scan status entries.") + 1 if remaining_after > 0 else 0
+            )
+            line_cost = len(line) + (1 if kept_lines else 0)
+            if used_chars + line_cost + omitted_reserve > MAX_SCAN_STATUS_BLOCK_CHARS:
+                break
+            kept_lines.append(line)
+            used_chars += line_cost
+
+        omitted = total_entries - len(kept_lines)
+        if omitted > 0:
+            kept_lines.append(f"- +{omitted} more scan status entries.")
+        if phase_incomplete:
+            kept_lines.append(phase_line)
+
+        status_block = header + "\n".join(kept_lines) + "\n"
 
     return (table_row, status_block)
 

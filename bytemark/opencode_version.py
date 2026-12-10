@@ -75,7 +75,7 @@ def resolve_opencode_version(
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                releases = json.loads(resp.read().decode("utf-8"))
+                releases = json.loads(resp.read().decode("utf-8", errors="replace"))
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             msg = f"Failed to fetch OpenCode releases from GitHub API: {exc}"
             common.error(msg)

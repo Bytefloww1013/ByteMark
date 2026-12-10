@@ -53,7 +53,8 @@ STOPWORDS = frozenset(
 
 
 def emit_record(record: dict[str, object]) -> None:
-    sys.stdout.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False))
+    line = json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8")
+    sys.stdout.write(line)
     sys.stdout.write("\n")
     sys.stdout.flush()
 
@@ -64,6 +65,7 @@ def run_git(repo: str, args: list[str]) -> str:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         errors="replace",
         check=False,
     )
@@ -81,6 +83,7 @@ def resolve_diff_range(repo: str, base: str) -> tuple[str, dict[str, object] | N
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         errors="replace",
         check=False,
     )
@@ -92,6 +95,7 @@ def resolve_diff_range(repo: str, base: str) -> tuple[str, dict[str, object] | N
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         errors="replace",
         check=False,
     )
@@ -131,6 +135,7 @@ def extract_symbols(repo: str, diff_range: str) -> list[str]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         errors="replace",
     )
     assert proc.stdout is not None
