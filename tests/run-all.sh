@@ -20,7 +20,7 @@ done
 echo "    Workflows OK"
 
 echo "==> Checking Python syntax"
-python3 -m py_compile bytemark/*.py scripts/bytemark.py tests/*.py
+python3 -m py_compile bytemark/*.py scripts/bytemark.py skills/*/scans/*.py skills/docs-drift-review/scripts/quote_check.py tests/*.py
 echo "    Python syntax OK"
 
 failed=0

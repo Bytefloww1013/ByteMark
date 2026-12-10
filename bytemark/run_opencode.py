@@ -8,11 +8,11 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from bytemark import common
+from bytemark import common, scans
 
 SEVERITY_RANKS: dict[str, int] = {
     "none": 0,
@@ -284,6 +284,8 @@ def build_prompt(
     *,
     custom_prompt_file: str = "",
     repo_root: str = ".",
+    scan_statuses: Sequence[Mapping[str, Any]] | None = None,
+    scan_phase: str | None = None,
 ) -> str:
     """Render the complete review prompt from route.json and optional custom prompt instructions."""
     route = common.read_json_file(route_file)
@@ -371,6 +373,11 @@ def build_prompt(
     custom_block = (
         f"## Additional repository instructions\n{combined_custom}\n" if combined_custom else ""
     )
+    scan_section = ""
+    if scan_statuses is not None or scan_phase is not None:
+        rendered_scans = scans.render_scan_prompt(scan_statuses or [], skills_dir, phase=scan_phase)
+        if rendered_scans:
+            scan_section = f"{rendered_scans}\n"
 
     return (
         "You are running an automated, read-only pull request review inside GitHub Actions.\n"
@@ -388,9 +395,10 @@ def build_prompt(
         f"{prior_section}\n\n"
         "## Workflow focus\n"
         f"{focus}\n\n"
+        f"{scan_section}"
         "## Required process\n"
         f"1. Inspect the PR diff using local git commands (`git diff --stat origin/{base_ref}...HEAD`, `git diff origin/{base_ref}...HEAD`). Never modify files, never commit, never push.\n"
-        f"2. Follow EVERY active skill listed above (read each `SKILL.md` under `{skills_dir}/<skill>/SKILL.md` and run its bundled Bash scripts under `scripts/` where applicable).\n"
+        f"2. Follow EVERY active skill listed above (read each `SKILL.md` under `{skills_dir}/<skill>/SKILL.md` and read its precomputed scan results under `scan-results/` where applicable).\n"
         "3. Cite exact `file:line` evidence from the diff or codebase for every finding. Drop speculative findings that you cannot confirm in the actual code.\n"
         "4. Compute the **Merge Risk** score from 1 to 5 using the `merge-risk` skill and `blast-radius` evidence.\n\n"
         "## Writing style (ASD-STE100)\n"
@@ -464,11 +472,20 @@ def run_opencode_chain(
     *,
     custom_prompt_file: str = "",
     repo_root: str = ".",
+    scan_statuses: Sequence[Mapping[str, Any]] | None = None,
+    scan_phase: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> bool:
     """Run OpenCode across the model fallback chain with the prompt on stdin (D7, D11)."""
     source = os.environ if env is None else env
     os.makedirs(out_dir, exist_ok=True)
+    effective_statuses = scan_statuses
+    effective_phase = scan_phase
+    if effective_statuses is None and effective_phase is None:
+        if "SCAN_STATUSES" in source or "SCAN_PHASE" in source:
+            effective_statuses = scans.parse_statuses_json(source.get("SCAN_STATUSES", ""))
+            effective_phase = source.get("SCAN_PHASE") if "SCAN_PHASE" in source else "done"
+
     prompt_file = os.path.join(out_dir, "prompt.md")
     prompt_text = build_prompt(
         route_file,
@@ -476,6 +493,8 @@ def run_opencode_chain(
         custom_prompt,
         custom_prompt_file=custom_prompt_file,
         repo_root=repo_root,
+        scan_statuses=effective_statuses,
+        scan_phase=effective_phase,
     )
     with open(prompt_file, "w", encoding="utf-8") as fh:
         fh.write(prompt_text)

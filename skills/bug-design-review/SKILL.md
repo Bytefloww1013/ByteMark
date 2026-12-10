@@ -9,18 +9,19 @@ Review bug-fix PRs by checking whether the fix addresses the root cause cleanly,
 
 ## Steps
 
-1. Run the bundled Bash hotspot scanner and `blast-radius` scanner from the repo root:
+1. Read the precomputed bug hotspot scan and Blast Radius scan that ByteMark wrote before you started:
 
-   ```bash
-   bash "<this-skill-dir>/scripts/bug-hotspot-scan.sh" --repo . --base "origin/<base_ref>"
-   ```
+   - `<this-skill-dir>/scan-results/bug-hotspot-scan.ndjson`
+   - `<skills-dir>/blast-radius/scan-results/blast-scan.ndjson`
 
-   Also run `blast-scan.sh` from the `blast-radius` skill so you have every external caller and contract touched by the fix.
+   Each file holds one JSON object per line, with the ByteMark header on line 1. `bug-hotspot-scan.ndjson` lists `summary` (`code_files`, `test_files`, `tests_modified`), `error_path`, `concurrency`, `state_mutation`, `boundary_op`, and `high_churn_file` records.
+   - Grade `partial`: review the listed records and add `"bug hotspot scan partial"` to `not_checked`.
+   - Grade `failed`: inspect the diff directly and add `"bug hotspot scan failed"` to `not_checked`.
 
 2. **Root cause versus symptom patch.**
    - Trace the reported failure back to the first place invalid state enters or an invariant breaks.
    - Flag defensive guards that silently hide invalid internal state instead of fixing the producer, unless the guarded state is genuinely valid at a system boundary.
-   - Check whether the same bug pattern exists in sibling functions or callers surfaced by `blast-scan.sh`.
+   - Check whether the same bug pattern exists in sibling functions or callers surfaced in `blast-scan.ndjson`.
 
 3. **Inspect likely bug hotspots in the diff.**
    - **Boundary and empty states:** off-by-one loops, empty lists/strings, zero/negative numbers, `null`/`undefined`, missing keys, Unicode/whitespace edge cases.
@@ -34,4 +35,4 @@ Review bug-fix PRs by checking whether the fix addresses the root cause cleanly,
    - Run the targeted test command if available to confirm it passes.
 
 5. **Blast Radius spillover check.**
-   - For every caller or consumer surfaced by `blast-scan.sh`, verify that the changed return value, error behavior, timing, or side effect does not break another code path that relied on the previous behavior.
+   - For every caller or consumer surfaced in `blast-scan.ndjson`, verify that the changed return value, error behavior, timing, or side effect does not break another code path that relied on the previous behavior.

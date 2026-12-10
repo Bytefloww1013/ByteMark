@@ -362,7 +362,7 @@ print(json.dumps(reviews))
                 route.is_trusted_review_author({"user": {"type": "User"}, "author_association": untrusted})
             )
 
-    def test_interim_docs_trigger_adds_skill_and_warns_on_failure(self) -> None:
+    def test_docs_trigger_exact_broad_idempotent_and_d9_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             repo = tmp / "repo"
@@ -375,38 +375,53 @@ print(json.dumps(reviews))
             (repo / "docs" / "guide.md").write_text("See `src/app.ts`.\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
-            # Create origin/main ref matching main
-            head_sha = subprocess.check_output(
-                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
-            ).strip()
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
             subprocess.run(
-                ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", head_sha], check=True
+                ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", base_sha], check=True
             )
             subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feat"], check=True)
             (repo / "src" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "commit", "-qam", "feat: bump x"], check=True)
+            head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
-            self.assertTrue(route._interim_docs_trigger(str(REPO_ROOT), str(repo), "main"))
+            scans_dir = tmp / "scans"
+            hits = route.docs_trigger(str(REPO_ROOT), str(repo), "main", head_sha, str(scans_dir))
+            self.assertEqual(hits, 1)
+            status_file = scans_dir / "docs-drift-review" / "docs-manifest" / "status.json"
+            self.assertTrue(status_file.is_file())
 
-            # Broken docs-bundle.sh logs a warning instead of silently returning 0
+            # D9: a crashing docs-manifest scan warns and adds docs-drift-review so the failure appears in the review
             fake_action = tmp / "fake-action"
-            script = fake_action / "skills" / "docs-drift-review" / "scripts" / "docs-bundle.sh"
-            script.parent.mkdir(parents=True)
-            _write_exec(script, "#!/usr/bin/env bash\necho 'boom' >&2\nexit 126\n")
-            err_buf = io.StringIO()
-            with redirect_stderr(err_buf):
-                hit = route._interim_docs_trigger(str(fake_action), str(repo), "main")
-            self.assertFalse(hit)
-            self.assertIn("::warning::", err_buf.getvalue())
-            self.assertIn("exit code 126", err_buf.getvalue())
+            scan_py = fake_action / "skills" / "docs-drift-review" / "scans" / "docs-manifest.py"
+            scan_py.parent.mkdir(parents=True)
+            scan_py.write_text("import sys\nsys.stderr.write('boom\\n')\nraise SystemExit(1)\n", encoding="utf-8")
+            # Copy workflows so route_pr can load them
+            wf_dir = fake_action / "workflows"
+            wf_dir.mkdir(parents=True)
+            for wf in (REPO_ROOT / "workflows").glob("*.json"):
+                (wf_dir / wf.name).write_text(wf.read_text(encoding="utf-8"), encoding="utf-8")
 
-            # Non-numeric output logs a warning
-            _write_exec(script, "#!/usr/bin/env bash\necho 'not-a-number'\n")
+            prior_file = tmp / "prior.json"
+            issues_file = tmp / "issues.json"
+            prior_file.write_text("[]", encoding="utf-8")
+            issues_file.write_text("[]", encoding="utf-8")
+            ev = _make_event(tmp / "ev.json", "feat: touch code", ["feature"], sha=head_sha)
+            d9_scans_dir = tmp / "d9-scans"
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                "OA_LINKED_ISSUES_FILE": str(issues_file),
+                "OPENCODE_API_KEY": "oc-key",
+                "SCANS_DIR": str(d9_scans_dir),
+            }
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                hit = route._interim_docs_trigger(str(fake_action), str(repo), "main")
-            self.assertFalse(hit)
-            self.assertIn("non-numeric output", err_buf.getvalue())
+                out = route.route_pr(ev, str(fake_action), str(repo), env=env)
+            self.assertIn("docs-drift-review", out["skills"])
+            self.assertEqual(out["scans_dir"], str(d9_scans_dir))
+            self.assertIn("::warning::", err_buf.getvalue())
+            st = json.loads((d9_scans_dir / "docs-drift-review" / "docs-manifest" / "status.json").read_text())
+            self.assertEqual(st["outcome"], "failed")
 
     def test_route_overrides_bot_skip_and_repo_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:

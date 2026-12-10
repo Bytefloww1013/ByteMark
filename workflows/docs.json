@@ -6,5 +6,5 @@
   "agent": "docs-reviewer",
   "model_tier": "light",
   "skills": ["docs-drift-review"],
-  "focus": "Focus strictly on documentation accuracy and catching drift against the code those docs describe using docs-bundle.sh, quote-check.sh, and an independent refuter pass. Skip unrelated code architecture checks."
+  "focus": "Focus strictly on documentation accuracy and catching drift against the code those docs describe using the precomputed docs manifest, quote_check.py, and an independent refuter pass. Skip unrelated code architecture checks."
 }

@@ -1,6 +1,6 @@
 # Docs drift finder brief
 
-Read the bundle JSON produced by `docs-bundle.sh` and compare every affected doc against the PR diff and the current code in the working tree.
+Read the precomputed docs manifest at `<this-skill-dir>/scan-results/docs-manifest.ndjson` and compare every affected doc in the checkout against the PR diff and the current code in the working tree.
 
 ## What to look for
 
@@ -8,10 +8,12 @@ Read the bundle JSON produced by `docs-bundle.sh` and compare every affected doc
 2. **Missing doc updates for new behavior.** New user-facing flags, labels, inputs, outputs, endpoints, or breaking behavior added by the PR when an existing doc explicitly enumerates that list.
 3. **Internal doc contradictions.** Newly edited doc text that contradicts another section of the same doc or the repo's documented conventions.
 
-## Evidence rules
+## Reading order and evidence rules
 
-- Copy every `doc.quote` and `code.quote` verbatim from the file starting at the exact `line` number (strip line numbers and tabs from the bundle text).
-- Never quote from memory; `quote-check.sh` will drop any mismatch.
+- Start with docs that the PR edits directly and docs with exact `cites` matches, opening each file at the cited line numbers.
+- Check docs that match only through `broad` references after exact matches, and only where the listed lines make a concrete claim the diff could invalidate.
+- Copy every `doc.quote` and `code.quote` verbatim from the repository file starting at the exact 1-based `line` number.
+- Never quote from memory; `quote_check.py` drops any mismatch.
 - Skip style nitpicks that do not affect factual accuracy.
 - Classify each finding's severity honestly:
   - `high`: Wrong command, flag, security rule, or default that causes users or CI to fail.

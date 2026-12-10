@@ -8,11 +8,11 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from bytemark import common
+from bytemark import common, scans
 
 MAX_REVIEW_BODY_CHARS = 65536
 TRUNCATION_NOTICE = "\n\n*(Review body truncated to fit GitHub's 65,536-character limit.)*"
@@ -105,6 +105,8 @@ def render_review_markdown(
     body_file: str | Path,
     model_used: str = "unknown",
     *,
+    scan_statuses: Sequence[Mapping[str, Any]] | None = None,
+    scan_phase: str | None = None,
     env: Mapping[str, str] | None = None,
     max_chars: int = MAX_REVIEW_BODY_CHARS,
 ) -> str:
@@ -152,6 +154,19 @@ def render_review_markdown(
         bullet_lines = "\n".join(f"- {note}" for note in guardrail_notes)
         guardrail_block = f"\n**Risk guardrails applied:**\n{bullet_lines}\n"
 
+    # Scan status comes strictly from step outputs (SCAN_STATUSES / SCAN_PHASE), never disk or model text (I4).
+    if scan_statuses is None and scan_phase is None:
+        if "SCAN_STATUSES" in source or "SCAN_PHASE" in source:
+            effective_statuses = scans.parse_statuses_json(source.get("SCAN_STATUSES", ""))
+            effective_phase = source.get("SCAN_PHASE") if "SCAN_PHASE" in source else "done"
+        else:
+            effective_statuses = []
+            effective_phase = None
+    else:
+        effective_statuses = list(scan_statuses or [])
+        effective_phase = scan_phase
+    scans_row, scans_block = scans.render_scan_status(effective_statuses, effective_phase)
+
     state_json = build_state_json(route, result, model_used)
 
     bot_name = common.env_str(source, "BOT_NAME", "ByteMark bot")
@@ -177,9 +192,11 @@ def render_review_markdown(
         f"| **Door** | `{door}` |\n"
         f"| **Review mode** | `{mode}` |\n"
         f"| **Blast Radius** | reach: `{br_reach}`, safety fact: {br_proven} (step {br_step}/5) |\n"
-        f"| **Model** | `{model_used}` |\n\n"
+        f"| **Model** | `{model_used}` |\n"
+        f"{scans_row}\n"
         f"**Safety fact:** {br_fact}\n"
-        f"{guardrail_block}\n"
+        f"{guardrail_block}"
+        f"{scans_block}\n"
         "---\n\n"
     )
     footer_section = f"\n\n<!-- bytemark-state: {state_json} -->\n"

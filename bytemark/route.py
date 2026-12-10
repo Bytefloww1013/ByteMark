@@ -11,11 +11,10 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from bytemark import common
+from bytemark import common, scans
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 STATE_COMMENT_RE = re.compile(r"<!-- (?:bytemark|opencode-action)-state: (\{[^\n]*?\}) -->")
-DIGITS_RE = re.compile(r"^[0-9]+$")
 
 CLOSING_ISSUES_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -314,37 +313,62 @@ def _wf_matches(wf: Mapping[str, Any], labels_set: set[str], title_type: str) ->
     return False
 
 
-def _interim_docs_trigger(action_path: str, repo_root: str, base_ref: str) -> bool:
-    """Interim v1 docs trigger until slice B replaces it with docs-manifest; warns on failure (D9)."""
-    script = os.path.join(action_path, "skills", "docs-drift-review", "scripts", "docs-bundle.sh")
+def docs_trigger_status(
+    action_path: str,
+    repo_root: str,
+    base_ref: str,
+    head_sha: str,
+    scans_dir: str,
+    *,
+    timeout_seconds: float = scans.DEFAULT_TIMEOUT_SECONDS,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Run docs-manifest through the scan runner and return its status, or None outside a git checkout."""
     if not os.path.isdir(os.path.join(repo_root, ".git")):
-        return False
-    if not (os.path.isfile(script) and os.access(script, os.X_OK)):
-        return False
+        return None
+    scan_file = os.path.join(action_path, "skills", "docs-drift-review", "scans", "docs-manifest.py")
+    if not os.path.isfile(scan_file):
+        return None
+    effective_base = base_ref if base_ref.startswith("origin/") else f"origin/{base_ref}"
+    return scans.run_scan(
+        scan_file,
+        repo_root,
+        effective_base,
+        head_sha,
+        scans_dir,
+        skill="docs-drift-review",
+        scan_id="docs-manifest",
+        timeout_seconds=timeout_seconds,
+        env=env,
+    )
 
-    try:
-        proc = subprocess.run(
-            [script, "--repo", repo_root, "--base", f"origin/{base_ref}", "--count-only"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        common.warn(f"docs-bundle.sh --count-only failed to run: {exc}")
-        return False
 
-    if proc.returncode != 0:
-        err_line = (proc.stderr.strip().splitlines() or [""])[0][:160]
-        detail = f": {err_line}" if err_line else ""
-        common.warn(f"docs-bundle.sh --count-only failed with exit code {proc.returncode}{detail}")
-        return False
-
-    raw = proc.stdout.strip()
-    if not DIGITS_RE.match(raw):
-        common.warn(f"docs-bundle.sh --count-only returned non-numeric output: {raw!r}")
-        return False
-    return int(raw) >= 1
+def docs_trigger(
+    action_path: str,
+    repo_root: str,
+    base_ref: str,
+    head_sha: str,
+    scans_dir: str,
+    *,
+    timeout_seconds: float = scans.DEFAULT_TIMEOUT_SECONDS,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Run docs-manifest once and return the emitted doc record count (0 outside a git checkout)."""
+    status = docs_trigger_status(
+        action_path,
+        repo_root,
+        base_ref,
+        head_sha,
+        scans_dir,
+        timeout_seconds=timeout_seconds,
+        env=env,
+    )
+    if status is None:
+        return 0
+    for entry in status.get("kinds") or []:
+        if isinstance(entry, Mapping) and entry.get("kind") == "doc":
+            return int(entry.get("emitted") or 0)
+    return 0
 
 
 def route_pr(
@@ -475,9 +499,6 @@ def route_pr(
         str(wf["focus"]) for wf in matched if wf.get("focus") is not None and wf.get("focus") is not False
     )
 
-    if primary_wf != "docs" and _interim_docs_trigger(action_path, repo_root, pr_base_ref):
-        skills_set.add("docs-drift-review")
-
     extra_skills_raw = common.env_str(source, "EXTRA_SKILLS", "")
     if extra_skills_raw:
         for item in extra_skills_raw.split(","):
@@ -488,8 +509,6 @@ def route_pr(
     agent_override = common.env_str(source, "AGENT_OVERRIDE", "")
     if agent_override:
         agent = agent_override
-
-    skills = sorted(skills_set)
 
     prior_bodies = fetch_prior_bodies(repo, pr_number, env=source)
     prior_state = extract_prior_state(prior_bodies)
@@ -541,6 +560,51 @@ def route_pr(
         skip_final = True
         skip_final_reason = "prior review was low risk and skip-clean-rereview is enabled"
 
+    scans_dir = common.env_str(source, "SCANS_DIR")
+    if not scans_dir:
+        runner_tmp = common.env_str(source, "RUNNER_TEMP")
+        if runner_tmp:
+            scans_dir = os.path.join(runner_tmp, "bytemark-scans")
+        else:
+            scans_dir = tempfile.mkdtemp(prefix="bytemark-scans.")
+
+    if not skip_final and primary_wf != "docs" and "docs-drift-review" not in skills_set:
+        try:
+            scan_timeout = float(
+                common.env_str(source, "SCAN_TIMEOUT_SECONDS", str(scans.DEFAULT_TIMEOUT_SECONDS))
+            )
+            if scan_timeout <= 0:
+                scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
+        except ValueError as exc:
+            common.warn(f"Invalid SCAN_TIMEOUT_SECONDS ({exc}); using default {scans.DEFAULT_TIMEOUT_SECONDS}s.")
+            scan_timeout = float(scans.DEFAULT_TIMEOUT_SECONDS)
+
+        doc_status = docs_trigger_status(
+            action_path,
+            repo_root,
+            pr_base_ref,
+            pr_head_sha,
+            scans_dir,
+            timeout_seconds=scan_timeout,
+            env=source,
+        )
+        if doc_status is not None:
+            doc_hits = 0
+            for entry in doc_status.get("kinds") or []:
+                if isinstance(entry, Mapping) and entry.get("kind") == "doc":
+                    doc_hits = int(entry.get("emitted") or 0)
+                    break
+            if doc_status.get("outcome") != "ok":
+                common.warn(
+                    f"docs-manifest scan did not succeed ({doc_status.get('outcome')}); "
+                    "adding docs-drift-review so the scan failure is reported."
+                )
+                skills_set.add("docs-drift-review")
+            elif doc_hits >= 1:
+                skills_set.add("docs-drift-review")
+
+    skills = sorted(skills_set)
+
     return {
         "skip": skip_final,
         "skip_reason": skip_final_reason,
@@ -566,6 +630,7 @@ def route_pr(
         "model_chain": model_chain,
         "review_mode": review_mode,
         "prior_state": prior_state,
+        "scans_dir": scans_dir,
     }
 
 
