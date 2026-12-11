@@ -214,7 +214,8 @@ def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: s
     if not isinstance(br, dict):
         br = {}
     parsed_proof_step = _parse_proof_step(br.get("proof_step"))
-    br_proven = br.get("proven") is True and parsed_proof_step is not None and parsed_proof_step >= 4
+    normalized_proof_step = parsed_proof_step if parsed_proof_step is not None and 1 <= parsed_proof_step <= 5 else 1
+    br_proven = br.get("proven") is True and 4 <= normalized_proof_step <= 5
 
     notes: list[str] = []
     risk = raw_risk_int
@@ -252,7 +253,7 @@ def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: s
             "blast_radius": {
                 "reach": br.get("reach") if br.get("reach") is not None else "unknown",
                 "safety_fact": br.get("safety_fact") if br.get("safety_fact") is not None else "unproven",
-                "proof_step": br.get("proof_step") if br.get("proof_step") is not None else 1,
+                "proof_step": normalized_proof_step,
                 "proven": br_proven,
             },
             "risk_breakdown": data.get("risk_breakdown") if data.get("risk_breakdown") is not None else {},
@@ -538,7 +539,7 @@ def run_opencode_chain(
         err_out = os.path.join(out_dir, f"attempt-{idx}.err")
 
         common.notice(
-            f"Running OpenCode model chain candidate {idx}/{len(models)} with model '{model}' and agent '{agent}'."
+            f"Running OpenCode model {idx}/{len(models)} in the model chain ('{model}', agent '{agent}')."
         )
 
         cmd = [
@@ -612,7 +613,7 @@ def run_opencode_chain(
 
         if rc != 0:
             common.warn(
-                f"Model '{model}' exited with status {rc}; falling back if another candidate model is available."
+                f"Model '{model}' exited with status {rc}; falling back if another model is available in the model chain."
             )
             common.append_ndjson_line(
                 attempts_file,
@@ -695,7 +696,7 @@ def run_opencode_chain(
         )
         return True
 
-    common.error(f"All {len(models)} candidate model(s) failed to produce a valid review.")
+    common.error(f"All {len(models)} model(s) in the model chain failed to produce a valid review.")
     return False
 
 
