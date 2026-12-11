@@ -323,6 +323,20 @@ def load_custom_prompt(
     return "\n\n".join(parts)
 
 
+def _rereview_instructions(base_ref: str, prior_sha: str, bash_denied: bool) -> str:
+    """Return the per-mode re-review steps; without bash they point at the shared patch, not at git."""
+    if bash_denied:
+        return (
+            "- For every re-review mode: read the shared PR patch named in step 1 of the required process, verify "
+            "whether every previously open finding is genuinely resolved, and look for newly introduced risk."
+        )
+    return (
+        f"- For `full-rereview`: inspect the full diff `git diff origin/{base_ref}...HEAD` AND verify whether every previously open finding is genuinely resolved without weakening tests or hiding errors.\n"
+        f"- For `delta-rereview`: focus on `git diff {prior_sha}..HEAD` and verify every previously open medium finding plus any newly introduced risk.\n"
+        f"- For `quick-rereview`: inspect `git diff {prior_sha}..HEAD` for new regressions or newly touched sensitive paths; keep the report brief if everything remains clean."
+    )
+
+
 def _bash_denied_inspect_step(skills_dir: str, base_ref: str, *, rereview: bool) -> str:
     """Return step 1 of the review process for a review that cannot run shell commands."""
     patch = sandbox.review_patch_path(skills_dir)
@@ -334,7 +348,8 @@ def _bash_denied_inspect_step(skills_dir: str, base_ref: str, *, rereview: bool)
         )
     step = (
         f"1. Bash is denied for this review, so do not run shell commands. Read the PR patch at `{patch}` with the "
-        f"read tool. It holds `git diff origin/{base_ref}...HEAD`, cut at {sandbox.REVIEW_PATCH_MAX_BYTES // 1024} KiB. "
+        f"read tool, in pages with `offset` and `limit` until its last line. It holds `git diff origin/{base_ref}...HEAD`, "
+        f"cut at {sandbox.REVIEW_PATCH_MAX_BYTES // 1024} KiB. "
         "If it ends before the last file of the PR, say which files you could not review. Read changed files "
         "for context. Never modify files.\n"
     )
@@ -416,9 +431,7 @@ def build_prompt(
             "- Previously open findings to verify:\n"
             f"{prior_open}\n\n"
             "Re-review instructions:\n"
-            f"- For `full-rereview`: inspect the full diff `git diff origin/{base_ref}...HEAD` AND verify whether every previously open finding is genuinely resolved without weakening tests or hiding errors.\n"
-            f"- For `delta-rereview`: focus on `git diff {prior_sha}..HEAD` and verify every previously open medium finding plus any newly introduced risk.\n"
-            f"- For `quick-rereview`: inspect `git diff {prior_sha}..HEAD` for new regressions or newly touched sensitive paths; keep the report brief if everything remains clean."
+            f"{_rereview_instructions(base_ref, prior_sha, bash_denied)}"
         )
 
     if door == "one-way-door":

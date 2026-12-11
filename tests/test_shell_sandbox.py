@@ -824,7 +824,9 @@ class TestPatchWithoutBash(unittest.TestCase):
             self.assertNotIn("re-review mode", prompt)
             rereview = tmp / "rereview.json"
             rereview.write_text(json.dumps({**SAMPLE_ROUTE, "review_mode": "delta-rereview", "prior_state": {"reviewed_sha": "a" * 40}}), encoding="utf-8")
-            self.assertIn("covers the full PR, not only the commits since", run_opencode.build_prompt(str(rereview), str(iso), bash_denied=True))
+            rereview_prompt = run_opencode.build_prompt(str(rereview), str(iso), bash_denied=True)
+            self.assertIn("covers the full PR, not only the commits since", rereview_prompt)
+            self.assertNotIn("git diff", rereview_prompt)
             # With bash, the prompt keeps the git commands.
             self.assertIn("Inspect the PR diff using local git commands", run_opencode.build_prompt(str(route), str(iso)))
 
@@ -1246,17 +1248,21 @@ class TestLiveShellSandbox(unittest.TestCase):
             try:
                 run.start(settle=False)
                 res = run.api("shell.create", {"command": f"touch {marker}", "cwd": str(run.ws)})
+                server_log = ""
                 if res.returncode == 0:
                     out_file = Path(json.loads(res.stdout)["data"]["file"])
                     _wait_for(out_file, "\n", 5.0)  # keep OpenCode alive while the wrapper runs
                     time.sleep(1.0)
+                else:
+                    # The API answers a hook refusal with a generic error; the refusal itself is in the server log.
+                    server_log = run.server_log_until("bytemark-scrub-env", 15.0)
             finally:
                 run.stop()
             self.assertFalse(marker.exists(), "an early shell command ran outside the sandbox")
             if res.returncode == 0:
                 self.assertEqual(json.loads(res.stdout)["data"]["shell"], run.wrapper, res.stdout)
             else:
-                self.assertIn("bytemark-scrub-env", res.stderr + res.stdout, "the API error is not the plugin's refusal")
+                self.assertIn("bytemark-scrub-env", res.stderr + res.stdout + server_log, "the API error is not the plugin's refusal")
 
     def test_run_step_refuses_to_start_when_the_wrapper_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1336,9 +1342,10 @@ class TestLiveModelToolPermission(unittest.TestCase):
     # The command names neither marker in full, so a marker in a request can only come from the tool's output.
     COMMAND = "python3 -m unittest -v test_fixture 2>&1 | grep -o 'FIXTURE_TEST_RA[N]'; echo GIT_HEAD=$(git log -1 --format=%H)"
 
-    def _review(self, td: str, **kwargs: Any) -> tuple[LiveRun, StubProvider, bool, str]:
+    def _review(self, td: str, extra_calls: list[tuple[str, dict[str, Any]]] = (), **kwargs: Any) -> tuple[LiveRun, StubProvider, bool, str]:
         tmp = Path(td)
-        with StubProvider(self.COMMAND) as stub:
+        calls = [("bash", {"command": self.COMMAND, "description": "Run the fixture test and read git"}), *extra_calls]
+        with StubProvider(calls) as stub:
             run = LiveRun(self, tmp, worktree=False, custom_config=_stub_config(stub.base_url), **kwargs)
             route = json.loads(run.route.read_text(encoding="utf-8"))
             run.route.write_text(json.dumps({**route, "model_chain": [STUB_MODEL]}), encoding="utf-8")
@@ -1377,9 +1384,9 @@ class TestLiveModelToolPermission(unittest.TestCase):
                     self.fail(msg)
                 self.skipTest(msg)
             self.assertTrue(ok, log[-3000:])
-            self.assertIn("bash", stub.offered_tools())
+            self.assertIn("execute", stub.offered_tools())
             output = self._tool_output(stub, log)
-            self.assertNotIn("is_error", {k for k, v in (stub.tool_result() or {}).items() if v is True}, output)
+            self.assertFalse((stub.tool_result() or {}).get("is_error"), output)
             self.assertIn("FIXTURE_TEST_RAN", output)
             self.assertIn(f"GIT_HEAD={run.head}", output)
             self.assertNotIn(run.key, output)
@@ -1397,19 +1404,28 @@ class TestLiveModelToolPermission(unittest.TestCase):
 
     def test_denied_review_records_the_refusal_and_reads_the_patch_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            run, stub, ok, log = self._review(td, allow_bash=False)
+            patch = sandbox.review_patch_path(str(Path(td) / "runner-temp" / "opencode-home" / ".config" / "opencode" / "skills"))
+            run, stub, ok, log = self._review(td, [("read", {"path": patch})], allow_bash=False)
             self.assertEqual(run.mode, sandbox.MODE_DENY)
             prompt = (Path(td) / "run-out" / "prompt.md").read_text(encoding="utf-8")
             self.assertIn("Read the PR patch at", prompt)
             self.assertNotIn("FIXTURE_TEST_RAN", json.dumps(stub.requests))
             self.assertNotIn(f"GIT_HEAD={run.head}", json.dumps(stub.requests))
-            if "bash" in stub.offered_tools():
-                # OpenCode offered the tool, so the permission check must have answered the call with a refusal.
-                output = self._tool_output(stub, log)
-                self.assertRegex(output.lower(), r"denied|reject|not allowed|permission", output)
-            else:
-                # OpenCode removed the denied tool from the model's tool list, so no call could reach a shell.
-                self.assertTrue(stub.requests, f"the stub model was never called: {log[-3000:]}")
+            # OpenCode 2.4.5 drops its shell tool (`execute`) from the model's list and answers the call with an error.
+            self.assertTrue({"execute", "bash"}.isdisjoint(stub.offered_tools()), stub.offered_tools())
+            refusal = stub.tool_result(0)
+            self.assertIsNotNone(refusal, f"OpenCode sent no tool result for the shell call: {log[-3000:]}")
+            assert refusal is not None
+            self.assertTrue(refusal.get("is_error"), refusal)
+            self.assertIn("is currently available", tool_result_text(refusal) or json.dumps(refusal))
+            # The read tool opens the patch prepare shared, under the deny config.
+            self.assertIn("path", stub.tool_schema("read").get("properties", {}))
+            read = stub.tool_result(1)
+            self.assertIsNotNone(read, f"OpenCode sent no tool result for the read call: {log[-3000:]}")
+            assert read is not None
+            self.assertFalse(read.get("is_error"), read)
+            self.assertIn("+x = 2", tool_result_text(read))
+            self.assertTrue(ok, log[-3000:])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """A local stand-in for the Anthropic Messages API, for live OpenCode tests that must not reach a real model.
 
-The stub answers the first request that offers tools with one `bash` tool call, then ends the turn once the
-tool result comes back. It records every request, so a test can read the tool list the model saw and the tool
+The stub answers each request that offers tools with the next tool call from its list, then ends the turn
+once every call has a tool result. It records every request, so a test can read the tool list the model saw and the tool
 result OpenCode returned. It uses dummy data only.
 """
 
@@ -12,7 +12,6 @@ import json
 import threading
 from typing import Any
 
-TOOL_USE_ID = "toolu_bytemark_stub_1"
 FINAL_TEXT = (
     "## Summary\nStub review of dummy data.\n\n## Action items\nNone.\n\n"
     "```opencode-review-result\n"
@@ -26,13 +25,17 @@ def _sse(event: str, data: dict[str, Any]) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
 
 
-def _tool_result(messages: list[Any]) -> dict[str, Any] | None:
+def _tool_id(index: int) -> str:
+    return f"toolu_bytemark_stub_{index}"
+
+
+def _tool_result(messages: list[Any], tool_id: str) -> dict[str, Any] | None:
     for message in messages:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             continue
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") == TOOL_USE_ID:
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") == tool_id:
                 return block
     return None
 
@@ -49,8 +52,8 @@ def tool_result_text(block: dict[str, Any]) -> str:
 class StubProvider:
     """Serve the stub on 127.0.0.1 in a thread; `requests` holds each request body in order."""
 
-    def __init__(self, command: str) -> None:
-        self.command = command
+    def __init__(self, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        self.calls = calls
         self.requests: list[dict[str, Any]] = []
         stub = self
 
@@ -86,7 +89,9 @@ class StubProvider:
         self.server.server_close()
 
     def reply(self, body: dict[str, Any]) -> bytes:
-        wants_tool = bool(body.get("tools")) and _tool_result(body.get("messages") or []) is None
+        messages = body.get("messages") or []
+        answered = sum(1 for i in range(len(self.calls)) if _tool_result(messages, _tool_id(i)) is not None)
+        wants_tool = bool(body.get("tools")) and answered < len(self.calls)
         start = {
             "type": "message_start",
             "message": {
@@ -102,10 +107,11 @@ class StubProvider:
         }
         out = _sse("message_start", start)
         if wants_tool:
-            tool_input = json.dumps({"command": self.command, "description": "Run the fixture test and read git"})
+            name, tool_input_obj = self.calls[answered]
+            tool_input = json.dumps(tool_input_obj)
             out += _sse(
                 "content_block_start",
-                {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": TOOL_USE_ID, "name": "bash", "input": {}}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": _tool_id(answered), "name": name, "input": {}}},
             )
             out += _sse("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": tool_input}})
             stop_reason = "tool_use"
@@ -121,9 +127,16 @@ class StubProvider:
     def offered_tools(self) -> set[str]:
         return {str(t.get("name")) for body in self.requests for t in (body.get("tools") or []) if isinstance(t, dict)}
 
-    def tool_result(self) -> dict[str, Any] | None:
+    def tool_schema(self, name: str) -> dict[str, Any]:
         for body in self.requests:
-            block = _tool_result(body.get("messages") or [])
+            for tool in body.get("tools") or []:
+                if isinstance(tool, dict) and tool.get("name") == name:
+                    return dict(tool.get("input_schema") or {})
+        return {}
+
+    def tool_result(self, index: int = 0) -> dict[str, Any] | None:
+        for body in self.requests:
+            block = _tool_result(body.get("messages") or [], _tool_id(index))
             if block is not None:
                 return block
         return None
