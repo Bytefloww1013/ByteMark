@@ -32,7 +32,7 @@ CONVENTIONS = (
     "CLAUDE.md",
     "docs/README.md",
     "docs/directives/writing-docs.md",
-    ".byte-stack/references/byte-docs-review/criteria.md",
+    ".byte-stack/references/docs-review/criteria.md",
 )
 
 

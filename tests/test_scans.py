@@ -272,6 +272,10 @@ class TestSkillsScriptsPortedScenarios(unittest.TestCase):
             (repo / "src" / "core").mkdir(parents=True)
             (repo / "docs").mkdir(parents=True)
             (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            for criteria_dir in ("docs-review", "byte-docs-review"):
+                criteria = repo / ".byte-stack" / "references" / criteria_dir / "criteria.md"
+                criteria.parent.mkdir(parents=True)
+                criteria.write_text("# Criteria\n", encoding="utf-8")
             (repo / "src" / "core" / "hot.ts").write_text("export const n = 0;\n", encoding="utf-8")
             (repo / "docs" / "guide.md").write_text(
                 "---\n"
@@ -309,6 +313,8 @@ class TestSkillsScriptsPortedScenarios(unittest.TestCase):
             docs = [r for r in d_recs if r["kind"] == "doc"]
             convs = [r["path"] for r in d_recs if r["kind"] == "convention"]
             self.assertIn("AGENTS.md", convs)
+            self.assertIn(".byte-stack/references/docs-review/criteria.md", convs)
+            self.assertNotIn(".byte-stack/references/byte-docs-review/criteria.md", convs)
             self.assertEqual(len(docs), 1)
             self.assertIn("src/core/hot.ts: 5", docs[0]["cites"])
             self.assertIn("src/core/*.ts (1 changed file): 3", docs[0]["broad"])
