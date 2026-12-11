@@ -24,6 +24,8 @@ SEVERITY_RANKS: dict[str, int] = {
 }
 RANK_TO_SEVERITY = ("none", "low", "medium", "high", "critical")
 KILL_GRACE_SECONDS = 2.0
+# A review without bash runs no code, so its proof stops at step 3: the failure path walked in code it read.
+DENIED_MAX_PROOF_STEP = 3
 
 RESULT_FENCE_START_RE = re.compile(r"^```opencode-review-result[ \t]*$")
 FENCE_END_RE = re.compile(r"^```[ \t]*$")
@@ -203,8 +205,13 @@ def _parse_proof_step(value: Any) -> int | None:
     return None
 
 
-def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: str = "unspecified") -> dict[str, Any]:
-    """Validate structured review JSON and apply deterministic Merge Risk floor guardrails."""
+def validate_and_normalize_result(
+    result_input: str | Mapping[str, Any], door: str = "unspecified", *, bash_denied: bool = False
+) -> dict[str, Any]:
+    """Validate structured review JSON and apply deterministic Merge Risk floor guardrails.
+
+    With bash_denied the review ran no commands, so a proof step above 3 is capped at 3 and never counts as proven.
+    """
     if isinstance(result_input, str):
         try:
             data = json.loads(result_input)
@@ -245,9 +252,14 @@ def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: s
         br = {}
     parsed_proof_step = _parse_proof_step(br.get("proof_step"))
     normalized_proof_step = parsed_proof_step if parsed_proof_step is not None and 1 <= parsed_proof_step <= 5 else 1
+    notes: list[str] = []
+    if bash_denied and normalized_proof_step > DENIED_MAX_PROOF_STEP:
+        normalized_proof_step = DENIED_MAX_PROOF_STEP
+        notes.append(
+            f"Capped the Blast Radius proof step at {DENIED_MAX_PROOF_STEP} because bash was denied for this review."
+        )
     br_proven = br.get("proven") is True and 4 <= normalized_proof_step <= 5
 
-    notes: list[str] = []
     risk = raw_risk_int
     if effective_sev == "critical" and raw_risk_int < 5:
         risk = 5
@@ -323,8 +335,13 @@ def load_custom_prompt(
     return "\n\n".join(parts)
 
 
-def _rereview_instructions(base_ref: str, prior_sha: str, bash_denied: bool) -> str:
+def _rereview_instructions(base_ref: str, prior_sha: str, bash_denied: bool, patch_shared: bool) -> str:
     """Return the per-mode re-review steps; without bash they point at the shared patch, not at git."""
+    if bash_denied and not patch_shared:
+        return (
+            "- For every re-review mode: No PR patch is available, as step 1 of the required process says. Verify "
+            "previously open findings only in files you read, and list each one you cannot verify under `not_checked`."
+        )
     if bash_denied:
         return (
             "- For every re-review mode: read the shared PR patch named in step 1 of the required process, verify "
@@ -340,19 +357,25 @@ def _rereview_instructions(base_ref: str, prior_sha: str, bash_denied: bool) -> 
 def _bash_denied_inspect_step(skills_dir: str, base_ref: str, *, rereview: bool) -> str:
     """Return step 1 of the review process for a review that cannot run shell commands."""
     patch = sandbox.review_patch_path(skills_dir)
+    no_proof = (
+        "   You cannot run code or tests, so set `blast_radius.proof_step` to 3 or less and `blast_radius.proven` to "
+        "false, and list the executed proof under `not_checked`. This overrides any instruction below to run code "
+        "or tests.\n"
+    )
     if not os.path.isfile(patch):
         return (
             "1. Bash is denied for this review and no PR patch is available. Start `## Summary` with the sentence "
             "\"The review could not read the PR diff.\" Report only findings you confirm in files you read, and do not "
             "recommend a merge.\n"
-        )
+        ) + no_proof
     step = (
         f"1. Bash is denied for this review, so do not run shell commands. Read the PR patch at `{patch}` with the "
         f"read tool, in pages with `offset` and `limit` until its last line. It holds `git diff origin/{base_ref}...HEAD`, "
         f"cut at {sandbox.REVIEW_PATCH_MAX_BYTES // 1024} KiB. "
-        "If it ends before the last file of the PR, say which files you could not review. Read changed files "
-        "for context. Never modify files.\n"
-    )
+        f"If its last line starts with `{sandbox.REVIEW_PATCH_CUT_MARKER}`, the rest of the PR diff is missing: do not "
+        "report the review as complete, and list the missing rest of the diff under `not_checked`. Read changed "
+        "files for context. Never modify files.\n"
+    ) + no_proof
     if rereview:
         step += (
             "   This patch covers the full PR, not only the commits since the previously reviewed SHA. Use it for "
@@ -378,6 +401,7 @@ def build_prompt(
     """
     route = common.read_json_file(route_file)
     skills_dir = os.path.join(isolated_home, ".config", "opencode", "skills")
+    patch_shared = os.path.isfile(sandbox.review_patch_path(skills_dir))
 
     workflow = route.get("primary_workflow") or ""
     matched = ", ".join(route.get("matched_workflows") or [])
@@ -431,7 +455,7 @@ def build_prompt(
             "- Previously open findings to verify:\n"
             f"{prior_open}\n\n"
             "Re-review instructions:\n"
-            f"{_rereview_instructions(base_ref, prior_sha, bash_denied)}"
+            f"{_rereview_instructions(base_ref, prior_sha, bash_denied, patch_shared)}"
         )
 
     if door == "one-way-door":
@@ -816,7 +840,7 @@ def run_opencode_chain(
             continue
 
         try:
-            normalized = validate_and_normalize_result(raw_result, door)
+            normalized = validate_and_normalize_result(raw_result, door, bash_denied=shell_mode == sandbox.MODE_DENY)
         except ValueError as exc:
             validate_err = os.path.join(out_dir, f"validate-{idx}.err")
             with open(validate_err, "w", encoding="utf-8", errors="replace") as fh:

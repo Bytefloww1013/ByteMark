@@ -455,6 +455,16 @@ class TestSetupShell(unittest.TestCase):
             Path(paths.config).write_text(json.dumps({"deny": False}), encoding="utf-8")
             with self.assertRaisesRegex(sandbox.SandboxError, "does not enforce deny"):
                 sandbox.require_shell_state(str(iso))
+            # A different executable at the wrapper path is not the wrapper prepare installed.
+            Path(paths.config).write_text(json.dumps({"deny": True}), encoding="utf-8")
+            Path(wrapper).write_text('#!/bin/sh\nexec /bin/sh "$@"\n', encoding="utf-8")
+            os.chmod(wrapper, 0o700)
+            with self.assertRaisesRegex(sandbox.SandboxError, "does not match the wrapper prepare installed"):
+                sandbox.require_shell_state(str(iso))
+            # A state file without the wrapper digest proves nothing about the wrapper.
+            Path(paths.state).write_text(json.dumps({"mode": "deny", "wrapper": wrapper}), encoding="utf-8")
+            with self.assertRaisesRegex(sandbox.SandboxError, "does not match the wrapper prepare installed"):
+                sandbox.require_shell_state(str(iso))
             # The operator's explicit opt-in needs no wrapper.
             sandbox.write_state(str(iso), sandbox.MODE_UNSANDBOXED, "")
             self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_UNSANDBOXED, ""))
@@ -839,7 +849,10 @@ class TestPatchWithoutBash(unittest.TestCase):
             path, truncated = sandbox.share_review_patch(str(big), str(tmp / "skills"), max_bytes=100)
             self.assertTrue(truncated)
             data = Path(path).read_bytes()
-            self.assertLessEqual(len(data), 100)
+            # The bound holds for the patch bytes; the cut marker line follows them.
+            patch_part = data[: data.rindex(sandbox.REVIEW_PATCH_CUT_MARKER.encode())]
+            self.assertLessEqual(len(patch_part), 100)
+            self.assertTrue(patch_part.endswith(b"\n"))
             self.assertTrue(data.endswith(b"\n"))
             self.assertEqual(sandbox.share_review_patch(str(tmp / "missing.diff"), str(tmp / "skills2")), ("", False))
             with quiet() as out:
@@ -850,6 +863,95 @@ class TestPatchWithoutBash(unittest.TestCase):
             prompt = run_opencode.build_prompt(str(route), str(tmp / "iso-without-patch"), bash_denied=True)
             self.assertIn("no PR patch is available", prompt)
             self.assertIn("The review could not read the PR diff.", prompt)
+
+    def test_truncated_patch_ends_with_a_marker_the_prompt_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            trusted = tmp / "big.diff"
+            trusted.write_text("+line\n" * 1000, encoding="utf-8")
+            before = trusted.read_bytes()
+            skills = tmp / "iso" / ".config" / "opencode" / "skills"
+            path, truncated = sandbox.share_review_patch(str(trusted), str(skills), max_bytes=100)
+            self.assertTrue(truncated)
+            shared = Path(path).read_text(encoding="utf-8")
+            body, _, last = shared.rstrip("\n").rpartition("\n")
+            self.assertTrue(last.startswith(sandbox.REVIEW_PATCH_CUT_MARKER), last)
+            self.assertLessEqual(len((body + "\n").encode()), 100)
+            self.assertTrue(before.startswith((body + "\n").encode()))
+            # The post step reads the trusted diff, which stays whole.
+            self.assertEqual(trusted.read_bytes(), before)
+            route = tmp / "route.json"
+            route.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            prompt = run_opencode.build_prompt(str(route), str(tmp / "iso"), bash_denied=True)
+            self.assertIn(sandbox.REVIEW_PATCH_CUT_MARKER, prompt)
+            self.assertIn("`not_checked`", prompt)
+            # A patch under the bound carries no marker.
+            small = tmp / "small.diff"
+            small.write_text("+x = 2\n", encoding="utf-8")
+            path, truncated = sandbox.share_review_patch(str(small), str(tmp / "skills-small"))
+            self.assertFalse(truncated)
+            self.assertEqual(Path(path).read_text(encoding="utf-8"), "+x = 2\n")
+
+    def test_empty_patch_is_treated_as_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            empty = tmp / "empty.diff"
+            empty.write_bytes(b"")
+            iso = tmp / "iso"
+            skills = iso / ".config" / "opencode" / "skills"
+            stale = Path(sandbox.review_patch_path(str(skills)))
+            stale.parent.mkdir(parents=True)
+            stale.write_text("+stale\n", encoding="utf-8")
+            self.assertEqual(sandbox.share_review_patch(str(empty), str(skills)), ("", False))
+            self.assertFalse(stale.exists(), "a stale patch copy would still be offered to the model")
+            with quiet() as out:
+                prepare_config._share_patch_without_bash(str(empty), str(skills))
+            self.assertIn("must report that it lacks the diff", out.getvalue())
+            route = tmp / "route.json"
+            route.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            prompt = run_opencode.build_prompt(str(route), str(iso), bash_denied=True)
+            self.assertIn("The review could not read the PR diff.", prompt)
+
+    def test_denied_prompt_caps_the_proof_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            prior = {"reviewed_sha": "a" * 40}
+            route = tmp / "route.json"
+            route.write_text(
+                json.dumps({**SAMPLE_ROUTE, "door": "one-way-door", "review_mode": "delta-rereview", "prior_state": prior}),
+                encoding="utf-8",
+            )
+            cap = "set `blast_radius.proof_step` to 3 or less and `blast_radius.proven` to false"
+            no_patch = run_opencode.build_prompt(str(route), str(tmp / "iso-without-patch"), bash_denied=True)
+            self.assertIn(cap, no_patch)
+            self.assertNotIn("read the shared PR patch", no_patch)
+            self.assertIn("No PR patch is available", no_patch)
+            iso = tmp / "iso"
+            patch = Path(sandbox.review_patch_path(str(iso / ".config" / "opencode" / "skills")))
+            patch.parent.mkdir(parents=True)
+            patch.write_text("+x = 2\n", encoding="utf-8")
+            with_patch = run_opencode.build_prompt(str(route), str(iso), bash_denied=True)
+            self.assertIn(cap, with_patch)
+            self.assertIn("read the shared PR patch", with_patch)
+            # With bash, the one-way-door duty to run code stays and nothing caps it.
+            self.assertNotIn(cap, run_opencode.build_prompt(str(route), str(iso)))
+
+    def test_denied_review_cannot_claim_executed_proof(self) -> None:
+        claimed = {
+            "merge_risk": 2,
+            "max_severity": "none",
+            "verdict": "CLEAN",
+            "blast_radius": {"reach": "x", "safety_fact": "y", "proof_step": 4, "proven": True},
+            "findings": [],
+        }
+        denied = run_opencode.validate_and_normalize_result(claimed, door="one-way-door", bash_denied=True)
+        self.assertEqual(denied["blast_radius"]["proof_step"], 3)
+        self.assertFalse(denied["blast_radius"]["proven"])
+        self.assertEqual(denied["merge_risk"], 4)
+        allowed = run_opencode.validate_and_normalize_result(claimed, door="one-way-door")
+        self.assertEqual(allowed["blast_radius"]["proof_step"], 4)
+        self.assertTrue(allowed["blast_radius"]["proven"])
+        self.assertEqual(allowed["merge_risk"], 2)
 
 
 class TestPluginShellModes(unittest.TestCase):

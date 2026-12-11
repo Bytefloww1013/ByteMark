@@ -11,6 +11,7 @@ It then runs the wrapper on a smoke command. If that fails, bash is denied for t
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -51,6 +52,8 @@ HOST_IPC_PATHS = ("/run/user", "/var/run/docker.sock", "/run/docker.sock")
 REVIEW_PATCH_DIRNAME = "bytemark-review-patch"
 REVIEW_PATCH_FILENAME = "pr.diff"
 REVIEW_PATCH_MAX_BYTES = 512 * 1024
+# The last line of a shared patch that was cut. A git diff line never starts with "[".
+REVIEW_PATCH_CUT_MARKER = "[bytemark: the PR patch was cut here]"
 
 PROBE_MARKER = "bytemark-sandbox-ok"
 PROBE_TIMEOUT_SECONDS = 60
@@ -635,18 +638,27 @@ def review_patch_path(skills_dir: str) -> str:
 def share_review_patch(diff_file: str, skills_dir: str, max_bytes: int = REVIEW_PATCH_MAX_BYTES) -> tuple[str, bool]:
     """Copy at most max_bytes of the trusted PR patch where the read tool can open it; return (path, truncated).
 
-    Return ("", False) when there is no patch to share.
+    Return ("", False) when there is no patch to share, or when it is empty, and remove any earlier copy. A cut copy
+    ends with a REVIEW_PATCH_CUT_MARKER line, after the at most max_bytes of patch it holds.
     """
-    if not diff_file or not os.path.isfile(diff_file):
+    dest = review_patch_path(skills_dir)
+    data = b""
+    if diff_file and os.path.isfile(diff_file):
+        with open(diff_file, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+    if not data:
+        if os.path.lexists(dest):
+            os.unlink(dest)
         return "", False
-    with open(diff_file, "rb") as fh:
-        data = fh.read(max_bytes + 1)
     truncated = len(data) > max_bytes
     if truncated:
         data = data[:max_bytes]
         cut = data.rfind(b"\n")
-        data = data[: cut + 1] if cut >= 0 else data
-    dest = review_patch_path(skills_dir)
+        data = data[: cut + 1] if cut >= 0 else data + b"\n"
+        data += (
+            f"{REVIEW_PATCH_CUT_MARKER} The patch is larger than {max_bytes // 1024} KiB. "
+            "The rest of the PR diff is not in this file.\n"
+        ).encode()
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "wb") as fh:
         fh.write(data)
@@ -654,14 +666,26 @@ def share_review_patch(diff_file: str, skills_dir: str, max_bytes: int = REVIEW_
 
 
 def write_state(isolated_home: str, mode: str, wrapper: str) -> None:
-    """Record the shell mode for the run step, which passes it to the OpenCode plugin."""
+    """Record the shell mode for the run step, which passes it to the OpenCode plugin.
+
+    With a wrapper, also record the SHA-256 of the file prepare just installed, so the run step can tell it apart
+    from any other executable at that path.
+    """
     paths = SandboxPaths.under(isolated_home)
     os.makedirs(paths.root, exist_ok=True)
-    common.write_json_file(paths.state, {"mode": mode, "wrapper": wrapper}, compact=True)
+    state: dict[str, str] = {"mode": mode, "wrapper": wrapper}
+    if wrapper:
+        state["wrapper_sha256"] = _file_sha256(wrapper)
+    common.write_json_file(paths.state, state, compact=True)
 
 
-def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str) -> str:
-    """Verify the recorded wrapper is the expected executable with a valid shebang and matching config."""
+def _file_sha256(path: str) -> str:
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str, digest: Any) -> str:
+    """Verify the recorded wrapper is the file prepare installed, with a valid shebang and matching config."""
     expected = _normalize(paths.wrapper)
     if not wrapper or _normalize(wrapper) != expected:
         raise SandboxError(
@@ -670,10 +694,13 @@ def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str) -> str:
     if os.path.islink(paths.wrapper) or not os.path.isfile(paths.wrapper) or not os.access(paths.wrapper, os.X_OK):
         raise SandboxError(f"Shell wrapper '{paths.wrapper}' is missing or not executable.")
     try:
+        actual = _file_sha256(paths.wrapper)
         with open(paths.wrapper, "r", encoding="utf-8") as fh:
             first_line = fh.readline()
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise SandboxError(f"Cannot read shell wrapper '{paths.wrapper}': {exc}") from exc
+    if not isinstance(digest, str) or digest != actual:
+        raise SandboxError(f"Shell wrapper '{paths.wrapper}' does not match the wrapper prepare installed.")
     if not first_line.startswith("#!"):
         raise SandboxError(f"Shell wrapper '{paths.wrapper}' does not start with a shebang line.")
     shebang_parts = first_line[2:].strip().split()
@@ -738,5 +765,5 @@ def require_shell_state(isolated_home: str) -> tuple[str, str]:
         raise SandboxError(f"Shell state file '{paths.state}' has an invalid mode or wrapper.")
     if mode == MODE_UNSANDBOXED:
         return MODE_UNSANDBOXED, ""
-    validated = _validate_wrapper(paths, str(mode), wrapper)
+    validated = _validate_wrapper(paths, str(mode), wrapper, data.get("wrapper_sha256"))
     return str(mode), validated
