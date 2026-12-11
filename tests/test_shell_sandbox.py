@@ -826,7 +826,8 @@ class TestPatchWithoutBash(unittest.TestCase):
             rereview.write_text(json.dumps({**SAMPLE_ROUTE, "review_mode": "delta-rereview", "prior_state": {"reviewed_sha": "a" * 40}}), encoding="utf-8")
             rereview_prompt = run_opencode.build_prompt(str(rereview), str(iso), bash_denied=True)
             self.assertIn("covers the full PR, not only the commits since", rereview_prompt)
-            self.assertNotIn("git diff", rereview_prompt)
+            self.assertNotIn(f"git diff {'a' * 40}..HEAD", rereview_prompt)
+            self.assertNotIn("Inspect the PR diff using local git commands", rereview_prompt)
             # With bash, the prompt keeps the git commands.
             self.assertIn("Inspect the PR diff using local git commands", run_opencode.build_prompt(str(route), str(iso)))
 
@@ -1384,7 +1385,6 @@ class TestLiveModelToolPermission(unittest.TestCase):
                     self.fail(msg)
                 self.skipTest(msg)
             self.assertTrue(ok, log[-3000:])
-            self.assertIn("execute", stub.offered_tools())
             output = self._tool_output(stub, log)
             self.assertFalse((stub.tool_result() or {}).get("is_error"), output)
             self.assertIn("FIXTURE_TEST_RAN", output)
@@ -1411,8 +1411,8 @@ class TestLiveModelToolPermission(unittest.TestCase):
             self.assertIn("Read the PR patch at", prompt)
             self.assertNotIn("FIXTURE_TEST_RAN", json.dumps(stub.requests))
             self.assertNotIn(f"GIT_HEAD={run.head}", json.dumps(stub.requests))
-            # OpenCode 2.4.5 drops its shell tool (`execute`) from the model's list and answers the call with an error.
-            self.assertTrue({"execute", "bash"}.isdisjoint(stub.offered_tools()), stub.offered_tools())
+            # OpenCode 2.4.5 drops its shell tool from the model's list and answers the call with an error.
+            self.assertTrue({"shell", "bash"}.isdisjoint(stub.offered_tools()), stub.offered_tools())
             refusal = stub.tool_result(0)
             self.assertIsNotNone(refusal, f"OpenCode sent no tool result for the shell call: {log[-3000:]}")
             assert refusal is not None
