@@ -23,7 +23,7 @@ These facts decide the layout. Each count and live fact below was checked on 202
 
 ## Decision
 
-These invariants hold from the first harness pull request. That pull request exists only if #23 chooses to build.
+Invariants 1 to 4 hold from the moment this ADR is accepted, whether or not #23 chooses to build. Invariants 5 and 6 hold from the first harness pull request, which exists only if #23 chooses to build.
 
 1. `action.yml` at the repo root is the only action metadata file. No other file named `action.yml` or `action.yaml` exists anywhere in the repo.
 2. Harness source lives only under `harness/`. That covers every `.rs` file and every file named `Cargo.toml`, `Cargo.lock`, `rust-toolchain` or `rust-toolchain.toml`.
@@ -106,7 +106,7 @@ The door turns one-way if a split would remove a supported ref or move it to a c
 
 ## Fitness functions
 
-No CI job runs these checks yet, and the repo has no release workflow. FF-0002-3 and FF-0002-4 need publisher steps. FF-0002-5 and FF-0002-6 start with the harness work. The follow-up issue #FOLLOWUP tracks the exact commands, fixtures and edge cases.
+No CI job runs these checks yet, and the repo has no release workflow. FF-0002-3 and FF-0002-4 need publisher steps. FF-0002-5 and FF-0002-6 start with the harness work. The follow-up issue #37 tracks the exact commands, fixtures and edge cases.
 
 | ID | Invariant | Check | Runs |
 |---|---|---|---|
