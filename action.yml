@@ -157,6 +157,26 @@ inputs:
     description: Allow read-only shell commands (git diff, quote_check.py, repo tests) during review. Bundled scans still run before OpenCode starts even when false.
     required: false
     default: "true"
+  allow-web-tools:
+    description: Allow OpenCode webfetch and websearch tools during review (emits a warning when enabled).
+    required: false
+    default: "false"
+  trust-pr-opencode-config:
+    description: Allow OpenCode to load project config and Claude Code instructions from the checked-out PR (emits a warning when enabled).
+    required: false
+    default: "false"
+  upload-logs:
+    description: Whether to redact and upload OpenCode run logs as a GitHub Actions artifact.
+    required: false
+    default: "true"
+  log-retention-days:
+    description: Number of days to retain uploaded OpenCode log artifacts.
+    required: false
+    default: "7"
+  log-artifact-name:
+    description: Optional custom artifact name for uploaded OpenCode logs (auto-generated when empty).
+    required: false
+    default: ""
   timeout-minutes:
     description: Maximum minutes allowed per model tier attempt.
     required: false
@@ -306,6 +326,7 @@ runs:
         EXTRA_AGENTS_DIR: ${{ inputs.extra-agents-dir }}
         CUSTOM_CONFIG_FILE: ${{ inputs.opencode-config-file }}
         ALLOW_BASH: ${{ inputs.allow-bash }}
+        ALLOW_WEB_TOOLS: ${{ inputs.allow-web-tools }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" prepare
 
     - name: Set pending commit status
@@ -348,6 +369,7 @@ runs:
         CUSTOM_PROMPT_FILE: ${{ inputs.custom-prompt-file }}
         SCAN_STATUSES: ${{ steps.scans.outputs.statuses }}
         SCAN_PHASE: ${{ steps.scans.outputs.phase }}
+        TRUST_PR_OPENCODE_CONFIG: ${{ inputs.trust-pr-opencode-config }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" run
 
     - name: Post PR review and update commit status
@@ -390,6 +412,31 @@ runs:
         POST_OUTCOME: ${{ steps.post.outcome }}
         JOB_STATUS: ${{ job.status }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" finalize
+
+    - name: Collect and redact OpenCode logs
+      id: collect-logs
+      if: always() && steps.route.outputs.skip != 'true' && inputs.upload-logs == 'true'
+      continue-on-error: true
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
+        RUN_OUTPUT_DIR: ${{ steps.run.outputs.run-output-dir }}
+        ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        LOG_ARTIFACT_NAME: ${{ inputs.log-artifact-name }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" collect-logs
+
+    - name: Upload OpenCode logs artifact
+      id: upload-logs
+      if: always() && steps.collect-logs.outputs.dir != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.collect-logs.outputs.name }}
+        path: ${{ steps.collect-logs.outputs.dir }}
+        retention-days: ${{ inputs.log-retention-days }}
+        if-no-files-found: ignore
 
     - name: Clean up isolated OpenCode home
       if: always() && steps.prepare.outputs.isolated-home != ''

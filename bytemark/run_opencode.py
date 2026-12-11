@@ -28,6 +28,31 @@ KILL_GRACE_SECONDS = 2.0
 RESULT_FENCE_START_RE = re.compile(r"^```opencode-review-result[ \t]*$")
 FENCE_END_RE = re.compile(r"^```[ \t]*$")
 HEADING_RE = re.compile(r"^## (Summary|Action items|What changed|Blast Radius|Findings)([ \t]|$)")
+SCRUB_PLUGIN_ID = "bytemark-scrub-env"
+SCRUB_PLUGIN_MARKER = "bytemark-scrub-env: create.before registered"
+STRIPPED_ENV_VARS: tuple[str, ...] = (
+    "CUSTOM_PROMPT",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CONFIG_CONTENT",
+)
+
+
+def _scrub_plugin_confirmed(err_path: str | Path) -> bool:
+    """Return True when OpenCode stderr holds the marker the scrub plugin writes after it registers its hook.
+
+    A "loading plugin" log line is not proof: OpenCode logs it even when the plugin's setup throws.
+    """
+    try:
+        with open(err_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if SCRUB_PLUGIN_MARKER in line:
+                    return True
+    except OSError:
+        return False  # quiet-ok: missing or unreadable stderr means plugin load is unconfirmed
+    return False
 
 
 class StreamError(RuntimeError):
@@ -532,6 +557,11 @@ def run_opencode_chain(
     raw_timeout = float(timeout_minutes) if timeout_minutes is not None else 0.0
     timeout_seconds = raw_timeout * 60.0 if math.isfinite(raw_timeout) and raw_timeout > 0 else None
     expose_gh = common.env_bool(source, "EXPOSE_GH_TOKEN_TO_AGENT", False)
+    trust_pr_config = common.env_bool(source, "TRUST_PR_OPENCODE_CONFIG", False)
+    if trust_pr_config:
+        common.warn(
+            "trust-pr-opencode-config is enabled; OpenCode may load project config and Claude Code instructions from the checked-out PR."
+        )
 
     for idx, model in enumerate(models, start=1):
         raw_out = os.path.join(out_dir, f"attempt-{idx}.raw")
@@ -546,6 +576,7 @@ def run_opencode_chain(
             opencode_bin,
             "run",
             "--standalone",
+            "--print-logs",
             "--auto",
             "--archived",
             "--format",
@@ -563,10 +594,19 @@ def run_opencode_chain(
         sub_env["XDG_CACHE_HOME"] = os.path.join(isolated_home, ".cache")
         sub_env["XDG_STATE_HOME"] = os.path.join(isolated_home, ".local", "state")
         sub_env["OPENCODE_CONFIG"] = os.path.join(isolated_home, ".config", "opencode", "opencode.json")
-        sub_env.pop("CUSTOM_PROMPT", None)
+        if not trust_pr_config:
+            sub_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+            sub_env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+            sub_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+        for stripped_key in STRIPPED_ENV_VARS:
+            sub_env.pop(stripped_key, None)
         if not expose_gh:
             sub_env.pop("GH_TOKEN", None)
             sub_env.pop("GITHUB_TOKEN", None)
+            sub_env.pop("BYTEMARK_SHELL_KEEP", None)
+        else:
+            sub_env["BYTEMARK_SHELL_KEEP"] = "GH_TOKEN,GITHUB_TOKEN"
+        sub_env["BYTEMARK_SHELL_SCRUB"] = ",".join(common.secret_env_var_names(sub_env))
 
         rc = 0
         start_error_detail = ""
@@ -611,13 +651,20 @@ def run_opencode_chain(
             )
             return False
 
+        extra_attempt: dict[str, Any] = {}
+        if not _scrub_plugin_confirmed(err_out):
+            common.warn(
+                f"OpenCode attempt {idx} ({model}) did not confirm loading plugin '{SCRUB_PLUGIN_ID}' in {os.path.basename(err_out)}."
+            )
+            extra_attempt["scrub_plugin"] = "not-confirmed"
+
         if rc != 0:
             common.warn(
                 f"Model '{model}' exited with status {rc}; falling back if another model is available in the model chain."
             )
             common.append_ndjson_line(
                 attempts_file,
-                {"model": model, "outcome": "failed", "exit_code": rc, "reason": f"exit {rc}"},
+                {"model": model, "outcome": "failed", "exit_code": rc, "reason": f"exit {rc}", **extra_attempt},
             )
             continue
 
@@ -626,7 +673,13 @@ def run_opencode_chain(
             common.warn(f"Model '{model}' stream returned an error event: {err_msg}; trying next model.")
             common.append_ndjson_line(
                 attempts_file,
-                {"model": model, "outcome": "failed", "exit_code": 1, "reason": f"stream error: {err_msg}"},
+                {
+                    "model": model,
+                    "outcome": "failed",
+                    "exit_code": 1,
+                    "reason": f"stream error: {err_msg}",
+                    **extra_attempt,
+                },
             )
             continue
 
@@ -636,7 +689,13 @@ def run_opencode_chain(
             common.warn(f"Model '{model}' stream returned an error event: {exc}; trying next model.")
             common.append_ndjson_line(
                 attempts_file,
-                {"model": model, "outcome": "failed", "exit_code": 1, "reason": f"stream error: {exc}"},
+                {
+                    "model": model,
+                    "outcome": "failed",
+                    "exit_code": 1,
+                    "reason": f"stream error: {exc}",
+                    **extra_attempt,
+                },
             )
             continue
 
@@ -654,6 +713,7 @@ def run_opencode_chain(
                     "outcome": "failed",
                     "exit_code": 1,
                     "reason": f"invalid Unicode in model output: {exc.reason}",
+                    **extra_attempt,
                 },
             )
             continue
@@ -668,6 +728,7 @@ def run_opencode_chain(
                     "outcome": "failed",
                     "exit_code": 1,
                     "reason": "missing opencode-review-result block",
+                    **extra_attempt,
                 },
             )
             continue
@@ -681,7 +742,13 @@ def run_opencode_chain(
             common.warn(f"Model '{model}' emitted invalid review result JSON: {exc}; trying next model.")
             common.append_ndjson_line(
                 attempts_file,
-                {"model": model, "outcome": "failed", "exit_code": 1, "reason": "invalid review result JSON"},
+                {
+                    "model": model,
+                    "outcome": "failed",
+                    "exit_code": 1,
+                    "reason": "invalid review result JSON",
+                    **extra_attempt,
+                },
             )
             continue
 
@@ -692,7 +759,7 @@ def run_opencode_chain(
             fh.write(f"{model}\n")
         common.append_ndjson_line(
             attempts_file,
-            {"model": model, "outcome": "success", "exit_code": 0, "reason": ""},
+            {"model": model, "outcome": "success", "exit_code": 0, "reason": "", **extra_attempt},
         )
         return True
 
@@ -718,6 +785,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
 
     base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
     out_dir = common.env_str(source, "RUN_OUTPUT_DIR") or os.path.join(base_tmp, "opencode-run")
+    common.set_output("run-output-dir", out_dir, env=source)
     timeout_raw = common.env_str(source, "TIMEOUT_MINUTES", "30")
     try:
         timeout_minutes = float(timeout_raw)

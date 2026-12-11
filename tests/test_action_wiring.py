@@ -455,8 +455,9 @@ def _run_composite_action(
         if "uses" in step:
             uses = str(step["uses"])
             # Interpolate `with:` values to validate all expressions inside `uses:` steps too
-            for w_val in (step.get("with") or {}).values():
-                interpolate(w_val, ctx)
+            resolved_with: dict[str, str] = {}
+            for w_k, w_val in (step.get("with") or {}).items():
+                resolved_with[str(w_k)] = interpolate(w_val, ctx)
             outputs: dict[str, str] = {}
             if uses.startswith("actions/setup-python@"):
                 outputs["python-version"] = "3.12"
@@ -464,10 +465,12 @@ def _run_composite_action(
                 outputs["token"] = "ghs_minted_app_token"
             elif uses.startswith("actions/cache@"):
                 outputs["cache-hit"] = "false"
+            elif uses.startswith("actions/upload-artifact@"):
+                outputs["artifact-id"] = "1"
             else:
                 raise AssertionError(f"Unhandled uses: action '{uses}' in action.yml")
             ctx["steps"][step_id] = {"outcome": "success", "outputs": outputs}
-            step_logs[step_id] = {"name": step_name, "rc": 0, "outputs": outputs}
+            step_logs[step_id] = {"name": step_name, "rc": 0, "outputs": outputs, "with": resolved_with}
             continue
 
         step_env = dict(base_env)
@@ -496,7 +499,7 @@ def _run_composite_action(
         )
         outputs = _parse_github_output(gh_out)
         outcome = "success" if proc.returncode == 0 else "failure"
-        if outcome == "failure":
+        if outcome == "failure" and not step.get("continue-on-error"):
             ctx["job"]["status"] = "failure"
         ctx["steps"][step_id] = {"outcome": outcome, "outputs": outputs}
         step_logs[step_id] = {
@@ -647,6 +650,19 @@ class TestActionWiring(unittest.TestCase):
             iso_home = res1["ctx"]["steps"]["prepare"]["outputs"]["isolated-home"]
             self.assertFalse(Path(iso_home).exists())
 
+            # Logs collected and uploaded on happy path, path matches collect-logs dir
+            self.assertIn("collect-logs", res1["executed"])
+            self.assertIn("upload-logs", res1["executed"])
+            collected_dir1 = res1["ctx"]["steps"]["collect-logs"]["outputs"]["dir"]
+            self.assertTrue(bool(collected_dir1))
+            self.assertEqual(res1["step_logs"]["upload-logs"]["with"]["path"], collected_dir1)
+            self.assertEqual(
+                res1["step_logs"]["upload-logs"]["with"]["name"],
+                res1["ctx"]["steps"]["collect-logs"]["outputs"]["name"],
+            )
+            self.assertTrue((Path(collected_dir1) / "attempts.jsonl").is_file())
+            self.assertFalse((Path(collected_dir1) / "prompt.md").exists())
+
         # --- Case 2: Model chain fails -> post is skipped and finalize sets error commit status ---
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -694,6 +710,15 @@ class TestActionWiring(unittest.TestCase):
             statuses = [json.loads(line) for line in logs["statuses"].read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual([s["state"] for s in statuses], ["pending", "error"])
             self.assertIn("failed across all model tiers", statuses[-1]["description"])
+
+            # Logs still collected and uploaded when review fails
+            self.assertIn("collect-logs", res2["executed"])
+            self.assertIn("upload-logs", res2["executed"])
+            collected_dir2 = res2["ctx"]["steps"]["collect-logs"]["outputs"]["dir"]
+            self.assertTrue(bool(collected_dir2))
+            self.assertEqual(res2["step_logs"]["upload-logs"]["with"]["path"], collected_dir2)
+            self.assertTrue((Path(collected_dir2) / "attempt-1.err").is_file())
+            self.assertFalse((Path(collected_dir2) / "prompt.md").exists())
 
         # --- Case 3: Route skips (draft PR) -> no later step runs ---
         with tempfile.TemporaryDirectory() as td:
@@ -846,6 +871,53 @@ class TestActionWiring(unittest.TestCase):
                 if line.strip()
             ]
             self.assertEqual([s["state"] for s in statuses], ["pending", "failure"])
+
+    def test_upload_logs_disabled_skips_collect_and_upload_and_hardening_inputs_wired(self) -> None:
+        """upload-logs=false skips collect-logs and upload-logs; hardening inputs are wired to prepare and run."""
+        steps = self.action_doc["runs"]["steps"]
+        by_id = {s.get("id"): s for s in steps if s.get("id")}
+        self.assertEqual(by_id["prepare"]["env"].get("ALLOW_WEB_TOOLS"), "${{ inputs.allow-web-tools }}")
+        self.assertEqual(by_id["run"]["env"].get("TRUST_PR_OPENCODE_CONFIG"), "${{ inputs.trust-pr-opencode-config }}")
+        self.assertEqual(self.action_doc["inputs"]["allow-bash"]["default"], "true")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            _, head_sha = _create_sample_repo(repo)
+            stub_bin = tmp / "bin"
+            state_dir = tmp / "state"
+            _make_stub_bin(stub_bin, state_dir, opencode_fail=False)
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+
+            event = {
+                "action": "opened",
+                "repository": {"full_name": "o/r"},
+                "pull_request": {
+                    "number": 13,
+                    "title": "feat: disable log upload",
+                    "draft": False,
+                    "author_association": "OWNER",
+                    "additions": 1,
+                    "deletions": 1,
+                    "changed_files": 1,
+                    "user": {"type": "User"},
+                    "labels": [{"name": "feature"}],
+                    "base": {"ref": "main"},
+                    "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                },
+            }
+            res = _run_composite_action(
+                self.action_doc,
+                repo=repo,
+                event_data=event,
+                runner_temp=runner_temp,
+                stub_bin=stub_bin,
+                input_overrides={"upload-logs": "false"},
+            )
+            self.assertEqual(res["job_status"], "success", msg=str(res["step_logs"]))
+            self.assertIn("collect-logs", res["skipped"])
+            self.assertIn("upload-logs", res["skipped"])
 
 
 if __name__ == "__main__":

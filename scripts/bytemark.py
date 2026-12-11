@@ -16,6 +16,7 @@ if ACTION_ROOT not in sys.path:
     sys.path.insert(0, ACTION_ROOT)
 
 from bytemark import (  # noqa: E402
+    collect_logs,
     common,
     finalize,
     install,
@@ -37,6 +38,7 @@ COMMANDS = {
     "post": post_review.main,
     "finalize": finalize.main,
     "pending": finalize.set_pending_status,
+    "collect-logs": collect_logs.main,
 }
 
 

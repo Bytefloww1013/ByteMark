@@ -13,7 +13,7 @@ ByteMark is a self-contained GitHub Action powered by OpenCode. It reads provide
 - **Precomputed scans with visible status.** ByteMark runs bundled scans before OpenCode starts, bounds every result to one read page, and reports scan completion status directly in the review.
 - **Merge Risk from 1 to 5.** Combines Blast Radius reach and proof level, finding severity, reversibility, test verification, and scope alignment. Fails commit status and requests changes when `merge_risk >= fail-on-risk` (`4` by default).
 - **Severity-driven re-reviews.** Stores review state in a hidden HTML comment on the PR review so follow-up commits pick full re-review, delta re-review, or quick re-review automatically.
-- **Isolated execution.** Runs OpenCode inside an ephemeral `$RUNNER_TEMP` home with write and edit tools denied and GitHub tokens removed from the model environment.
+- **Isolated execution.** Runs OpenCode inside an ephemeral `$RUNNER_TEMP` home with write, edit, question, and web tools denied, project config disabled, GitHub and runner tokens stripped, shell subprocess secrets scrubbed, and redacted run logs saved as artifacts.
 
 ## Quick start
 
@@ -138,6 +138,17 @@ Pass additional options directly under `with:` in your workflow (see [action.yml
 - `custom-prompt-file`: repository-relative path to a prompt file of any size, appended to the review prompt.
 - `scan-timeout-seconds`: maximum seconds allowed for each bundled skill scan (default `"120"`).
 - `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `workflow`, `agent`, `model`, `bot-name`, `bot-avatar-url`, and `post-inline-comments`.
+
+## OpenCode hardening and log artifacts
+
+ByteMark hardens the OpenCode review environment by default while keeping explicit operator opt-ins (with warnings) when a repository needs higher-trust behavior:
+
+- **Denied tools by default.** `edit`, `write`, `question`, `webfetch`, `websearch`, and `external_directory` (outside the isolated skills folder) are denied in the generated `opencode.json`, including when a custom `opencode-config-file` supplies native `permissions` rules. Set `allow-web-tools: "true"` to allow `webfetch` and `websearch`.
+- **Untrusted PR config ignored.** ByteMark sets `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_CONFIG_PROJECT_DISABLE=1`, and `OPENCODE_DISABLE_CLAUDE_CODE=1` and strips `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG_CONTENT`, and GitHub Actions runtime/OIDC tokens (`ACTIONS_RUNTIME_TOKEN`, `ACTIONS_ID_TOKEN_REQUEST_*`) from the OpenCode environment. Set `trust-pr-opencode-config: "true"` to opt in to loading project config and Claude Code instructions from the checked-out PR.
+- **Shell environment scrubbing.** ByteMark installs `opencode-plugins/bytemark-scrub-env.js` into the isolated OpenCode home so shell tool subprocesses do not inherit provider API keys or secret environment variables: names ending in `_KEY` or `_KEY_ID`, or with a `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PAT`, `CREDENTIAL(S)` or `AUTH` part. The plugin writes a marker to OpenCode's stderr once its hook is registered, and ByteMark warns when the marker is missing.
+- **Known limit of the scrub.** A shell command can still read a parent process's environment through `/proc/<pid>/environ`, which holds the provider key. Set `allow-bash: "false"` when that matters; a separate user or sandbox for the shell is a follow-up.
+- **Config paths inside the checkout follow the PR.** `opencode-config-file`, `extra-skills-dir` and `extra-agents-dir` that point inside the PR checkout are read from the PR head, so a PR can change them. Point them outside the checkout, or at files on the base branch, when PR authors are not trusted. ByteMark always ends the generated `permissions` list with its own denies, so a custom `permission` or `permissions` entry cannot reopen them.
+- **Redacted log artifacts.** After every non-skipped review (including failed runs), ByteMark collects `attempt-*.raw`, `attempt-*.err`, `attempts.jsonl`, `validate-*.err`, and `result.json` (never `prompt.md` or the isolated home), redacts secret env var values and GitHub token patterns, and uploads them with `actions/upload-artifact@v7` (`continue-on-error: true`). Control log uploads with `upload-logs` (default `"true"`), `log-retention-days` (default `"7"`), and `log-artifact-name` (default auto-generated per PR, job, and attempt).
 
 ## Model tiers and reasoning effort
 
