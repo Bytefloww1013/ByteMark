@@ -24,7 +24,7 @@ SEVERITY_RANKS: dict[str, int] = {
 }
 RANK_TO_SEVERITY = ("none", "low", "medium", "high", "critical")
 KILL_GRACE_SECONDS = 2.0
-# A review without bash runs no code, so its proof stops at step 3: the failure path walked in code it read.
+# A review without bash runs no code, so its proof stops at step 3, a failure path walked through code it read.
 DENIED_MAX_PROOF_STEP = 3
 
 RESULT_FENCE_START_RE = re.compile(r"^```opencode-review-result[ \t]*$")
@@ -359,8 +359,8 @@ def _bash_denied_inspect_step(skills_dir: str, base_ref: str, *, rereview: bool)
     patch = sandbox.review_patch_path(skills_dir)
     no_proof = (
         "   You cannot run code or tests, so set `blast_radius.proof_step` to 3 or less and `blast_radius.proven` to "
-        "false, and list the executed proof under `not_checked`. This overrides any instruction below to run code "
-        "or tests.\n"
+        "false, and list the executed proof under `not_checked`. This overrides any other instruction or example "
+        "in this prompt that asks for proof step 4 or 5.\n"
     )
     if not os.path.isfile(patch):
         return (
@@ -372,7 +372,7 @@ def _bash_denied_inspect_step(skills_dir: str, base_ref: str, *, rereview: bool)
         f"1. Bash is denied for this review, so do not run shell commands. Read the PR patch at `{patch}` with the "
         f"read tool, in pages with `offset` and `limit` until its last line. It holds `git diff origin/{base_ref}...HEAD`, "
         f"cut at {sandbox.REVIEW_PATCH_MAX_BYTES // 1024} KiB. "
-        f"If its last line starts with `{sandbox.REVIEW_PATCH_CUT_MARKER}`, the rest of the PR diff is missing: do not "
+        f"If its last line starts with `{sandbox.REVIEW_PATCH_CUT_MARKER}`, the rest of the PR diff is missing. Do not "
         "report the review as complete, and list the missing rest of the diff under `not_checked`. Read changed "
         "files for context. Never modify files.\n"
     ) + no_proof
@@ -462,7 +462,12 @@ def build_prompt(
         door_guidance = (
             "## Door classification: ONE-WAY-DOOR (irreversible or hard to roll back)\n"
             "- Treat this PR as high-consequence. Scrutinize schemas, migrations, public contracts, auth/security boundaries, state formats, and rollback paths.\n"
-            "- You MUST attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). An unproven safety fact on a one-way-door PR automatically sets Merge Risk to at least 4."
+            + (
+                "- Bash is denied for this review, so the Blast Radius safety fact stays unproven, at proof step 3 or lower. "
+                if bash_denied
+                else "- You MUST attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). "
+            )
+            + "An unproven safety fact on a one-way-door PR automatically sets Merge Risk to at least 4."
         )
     elif door == "two-way-door":
         door_guidance = (

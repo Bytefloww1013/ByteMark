@@ -53,7 +53,7 @@ REVIEW_PATCH_DIRNAME = "bytemark-review-patch"
 REVIEW_PATCH_FILENAME = "pr.diff"
 REVIEW_PATCH_MAX_BYTES = 512 * 1024
 # The last line of a shared patch that was cut. A git diff line never starts with "[".
-REVIEW_PATCH_CUT_MARKER = "[bytemark: the PR patch was cut here]"
+REVIEW_PATCH_CUT_MARKER = "[bytemark: the PR patch was truncated here]"
 
 PROBE_MARKER = "bytemark-sandbox-ok"
 PROBE_TIMEOUT_SECONDS = 60
@@ -382,8 +382,11 @@ def write_shell_gitconfig(path: str, workspace: str, env: Mapping[str, str], run
 # Wrapper, probe and provisioning
 
 
-def install_wrapper(action_path: str, paths: SandboxPaths, python: str = sys.executable) -> None:
-    """Install the bundled wrapper as <sandbox>/bin/bash, run by the trusted Python in isolated mode."""
+def install_wrapper(action_path: str, paths: SandboxPaths, python: str = sys.executable) -> str:
+    """Install the bundled wrapper as <sandbox>/bin/bash, run by the trusted Python in isolated mode.
+
+    Return the SHA-256 of the bytes written, for the config, so the run step can tell this file from any other.
+    """
     src = os.path.join(action_path, "opencode-plugins", WRAPPER_SOURCE)
     with open(src, "r", encoding="utf-8") as fh:
         body = fh.read()
@@ -391,17 +394,27 @@ def install_wrapper(action_path: str, paths: SandboxPaths, python: str = sys.exe
         body = body.split("\n", 1)[1]
     if not os.path.isabs(python) or any(ch.isspace() for ch in python):
         raise SandboxError(f"cannot use '{python}' as the wrapper interpreter")
+    data = f"#!{python} -I\n{body}".encode("utf-8")
     os.makedirs(os.path.dirname(paths.wrapper), exist_ok=True)
-    with open(paths.wrapper, "w", encoding="utf-8") as fh:
-        fh.write(f"#!{python} -I\n{body}")
+    with open(paths.wrapper, "wb") as fh:
+        fh.write(data)
     os.chmod(paths.wrapper, 0o700)
+    return hashlib.sha256(data).hexdigest()
 
 
-def write_sandbox_config(paths: SandboxPaths, bwrap: str, args: Sequence[str], env: Mapping[str, str]) -> None:
-    """Write what the wrapper reads: the bwrap path, its arguments and the shell variables."""
+def write_sandbox_config(
+    paths: SandboxPaths, bwrap: str, args: Sequence[str], env: Mapping[str, str], *, wrapper_sha256: str = ""
+) -> None:
+    """Write what the wrapper reads (the bwrap path, its arguments and the shell variables) and the wrapper digest."""
     common.write_json_file(
         paths.config,
-        {"bwrap": bwrap, "args": list(args), "env": dict(env), "passthrough_env": list(SHELL_PASSTHROUGH_ENV)},
+        {
+            "bwrap": bwrap,
+            "args": list(args),
+            "env": dict(env),
+            "passthrough_env": list(SHELL_PASSTHROUGH_ENV),
+            "wrapper_sha256": wrapper_sha256,
+        },
         compact=False,
     )
 
@@ -571,8 +584,8 @@ def build_sandbox(
         protected,
         approved,
     )
-    write_sandbox_config(paths, bwrap, args, shell_env(env, runtime))
-    install_wrapper(action_path, paths, python)
+    digest = install_wrapper(action_path, paths, python)
+    write_sandbox_config(paths, bwrap, args, shell_env(env, runtime), wrapper_sha256=digest)
     return paths
 
 
@@ -625,8 +638,8 @@ def setup_shell(
 
 def install_deny_wrapper(action_path: str, paths: SandboxPaths, python: str = sys.executable) -> str:
     """Install the wrapper in deny mode: it refuses every command, so no shell runs before OpenCode loads its config."""
-    install_wrapper(action_path, paths, python)
-    common.write_json_file(paths.config, {"deny": True}, compact=True)
+    digest = install_wrapper(action_path, paths, python)
+    common.write_json_file(paths.config, {"deny": True, "wrapper_sha256": digest}, compact=True)
     return paths.wrapper
 
 
@@ -666,25 +679,13 @@ def share_review_patch(diff_file: str, skills_dir: str, max_bytes: int = REVIEW_
 
 
 def write_state(isolated_home: str, mode: str, wrapper: str) -> None:
-    """Record the shell mode for the run step, which passes it to the OpenCode plugin.
-
-    With a wrapper, also record the SHA-256 of the file prepare just installed, so the run step can tell it apart
-    from any other executable at that path.
-    """
+    """Record the shell mode for the run step, which passes it to the OpenCode plugin."""
     paths = SandboxPaths.under(isolated_home)
     os.makedirs(paths.root, exist_ok=True)
-    state: dict[str, str] = {"mode": mode, "wrapper": wrapper}
-    if wrapper:
-        state["wrapper_sha256"] = _file_sha256(wrapper)
-    common.write_json_file(paths.state, state, compact=True)
+    common.write_json_file(paths.state, {"mode": mode, "wrapper": wrapper}, compact=True)
 
 
-def _file_sha256(path: str) -> str:
-    with open(path, "rb") as fh:
-        return hashlib.sha256(fh.read()).hexdigest()
-
-
-def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str, digest: Any) -> str:
+def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str) -> str:
     """Verify the recorded wrapper is the file prepare installed, with a valid shebang and matching config."""
     expected = _normalize(paths.wrapper)
     if not wrapper or _normalize(wrapper) != expected:
@@ -694,13 +695,11 @@ def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str, digest: Any)
     if os.path.islink(paths.wrapper) or not os.path.isfile(paths.wrapper) or not os.access(paths.wrapper, os.X_OK):
         raise SandboxError(f"Shell wrapper '{paths.wrapper}' is missing or not executable.")
     try:
-        actual = _file_sha256(paths.wrapper)
-        with open(paths.wrapper, "r", encoding="utf-8") as fh:
-            first_line = fh.readline()
-    except (OSError, UnicodeDecodeError) as exc:
+        with open(paths.wrapper, "rb") as fh:
+            content = fh.read()
+    except OSError as exc:
         raise SandboxError(f"Cannot read shell wrapper '{paths.wrapper}': {exc}") from exc
-    if not isinstance(digest, str) or digest != actual:
-        raise SandboxError(f"Shell wrapper '{paths.wrapper}' does not match the wrapper prepare installed.")
+    first_line = content.split(b"\n", 1)[0].decode("utf-8", errors="replace")
     if not first_line.startswith("#!"):
         raise SandboxError(f"Shell wrapper '{paths.wrapper}' does not start with a shebang line.")
     shebang_parts = first_line[2:].strip().split()
@@ -716,6 +715,8 @@ def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str, digest: Any)
         raise SandboxError(f"Shell wrapper config '{paths.config}' is unreadable: {exc}") from exc
     if not isinstance(cfg, dict):
         raise SandboxError(f"Shell wrapper config '{paths.config}' must be a JSON object.")
+    if cfg.get("wrapper_sha256") != hashlib.sha256(content).hexdigest():
+        raise SandboxError(f"Shell wrapper '{paths.wrapper}' does not match the wrapper prepare installed.")
 
     if mode == MODE_DENY:
         if cfg.get("deny") is not True:
@@ -765,5 +766,5 @@ def require_shell_state(isolated_home: str) -> tuple[str, str]:
         raise SandboxError(f"Shell state file '{paths.state}' has an invalid mode or wrapper.")
     if mode == MODE_UNSANDBOXED:
         return MODE_UNSANDBOXED, ""
-    validated = _validate_wrapper(paths, str(mode), wrapper, data.get("wrapper_sha256"))
+    validated = _validate_wrapper(paths, str(mode), wrapper)
     return str(mode), validated

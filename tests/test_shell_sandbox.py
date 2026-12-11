@@ -10,6 +10,7 @@ BYTEMARK_REQUIRE_SANDBOX=1 (the CI live job) a sandbox that cannot start fails t
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -398,6 +399,11 @@ class TestSetupShell(unittest.TestCase):
             paths = sandbox.SandboxPaths.under(str(iso))
             self.assertEqual(wrapper, paths.wrapper)
             self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_SANDBOX, paths.wrapper))
+            original = Path(paths.wrapper).read_bytes()
+            Path(paths.wrapper).write_bytes(original.replace(b"bwrap", b"bwrop", 1))
+            with self.assertRaisesRegex(sandbox.SandboxError, "does not match the wrapper prepare installed"):
+                sandbox.require_shell_state(str(iso))
+            Path(paths.wrapper).write_bytes(original)
             cfg = json.loads(Path(paths.config).read_text(encoding="utf-8"))
             self.assertEqual(cfg["bwrap"], str(fake))
             self.assertIn(paths.workspace_copy, cfg["args"])
@@ -417,7 +423,9 @@ class TestSetupShell(unittest.TestCase):
             self.assertIn("the smoke command failed", out.getvalue())
             root = iso / sandbox.SANDBOX_DIRNAME
             self.assertFalse((root / "workspace").exists())
-            self.assertEqual(json.loads((root / sandbox.CONFIG_FILENAME).read_text(encoding="utf-8")), {"deny": True})
+            cfg = json.loads((root / sandbox.CONFIG_FILENAME).read_text(encoding="utf-8"))
+            wrapper_bytes = (root / "bin" / sandbox.WRAPPER_NAME).read_bytes()
+            self.assertEqual(cfg, {"deny": True, "wrapper_sha256": hashlib.sha256(wrapper_bytes).hexdigest()})
 
     def test_shell_state_without_a_usable_wrapper_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -452,17 +460,20 @@ class TestSetupShell(unittest.TestCase):
             with self.assertRaisesRegex(sandbox.SandboxError, "not executable"):
                 sandbox.require_shell_state(str(iso))
             os.chmod(wrapper, 0o700)
-            Path(paths.config).write_text(json.dumps({"deny": False}), encoding="utf-8")
+            digest = hashlib.sha256(Path(wrapper).read_bytes()).hexdigest()
+            Path(paths.config).write_text(json.dumps({"deny": False, "wrapper_sha256": digest}), encoding="utf-8")
             with self.assertRaisesRegex(sandbox.SandboxError, "does not enforce deny"):
                 sandbox.require_shell_state(str(iso))
             # A different executable at the wrapper path is not the wrapper prepare installed.
-            Path(paths.config).write_text(json.dumps({"deny": True}), encoding="utf-8")
+            sandbox.install_deny_wrapper(str(REPO_ROOT), paths)
+            self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_DENY, wrapper))
             Path(wrapper).write_text('#!/bin/sh\nexec /bin/sh "$@"\n', encoding="utf-8")
             os.chmod(wrapper, 0o700)
             with self.assertRaisesRegex(sandbox.SandboxError, "does not match the wrapper prepare installed"):
                 sandbox.require_shell_state(str(iso))
-            # A state file without the wrapper digest proves nothing about the wrapper.
-            Path(paths.state).write_text(json.dumps({"mode": "deny", "wrapper": wrapper}), encoding="utf-8")
+            # Without the digest prepare recorded at install, recording the state again proves nothing.
+            Path(paths.config).write_text(json.dumps({"deny": True}), encoding="utf-8")
+            sandbox.write_state(str(iso), sandbox.MODE_DENY, wrapper)
             with self.assertRaisesRegex(sandbox.SandboxError, "does not match the wrapper prepare installed"):
                 sandbox.require_shell_state(str(iso))
             # The operator's explicit opt-in needs no wrapper.
@@ -673,7 +684,8 @@ class TestOpenCodeConfigAndEnv(unittest.TestCase):
             # OpenCode uses $SHELL until its config loads, so the wrapper must also be $SHELL.
             self.assertEqual(env["SHELL"], deny_wrapper)
             source["SHELL"] = "/bin/bash"
-            sandbox.write_sandbox_config(paths, "/bin/true", ["--unshare-all"], {"HOME": "/tmp"})
+            digest = sandbox.install_wrapper(str(REPO_ROOT), paths)
+            sandbox.write_sandbox_config(paths, "/bin/true", ["--unshare-all"], {"HOME": "/tmp"}, wrapper_sha256=digest)
             sandbox.write_state(str(iso), sandbox.MODE_SANDBOX, paths.wrapper)
             env = run_opencode.build_opencode_env(source, str(iso))
             self.assertEqual((env["BYTEMARK_SHELL_SANDBOX"], env["BYTEMARK_SHELL_WRAPPER"]), ("sandbox", paths.wrapper))
@@ -933,8 +945,15 @@ class TestPatchWithoutBash(unittest.TestCase):
             with_patch = run_opencode.build_prompt(str(route), str(iso), bash_denied=True)
             self.assertIn(cap, with_patch)
             self.assertIn("read the shared PR patch", with_patch)
+            duty = "You MUST attempt to prove the Blast Radius safety fact by running real code or tests"
+            for denied in (no_patch, with_patch):
+                self.assertNotIn(duty, denied)
+                self.assertIn("safety fact stays unproven, at proof step 3 or lower", denied)
+                self.assertIn("sets Merge Risk to at least 4", denied)
             # With bash, the one-way-door duty to run code stays and nothing caps it.
-            self.assertNotIn(cap, run_opencode.build_prompt(str(route), str(iso)))
+            with_bash = run_opencode.build_prompt(str(route), str(iso))
+            self.assertNotIn(cap, with_bash)
+            self.assertIn(duty, with_bash)
 
     def test_denied_review_cannot_claim_executed_proof(self) -> None:
         claimed = {
@@ -1384,8 +1403,8 @@ class TestLiveShellSandbox(unittest.TestCase):
             run = LiveRun(self, Path(td), worktree=False)
             paths = sandbox.SandboxPaths.under(str(run.iso))
             Path(paths.root).mkdir(parents=True, exist_ok=True)
-            sandbox.install_wrapper(str(REPO_ROOT), paths)
-            sandbox.write_sandbox_config(paths, "/bin/false", ["--unshare-user"], {"HOME": "/tmp"})
+            digest = sandbox.install_wrapper(str(REPO_ROOT), paths)
+            sandbox.write_sandbox_config(paths, "/bin/false", ["--unshare-user"], {"HOME": "/tmp"}, wrapper_sha256=digest)
             sandbox.write_state(str(run.iso), sandbox.MODE_SANDBOX, paths.wrapper)
             cfg_path = run.iso / ".config" / "opencode" / "opencode.json"
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -1399,8 +1418,8 @@ class TestLiveShellSandbox(unittest.TestCase):
             run = LiveRun(self, Path(td), worktree=False)
             paths = sandbox.SandboxPaths.under(str(run.iso))
             Path(paths.root).mkdir(parents=True, exist_ok=True)
-            sandbox.install_wrapper(str(REPO_ROOT), paths)
-            sandbox.write_sandbox_config(paths, "/bin/false", ["--unshare-user"], {"HOME": "/tmp"})
+            digest = sandbox.install_wrapper(str(REPO_ROOT), paths)
+            sandbox.write_sandbox_config(paths, "/bin/false", ["--unshare-user"], {"HOME": "/tmp"}, wrapper_sha256=digest)
             sandbox.write_state(str(run.iso), sandbox.MODE_SANDBOX, paths.wrapper)
             cfg_path = run.iso / ".config" / "opencode" / "opencode.json"
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
