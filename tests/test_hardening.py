@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from bytemark import collect_logs, common, prepare_config, run_opencode
+from tests import patch_unprepared_shell_state
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_FILE = REPO_ROOT / "opencode-plugins" / "bytemark-scrub-env.js"
@@ -67,6 +68,10 @@ def _parse_github_output(path: Path) -> dict[str, str]:
             k, v = line.split("=", 1)
             outputs[k] = v
     return outputs
+
+
+def setUpModule() -> None:
+    patch_unprepared_shell_state()
 
 
 class TestPrepareConfigHardening(unittest.TestCase):
@@ -403,15 +408,15 @@ const plugin = mod.default;
 assert.equal(plugin.id, "bytemark-scrub-env");
 
 async function runCase(procEnv, inputEnv) {{
-  const saved = {{
-    BYTEMARK_SHELL_SCRUB: process.env.BYTEMARK_SHELL_SCRUB,
-    BYTEMARK_SHELL_KEEP: process.env.BYTEMARK_SHELL_KEEP,
-  }};
+  // The scrub cases run in the unsandboxed shell mode; tests/test_shell_sandbox.py covers the other modes.
+  const wanted = {{ BYTEMARK_SHELL_SANDBOX: "unsandboxed", ...procEnv }};
+  const names = ["BYTEMARK_SHELL_SCRUB", "BYTEMARK_SHELL_KEEP", "BYTEMARK_SHELL_SANDBOX", "BYTEMARK_SHELL_WRAPPER"];
+  const saved = Object.fromEntries(names.map((k) => [k, process.env[k]]));
   try {{
-    if (procEnv.BYTEMARK_SHELL_SCRUB === undefined) delete process.env.BYTEMARK_SHELL_SCRUB;
-    else process.env.BYTEMARK_SHELL_SCRUB = procEnv.BYTEMARK_SHELL_SCRUB;
-    if (procEnv.BYTEMARK_SHELL_KEEP === undefined) delete process.env.BYTEMARK_SHELL_KEEP;
-    else process.env.BYTEMARK_SHELL_KEEP = procEnv.BYTEMARK_SHELL_KEEP;
+    for (const k of names) {{
+      if (wanted[k] === undefined) delete process.env[k];
+      else process.env[k] = wanted[k];
+    }}
 
     let hookName = null;
     let hookFn = null;
@@ -654,6 +659,8 @@ class TestLiveOpenCodeHardening(unittest.TestCase):
                 "OPENCODE_DISABLE_CLAUDE_CODE": "1",
                 "ANTHROPIC_API_KEY": planted_secret,
                 "BYTEMARK_SHELL_SCRUB": "ANTHROPIC_API_KEY",
+                # This test checks the env scrub on its own; tests/test_shell_sandbox.py covers the sandbox.
+                "BYTEMARK_SHELL_SANDBOX": "unsandboxed",
                 "BYTEMARK_SAFE_MARKER": "visible-in-shell",
             }
 

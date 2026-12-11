@@ -447,6 +447,56 @@ def _match_diff_stream(
     return matched
 
 
+def trusted_diff_command(repo_root: str, base_ref: str) -> list[str]:
+    """Return the zero-context three-dot diff command with hooks, external diff and textconv off."""
+    return [
+        "git",
+        "-C",
+        repo_root,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        f"origin/{base_ref}...HEAD",
+    ]
+
+
+def precompute_diff(repo_root: str, base_ref: str, out_path: str, env: Mapping[str, str] | None = None) -> bool:
+    """Save the inline-comment diff before OpenCode starts, so the post step never runs git after the model shell."""
+    source = os.environ if env is None else env
+    if not os.path.exists(os.path.join(repo_root, ".git")):
+        common.warn(f"'{repo_root}' is not a git checkout, so the review will have no inline comments.")
+        return False
+    tmp_path = f"{out_path}.partial"
+    try:
+        with open(tmp_path, "wb") as out_fh:
+            proc = subprocess.run(
+                trusted_diff_command(repo_root, base_ref),
+                stdout=out_fh,
+                stderr=subprocess.PIPE,
+                env=common.trusted_git_env(source),
+                check=False,
+            )
+    except OSError as exc:
+        common.warn(f"Could not save the diff for inline comments ({exc}), so the review will have no inline comments.")
+        return False
+    if proc.returncode != 0:
+        detail = common.format_stderr_detail(proc.stderr)
+        common.warn(
+            f"git diff failed while saving the diff for inline comments (exit {proc.returncode}{detail}), "
+            "so the review will have no inline comments."
+        )
+        os.unlink(tmp_path)
+        return False
+    os.replace(tmp_path, out_path)
+    return True
+
+
 def build_inline_comments(
     result_file: str | Path,
     base_ref: str = "main",
@@ -487,14 +537,20 @@ def build_inline_comments(
     if diff_file and os.path.isfile(diff_file):
         with open(diff_file, "r", encoding="utf-8", errors="replace") as fh:
             valid_pairs = _match_diff_stream(fh, wanted_by_file)
+    elif common.env_bool(source, "OA_DIFF_REQUIRED", False):
+        # The action path: the model shell may have changed the checkout, so never run git in it here.
+        common.warn("The diff that prepare saved before OpenCode ran is missing. Posting the review without inline comments.")
+        return []
     elif os.path.exists(os.path.join(repo_root, ".git")):
+        # Only for callers outside the action, which pass neither OA_DIFF_FILE nor OA_DIFF_REQUIRED.
         with subprocess.Popen(
-            ["git", "-C", repo_root, "diff", "-U0", "--no-color", f"origin/{base_ref}...HEAD"],
+            trusted_diff_command(repo_root, base_ref),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=common.trusted_git_env(source),
         ) as proc:
             assert proc.stdout is not None
             assert proc.stderr is not None

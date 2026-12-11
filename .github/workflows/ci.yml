@@ -59,8 +59,13 @@ jobs:
         run: python -m unittest discover -s tests -t .
 
   live-opencode:
-    # Runs the hardening test against the real OpenCode binary at the action's default pin.
-    runs-on: ubuntu-latest
+    # Runs the hardening and shell sandbox tests against the real OpenCode binary at the action's default pin.
+    # Two runner images, so a change in either one's user-namespace or AppArmor rules shows up here first.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -80,5 +85,25 @@ jobs:
           npm install --no-save --prefix "$RUNNER_TEMP/opencode" "@opencode/cli@${pin}"
           echo "BYTEMARK_OPENCODE_BIN=$RUNNER_TEMP/opencode/node_modules/.bin/opencode" >> "$GITHUB_ENV"
 
-      - name: Run the live OpenCode hardening test
-        run: python -m unittest tests.test_hardening.TestLiveOpenCodeHardening -v
+      - name: Provision the shell sandbox as prepare does
+        run: |
+          python - <<'PY'
+          import os
+          from bytemark import sandbox
+          print("provisioned:", sandbox.provision(dict(os.environ)))
+          PY
+
+      - name: Show the sandbox host facts
+        run: |
+          /usr/bin/bwrap --version || echo "bwrap: not installed"
+          uname -r
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo "apparmor_restrict_unprivileged_userns: absent"
+          cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo "unprivileged_userns_clone: absent"
+          cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo "ptrace_scope: absent"
+          sudo -n aa-status 2>/dev/null | awk '/bwrap/ { found = 1; print } END { if (!found) print "aa-status: no bwrap profile listed" }'
+
+      - name: Run the live OpenCode hardening and shell sandbox tests
+        env:
+          # A sandbox that cannot start fails the sandbox tests here instead of skipping them.
+          BYTEMARK_REQUIRE_SANDBOX: "1"
+        run: python -m unittest tests.test_hardening.TestLiveOpenCodeHardening tests.test_shell_sandbox -v

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from bytemark import post_review, route, run_opencode, scans
+from tests import patch_unprepared_shell_state
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCS_MANIFEST = REPO_ROOT / "skills" / "docs-drift-review" / "scans" / "docs-manifest.py"
@@ -85,6 +86,10 @@ def _assert_result_page_limits(tc: unittest.TestCase, result_path: Path) -> list
 def _write_exec(path: Path, body: str) -> None:
     path.write_text(body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def setUpModule() -> None:
+    patch_unprepared_shell_state()
 
 
 class TestSizeStressFF2(unittest.TestCase):

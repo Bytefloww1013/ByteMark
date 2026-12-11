@@ -62,6 +62,17 @@ def secret_env_var_names(env: Mapping[str, str]) -> list[str]:
     return sorted(name for name in env if is_secret_env_var(name))
 
 
+TRUSTED_GIT_ENV_VARS: tuple[str, ...] = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+
+
+def trusted_git_env(source: Mapping[str, str]) -> dict[str, str]:
+    """Return an allowlisted env for git run by ByteMark: no tokens or provider keys, and no system config."""
+    env = {key: source[key] for key in TRUSTED_GIT_ENV_VARS if source.get(key)}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def env_str(env: Mapping[str, str] | None, key: str, default: str = "") -> str:
     """Return environment value when non-empty, matching default-on-empty semantics."""
     source = os.environ if env is None else env
