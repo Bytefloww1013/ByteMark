@@ -163,6 +163,16 @@ def _severity_rank(value: Any) -> int:
     return SEVERITY_RANKS[lowered]
 
 
+def _parse_proof_step(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
 def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: str = "unspecified") -> dict[str, Any]:
     """Validate structured review JSON and apply deterministic Merge Risk floor guardrails."""
     if isinstance(result_input, str):
@@ -203,7 +213,9 @@ def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: s
     br = data.get("blast_radius")
     if not isinstance(br, dict):
         br = {}
-    br_proven = br.get("proven") is True
+    parsed_proof_step = _parse_proof_step(br.get("proof_step"))
+    normalized_proof_step = parsed_proof_step if parsed_proof_step is not None and 1 <= parsed_proof_step <= 5 else 1
+    br_proven = br.get("proven") is True and 4 <= normalized_proof_step <= 5
 
     notes: list[str] = []
     risk = raw_risk_int
@@ -220,18 +232,16 @@ def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: s
             "Raised Merge Risk to 4 because this one-way-door change has an unproven Blast Radius safety fact."
         )
 
-    verdict = data.get("verdict")
-    if verdict is None:
-        if risk >= 5:
-            verdict = "BLOCK"
-        elif risk >= 4:
-            verdict = "FIX_BEFORE_MERGE"
-        elif risk == 3:
-            verdict = "MERGE_WITH_CAUTION"
-        elif len(findings) > 0:
-            verdict = "MERGE_WITH_NOTES"
-        else:
-            verdict = "CLEAN"
+    if risk >= 5:
+        verdict = "BLOCK"
+    elif risk >= 4:
+        verdict = "FIX_BEFORE_MERGE"
+    elif risk == 3:
+        verdict = "MERGE_WITH_CAUTION"
+    elif len(findings) > 0:
+        verdict = "MERGE_WITH_NOTES"
+    else:
+        verdict = "CLEAN"
 
     normalized = dict(data)
     normalized.update(
@@ -243,7 +253,7 @@ def validate_and_normalize_result(result_input: str | Mapping[str, Any], door: s
             "blast_radius": {
                 "reach": br.get("reach") if br.get("reach") is not None else "unknown",
                 "safety_fact": br.get("safety_fact") if br.get("safety_fact") is not None else "unproven",
-                "proof_step": br.get("proof_step") if br.get("proof_step") is not None else 1,
+                "proof_step": normalized_proof_step,
                 "proven": br_proven,
             },
             "risk_breakdown": data.get("risk_breakdown") if data.get("risk_breakdown") is not None else {},
@@ -528,7 +538,9 @@ def run_opencode_chain(
         text_out = os.path.join(out_dir, f"attempt-{idx}.md")
         err_out = os.path.join(out_dir, f"attempt-{idx}.err")
 
-        common.notice(f"Running OpenCode tier {idx}/{len(models)} with model '{model}' and agent '{agent}'.")
+        common.notice(
+            f"Running OpenCode model {idx}/{len(models)} in the model chain ('{model}', agent '{agent}')."
+        )
 
         cmd = [
             opencode_bin,
@@ -600,7 +612,9 @@ def run_opencode_chain(
             return False
 
         if rc != 0:
-            common.warn(f"Model '{model}' exited with status {rc}; falling back if another tier is available.")
+            common.warn(
+                f"Model '{model}' exited with status {rc}; falling back if another model is available in the model chain."
+            )
             common.append_ndjson_line(
                 attempts_file,
                 {"model": model, "outcome": "failed", "exit_code": rc, "reason": f"exit {rc}"},
@@ -609,7 +623,7 @@ def run_opencode_chain(
 
         err_msg = stream_error(raw_out)
         if err_msg is not None:
-            common.warn(f"Model '{model}' stream returned an error event: {err_msg}; trying next tier.")
+            common.warn(f"Model '{model}' stream returned an error event: {err_msg}; trying next model.")
             common.append_ndjson_line(
                 attempts_file,
                 {"model": model, "outcome": "failed", "exit_code": 1, "reason": f"stream error: {err_msg}"},
@@ -619,7 +633,7 @@ def run_opencode_chain(
         try:
             assistant_text = extract_assistant_text(raw_out)
         except StreamError as exc:
-            common.warn(f"Model '{model}' stream returned an error event: {exc}; trying next tier.")
+            common.warn(f"Model '{model}' stream returned an error event: {exc}; trying next model.")
             common.append_ndjson_line(
                 attempts_file,
                 {"model": model, "outcome": "failed", "exit_code": 1, "reason": f"stream error: {exc}"},
@@ -632,7 +646,7 @@ def run_opencode_chain(
         try:
             assistant_text.encode("utf-8")
         except UnicodeEncodeError as exc:
-            common.warn(f"Model '{model}' emitted invalid Unicode ({exc.reason}); trying next tier.")
+            common.warn(f"Model '{model}' emitted invalid Unicode ({exc.reason}); trying next model.")
             common.append_ndjson_line(
                 attempts_file,
                 {
@@ -646,7 +660,7 @@ def run_opencode_chain(
 
         raw_result = extract_result_json(assistant_text)
         if not raw_result:
-            common.warn(f"Model '{model}' did not emit an opencode-review-result JSON block; trying next tier.")
+            common.warn(f"Model '{model}' did not emit an opencode-review-result JSON block; trying next model.")
             common.append_ndjson_line(
                 attempts_file,
                 {
@@ -664,7 +678,7 @@ def run_opencode_chain(
             validate_err = os.path.join(out_dir, f"validate-{idx}.err")
             with open(validate_err, "w", encoding="utf-8", errors="replace") as fh:
                 fh.write(f"{exc}\n")
-            common.warn(f"Model '{model}' emitted invalid review result JSON: {exc}; trying next tier.")
+            common.warn(f"Model '{model}' emitted invalid review result JSON: {exc}; trying next model.")
             common.append_ndjson_line(
                 attempts_file,
                 {"model": model, "outcome": "failed", "exit_code": 1, "reason": "invalid review result JSON"},
@@ -682,7 +696,7 @@ def run_opencode_chain(
         )
         return True
 
-    common.error(f"All {len(models)} model tier(s) failed to produce a valid review.")
+    common.error(f"All {len(models)} model(s) in the model chain failed to produce a valid review.")
     return False
 
 

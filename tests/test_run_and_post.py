@@ -1226,7 +1226,14 @@ print(
                     self.assertIn("`blast-radius/blast-scan`: failed. Exit code 2. `base ref missing`", rendered)
                     self.assertIn("Short model body stays intact.", rendered)
                     self.assertNotIn("truncated to fit GitHub's 65,536-character limit", rendered)
-                    if case_name != "findings.many":
+                    if case_name == "verdict":
+                        self.assertEqual(norm["verdict"], "CLEAN")
+                        self.assertIn("| **Verdict** | `CLEAN` (max severity: `low`) |", rendered)
+                    elif case_name == "blast_radius.proof_step":
+                        self.assertEqual(norm["blast_radius"]["proof_step"], 1)
+                        self.assertFalse(norm["blast_radius"]["proven"])
+                        self.assertIn("safety fact: unproven (step 1/5)", rendered)
+                    elif case_name != "findings.many":
                         self.assertIn("... [truncated]", rendered)
                     parsed = route.extract_prior_state([rendered])
                     self.assertIsNotNone(parsed, f"{case_name} state block must parse cleanly")
@@ -1242,15 +1249,20 @@ print(
                     if case_name == "findings.many":
                         self.assertGreater(parsed.get("open_findings_truncated", 0), 0)
 
-            # Part 2: Direct unnormalized result with oversized merge_risk, max_severity, and guardrail_notes.
+            # Part 2: Direct unnormalized result with oversized merge_risk, max_severity, verdict, proof_step, and guardrail_notes.
             direct_res = tmp / "result-direct.json"
             direct_res.write_text(
                 json.dumps(
                     {
                         "merge_risk": "9" * oversize,
                         "max_severity": "SEV_" + ("M" * oversize),
-                        "verdict": "MERGE_WITH_NOTES",
-                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "verdict": "VERDICT_" + ("V" * oversize),
+                        "blast_radius": {
+                            "reach": "local",
+                            "safety_fact": "ok",
+                            "proof_step": "step_" + ("P" * oversize),
+                            "proven": True,
+                        },
                         "guardrail_notes": [f"Note {i}: " + ("G" * 5000) for i in range(20)],
                         "findings": [],
                     }
@@ -1268,11 +1280,48 @@ print(
             )
             self.assertLessEqual(len(rendered_direct), post_review.MAX_REVIEW_BODY_CHARS)
             self.assertIn("| **Merge Risk** |", rendered_direct)
+            self.assertIn("| **Verdict** | `VERDICT_", rendered_direct)
+            self.assertIn("(step step_", rendered_direct)
             self.assertIn("**Risk guardrails applied:**", rendered_direct)
             self.assertIn("10 more guardrail notes omitted", rendered_direct)
             self.assertIn("... [truncated]", rendered_direct)
             self.assertIn("**Scan status**", rendered_direct)
-            self.assertIsNotNone(route.extract_prior_state([rendered_direct]))
+            parsed_direct = route.extract_prior_state([rendered_direct])
+            self.assertIsNotNone(parsed_direct)
+            assert parsed_direct is not None
+            self.assertLessEqual(len(parsed_direct["verdict"]), 64)
+            self.assertIn("... [truncated]", parsed_direct["verdict"])
+
+            direct_out_res = tmp / "result-direct-out.json"
+            direct_out_res.write_text(
+                json.dumps(
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "low",
+                        "verdict": "VERDICT_" + ("V" * oversize),
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                        "findings": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            direct_gh_out = tmp / "direct-gh-out.txt"
+            with redirect_stderr(io.StringIO()):
+                direct_ok = post_review.post_review(
+                    str(route_file),
+                    str(direct_out_res),
+                    str(short_body),
+                    model_used="opencode/test",
+                    fail_job_on_risk=False,
+                    post_inline_comments=False,
+                    env={"RUNNER_TEMP": str(tmp), "GITHUB_OUTPUT": str(direct_gh_out), "OA_DRY_RUN": "true"},
+                )
+            self.assertTrue(direct_ok)
+            direct_outputs = dict(
+                line.split("=", 1) for line in direct_gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
+            )
+            self.assertLessEqual(len(direct_outputs["verdict"]), 64)
+            self.assertIn("... [truncated]", direct_outputs["verdict"])
 
             # Part 3: Combined oversized model fields + oversized model body posted through post_review and fake gh.
             combined_raw = {
@@ -1355,7 +1404,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             posted_body = calls[0]["payload"]["body"]
             self.assertLessEqual(len(posted_body), post_review.MAX_REVIEW_BODY_CHARS)
             self.assertIn("| **Merge Risk** | **4/5 (High)** |", posted_body)
-            self.assertIn("| **Verdict** | `CUSTOM_VERDICT_", posted_body)
+            self.assertIn("| **Verdict** | `FIX_BEFORE_MERGE` (max severity: `medium`) |", posted_body)
             self.assertIn("| **Scores** | blast 4-", posted_body)
             self.assertIn("| **Blast Radius** | reach: `cross-module-", posted_body)
             self.assertIn("| **Scans** | 1 failed |", posted_body)
@@ -1372,15 +1421,14 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertEqual(parsed_posted["reviewed_sha"], SAMPLE_ROUTE["head_sha"])
             self.assertEqual(parsed_posted["merge_risk"], 4)
             self.assertEqual(parsed_posted["max_severity"], "medium")
-            self.assertIn("... [truncated]", parsed_posted["verdict"])
+            self.assertEqual(parsed_posted["verdict"], "FIX_BEFORE_MERGE")
             self.assertGreater(parsed_posted.get("open_findings_truncated", 0), 0)
             self.assertTrue(all(f["line"] == 0 for f in parsed_posted["open_findings"]))
 
             outputs = dict(
                 line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
             )
-            self.assertLessEqual(len(outputs["verdict"]), 64)
-            self.assertIn("... [truncated]", outputs["verdict"])
+            self.assertEqual(outputs["verdict"], "FIX_BEFORE_MERGE")
 
     def test_fit_review_body_rejects_fixed_sections_exceeding_max_chars(self) -> None:
         """fit_review_body must never silently return a body longer than max_chars."""
@@ -1572,20 +1620,31 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
 
-            # Part 1: Tier 1 emits an escaped unpaired surrogate in structured result JSON -> tier 2 runs and succeeds.
+            # Part 1: Candidate 1 emits an escaped unpaired surrogate in structured result JSON -> candidate 2 succeeds.
             route_file = tmp / "route.json"
             route_file.write_text(
                 json.dumps({**SAMPLE_ROUTE, "model_chain": ["stub/bad-result", "stub/good"]}),
                 encoding="utf-8",
             )
             bad_plain = (
-                "## Summary\nFirst tier output.\n\n```opencode-review-result\n"
-                + json.dumps({"merge_risk": 1, "verdict": "\ud800"})
+                "## Summary\nFirst candidate output.\n\n```opencode-review-result\n"
+                + json.dumps(
+                    {
+                        "merge_risk": 1,
+                        "blast_radius": {"reach": "local", "safety_fact": "\ud800", "proof_step": 4, "proven": True},
+                    }
+                )
                 + "\n```\n"
             )
             good_plain = (
-                "## Summary\nSecond tier clean.\n\n```opencode-review-result\n"
-                + json.dumps({"merge_risk": 1, "verdict": "CLEAN"})
+                "## Summary\nSecond candidate clean.\n\n```opencode-review-result\n"
+                + json.dumps(
+                    {
+                        "merge_risk": 1,
+                        "verdict": "CLEAN",
+                        "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True},
+                    }
+                )
                 + "\n```\n"
             )
             fake_bin = _write_exec(
@@ -1702,6 +1761,242 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertTrue(record["text"].startswith("bad "))
             self.assertTrue(record["text"].endswith(" surrogate"))
             record["text"].encode("utf-8")
+
+    def test_issue29_verdict_is_derived_deterministically_after_guardrails(self) -> None:
+        """Issue #29: deterministic verdict overrides contradictory model-supplied verdicts after guardrails."""
+        proven_br = {"reach": "local", "safety_fact": "Verified by tests.", "proof_step": 4, "proven": True}
+        unproven_br = {"reach": "contract-or-data", "safety_fact": "Claimed only.", "proof_step": 1, "proven": False}
+
+        # Critical finding escalates risk 2 -> 5 and overrides model verdict "CLEAN" -> "BLOCK".
+        crit = run_opencode.validate_and_normalize_result(
+            {
+                "merge_risk": 2,
+                "max_severity": "low",
+                "verdict": "CLEAN",
+                "blast_radius": proven_br,
+                "findings": [{"id": "F1", "severity": "critical", "file": "a.py", "line": 1, "title": "RCE"}],
+            },
+            door="two-way-door",
+        )
+        self.assertEqual(crit["merge_risk"], 5)
+        self.assertEqual(crit["verdict"], "BLOCK")
+
+        # High finding escalates risk 2 -> 4 and overrides model verdict "CLEAN" -> "FIX_BEFORE_MERGE".
+        high = run_opencode.validate_and_normalize_result(
+            {
+                "merge_risk": 2,
+                "max_severity": "low",
+                "verdict": "CLEAN",
+                "blast_radius": proven_br,
+                "findings": [{"id": "F1", "severity": "high", "file": "a.py", "line": 2, "title": "Auth bypass"}],
+            },
+            door="two-way-door",
+        )
+        self.assertEqual(high["merge_risk"], 4)
+        self.assertEqual(high["verdict"], "FIX_BEFORE_MERGE")
+
+        # One-way-door unproven blast radius escalates risk 2 -> 4 and overrides "CLEAN" -> "FIX_BEFORE_MERGE".
+        owd = run_opencode.validate_and_normalize_result(
+            {
+                "merge_risk": 2,
+                "max_severity": "none",
+                "verdict": "CLEAN",
+                "blast_radius": unproven_br,
+                "findings": [],
+            },
+            door="one-way-door",
+        )
+        self.assertEqual(owd["merge_risk"], 4)
+        self.assertEqual(owd["verdict"], "FIX_BEFORE_MERGE")
+
+        # Risk 3 overrides "CLEAN" -> "MERGE_WITH_CAUTION".
+        caution = run_opencode.validate_and_normalize_result(
+            {
+                "merge_risk": 3,
+                "max_severity": "medium",
+                "verdict": "CLEAN",
+                "blast_radius": proven_br,
+                "findings": [],
+            },
+            door="two-way-door",
+        )
+        self.assertEqual(caution["verdict"], "MERGE_WITH_CAUTION")
+
+        # Risk <= 2 with findings overrides "CLEAN" -> "MERGE_WITH_NOTES".
+        notes = run_opencode.validate_and_normalize_result(
+            {
+                "merge_risk": 2,
+                "max_severity": "low",
+                "verdict": "CLEAN",
+                "blast_radius": proven_br,
+                "findings": [{"id": "F1", "severity": "low", "file": "a.py", "line": 3, "title": "Nit"}],
+            },
+            door="two-way-door",
+        )
+        self.assertEqual(notes["verdict"], "MERGE_WITH_NOTES")
+
+        # Risk <= 2 with no findings overrides contradictory "BLOCK" -> "CLEAN".
+        clean = run_opencode.validate_and_normalize_result(
+            {
+                "merge_risk": 1,
+                "max_severity": "none",
+                "verdict": "BLOCK",
+                "blast_radius": proven_br,
+                "findings": [],
+            },
+            door="two-way-door",
+        )
+        self.assertEqual(clean["verdict"], "CLEAN")
+
+    def test_issue29_proof_step_governs_blast_radius_proven_and_guardrail(self) -> None:
+        """Issue #29: blast_radius.proven is True only when proven=True and proof_step is an integer in 4..5."""
+        unproven_cases = [
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (0, 1),
+            (-1, 1),
+            (6, 1),
+            (99, 1),
+            (10**9, 1),
+            (6.0, 1),
+            (True, 1),
+            (False, 1),
+            (None, 1),
+            ("4", 1),
+            (3.5, 1),
+            (4.5, 1),
+            (float("inf"), 1),
+            (float("nan"), 1),
+        ]
+        for step, expected_step in unproven_cases:
+            with self.subTest(unproven_step=step):
+                norm = run_opencode.validate_and_normalize_result(
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "none",
+                        "verdict": "CLEAN",
+                        "blast_radius": {
+                            "reach": "contract-or-data",
+                            "safety_fact": "Claimed safe.",
+                            "proof_step": step,
+                            "proven": True,
+                        },
+                        "findings": [],
+                    },
+                    door="one-way-door",
+                )
+                self.assertFalse(norm["blast_radius"]["proven"], f"step={step!r} must normalize proven to False")
+                self.assertEqual(norm["blast_radius"]["proof_step"], expected_step)
+                self.assertEqual(norm["merge_risk"], 4, f"step={step!r} must trigger one-way-door guardrail")
+                self.assertEqual(norm["verdict"], "FIX_BEFORE_MERGE")
+                self.assertEqual(len(norm["guardrail_notes"]), 1)
+
+        for step in (4, 5, 4.0, 5.0):
+            with self.subTest(proven_step=step):
+                norm = run_opencode.validate_and_normalize_result(
+                    {
+                        "merge_risk": 2,
+                        "max_severity": "none",
+                        "verdict": "CLEAN",
+                        "blast_radius": {
+                            "reach": "contract-or-data",
+                            "safety_fact": "Ran integration check.",
+                            "proof_step": step,
+                            "proven": True,
+                        },
+                        "findings": [],
+                    },
+                    door="one-way-door",
+                )
+                self.assertTrue(norm["blast_radius"]["proven"], f"step={step!r} with proven=True must remain True")
+                self.assertEqual(norm["blast_radius"]["proof_step"], int(step))
+                self.assertIsInstance(norm["blast_radius"]["proof_step"], int)
+                self.assertEqual(norm["merge_risk"], 2)
+                self.assertEqual(norm["verdict"], "CLEAN")
+                self.assertEqual(norm["guardrail_notes"], [])
+
+        # proven=False with proof_step >= 4 still stays False and fires one-way-door guardrail.
+        unproven_high_step = run_opencode.validate_and_normalize_result(
+            {
+                "merge_risk": 2,
+                "max_severity": "none",
+                "verdict": "CLEAN",
+                "blast_radius": {
+                    "reach": "contract-or-data",
+                    "safety_fact": "Command failed.",
+                    "proof_step": 4,
+                    "proven": False,
+                },
+                "findings": [],
+            },
+            door="one-way-door",
+        )
+        self.assertFalse(unproven_high_step["blast_radius"]["proven"])
+        self.assertEqual(unproven_high_step["merge_risk"], 4)
+        self.assertEqual(unproven_high_step["verdict"], "FIX_BEFORE_MERGE")
+
+    def test_issue29_fallback_chain_logs_refer_to_candidates_not_tiers(self) -> None:
+        """Issue #29: run_opencode_chain logs refer to model chain candidates rather than model tiers."""
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps(
+                    {
+                        **SAMPLE_ROUTE,
+                        "model_chain": [
+                            "stub/exit-1",
+                            "stub/stream-err",
+                            "stub/no-block",
+                            "stub/bad-json",
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mock_bin = _write_exec(
+                tmp / "mock-opencode",
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "args = sys.argv[1:]\n"
+                "model = args[args.index('--model') + 1]\n"
+                "if model == 'stub/exit-1':\n"
+                "    raise SystemExit(1)\n"
+                "if model == 'stub/stream-err':\n"
+                "    print(json.dumps({'type': 'error', 'error': {'message': 'boom'}}))\n"
+                "    raise SystemExit(0)\n"
+                "if model == 'stub/no-block':\n"
+                "    print('## Summary\\nNo result block.')\n"
+                "    raise SystemExit(0)\n"
+                "print('## Summary\\nBad JSON.\\n\\n```opencode-review-result\\n{\"merge_risk\":99}\\n```')\n",
+            )
+            out_dir = tmp / "out"
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                ok = run_opencode.run_opencode_chain(
+                    str(mock_bin),
+                    str(route_file),
+                    str(tmp / "iso"),
+                    str(out_dir),
+                    env={"PATH": os.environ.get("PATH", "")},
+                )
+            self.assertFalse(ok)
+            notices = stdout_buf.getvalue()
+            errors_and_warns = stderr_buf.getvalue()
+
+            self.assertIn("Running OpenCode model 1/4 in the model chain", notices)
+            self.assertIn("Running OpenCode model 4/4 in the model chain", notices)
+            self.assertNotIn("tier", notices.lower())
+
+            self.assertIn("falling back if another model is available in the model chain.", errors_and_warns)
+            self.assertIn("trying next model.", errors_and_warns)
+            self.assertIn("All 4 model(s) in the model chain failed to produce a valid review.", errors_and_warns)
+            self.assertNotIn("tier", errors_and_warns.lower())
 
 
 if __name__ == "__main__":
