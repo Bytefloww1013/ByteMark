@@ -1007,14 +1007,16 @@ class TestLiveShellSandbox(unittest.TestCase):
             self.assertIn(expect_text, res.stderr + res.stdout + text)
 
     def test_fail_closed_when_bash_is_denied(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            run = LiveRun(self, Path(td), worktree=False)
-            paths = sandbox.SandboxPaths.under(str(run.iso))
-            wrapper = sandbox.install_deny_wrapper(str(REPO_ROOT), paths)
-            self.assertEqual(wrapper, paths.wrapper)
-            sandbox.write_state(str(run.iso), sandbox.MODE_DENY, wrapper)
-            # No settle: the first command reaches OpenCode before its plugins load, as a fast model call could.
-            self._assert_refused(run, settle=False)
+        # Unsettled, the command reaches OpenCode before its plugins load and only the deny wrapper stops it.
+        # Settled, the plugin hook stops it first.
+        for settle in (False, True):
+            with self.subTest(settle=settle), tempfile.TemporaryDirectory() as td:
+                run = LiveRun(self, Path(td), worktree=False)
+                paths = sandbox.SandboxPaths.under(str(run.iso))
+                wrapper = sandbox.install_deny_wrapper(str(REPO_ROOT), paths)
+                self.assertEqual(wrapper, paths.wrapper)
+                sandbox.write_state(str(run.iso), sandbox.MODE_DENY, wrapper)
+                self._assert_refused(run, settle=settle)
 
     def test_an_early_shell_command_goes_through_the_wrapper(self) -> None:
         """OpenCode loads its config and plugins lazily; a command sent before then must still use the wrapper."""

@@ -604,7 +604,10 @@ def install_deny_wrapper(action_path: str, paths: SandboxPaths, python: str = sy
         install_wrapper(action_path, paths, python)
         common.write_json_file(paths.config, {"deny": True}, compact=True)
     except (OSError, SandboxError) as exc:
-        common.warn(f"Could not install the shell deny wrapper ({exc}). The bash deny rules still apply.")
+        common.warn(
+            f"Could not install the shell deny wrapper ({exc}). The bash deny rules apply once OpenCode has loaded "
+            "its config, but a shell command sent before then can still run."
+        )
         return ""
     return paths.wrapper
 
