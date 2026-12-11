@@ -12,6 +12,17 @@ from typing import Any
 
 from bytemark import common
 
+DENIED_BASH_PATTERNS: tuple[str, ...] = (
+    "git push*",
+    "git commit*",
+    "gh pr merge*",
+    "gh repo delete*",
+    "rm -rf /*",
+    "curl *",
+    "wget *",
+)
+SCRUB_PLUGIN_FILENAME = "bytemark-scrub-env.js"
+
 
 def _normalize_root_for_link_check(path: str) -> str:
     """Strip trailing separators and trailing '/.' segments without resolving symlinks."""
@@ -46,7 +57,7 @@ def _reject_symlink(path: str) -> None:
         return
     check_path = _normalize_root_for_link_check(path)
     if check_path and os.path.islink(check_path):
-        msg = f"Refusing symlinked skills or agents path '{path}'."
+        msg = f"Refusing symlinked skills, agents, or plugins path '{path}'."
         common.error(msg)
         raise ValueError(msg)
 
@@ -72,6 +83,31 @@ def _contains_symlink(roots: list[str]) -> bool:
     return False
 
 
+def _native_hardening_permissions(
+    skills_dir: str,
+    *,
+    allow_bash_commands: bool,
+    allow_web_tools: bool,
+) -> list[dict[str, str]]:
+    """Build OpenCode v2 native permissions rules that enforce ByteMark's denies after custom rules."""
+    rules: list[dict[str, str]] = [
+        {"action": "edit", "resource": "*", "effect": "deny"},
+        {"action": "write", "resource": "*", "effect": "deny"},
+        {"action": "external_directory", "resource": "*", "effect": "deny"},
+        {"action": "external_directory", "resource": f"{skills_dir}/**", "effect": "allow"},
+        {"action": "question", "resource": "*", "effect": "deny"},
+    ]
+    if not allow_web_tools:
+        rules.append({"action": "webfetch", "resource": "*", "effect": "deny"})
+        rules.append({"action": "websearch", "resource": "*", "effect": "deny"})
+    if allow_bash_commands:
+        for pattern in DENIED_BASH_PATTERNS:
+            rules.append({"action": "shell", "resource": pattern, "effect": "deny"})
+    else:
+        rules.append({"action": "shell", "resource": "*", "effect": "deny"})
+    return rules
+
+
 def prepare_isolated_home(
     action_path: str,
     route_file: str,
@@ -80,8 +116,14 @@ def prepare_isolated_home(
     extra_agents_dir: str = "",
     custom_config_file: str = "",
     allow_bash_commands: bool = True,
+    allow_web_tools: bool = False,
 ) -> str:
-    """Build isolated OpenCode config, copy routed skills and agents, and return opencode.json path."""
+    """Build isolated OpenCode config, copy routed skills, agents, and plugins, and return opencode.json path."""
+    if allow_web_tools:
+        common.warn(
+            "allow-web-tools is enabled; OpenCode may access external URLs via webfetch and websearch during review."
+        )
+
     isolated_home_root = _normalize_root_for_link_check(isolated_home)
     if isolated_home_root and os.path.islink(isolated_home_root):
         msg = f"Isolated home path '{isolated_home}' is a symlink; refusing to proceed."
@@ -96,10 +138,12 @@ def prepare_isolated_home(
     config_dir = os.path.join(isolated_home_root, ".config", "opencode")
     skills_dir = os.path.join(config_dir, "skills")
     agents_dir = os.path.join(config_dir, "agents")
+    plugins_dir = os.path.join(config_dir, "plugins")
 
     for directory in (
         skills_dir,
         agents_dir,
+        plugins_dir,
         os.path.join(isolated_home_root, ".local", "share", "opencode"),
         os.path.join(isolated_home_root, ".cache", "opencode"),
         os.path.join(isolated_home_root, ".local", "state", "opencode"),
@@ -147,39 +191,44 @@ def prepare_isolated_home(
     if extra_agents_root and os.path.isdir(extra_agents_root):
         _copy_tree(extra_agents_root, agents_dir, skip_scans=False)
 
-    # Reject symlinks anywhere inside the isolated skills/agents trees.
-    if _contains_symlink([skills_dir, agents_dir]):
-        msg = "Isolated skills or agents directory contains symlinks; aborting."
+    # Copy bundled OpenCode plugins (for example the shell env scrubber).
+    bundled_plugins = os.path.join(action_path, "opencode-plugins")
+    scrub_plugin_src = os.path.join(bundled_plugins, SCRUB_PLUGIN_FILENAME)
+    _reject_symlink(bundled_plugins)
+    _reject_symlink(scrub_plugin_src)
+    if os.path.isfile(scrub_plugin_src):
+        shutil.copyfile(scrub_plugin_src, os.path.join(plugins_dir, SCRUB_PLUGIN_FILENAME))
+
+    # Reject symlinks anywhere inside the isolated skills/agents/plugins trees.
+    if _contains_symlink([skills_dir, agents_dir, plugins_dir]):
+        msg = "Isolated skills, agents, or plugins directory contains symlinks; aborting."
         common.error(msg)
         raise ValueError(msg)
 
     bash_perm: Any
     if allow_bash_commands:
-        bash_perm = {
-            "*": "allow",
-            "git push*": "deny",
-            "git commit*": "deny",
-            "gh pr merge*": "deny",
-            "gh repo delete*": "deny",
-            "rm -rf /*": "deny",
-            "curl *": "deny",
-            "wget *": "deny",
-        }
+        bash_perm = {"*": "allow", **{pattern: "deny" for pattern in DENIED_BASH_PATTERNS}}
     else:
         bash_perm = "deny"
+
+    base_permission: dict[str, Any] = {
+        "edit": "deny",
+        "write": "deny",
+        "external_directory": {
+            "*": "deny",
+            f"{skills_dir}/**": "allow",
+        },
+        "question": "deny",
+        "bash": bash_perm,
+    }
+    if not allow_web_tools:
+        base_permission["webfetch"] = "deny"
+        base_permission["websearch"] = "deny"
 
     base_config: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
         "skills": [skills_dir],
-        "permission": {
-            "edit": "deny",
-            "write": "deny",
-            "external_directory": {
-                "*": "deny",
-                f"{skills_dir}/**": "allow",
-            },
-            "bash": bash_perm,
-        },
+        "permission": base_permission,
     }
 
     final_config: dict[str, Any] = base_config
@@ -196,6 +245,16 @@ def prepare_isolated_home(
             merged_skills = list(custom_skills) if isinstance(custom_skills, list) else []
             merged_skills.extend(base_config["skills"])
             final_config["skills"] = sorted(set(merged_skills))
+            custom_permissions = custom_data.get("permissions")
+            if isinstance(custom_permissions, list):
+                final_config["permissions"] = [
+                    *custom_permissions,
+                    *_native_hardening_permissions(
+                        skills_dir,
+                        allow_bash_commands=allow_bash_commands,
+                        allow_web_tools=allow_web_tools,
+                    ),
+                ]
 
     cfg_path = str(Path(config_dir) / "opencode.json")
     common.write_json_file(cfg_path, final_config, compact=False)
@@ -220,6 +279,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
     extra_agents_dir = common.env_str(source, "EXTRA_AGENTS_DIR")
     custom_config_file = common.env_str(source, "CUSTOM_CONFIG_FILE")
     allow_bash = common.env_bool(source, "ALLOW_BASH", True)
+    allow_web_tools = common.env_bool(source, "ALLOW_WEB_TOOLS", False)
 
     try:
         cfg_path = prepare_isolated_home(
@@ -230,6 +290,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
             extra_agents_dir=extra_agents_dir,
             custom_config_file=custom_config_file,
             allow_bash_commands=allow_bash,
+            allow_web_tools=allow_web_tools,
         )
     except json.JSONDecodeError as exc:
         common.error(f"Failed to parse route file '{route_file}': {exc}")

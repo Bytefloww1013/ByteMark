@@ -46,6 +46,19 @@ PROVIDER_KEY_VARS: dict[str, str] = {
     "mistral": "MISTRAL_API_KEY",
 }
 
+SECRET_ENV_VAR_RE = re.compile(r"(_API_KEY|_TOKEN|_SECRET|_PASSWORD|_PRIVATE_KEY)$", re.IGNORECASE)
+KNOWN_SECRET_ENV_VARS: frozenset[str] = frozenset(PROVIDER_KEY_VARS.values()) | {"GOOGLE_GENERATIVE_AI_API_KEY"}
+
+
+def is_secret_env_var(name: str) -> bool:
+    """Return True when an environment variable name holds a provider key or secret."""
+    return name in KNOWN_SECRET_ENV_VARS or bool(SECRET_ENV_VAR_RE.search(name))
+
+
+def secret_env_var_names(env: Mapping[str, str]) -> list[str]:
+    """Return sorted environment variable names in env that belong to the secret scrub set."""
+    return sorted(name for name in env if is_secret_env_var(name))
+
 
 def env_str(env: Mapping[str, str] | None, key: str, default: str = "") -> str:
     """Return environment value when non-empty, matching default-on-empty semantics."""

@@ -1,0 +1,174 @@
+"""Collect and redact OpenCode run logs for GitHub Actions artifact upload."""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import secrets
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+
+from bytemark import common
+
+LOG_FILENAME_PATTERNS: tuple[str, ...] = (
+    "attempt-*.raw",
+    "attempt-*.err",
+    "attempts.jsonl",
+    "validate-*.err",
+    "result.json",
+)
+GITHUB_TOKEN_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+)")
+ARTIFACT_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+MIN_SECRET_VALUE_LEN = 8
+MAX_ARTIFACT_NAME_LEN = 120
+MAX_JOB_SEGMENT_LEN = 40
+
+
+def is_allowed_log_filename(name: str) -> bool:
+    """Return True when name matches one of the allowlisted OpenCode log files."""
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return False
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in LOG_FILENAME_PATTERNS)
+
+
+def sanitize_artifact_segment(raw: str, *, max_len: int = MAX_ARTIFACT_NAME_LEN) -> str:
+    """Replace characters unsafe for artifact names with hyphens and bound length."""
+    cleaned = ARTIFACT_UNSAFE_RE.sub("-", raw).strip("-._")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip("-._")
+    return cleaned
+
+
+def _resolve_pr_number(env: Mapping[str, str]) -> str:
+    raw_pr = common.env_str(env, "PR_NUMBER", "")
+    if raw_pr:
+        seg = sanitize_artifact_segment(raw_pr, max_len=16)
+        if seg:
+            return seg
+    route_file = common.env_str(env, "ROUTE_FILE", "")
+    if route_file and os.path.isfile(route_file):
+        try:
+            data = common.read_json_file(route_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            common.warn(f"Could not read route file '{route_file}' for log artifact name: {exc}")
+            return "0"
+        if isinstance(data, dict) and data.get("pr_number") is not None:
+            seg = sanitize_artifact_segment(str(data["pr_number"]), max_len=16)
+            if seg:
+                return seg
+    return "0"
+
+
+def build_artifact_name(env: Mapping[str, str] | None = None, *, suffix_hex: str | None = None) -> str:
+    """Compute a sanitized GitHub Actions artifact name for collected OpenCode logs."""
+    source = os.environ if env is None else env
+    custom_name = common.env_str(source, "LOG_ARTIFACT_NAME", "")
+    if custom_name:
+        sanitized = sanitize_artifact_segment(custom_name, max_len=MAX_ARTIFACT_NAME_LEN)
+        if sanitized:
+            return sanitized
+
+    pr_num = _resolve_pr_number(source)
+    job_seg = sanitize_artifact_segment(common.env_str(source, "GITHUB_JOB", "job"), max_len=MAX_JOB_SEGMENT_LEN)
+    if not job_seg:
+        job_seg = "job"
+    attempt_seg = sanitize_artifact_segment(common.env_str(source, "GITHUB_RUN_ATTEMPT", "1"), max_len=12)
+    if not attempt_seg:
+        attempt_seg = "1"
+    rand_hex = suffix_hex if suffix_hex is not None else secrets.token_hex(3)
+    rand_seg = sanitize_artifact_segment(rand_hex, max_len=12) or secrets.token_hex(3)
+    return f"bytemark-logs-pr{pr_num}-{job_seg}-a{attempt_seg}-{rand_seg}"
+
+
+def _secret_values_for_redaction(env: Mapping[str, str]) -> list[str]:
+    """Return unique secret values (len >= 8) sorted longest-first for safe replacement."""
+    values: set[str] = set()
+    for name in common.secret_env_var_names(env):
+        val = env.get(name, "")
+        if isinstance(val, str) and len(val) >= MIN_SECRET_VALUE_LEN:
+            values.add(val)
+    return sorted(values, key=len, reverse=True)
+
+
+def redact_text(text: str, env: Mapping[str, str] | None = None) -> str:
+    """Redact known secret env var values and GitHub token patterns from text."""
+    source = os.environ if env is None else env
+    redacted = text
+    for secret_val in _secret_values_for_redaction(source):
+        if secret_val in redacted:
+            redacted = redacted.replace(secret_val, "***")
+    return GITHUB_TOKEN_RE.sub("***", redacted)
+
+
+def collect_logs(
+    run_output_dir: str | Path,
+    dest_parent: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, list[str]]:
+    """Copy and redact allowlisted OpenCode log files into a fresh directory under dest_parent.
+
+    Returns (collected_dir, copied_filenames). When no allowlisted files exist, returns ("", []).
+    """
+    source_env = os.environ if env is None else env
+    src_root = Path(run_output_dir)
+    if not run_output_dir or src_root.is_symlink() or not src_root.is_dir():
+        return "", []
+
+    candidates: list[Path] = []
+    try:
+        entries = sorted(src_root.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        common.warn(f"Could not list run output directory '{src_root}': {exc}")
+        return "", []
+
+    for entry in entries:
+        if not is_allowed_log_filename(entry.name):
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        candidates.append(entry)
+
+    if not candidates:
+        return "", []
+
+    os.makedirs(str(dest_parent), exist_ok=True)
+    out_dir = Path(tempfile.mkdtemp(prefix="bytemark-logs-", dir=str(dest_parent)))
+    copied: list[str] = []
+    for src_file in candidates:
+        try:
+            with open(src_file, "r", encoding="utf-8", errors="replace") as fh:
+                raw_text = fh.read()
+            redacted_text = redact_text(raw_text, env=source_env)
+            with open(out_dir / src_file.name, "w", encoding="utf-8", errors="replace") as fh:
+                fh.write(redacted_text)
+            copied.append(src_file.name)
+        except OSError as exc:
+            common.warn(f"Could not copy log file '{src_file.name}': {exc}")
+
+    if not copied:
+        return "", []
+    return str(out_dir), copied
+
+
+def main(env: Mapping[str, str] | None = None) -> int:
+    """CLI entry point for the collect-logs command. Never fails the job."""
+    source = os.environ if env is None else env
+    run_output_dir = common.env_str(source, "RUN_OUTPUT_DIR", "")
+    base_tmp = common.env_str(source, "RUNNER_TEMP", "") or tempfile.gettempdir()
+    artifact_name = build_artifact_name(source)
+
+    collected_dir = ""
+    if run_output_dir:
+        try:
+            collected_dir, _ = collect_logs(run_output_dir, base_tmp, env=source)
+        except OSError as exc:
+            common.warn(f"Could not collect OpenCode logs from '{run_output_dir}': {exc}")
+            collected_dir = ""
+
+    common.set_output("dir", collected_dir, env=source)
+    common.set_output("name", artifact_name, env=source)
+    return 0
