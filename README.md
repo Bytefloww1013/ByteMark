@@ -208,6 +208,14 @@ What changed in v2:
 - **Trusted prior reviews only.** Re-review state is now read only from PR reviews authored by a Bot or by an `OWNER`, `MEMBER`, or `COLLABORATOR`. Issue comments are no longer inspected for prior state.
 - **Caller-owned `scans/` folders are not executed.** ByteMark runs bundled scans only and logs a notice naming any `scans/` directory found inside `extra-skills-dir`.
 
+## Upgrading within v2: the shell sandbox
+
+Callers on the moving `@v2` tag get these changes without editing their workflow:
+
+- **`allow-bash: "true"` now runs the shell in a sandbox.** Each shell command runs inside bubblewrap without provider keys in its environment. When no working sandbox is available, ByteMark denies the shell tool and logs a warning instead of running commands unsandboxed. Set `allow-unsandboxed-bash: "true"` to restore the old behavior and accept the key exposure.
+- **Plugins in a custom `opencode-config-file` are dropped while the sandbox is on.** Their `plugin` and `plugins` entries could set the shell back after ByteMark's hook runs. ByteMark logs a warning for each key it ignores.
+- **The post step uses a saved diff.** It reads the PR diff saved before OpenCode starts instead of running Git after the model ran.
+
 ## Local verification
 
 Run the compile check and full Python test suite (PyYAML is required only for `tests/test_action_wiring.py`):
