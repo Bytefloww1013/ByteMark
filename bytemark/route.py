@@ -435,7 +435,13 @@ def route_pr(
     all_labels = sorted({lbl.lower() for lbl in (pr_labels + issue_labels)})
     labels_set = set(all_labels)
 
-    if "one-way-door" in labels_set:
+    if "one-way-door" in labels_set and "two-way-door" in labels_set:
+        common.warn(
+            "Conflicting door labels: both 'one-way-door' and 'two-way-door' are present; "
+            "keeping 'one-way-door' precedence."
+        )
+        door = "one-way-door"
+    elif "one-way-door" in labels_set:
         door = "one-way-door"
     elif "two-way-door" in labels_set:
         door = "two-way-door"

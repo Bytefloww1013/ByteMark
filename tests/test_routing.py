@@ -686,6 +686,64 @@ print(json.dumps(reviews))
             self.assertIn("skip=false\n", outputs_text)
             self.assertIn("### OpenCode Action route", summary.read_text(encoding="utf-8"))
 
+    def test_issue29_conflicting_door_labels_keep_one_way_door_and_warn(self) -> None:
+        """Issue #29: conflicting one-way-door + two-way-door labels keep one-way-door and emit a warning."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            prior_file = tmp / "prior.json"
+            issues_file = tmp / "issues.json"
+            prior_file.write_text("[]", encoding="utf-8")
+            issues_file.write_text("[]", encoding="utf-8")
+            base_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "OA_PRIOR_REVIEWS_FILE": str(prior_file),
+                "OA_LINKED_ISSUES_FILE": str(issues_file),
+                "OPENCODE_API_KEY": "oc-key",
+            }
+
+            # Case 1: both labels directly on the PR.
+            ev_both = _make_event(
+                tmp / "ev-both.json",
+                "feat: change storage format",
+                ["feature", "one-way-door", "two-way-door"],
+            )
+            err_both = io.StringIO()
+            with redirect_stderr(err_both):
+                out_both = route.route_pr(ev_both, str(REPO_ROOT), str(tmp), env=base_env)
+            self.assertEqual(out_both["door"], "one-way-door")
+            self.assertEqual(out_both["primary_workflow"], "architecture")
+            self.assertEqual(out_both["model_tier"], "critical")
+            self.assertIn("::warning::", err_both.getvalue())
+            self.assertIn("one-way-door", err_both.getvalue())
+            self.assertIn("two-way-door", err_both.getvalue())
+
+            # Case 2: two-way-door on PR and one-way-door on linked issue.
+            issues_file.write_text(
+                json.dumps([{"number": 29, "title": "Schema migration", "labels": ["one-way-door"]}]),
+                encoding="utf-8",
+            )
+            ev_split = _make_event(
+                tmp / "ev-split.json",
+                "feat: schema migration",
+                ["feature", "two-way-door"],
+            )
+            err_split = io.StringIO()
+            with redirect_stderr(err_split):
+                out_split = route.route_pr(ev_split, str(REPO_ROOT), str(tmp), env=base_env)
+            self.assertEqual(out_split["door"], "one-way-door")
+            self.assertIn("::warning::", err_split.getvalue())
+            self.assertIn("one-way-door", err_split.getvalue())
+            self.assertIn("two-way-door", err_split.getvalue())
+
+            # Case 3: single door label emits no conflict warning.
+            issues_file.write_text("[]", encoding="utf-8")
+            ev_single = _make_event(tmp / "ev-single.json", "fix: small bug", ["bug", "two-way-door"])
+            err_single = io.StringIO()
+            with redirect_stderr(err_single):
+                out_single = route.route_pr(ev_single, str(REPO_ROOT), str(tmp), env=base_env)
+            self.assertEqual(out_single["door"], "two-way-door")
+            self.assertEqual(err_single.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()
