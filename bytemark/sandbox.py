@@ -667,7 +667,7 @@ def share_review_patch(diff_file: str, skills_dir: str, max_bytes: int = REVIEW_
     if truncated:
         data = data[:max_bytes]
         cut = data.rfind(b"\n")
-        data = data[: cut + 1] if cut >= 0 else data + b"\n"
+        data = data[: cut + 1] if cut >= 0 else data[: max(max_bytes - 1, 0)] + b"\n"
         data += (
             f"{REVIEW_PATCH_CUT_MARKER} The patch is larger than {max_bytes // 1024} KiB. "
             "The rest of the PR diff is not in this file.\n"

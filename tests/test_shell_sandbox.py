@@ -876,6 +876,19 @@ class TestPatchWithoutBash(unittest.TestCase):
             self.assertIn("no PR patch is available", prompt)
             self.assertIn("The review could not read the PR diff.", prompt)
 
+    def test_truncated_single_long_line_stays_within_the_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            trusted = tmp / "one-line.diff"
+            trusted.write_bytes(b"+" + b"x" * 300)
+            path, truncated = sandbox.share_review_patch(str(trusted), str(tmp / "skills"), max_bytes=100)
+            self.assertTrue(truncated)
+            shared = Path(path).read_bytes()
+            body, _, last = shared.rstrip(b"\n").rpartition(b"\n")
+            self.assertTrue(last.decode().startswith(sandbox.REVIEW_PATCH_CUT_MARKER), last)
+            self.assertEqual(len(body + b"\n"), 100)
+            self.assertTrue(trusted.read_bytes().startswith(body))
+
     def test_truncated_patch_ends_with_a_marker_the_prompt_names(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
