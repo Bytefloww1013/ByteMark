@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from bytemark import post_review, prepare_config, route, run_opencode
+from tests import patch_unprepared_shell_state
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -57,6 +58,10 @@ SAMPLE_ROUTE = {
     "review_mode": "initial",
     "prior_state": None,
 }
+
+
+def setUpModule() -> None:
+    patch_unprepared_shell_state()
 
 
 class TestRunAndPostPortedScenarios(unittest.TestCase):

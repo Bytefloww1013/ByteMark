@@ -47,6 +47,11 @@ DEFAULT_TOOL_CACHE = "/opt/hostedtoolcache"
 RUNNER_FILE_COMMAND_VARS = ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 HOST_IPC_PATHS = ("/run/user", "/var/run/docker.sock", "/run/docker.sock")
 
+# When bash is denied, prepare copies a bounded PR patch here (under the skills dir, which the read tool may open).
+REVIEW_PATCH_DIRNAME = "bytemark-review-patch"
+REVIEW_PATCH_FILENAME = "pr.diff"
+REVIEW_PATCH_MAX_BYTES = 512 * 1024
+
 PROBE_MARKER = "bytemark-sandbox-ok"
 PROBE_TIMEOUT_SECONDS = 60
 APT_TIMEOUT_SECONDS = 600
@@ -60,6 +65,7 @@ COPY_CONFIG_KEY_RE = re.compile(
     r"^(?:core\.(?:repositoryformatversion|filemode|ignorecase|precomposeunicode|symlinks|logallrefupdates)"
     r"|extensions\.(?!worktreeconfig$)[a-z0-9]+)$"
 )
+SHARED_INDEX_RE = re.compile(r"^sharedindex\.[0-9a-f]{40,64}$")
 
 Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
 
@@ -314,6 +320,18 @@ def _copy_git_metadata(layout: GitLayout, dot_git: str, env: Mapping[str, str], 
         src = os.path.join(layout.git_dir, name)
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(dot_git, name))
+    copied_shared: set[str] = set()
+    for search_dir in (layout.git_dir, layout.common_dir):
+        if not os.path.isdir(search_dir):
+            continue
+        for entry in sorted(os.listdir(search_dir)):
+            if entry in copied_shared or not SHARED_INDEX_RE.match(entry):
+                continue
+            src = os.path.join(search_dir, entry)
+            if os.path.islink(src) or not os.path.isfile(src):
+                continue
+            shutil.copy2(src, os.path.join(dot_git, entry))
+            copied_shared.add(entry)
     os.makedirs(os.path.join(dot_git, "refs"), exist_ok=True)
 
     listing = _git(["config", "--file", os.path.join(common_dir, "config"), "--list", "-z"], env, run)
@@ -387,7 +405,11 @@ def write_sandbox_config(paths: SandboxPaths, bwrap: str, args: Sequence[str], e
 
 def run_probe(wrapper: str, workspace: str, host_env: Mapping[str, str], run: Runner = subprocess.run) -> tuple[bool, str]:
     """Run the production wrapper on a smoke command; return (ok, detail)."""
-    command = f"echo {PROBE_MARKER} && git -C {shlex.quote(workspace)} log -1 --format=%H"
+    quoted_ws = shlex.quote(workspace)
+    command = (
+        f"echo {PROBE_MARKER} && git -C {quoted_ws} log -1 --format=%H "
+        f"&& git -C {quoted_ws} status --porcelain >/dev/null"
+    )
     try:
         res = run(
             [wrapper, "-c", command],
@@ -600,16 +622,35 @@ def setup_shell(
 
 def install_deny_wrapper(action_path: str, paths: SandboxPaths, python: str = sys.executable) -> str:
     """Install the wrapper in deny mode: it refuses every command, so no shell runs before OpenCode loads its config."""
-    try:
-        install_wrapper(action_path, paths, python)
-        common.write_json_file(paths.config, {"deny": True}, compact=True)
-    except (OSError, SandboxError) as exc:
-        common.warn(
-            f"Could not install the shell deny wrapper ({exc}). The bash deny rules apply once OpenCode has loaded "
-            "its config, but a shell command sent before then can still run."
-        )
-        return ""
+    install_wrapper(action_path, paths, python)
+    common.write_json_file(paths.config, {"deny": True}, compact=True)
     return paths.wrapper
+
+
+def review_patch_path(skills_dir: str) -> str:
+    """Return where prepare puts the PR patch for a review that runs without bash."""
+    return os.path.join(skills_dir, REVIEW_PATCH_DIRNAME, REVIEW_PATCH_FILENAME)
+
+
+def share_review_patch(diff_file: str, skills_dir: str, max_bytes: int = REVIEW_PATCH_MAX_BYTES) -> tuple[str, bool]:
+    """Copy at most max_bytes of the trusted PR patch where the read tool can open it; return (path, truncated).
+
+    Return ("", False) when there is no patch to share.
+    """
+    if not diff_file or not os.path.isfile(diff_file):
+        return "", False
+    with open(diff_file, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    truncated = len(data) > max_bytes
+    if truncated:
+        data = data[:max_bytes]
+        cut = data.rfind(b"\n")
+        data = data[: cut + 1] if cut >= 0 else data
+    dest = review_patch_path(skills_dir)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "wb") as fh:
+        fh.write(data)
+    return dest, truncated
 
 
 def write_state(isolated_home: str, mode: str, wrapper: str) -> None:
@@ -619,18 +660,83 @@ def write_state(isolated_home: str, mode: str, wrapper: str) -> None:
     common.write_json_file(paths.state, {"mode": mode, "wrapper": wrapper}, compact=True)
 
 
-def read_state(isolated_home: str) -> tuple[str, str]:
-    """Return (mode, wrapper) recorded by prepare. A missing or unreadable record means deny."""
+def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str) -> str:
+    """Verify the recorded wrapper is the expected executable with a valid shebang and matching config."""
+    expected = _normalize(paths.wrapper)
+    if not wrapper or _normalize(wrapper) != expected:
+        raise SandboxError(
+            f"Recorded shell wrapper '{wrapper}' does not match expected path '{paths.wrapper}' for mode '{mode}'."
+        )
+    if os.path.islink(paths.wrapper) or not os.path.isfile(paths.wrapper) or not os.access(paths.wrapper, os.X_OK):
+        raise SandboxError(f"Shell wrapper '{paths.wrapper}' is missing or not executable.")
     try:
-        data: Any = common.read_json_file(SandboxPaths.under(isolated_home).state)
-    except (OSError, ValueError):
-        return MODE_DENY, ""  # quiet-ok: fail closed; the plugin refuses every shell
-    mode = data.get("mode") if isinstance(data, dict) else None
-    wrapper = data.get("wrapper") if isinstance(data, dict) else None
+        with open(paths.wrapper, "r", encoding="utf-8") as fh:
+            first_line = fh.readline()
+    except OSError as exc:
+        raise SandboxError(f"Cannot read shell wrapper '{paths.wrapper}': {exc}") from exc
+    if not first_line.startswith("#!"):
+        raise SandboxError(f"Shell wrapper '{paths.wrapper}' does not start with a shebang line.")
+    shebang_parts = first_line[2:].strip().split()
+    interp = shebang_parts[0] if shebang_parts else ""
+    if not interp or not os.path.isabs(interp) or not os.path.isfile(interp) or not os.access(interp, os.X_OK):
+        raise SandboxError(f"Shell wrapper '{paths.wrapper}' names an unusable interpreter '{interp}'.")
+
+    if os.path.islink(paths.config) or not os.path.isfile(paths.config):
+        raise SandboxError(f"Shell wrapper config '{paths.config}' is missing.")
+    try:
+        cfg: Any = common.read_json_file(paths.config)
+    except (OSError, ValueError) as exc:
+        raise SandboxError(f"Shell wrapper config '{paths.config}' is unreadable: {exc}") from exc
+    if not isinstance(cfg, dict):
+        raise SandboxError(f"Shell wrapper config '{paths.config}' must be a JSON object.")
+
+    if mode == MODE_DENY:
+        if cfg.get("deny") is not True:
+            raise SandboxError(f"Shell wrapper config '{paths.config}' does not enforce deny mode.")
+        return paths.wrapper
+
+    if cfg.get("deny") is True:
+        raise SandboxError(f"Shell wrapper config '{paths.config}' is in deny mode, not sandbox mode.")
+    bwrap = cfg.get("bwrap")
+    args = cfg.get("args")
+    env_map = cfg.get("env")
+    passthrough = cfg.get("passthrough_env")
+    if (
+        not isinstance(bwrap, str)
+        or not os.path.isabs(bwrap)
+        or not os.path.isfile(bwrap)
+        or not os.access(bwrap, os.X_OK)
+    ):
+        raise SandboxError(f"Shell sandbox config '{paths.config}' names an unusable bwrap binary '{bwrap}'.")
+    if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
+        raise SandboxError(f"Shell sandbox config '{paths.config}' has invalid bwrap arguments.")
+    if not isinstance(env_map, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env_map.items()):
+        raise SandboxError(f"Shell sandbox config '{paths.config}' has invalid shell variables.")
+    if not isinstance(passthrough, list) or not all(isinstance(k, str) for k in passthrough):
+        raise SandboxError(f"Shell sandbox config '{paths.config}' has an invalid passthrough list.")
+    return paths.wrapper
+
+
+def require_shell_state(isolated_home: str) -> tuple[str, str]:
+    """Return (mode, wrapper) recorded by prepare, after checking the wrapper OpenCode will run.
+
+    Raise SandboxError when the record is missing or invalid, or when sandbox or deny mode lacks a usable wrapper:
+    the run step then refuses to start OpenCode. Only unsandboxed mode, the operator's explicit opt-in, has none.
+    """
+    paths = SandboxPaths.under(isolated_home)
+    if os.path.islink(paths.state) or not os.path.isfile(paths.state):
+        raise SandboxError(f"Shell state file '{paths.state}' is missing; refusing to launch OpenCode.")
+    try:
+        data: Any = common.read_json_file(paths.state)
+    except (OSError, ValueError) as exc:
+        raise SandboxError(f"Shell state file '{paths.state}' is unreadable ({exc}); refusing to launch OpenCode.") from exc
+    if not isinstance(data, dict):
+        raise SandboxError(f"Shell state file '{paths.state}' must be a JSON object.")
+    mode = data.get("mode")
+    wrapper = data.get("wrapper")
     if mode not in SHELL_MODES or not isinstance(wrapper, str):
-        return MODE_DENY, ""
-    if mode == MODE_SANDBOX and not wrapper:
-        return MODE_DENY, ""
+        raise SandboxError(f"Shell state file '{paths.state}' has an invalid mode or wrapper.")
     if mode == MODE_UNSANDBOXED:
-        wrapper = ""
-    return str(mode), wrapper
+        return MODE_UNSANDBOXED, ""
+    validated = _validate_wrapper(paths, str(mode), wrapper)
+    return str(mode), validated

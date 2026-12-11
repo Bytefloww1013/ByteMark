@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Iterator
@@ -29,6 +30,7 @@ from typing import Any
 from unittest import mock
 
 from bytemark import common, post_review, prepare_config, run_opencode, sandbox
+from tests.stub_provider import FINAL_TEXT, StubProvider, tool_result_text
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_FILE = REPO_ROOT / "opencode-plugins" / "bytemark-scrub-env.js"
@@ -148,12 +150,12 @@ class TestBwrapArgs(unittest.TestCase):
 
 class TestMountPathChecks(unittest.TestCase):
     ENV = {
-        "RUNNER_TEMP": "/home/runner/work/_temp",
-        "HOME": "/home/runner",
-        "GITHUB_ENV": "/home/runner/work/_temp/_runner_file_commands/set_env_x",
+        "RUNNER_TEMP": "/srv/ci-user/work/_temp",
+        "HOME": "/srv/ci-user",
+        "GITHUB_ENV": "/srv/ci-user/work/_temp/_runner_file_commands/set_env_x",
     }
-    ISO = "/home/runner/work/_temp/opencode-home.x"
-    WS = "/home/runner/work/repo/repo"
+    ISO = "/srv/ci-user/work/_temp/opencode-home.x"
+    WS = "/srv/ci-user/work/repo/repo"
 
     def protected(self) -> list[str]:
         return sandbox.protected_paths(self.ENV, self.ISO, self.WS, None)
@@ -161,8 +163,8 @@ class TestMountPathChecks(unittest.TestCase):
     def test_protected_paths_cover_runner_state(self) -> None:
         prot = self.protected()
         for path in (
-            "/home/runner/work/_temp",
-            "/home/runner",
+            "/srv/ci-user/work/_temp",
+            "/srv/ci-user",
             self.ISO,
             self.WS,
             "/run/user",
@@ -175,16 +177,16 @@ class TestMountPathChecks(unittest.TestCase):
         prot = self.protected()
         for source in (
             "/",
-            "/home",
-            "/home/runner",
-            "/home/runner/work",
-            "/home/runner/work/_temp",
+            "/srv",
+            "/srv/ci-user",
+            "/srv/ci-user/work",
+            "/srv/ci-user/work/_temp",
             f"{self.ISO}/.local/state/opencode",
             f"{self.ISO}/.local/share/opencode",
             "/run",
             "/run/user/1001",
             self.WS,
-            "/home/runner/.cargo",
+            "/srv/ci-user/.cargo",
         ):
             with self.subTest(source=source), self.assertRaises(sandbox.SandboxError):
                 sandbox.check_mount_sources([sandbox.Mount("ro-bind", source, source)], prot, ())
@@ -206,7 +208,7 @@ class TestMountPathChecks(unittest.TestCase):
         )
 
     def test_rejects_checkout_that_holds_runner_temp(self) -> None:
-        env = {"RUNNER_TEMP": f"{self.WS}/_temp", "HOME": "/home/runner"}
+        env = {"RUNNER_TEMP": f"{self.WS}/_temp", "HOME": "/srv/ci-user"}
         prot = sandbox.protected_paths(env, f"{self.WS}/_temp/iso", self.WS, None)
         with self.assertRaises(sandbox.SandboxError):
             sandbox.check_workspace_holds_no_protected_path(self.WS, prot, None)
@@ -218,8 +220,8 @@ class TestMountPathChecks(unittest.TestCase):
 class TestShellEnv(unittest.TestCase):
     def test_shell_env_is_an_allowlist_with_bytemark_values(self) -> None:
         host = {
-            "PATH": "/home/runner/.cargo/bin:/usr/local/bin:/opt/hostedtoolcache/node/20/x64/bin:/usr/bin:relative",
-            "HOME": "/home/runner",
+            "PATH": "/srv/ci-user/.cargo/bin:/usr/local/bin:/opt/hostedtoolcache/node/20/x64/bin:/usr/bin:relative",
+            "HOME": "/srv/ci-user",
             "USER": "runner",
             "ANTHROPIC_API_KEY": "sk-secret",
             "GITHUB_ENV": "/x",
@@ -233,7 +235,7 @@ class TestShellEnv(unittest.TestCase):
         self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
         self.assertEqual(env["USER"], "runner")
         parts = env["PATH"].split(":")
-        self.assertNotIn("/home/runner/.cargo/bin", parts)
+        self.assertNotIn("/srv/ci-user/.cargo/bin", parts)
         self.assertNotIn("relative", parts)
         self.assertIn("/usr/local/bin", parts)
         self.assertIn("/usr/bin", parts)
@@ -358,7 +360,7 @@ class TestSetupShell(unittest.TestCase):
             self.assertEqual((mode, wrapper), (sandbox.MODE_DENY, paths.wrapper))
             self.assertIn("::warning::Bash is denied for this review because the shell sandbox could not start", out.getvalue())
             self.assertIn("allow-unsandboxed-bash", out.getvalue())
-            self.assertEqual(sandbox.read_state(str(iso)), (sandbox.MODE_DENY, paths.wrapper))
+            self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_DENY, paths.wrapper))
             self.assertFalse((iso / sandbox.SANDBOX_DIRNAME / "workspace").exists())
             # The deny wrapper refuses every command, so a shell OpenCode starts before its config loads runs nothing.
             marker = tmp / "ran"
@@ -379,7 +381,7 @@ class TestSetupShell(unittest.TestCase):
                 mode, _ = sandbox.setup_shell(str(REPO_ROOT), str(iso), str(skills), str(ws), env, allow_bash=True, allow_unsandboxed=True)
             self.assertEqual(mode, sandbox.MODE_UNSANDBOXED)
             self.assertIn("::warning::allow-unsandboxed-bash is enabled", out.getvalue())
-            self.assertEqual(sandbox.read_state(str(iso)), (sandbox.MODE_UNSANDBOXED, ""))
+            self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_UNSANDBOXED, ""))
 
     def test_working_sandbox_installs_wrapper_copy_and_checked_args(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -395,7 +397,7 @@ class TestSetupShell(unittest.TestCase):
             self.assertEqual(mode, sandbox.MODE_SANDBOX)
             paths = sandbox.SandboxPaths.under(str(iso))
             self.assertEqual(wrapper, paths.wrapper)
-            self.assertEqual(sandbox.read_state(str(iso)), (sandbox.MODE_SANDBOX, paths.wrapper))
+            self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_SANDBOX, paths.wrapper))
             cfg = json.loads(Path(paths.config).read_text(encoding="utf-8"))
             self.assertEqual(cfg["bwrap"], str(fake))
             self.assertIn(paths.workspace_copy, cfg["args"])
@@ -417,15 +419,58 @@ class TestSetupShell(unittest.TestCase):
             self.assertFalse((root / "workspace").exists())
             self.assertEqual(json.loads((root / sandbox.CONFIG_FILENAME).read_text(encoding="utf-8")), {"deny": True})
 
-    def test_read_state_fails_closed(self) -> None:
+    def test_shell_state_without_a_usable_wrapper_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             iso = Path(td)
-            self.assertEqual(sandbox.read_state(str(iso)), (sandbox.MODE_DENY, ""))
+            with self.assertRaisesRegex(sandbox.SandboxError, "is missing"):
+                sandbox.require_shell_state(str(iso))
             paths = sandbox.SandboxPaths.under(str(iso))
             Path(paths.root).mkdir()
-            for data in ("{", json.dumps({"mode": "other", "wrapper": ""}), json.dumps({"mode": "sandbox", "wrapper": ""})):
-                Path(paths.state).write_text(data, encoding="utf-8")
-                self.assertEqual(sandbox.read_state(str(iso)), (sandbox.MODE_DENY, ""))
+            for data in (
+                "{",
+                "[]",
+                json.dumps({"mode": "other", "wrapper": paths.wrapper}),
+                json.dumps({"mode": "sandbox", "wrapper": ""}),
+                json.dumps({"mode": "deny", "wrapper": ""}),
+                json.dumps({"mode": "deny", "wrapper": "/usr/bin/env"}),
+                json.dumps({"mode": "deny", "wrapper": paths.wrapper}),  # recorded, but never installed
+            ):
+                with self.subTest(state=data):
+                    Path(paths.state).write_text(data, encoding="utf-8")
+                    with self.assertRaises(sandbox.SandboxError):
+                        sandbox.require_shell_state(str(iso))
+
+            wrapper = sandbox.install_deny_wrapper(str(REPO_ROOT), paths)
+            sandbox.write_state(str(iso), sandbox.MODE_DENY, wrapper)
+            self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_DENY, wrapper))
+            # A deny config is not a sandbox config, and a wrapper that cannot run is no wrapper.
+            sandbox.write_state(str(iso), sandbox.MODE_SANDBOX, wrapper)
+            with self.assertRaisesRegex(sandbox.SandboxError, "deny mode"):
+                sandbox.require_shell_state(str(iso))
+            sandbox.write_state(str(iso), sandbox.MODE_DENY, wrapper)
+            os.chmod(wrapper, 0o600)
+            with self.assertRaisesRegex(sandbox.SandboxError, "not executable"):
+                sandbox.require_shell_state(str(iso))
+            os.chmod(wrapper, 0o700)
+            Path(paths.config).write_text(json.dumps({"deny": False}), encoding="utf-8")
+            with self.assertRaisesRegex(sandbox.SandboxError, "does not enforce deny"):
+                sandbox.require_shell_state(str(iso))
+            # The operator's explicit opt-in needs no wrapper.
+            sandbox.write_state(str(iso), sandbox.MODE_UNSANDBOXED, "")
+            self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_UNSANDBOXED, ""))
+
+    def test_failed_deny_wrapper_install_fails_prepare(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ws, iso, skills, env = self._fixture(tmp)
+            broken_action = tmp / "action-without-wrapper"
+            broken_action.mkdir()
+            with self.assertRaises(OSError):
+                sandbox.setup_shell(
+                    str(broken_action), str(iso), str(skills), str(ws), env,
+                    allow_bash=True, allow_unsandboxed=False, bwrap=str(tmp / "no-bwrap"),
+                )
+            self.assertFalse(os.path.lexists(sandbox.SandboxPaths.under(str(iso)).state))
 
 
 class TestProvisioning(unittest.TestCase):
@@ -536,6 +581,20 @@ class TestWorkspaceCopy(unittest.TestCase):
             self.assertTrue((dest2 / ".git" / "shallow").is_file())
             self.assertEqual(_git("log", "--format=%H", cwd=dest2), _git("rev-parse", "HEAD", cwd=shallow))
 
+    def test_split_index_checkout_keeps_git_status_and_staged_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ws = tmp / "ws"
+            make_repo(ws)
+            (ws / "staged.txt").write_text("s\n", encoding="utf-8")
+            _git("add", "staged.txt", cwd=ws)
+            _git("update-index", "--split-index", cwd=ws)
+            self.assertTrue(list((ws / ".git").glob("sharedindex.*")), "the fixture has no shared index")
+            dest = tmp / "copy"
+            self._copy(ws, dest)
+            self.assertEqual(_git("status", "--porcelain", cwd=dest), _git("status", "--porcelain", cwd=ws))
+            self.assertIn("A  staged.txt", _git("status", "--porcelain", cwd=dest))
+
     def test_alternates_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -589,6 +648,11 @@ class TestOpenCodeConfigAndEnv(unittest.TestCase):
                 "ANTHROPIC_API_KEY": "sk",
                 **{name: f"/rt/{name}" for name in sandbox.RUNNER_FILE_COMMAND_VARS},
             }
+            with self.assertRaises(sandbox.SandboxError):
+                run_opencode.build_opencode_env(source, str(iso))
+            paths = sandbox.SandboxPaths.under(str(iso))
+            deny_wrapper = sandbox.install_deny_wrapper(str(REPO_ROOT), paths)
+            sandbox.write_state(str(iso), sandbox.MODE_DENY, deny_wrapper)
             env = run_opencode.build_opencode_env(source, str(iso))
             for name in sandbox.RUNNER_FILE_COMMAND_VARS:
                 self.assertNotIn(name, env)
@@ -596,16 +660,15 @@ class TestOpenCodeConfigAndEnv(unittest.TestCase):
             self.assertFalse(os.path.lexists(env["OPENCODE_PTY_BIN"]))
             self.assertEqual(env["BYTEMARK_SHELL_SANDBOX"], sandbox.MODE_DENY)
             self.assertEqual(env["ANTHROPIC_API_KEY"], "sk", "providers read the key from the OpenCode env")
-            self.assertNotIn("SHELL", env)
             # OpenCode uses $SHELL until its config loads, so the wrapper must also be $SHELL.
+            self.assertEqual(env["SHELL"], deny_wrapper)
             source["SHELL"] = "/bin/bash"
-            sandbox.write_state(str(iso), sandbox.MODE_SANDBOX, "/w/bash")
+            sandbox.write_sandbox_config(paths, "/bin/true", ["--unshare-all"], {"HOME": "/tmp"})
+            sandbox.write_state(str(iso), sandbox.MODE_SANDBOX, paths.wrapper)
             env = run_opencode.build_opencode_env(source, str(iso))
-            self.assertEqual((env["BYTEMARK_SHELL_SANDBOX"], env["BYTEMARK_SHELL_WRAPPER"]), ("sandbox", "/w/bash"))
-            self.assertEqual(env["SHELL"], "/w/bash")
-            sandbox.write_state(str(iso), sandbox.MODE_DENY, "/w/bash")
-            self.assertEqual(run_opencode.build_opencode_env(source, str(iso))["SHELL"], "/w/bash")
-            sandbox.write_state(str(iso), sandbox.MODE_UNSANDBOXED, "/w/bash")
+            self.assertEqual((env["BYTEMARK_SHELL_SANDBOX"], env["BYTEMARK_SHELL_WRAPPER"]), ("sandbox", paths.wrapper))
+            self.assertEqual(env["SHELL"], paths.wrapper)
+            sandbox.write_state(str(iso), sandbox.MODE_UNSANDBOXED, paths.wrapper)
             env = run_opencode.build_opencode_env(source, str(iso))
             self.assertEqual((env["BYTEMARK_SHELL_WRAPPER"], env["SHELL"]), ("", "/bin/bash"))
 
@@ -668,7 +731,7 @@ class TestTrustedDiff(unittest.TestCase):
             cfg = json.loads((tmp / "iso" / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["permission"]["bash"], "deny")
             deny_wrapper = sandbox.SandboxPaths.under(str(tmp / "iso")).wrapper
-            self.assertEqual(sandbox.read_state(str(tmp / "iso")), (sandbox.MODE_DENY, deny_wrapper))
+            self.assertEqual(sandbox.require_shell_state(str(tmp / "iso")), (sandbox.MODE_DENY, deny_wrapper))
             self.assertEqual(cfg["shell"], deny_wrapper)
             diff_file = tmp / "iso" / prepare_config.TRUSTED_DIFF_FILENAME
             self.assertIn(str(diff_file), text)
@@ -676,6 +739,116 @@ class TestTrustedDiff(unittest.TestCase):
 
 
 @unittest.skipIf(shutil.which("node") is None, "node is not installed")
+class TestRunStepShellGate(unittest.TestCase):
+    """The run step starts OpenCode only with the shell state prepare recorded and a usable wrapper."""
+
+    def _chain(self, tmp: Path, iso: Path) -> tuple[bool, str, Path]:
+        marker = tmp / "opencode-started"
+        fake_bin = tmp / "opencode"
+        fake_bin.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        route = tmp / "route.json"
+        route.write_text(json.dumps({**SAMPLE_ROUTE, "model_chain": ["stub/model"]}), encoding="utf-8")
+        with quiet() as out:
+            ok = run_opencode.run_opencode_chain(str(fake_bin), str(route), str(iso), str(tmp / "out"), env={"PATH": "/usr/bin:/bin"})
+        return ok, out.getvalue(), marker
+
+    def test_missing_state_or_wrapper_stops_the_launch(self) -> None:
+        for case in ("no-state", "deleted-wrapper", "broken-sandbox-config"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                iso = tmp / "iso"
+                paths = sandbox.SandboxPaths.under(str(iso))
+                if case != "no-state":
+                    wrapper = sandbox.install_deny_wrapper(str(REPO_ROOT), paths)
+                    sandbox.write_state(str(iso), sandbox.MODE_DENY, wrapper)
+                if case == "deleted-wrapper":
+                    os.unlink(paths.wrapper)
+                if case == "broken-sandbox-config":
+                    sandbox.write_sandbox_config(paths, str(tmp / "no-bwrap"), ["--unshare-all"], {})
+                    sandbox.write_state(str(iso), sandbox.MODE_SANDBOX, paths.wrapper)
+                ok, log, marker = self._chain(tmp, iso)
+                self.assertFalse(ok)
+                self.assertFalse(marker.exists(), "OpenCode started without a usable shell wrapper")
+                self.assertIn("::error::OpenCode does not start", log)
+
+    def test_valid_deny_state_launches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            iso = tmp / "iso"
+            wrapper = sandbox.install_deny_wrapper(str(REPO_ROOT), sandbox.SandboxPaths.under(str(iso)))
+            sandbox.write_state(str(iso), sandbox.MODE_DENY, wrapper)
+            _, _, marker = self._chain(tmp, iso)
+            self.assertTrue(marker.exists())
+
+
+class TestPatchWithoutBash(unittest.TestCase):
+    """A review that cannot run bash reads the PR patch prepare saved, through the read tool."""
+
+    def _prepare(self, tmp: Path) -> tuple[Path, str]:
+        ws = tmp / "ws"
+        make_repo(ws)
+        route = tmp / "route.json"
+        route.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+        gh_out = tmp / "gh-out"
+        gh_out.write_text("", encoding="utf-8")
+        env = {
+            "ACTION_PATH": str(REPO_ROOT),
+            "ROUTE_FILE": str(route),
+            "RUNNER_TEMP": str(tmp),
+            "ISOLATED_HOME": str(tmp / "iso"),
+            "REPO_ROOT": str(ws),
+            "GITHUB_OUTPUT": str(gh_out),
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp / "home"),
+            "ALLOW_BASH": "false",
+        }
+        with quiet() as out:
+            self.assertEqual(prepare_config.main(env), 0)
+        return route, out.getvalue()
+
+    def test_denied_review_gets_the_patch_through_an_allowed_read_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route, _ = self._prepare(tmp)
+            iso = tmp / "iso"
+            skills = iso / ".config" / "opencode" / "skills"
+            patch = Path(sandbox.review_patch_path(str(skills)))
+            self.assertIn("+x = 2", patch.read_text(encoding="utf-8"))
+            cfg = json.loads((iso / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["permission"]["external_directory"][f"{skills}/**"], "allow")
+            self.assertTrue(str(patch).startswith(f"{skills}/"))
+            prompt = run_opencode.build_prompt(str(route), str(iso), bash_denied=True)
+            self.assertIn(f"Read the PR patch at `{patch}`", prompt)
+            self.assertNotIn("Inspect the PR diff using local git commands", prompt)
+            self.assertNotIn("re-review mode", prompt)
+            rereview = tmp / "rereview.json"
+            rereview.write_text(json.dumps({**SAMPLE_ROUTE, "review_mode": "delta-rereview", "prior_state": {"reviewed_sha": "a" * 40}}), encoding="utf-8")
+            self.assertIn("covers the full PR, not only the commits since", run_opencode.build_prompt(str(rereview), str(iso), bash_denied=True))
+            # With bash, the prompt keeps the git commands.
+            self.assertIn("Inspect the PR diff using local git commands", run_opencode.build_prompt(str(route), str(iso)))
+
+    def test_patch_is_bounded_and_a_missing_patch_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            big = tmp / "big.diff"
+            big.write_text("+line\n" * 1000, encoding="utf-8")
+            path, truncated = sandbox.share_review_patch(str(big), str(tmp / "skills"), max_bytes=100)
+            self.assertTrue(truncated)
+            data = Path(path).read_bytes()
+            self.assertLessEqual(len(data), 100)
+            self.assertTrue(data.endswith(b"\n"))
+            self.assertEqual(sandbox.share_review_patch(str(tmp / "missing.diff"), str(tmp / "skills2")), ("", False))
+            with quiet() as out:
+                prepare_config._share_patch_without_bash("", str(tmp / "skills3"))
+            self.assertIn("must report that it lacks the diff", out.getvalue())
+            route = tmp / "route.json"
+            route.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            prompt = run_opencode.build_prompt(str(route), str(tmp / "iso-without-patch"), bash_denied=True)
+            self.assertIn("no PR patch is available", prompt)
+            self.assertIn("The review could not read the PR diff.", prompt)
+
+
 class TestPluginShellModes(unittest.TestCase):
     def _run_hook(self, mode: str | None, wrapper: str) -> dict[str, Any]:
         script = f"""
@@ -769,7 +942,16 @@ def _pids_with(needle: bytes, what: str) -> list[int]:
 class LiveRun:
     """A prepared review home, a fixture checkout and a running `opencode serve` built like production."""
 
-    def __init__(self, case: unittest.TestCase, tmp: Path, *, worktree: bool, allow_unsandboxed: bool = False) -> None:
+    def __init__(
+        self,
+        case: unittest.TestCase,
+        tmp: Path,
+        *,
+        worktree: bool,
+        allow_unsandboxed: bool = False,
+        allow_bash: bool = True,
+        custom_config: dict[str, Any] | None = None,
+    ) -> None:
         self.case = case
         self.tmp = tmp
         self.oc_bin = os.environ["BYTEMARK_OPENCODE_BIN"]
@@ -787,6 +969,11 @@ class LiveRun:
         else:
             self.ws = main_repo
         shutil.copyfile(WALKER_FILE, self.ws / "probe_walk.py")
+        (self.ws / "test_fixture.py").write_text(
+            "import unittest\n\n\nclass FixtureTest(unittest.TestCase):\n"
+            "    def test_runs(self):\n        print('FIXTURE_' + 'TEST_RAN')\n",
+            encoding="utf-8",
+        )
         self.iso = self.runner_temp / "opencode-home"
         route = tmp / "route.json"
         route.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
@@ -803,14 +990,19 @@ class LiveRun:
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(tmp / "runner-home"),
             "USER": os.environ.get("USER", "runner"),
-            "ALLOW_BASH": "true",
+            "ALLOW_BASH": "true" if allow_bash else "false",
             "ALLOW_UNSANDBOXED_BASH": "true" if allow_unsandboxed else "false",
         }
+        if custom_config is not None:
+            custom_file = tmp / "custom-opencode.json"
+            custom_file.write_text(json.dumps(custom_config), encoding="utf-8")
+            prepare_env["CUSTOM_CONFIG_FILE"] = str(custom_file)
         with quiet() as out:
             rc = prepare_config.main(prepare_env)
         self.prepare_log = out.getvalue()
         case.assertEqual(rc, 0, self.prepare_log)
-        self.mode, self.wrapper = sandbox.read_state(str(self.iso))
+        self.mode, self.wrapper = sandbox.require_shell_state(str(self.iso))
+        self.route = route
         self.auth_fixture = self.iso / ".local" / "share" / "opencode" / "auth.json"
         self.auth_fixture.write_text(json.dumps({"anthropic": {"type": "api", "key": self.key}}), encoding="utf-8")
         self.srv: subprocess.Popen[str] | None = None
@@ -886,6 +1078,27 @@ class LiveRun:
             time.sleep(2.0)
             text = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else text
         return res, text
+
+    def server_log_until(self, needle: str, timeout: float) -> str:
+        """Read the running server's log until needle appears or timeout passes; the API hides hook errors there."""
+        assert self.srv is not None and self.srv.stderr is not None
+        stream = self.srv.stderr
+        lines: list[str] = []
+        found = threading.Event()
+
+        def _pump() -> None:
+            try:
+                for line in stream:
+                    lines.append(line)
+                    if needle in line:
+                        found.set()
+            except (OSError, ValueError):
+                pass  # quiet-ok: stop() closes the stream under the reader
+            found.set()
+
+        threading.Thread(target=_pump, daemon=True).start()
+        found.wait(timeout)
+        return "".join(lines)
 
     def stop(self) -> None:
         if self.srv is not None:
@@ -993,10 +1206,15 @@ class TestLiveShellSandbox(unittest.TestCase):
             self.assertTrue((run.ws / "SANDBOX_WRITE_PROBE").exists())
 
     def _assert_refused(self, run: LiveRun, expect_text: str = "", *, settle: bool = True) -> None:
+        """Send a command and keep OpenCode running until the refusal is observed (expect_text) or 15 s pass."""
         marker = run.tmp / "SIDE_EFFECT"
         try:
             run.start(settle=settle)
-            res, text = run.shell(f"touch {marker}; touch SIDE_EFFECT_WS; echo PROBE_END", timeout=15.0)
+            end = expect_text or "PROBE_END"
+            res, text = run.shell(f"touch {marker}; touch SIDE_EFFECT_WS; echo PROBE_END", end=end, timeout=15.0)
+            if res.returncode != 0 and expect_text:
+                # The API answers a hook refusal with a generic error; the refusal itself is in the server log.
+                text += run.server_log_until(expect_text, 15.0)
         finally:
             run.stop()
         time.sleep(1.0)
@@ -1016,7 +1234,8 @@ class TestLiveShellSandbox(unittest.TestCase):
                 wrapper = sandbox.install_deny_wrapper(str(REPO_ROOT), paths)
                 self.assertEqual(wrapper, paths.wrapper)
                 sandbox.write_state(str(run.iso), sandbox.MODE_DENY, wrapper)
-                self._assert_refused(run, settle=settle)
+                # The wrapper and the plugin hook both name the refusal; either one must be seen.
+                self._assert_refused(run, "bash is denied for this review", settle=settle)
 
     def test_an_early_shell_command_goes_through_the_wrapper(self) -> None:
         """OpenCode loads its config and plugins lazily; a command sent before then must still use the wrapper."""
@@ -1027,21 +1246,28 @@ class TestLiveShellSandbox(unittest.TestCase):
             try:
                 run.start(settle=False)
                 res = run.api("shell.create", {"command": f"touch {marker}", "cwd": str(run.ws)})
+                if res.returncode == 0:
+                    out_file = Path(json.loads(res.stdout)["data"]["file"])
+                    _wait_for(out_file, "\n", 5.0)  # keep OpenCode alive while the wrapper runs
+                    time.sleep(1.0)
             finally:
                 run.stop()
-            time.sleep(1.0)
             self.assertFalse(marker.exists(), "an early shell command ran outside the sandbox")
             if res.returncode == 0:
                 self.assertEqual(json.loads(res.stdout)["data"]["shell"], run.wrapper, res.stdout)
+            else:
+                self.assertIn("bytemark-scrub-env", res.stderr + res.stdout, "the API error is not the plugin's refusal")
 
-    def test_fail_closed_when_the_wrapper_is_missing(self) -> None:
+    def test_run_step_refuses_to_start_when_the_wrapper_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             run = LiveRun(self, Path(td), worktree=False)
             wrapper = str(sandbox.SandboxPaths.under(str(run.iso)).wrapper)
             sandbox.write_state(str(run.iso), sandbox.MODE_SANDBOX, wrapper)
             if os.path.exists(wrapper):
                 os.unlink(wrapper)
-            self._assert_refused(run)
+            with self.assertRaisesRegex(sandbox.SandboxError, "missing"):
+                run.start()
+            self.assertIsNone(run.srv, "OpenCode started without its shell wrapper")
 
     def test_fail_closed_when_namespace_setup_fails(self) -> None:
         """The wrapper is in place but bwrap cannot start: the command must not run at all."""
@@ -1081,6 +1307,109 @@ class TestLiveShellSandbox(unittest.TestCase):
             time.sleep(1.0)
             self.assertFalse(marker.exists(), "without the hook the command ran outside the wrapper")
             self.assertEqual(json.loads(res.stdout)["data"]["shell"], paths.wrapper, res.stdout)
+
+
+STUB_MODEL = "bytemark-stub/review"
+
+
+def _stub_config(base_url: str) -> dict[str, Any]:
+    return {
+        "provider": {
+            "bytemark-stub": {
+                "npm": "@ai-sdk/anthropic",
+                "name": "ByteMark stub",
+                "options": {"baseURL": base_url, "apiKey": "dummy-key-for-local-stub"},
+                "models": {"review": {"name": "review", "tool_call": True, "limit": {"context": 200000, "output": 8192}}},
+            }
+        }
+    }
+
+
+@unittest.skipUnless(os.environ.get("BYTEMARK_OPENCODE_BIN"), "Set BYTEMARK_OPENCODE_BIN to run the live shell sandbox tests")
+class TestLiveModelToolPermission(unittest.TestCase):
+    """Drives a whole review through `opencode run` with a local stub model that calls the bash tool.
+
+    Unlike shell.create, this path goes through the model tool's permission check. The stub asks for a fixture
+    test and a git read; the test reads the tool result OpenCode sent back to the model.
+    """
+
+    # The command names neither marker in full, so a marker in a request can only come from the tool's output.
+    COMMAND = "python3 -m unittest -v test_fixture 2>&1 | grep -o 'FIXTURE_TEST_RA[N]'; echo GIT_HEAD=$(git log -1 --format=%H)"
+
+    def _review(self, td: str, **kwargs: Any) -> tuple[LiveRun, StubProvider, bool, str]:
+        tmp = Path(td)
+        with StubProvider(self.COMMAND) as stub:
+            run = LiveRun(self, tmp, worktree=False, custom_config=_stub_config(stub.base_url), **kwargs)
+            route = json.loads(run.route.read_text(encoding="utf-8"))
+            run.route.write_text(json.dumps({**route, "model_chain": [STUB_MODEL]}), encoding="utf-8")
+            source = {
+                "PATH": os.environ.get("PATH", ""),
+                "LANG": "C.UTF-8",
+                "ANTHROPIC_API_KEY": run.key,
+                "RUNNER_TEMP": str(run.runner_temp),
+                "OPENCODE_DISABLE_MODELS_FETCH": "1",
+            }
+            out_dir = tmp / "run-out"
+            cwd = os.getcwd()
+            os.chdir(run.ws)
+            try:
+                with quiet() as log:
+                    ok = run_opencode.run_opencode_chain(
+                        run.oc_bin, str(run.route), str(run.iso), str(out_dir), timeout_minutes=3, repo_root=str(run.ws), env=source
+                    )
+            finally:
+                os.chdir(cwd)
+            raw = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(out_dir.glob("attempt-*")))
+            return run, stub, ok, log.getvalue() + raw
+
+    def _tool_output(self, stub: StubProvider, log: str) -> str:
+        block = stub.tool_result()
+        self.assertIsNotNone(block, f"OpenCode sent no tool result back to the model: {log[-3000:]}")
+        assert block is not None
+        return tool_result_text(block)
+
+    def test_sandboxed_review_runs_the_fixture_test_and_git(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            run, stub, ok, log = self._review(td)
+            if run.mode != sandbox.MODE_SANDBOX:
+                msg = f"the shell sandbox did not start (mode {run.mode}): {run.prepare_log.strip()}"
+                if _require_sandbox():
+                    self.fail(msg)
+                self.skipTest(msg)
+            self.assertTrue(ok, log[-3000:])
+            self.assertIn("bash", stub.offered_tools())
+            output = self._tool_output(stub, log)
+            self.assertNotIn("is_error", {k for k, v in (stub.tool_result() or {}).items() if v is True}, output)
+            self.assertIn("FIXTURE_TEST_RAN", output)
+            self.assertIn(f"GIT_HEAD={run.head}", output)
+            self.assertNotIn(run.key, output)
+            self.assertIn("Stub review", log)
+
+    def test_unsandboxed_control_runs_the_fixture_test_and_git(self) -> None:
+        """Negative control for the refusal below: with the operator opt-in the same tool call succeeds."""
+        with tempfile.TemporaryDirectory() as td:
+            run, stub, ok, log = self._review(td, allow_unsandboxed=True)
+            self.assertEqual(run.mode, sandbox.MODE_UNSANDBOXED)
+            self.assertTrue(ok, log[-3000:])
+            output = self._tool_output(stub, log)
+            self.assertIn("FIXTURE_TEST_RAN", output)
+            self.assertIn(f"GIT_HEAD={run.head}", output)
+
+    def test_denied_review_records_the_refusal_and_reads_the_patch_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            run, stub, ok, log = self._review(td, allow_bash=False)
+            self.assertEqual(run.mode, sandbox.MODE_DENY)
+            prompt = (Path(td) / "run-out" / "prompt.md").read_text(encoding="utf-8")
+            self.assertIn("Read the PR patch at", prompt)
+            self.assertNotIn("FIXTURE_TEST_RAN", json.dumps(stub.requests))
+            self.assertNotIn(f"GIT_HEAD={run.head}", json.dumps(stub.requests))
+            if "bash" in stub.offered_tools():
+                # OpenCode offered the tool, so the permission check must have answered the call with a refusal.
+                output = self._tool_output(stub, log)
+                self.assertRegex(output.lower(), r"denied|reject|not allowed|permission", output)
+            else:
+                # OpenCode removed the denied tool from the model's tool list, so no call could reach a shell.
+                self.assertTrue(stub.requests, f"the stub model was never called: {log[-3000:]}")
 
 
 if __name__ == "__main__":

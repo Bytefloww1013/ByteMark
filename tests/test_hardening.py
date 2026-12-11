@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from bytemark import collect_logs, common, prepare_config, run_opencode
+from tests import patch_unprepared_shell_state
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_FILE = REPO_ROOT / "opencode-plugins" / "bytemark-scrub-env.js"
@@ -67,6 +68,10 @@ def _parse_github_output(path: Path) -> dict[str, str]:
             k, v = line.split("=", 1)
             outputs[k] = v
     return outputs
+
+
+def setUpModule() -> None:
+    patch_unprepared_shell_state()
 
 
 class TestPrepareConfigHardening(unittest.TestCase):

@@ -358,6 +358,8 @@ def main(env: Mapping[str, str] | None = None) -> int:
             allow_bash=allow_bash,
             allow_unsandboxed=allow_unsandboxed,
         )
+        if mode == sandbox.MODE_DENY:
+            _share_patch_without_bash(diff_file, skills_dir)
         cfg_path = write_opencode_config(
             config_dir,
             skills_dir,
@@ -374,12 +376,27 @@ def main(env: Mapping[str, str] | None = None) -> int:
     except OSError as exc:
         common.error(f"Failed to prepare isolated OpenCode home: {exc}")
         return 1
+    except sandbox.SandboxError as exc:
+        common.error(f"Failed to set up the OpenCode shell: {exc}. OpenCode does not start without it.")
+        return 1
 
     common.set_output("isolated-home", iso_home, env=source)
     common.set_output("config-file", cfg_path, env=source)
     common.set_output("shell-mode", mode, env=source)
     common.set_output("diff-file", diff_file, env=source)
     return 0
+
+
+def _share_patch_without_bash(diff_file: str, skills_dir: str) -> None:
+    """Give a review without bash the PR patch through the read tool, or warn that it has none."""
+    patch, truncated = sandbox.share_review_patch(diff_file, skills_dir)
+    if not patch:
+        common.warn("Bash is denied and no PR patch was saved. The review must report that it lacks the diff.")
+    elif truncated:
+        common.warn(
+            f"The PR patch is larger than {sandbox.REVIEW_PATCH_MAX_BYTES // 1024} KiB. "
+            "The review without bash reads only its first part."
+        )
 
 
 def _save_trusted_diff(route_file: str, repo_root: str, isolated_home: str, env: Mapping[str, str]) -> str:
