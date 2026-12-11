@@ -15,7 +15,7 @@ The program that runs the model loop for the **ByteMark Action**: it gives the m
 _Avoid_: runtime, agent, backend
 
 **Harness**:
-The planned Rust **review engine**, built from a small kernel and plugins, that runs beside OpenCode in the **ByteMark Action**.
+The planned Rust **review engine**, built from a small kernel and plugins. It is the target review engine of the **ByteMark Action**, and OpenCode is the interim review engine and the baseline.
 _Avoid_: Rust bot, engine (alone), agent harness
 
 ### Routing and models

@@ -1,12 +1,12 @@
 # Harness repo layout: two products in one repo
 
-- Status: Accepted, 2026-12-11. The door is two-way while the conditions under [Why the door stays two-way](#why-the-door-stays-two-way) hold.
+- Status: Accepted, 2026-12-11. The door is two-way while the conditions under [Why the door stays two-way](#why-the-door-stays-two-way) hold. Amended on 2026-12-11: see [Amendment 2026-12-11: the harness is the goal](#amendment-2026-12-11-the-harness-is-the-goal).
 - Decides: [Which repo layout holds the harness?](https://github.com/Bytefloww1013/ByteMark/issues/16), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Scope: `action.yml`, `harness/**`, `.github/workflows/**`, release tags and GitHub releases.
 
 The **harness** lives in this repo as a second product. It is a Cargo workspace under `harness/` with its own `harness-vX.Y.Z` tags. The **ByteMark Action** stays at the repo root: `action.yml`, the Python `bytemark/` package, and the `vX.Y.Z` and moving `vX` tags. The ByteMark Action runs the harness only as a released binary. It pins that binary by version and SHA-256, and it checks the SHA-256 before each run.
 
-This ADR decides where the harness lives, not whether it is built. [#23](https://github.com/Bytefloww1013/ByteMark/issues/23) makes that choice: build the harness, try Rust tools as an MCP server inside OpenCode first, or stop. If #23 chooses to build, the harness runs beside OpenCode and replaces nothing.
+This ADR decides where the harness lives, not whether it is built. [#23](https://github.com/Bytefloww1013/ByteMark/issues/23) makes that choice: build the harness, try Rust tools as an MCP server inside OpenCode first, or stop. The harness is the target **review engine** of the ByteMark Action. OpenCode is the interim review engine and the baseline. The ByteMark Action switches its review engine to the harness once the harness meets the [switch condition](#amendment-2026-12-11-the-harness-is-the-goal).
 
 ## Context
 
@@ -17,7 +17,7 @@ These facts decide the layout. Each count and live fact below was checked on 202
 - **Callers reference the root action.** `README.md` recommends a major-tag pin, `Bytefloww1013/ByteMark@v2`. A root reference also resolves with a full commit SHA. A `uses:` reference reads the metadata file at its ref. A commit pin keeps working while that commit stays in the repo and holds the metadata file at the referenced path. A release-tag pin also needs the tag, still pointing at such a commit. A moving tag such as `v2` must stay available and point only to commits with the root `action.yml`. A harness binary pin needs its `harness-vX.Y.Z` release and the asset it names. `git ls-remote --tags --refs origin` lists `v0.1.0`, `v1`, `v2` and `v2.0.0`, and `gh release list` shows one release, `v2.0.0`. GitHub's guidance is to move the major tag to each release and to start a new major tag "for changes that will break existing workflows, such as changing an action's inputs" ([manage custom actions](https://github.com/github/docs/blob/6c6156e23d1f3cd3a4425a4d1b0575c101895c78/content/actions/how-tos/create-and-publish-actions/manage-custom-actions.md#L56-L61)).
 - **Tags are repo-wide.** Two release streams in one repo need two tag shapes. `release-plz` names tags `{{ package }}-v{{ version }}` in a workspace with more than one public package, and `v{{ version }}` otherwise ([release-plz config](https://github.com/release-plz/release-plz/blob/c0f12c7ca21c034120b13c350c222bdae542847b/website/docs/config.md#L401-L410)). A harness workspace with one public package would get `v0.1.0` by default, and that tag already exists here. A harness tag is also a valid ref for the root action, so `uses: Bytefloww1013/ByteMark@harness-v0.1.0` would run the root action at that tag's commit.
 - **The "Latest" release mark needs care with two streams.** Unless the publisher passes `--latest`, `gh release create` leaves the mark "automatic based on date and version" (`gh release create --help`). Other publishing tools have their own defaults, so invariant 4 sets the mark explicitly whatever tool publishes. `github/codeql-action` runs two streams in one repo (`v4.x.y` and `codeql-bundle-v2.x`). `gh api repos/github/codeql-action/releases/latest` returns `codeql-bundle-v2.27.6`, published 2026-11-24. `gh api repos/github/codeql-action/releases/tags/v4.39.6` shows that `v4.39.6` was published later, on 2026-12-09.
-- **The harness has two requirements that pull apart.** P3: the harness is a project of its own that can grow beyond ByteMark. P4: the harness runs beside OpenCode and replaces it only after it proves better on a measured test ([requirements](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/potential-requirements.md)).
+- **The harness has two requirements that pull apart.** P3: the harness is a project of its own that can grow beyond ByteMark. P4, as the maintainer amended it on 2026-12-11: the harness is the target review engine of the ByteMark Action, and the Action switches its review engine to the harness once the harness meets the switch condition. The linked [requirements](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/potential-requirements.md) still state the earlier P4, which the [amendment](#amendment-2026-12-11-the-harness-is-the-goal) replaces.
 - **Porting the ByteMark Action to Rust is large.** At commit `f05b204`, `bytemark/` holds 4,712 lines of Python (`git archive f05b204 -- 'bytemark/*.py' | tar -xO | wc -l`) and `action.yml` declares 46 inputs (`git show f05b204:action.yml | python3 -c "import sys, yaml; print(len(yaml.safe_load(sys.stdin)['inputs']))"`). The study's v1 scope estimates that a Rust port of routing, scans and posting adds 3,000 to 4,500 production lines.
 - **The harness and the ByteMark Action will share files.** In the v1 scope, the harness's `markdown` plugin (the study's `Profile` plugin kind) reads the reviewer files `agents/*.md` and the skills in `skills/`. The Action picks the reviewer and the skills for each review from the review profiles in `workflows/*.json` (`bytemark/route.py:281`, `bytemark/prepare_config.py:153`). The harness's `json-file` sink writes a result file for `bytemark/post_review.py`. The harness must supply two review outputs: the result through `RESULT_FILE` and the review body through `REVIEW_BODY_FILE`. The poster also needs `ROUTE_FILE`, which the Action's routing step already passes (`action.yml:384`). The poster stops with an error if any of the three is missing (`bytemark/post_review.py:717`).
 
@@ -51,7 +51,7 @@ Invariants 1 to 4 hold from the moment this ADR is accepted, whether or not #23 
 	- Each harness release is also an Action release. Whether `@v2` callers receive it depends on the policy for moving `v2`. A harness change forces `v3` only if it breaks an input or output that the Action exposes, but the maintainer must make that call for each harness release.
 	- If the Action pins the binary's checksum at its own commit, the release tag lands on the pin commit, after the build. A release attestation can still record the build commit, which is one more step to run.
 	- P3 gets harder, because a version number that counts Action releases says little to a user outside ByteMark.
-- **One Rust project that ports routing, scans and posting in v1.** This option deletes the Python runtime and re-implements the 46 inputs of `action.yml` at `f05b204` in v1, which is a one-way door. It also replaces OpenCode before the replay set has measured anything, against P4 and the gate in #23. A staged port stays possible later with its own ADR.
+- **One Rust project that ports routing, scans and posting in v1.** This option deletes the Python runtime and re-implements the 46 inputs of `action.yml` at `f05b204` in v1, which is a one-way door. It also replaces OpenCode before the replay set has measured anything and before the harness has met the switch condition, against the gate in #23. A staged port stays possible later with its own ADR.
 - **A separate repo for the harness.** This option fits P3 best. While v1 is built, though, the reviewer and skill files and the result format change on both sides at once. Two repos would need cross-repo CI and a compatible, staged release on each side for each change. The chosen layout can still get there later, as [Why the door stays two-way](#why-the-door-stays-two-way) describes.
 - **Do nothing yet.** The #12 spec cannot be build-ready without a layout, and its release and tag item stays blocked. Waiting gains no evidence, because the facts above are already checked.
 
@@ -96,8 +96,8 @@ The door turns one-way if a split would remove a supported ref or move it to a c
 - Costs we accept: two release streams to run, each with its own tag and "Latest" checks, and a Rust toolchain in a Python repo's CI. Harness CI must track the shared paths. If ByteMark is ever listed on Marketplace, the Rust workspace conflicts with the guidance that a Marketplace repo holds only the files the action needs.
 - Three later decisions stay separate, and this ADR makes none of them:
 	- #23 chooses whether to build the harness at all. If it chooses MCP tools first or stop, `harness/` is not created, and FF-0002-1 to FF-0002-4 still apply to the layout and the tags.
-	- [#26](https://github.com/Bytefloww1013/ByteMark/issues/26) sets the v1 exit test: on the replay set, recall at least that of the ByteMark Action on OpenCode, and no more false findings.
-	- Retiring OpenCode is a later decision under P4, with its own ADR.
+	- [#26](https://github.com/Bytefloww1013/ByteMark/issues/26) holds the v1 exit test. The maintainer's [amendment](#amendment-2026-12-11-the-harness-is-the-goal) makes it the switch condition: "On the replay set, the harness's recall is no more than 5 percentage points lower than that of the ByteMark Action on OpenCode, and its false findings are no more than 10% higher."
+	- Removing the OpenCode path after the switch is a later decision, with its own ADR. The engine switch itself follows the switch condition.
 - For #12's release and tag item: the tag shapes, the publisher tag check and the explicit "Latest" setting are fixed. The release tooling, the binary assets, immutable releases and the moving harness tag, if any, stay open.
 - For #12's `engine` item: the ByteMark Action keeps its root `action.yml`, so the choice of **review engine** can ship as a new optional input with OpenCode as its default. Its design stays open.
 - For #12's CI item: FF-0002-1 to FF-0002-6 add to the list of checks. Which kernel checks (FF-0001-1 to FF-0001-9) run in CI stays open.
@@ -119,7 +119,22 @@ No CI job runs these checks yet, and the repo has no release workflow. FF-0002-3
 
 ## Revisit when
 
-- The harness beats the ByteMark Action on OpenCode on the replay set, and the maintainer wants to retire OpenCode. The one-project option then returns as a one-way door with its own ADR.
+- The harness meets the switch condition, and the ByteMark Action switches its review engine to it. Removing the OpenCode path then returns as a one-way door with its own ADR, and the one-project option returns with it.
 - The harness gains a user outside ByteMark. Move it to its own repo before more outside pins point at this repo.
 - ByteMark is listed on Marketplace, and the listing objects to the Rust workspace.
 - Harness CI slows ByteMark Action pull requests beyond a limit the maintainer sets (TBD, owner: maintainer).
+
+## Amendment 2026-12-11: the harness is the goal
+
+On 2026-12-11 the maintainer decided that the harness is the goal, not a side project. The harness is the target **review engine** of the **ByteMark Action**. OpenCode is the interim review engine and the baseline. The ByteMark Action switches its review engine to the harness once the harness performs within an acceptable deviation of the ByteMark Action on OpenCode. The switch condition sets that deviation:
+
+> On the replay set, the harness's recall is no more than 5 percentage points lower than that of the ByteMark Action on OpenCode, and its false findings are no more than 10% higher.
+
+The switch condition replaces two earlier statements:
+
+- Derived requirement P4 in the [requirements](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/potential-requirements.md): the harness runs beside OpenCode and replaces it only after it proves better on a measured test.
+- The earlier v1 exit test: on the replay set, recall at least that of the ByteMark Action on OpenCode, and no more false findings.
+
+The amendment changes the Status line, the lead paragraph, the P4 bullet under Context, the one-project option under Considered Options, the #26 and OpenCode retirement items under Consequences, and Revisit when.
+
+The layout decision, invariants 1 to 6 and FF-0002-1 to FF-0002-6 do not change. The question in #23 does not change: #23 still chooses whether to build the harness. #12 and #26 record the same decision.
