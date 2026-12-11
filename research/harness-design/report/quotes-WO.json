@@ -1,0 +1,684 @@
+[
+  {
+    "id": "R1-Q08",
+    "evidence": [
+      {
+        "file": "snapshots/R1/ByteMark/action.yml",
+        "line": 157,
+        "quote": "    description: Allow read-only shell commands (git diff, quote_check.py, repo tests) during review. Bundled scans still run before OpenCode starts even when false."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/dcf3d09bb76fa9fa5f634b78e5c5e89a8efc2edb/action.yml#L157-L157"
+  },
+  {
+    "id": "R1-Q12",
+    "evidence": [
+      {
+        "file": "snapshots/R1/ByteMark/bytemark/run_opencode.py",
+        "line": 536,
+        "quote": "            \"--standalone\",\n            \"--auto\",\n            \"--archived\","
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/dcf3d09bb76fa9fa5f634b78e5c5e89a8efc2edb/bytemark/run_opencode.py#L536-L538"
+  },
+  {
+    "id": "R1-Q15",
+    "evidence": [
+      {
+        "file": "snapshots/R1/ByteMark/bytemark/run_opencode.py",
+        "line": 569,
+        "quote": "                    stdin=stdin_fh,"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/dcf3d09bb76fa9fa5f634b78e5c5e89a8efc2edb/bytemark/run_opencode.py#L569-L569"
+  },
+  {
+    "id": "R1-Q16",
+    "evidence": [
+      {
+        "file": "snapshots/R1/ByteMark/bytemark/run_opencode.py",
+        "line": 610,
+        "quote": "        err_msg = stream_error(raw_out)\n        if err_msg is not None:\n            common.warn(f\"Model '{model}' stream returned an error event: {err_msg}; trying next tier.\")"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/dcf3d09bb76fa9fa5f634b78e5c5e89a8efc2edb/bytemark/run_opencode.py#L610-L612"
+  },
+  {
+    "id": "R1-Q20",
+    "evidence": [
+      {
+        "file": "snapshots/R1/ByteMark/bytemark/prepare_config.py",
+        "line": 158,
+        "quote": "        bash_perm = {\n            \"*\": \"allow\","
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/dcf3d09bb76fa9fa5f634b78e5c5e89a8efc2edb/bytemark/prepare_config.py#L158-L159"
+  },
+  {
+    "id": "R1-Q21",
+    "evidence": [
+      {
+        "file": "snapshots/R1/ByteMark/bytemark/prepare_config.py",
+        "line": 165,
+        "quote": "            \"curl *\": \"deny\",\n            \"wget *\": \"deny\","
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/dcf3d09bb76fa9fa5f634b78e5c5e89a8efc2edb/bytemark/prepare_config.py#L165-L166"
+  },
+  {
+    "id": "R1-Q25",
+    "evidence": [
+      {
+        "file": "snapshots/R1/ByteMark/bytemark/scans.py",
+        "line": 23,
+        "quote": "PAGE_MAX_LINES = 2000\nPAGE_MAX_BYTES = 51200  # 50 KiB\nLINE_MAX_CHARS = 2000"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/dcf3d09bb76fa9fa5f634b78e5c5e89a8efc2edb/bytemark/scans.py#L23-L25"
+  },
+  {
+    "id": "R1-Q26",
+    "evidence": [
+      {
+        "file": "snapshots/R1/ByteMark/bytemark/scans.py",
+        "line": 389,
+        "quote": "    \"\"\"Build a token-free minimal environment for running bundled scans (I6).\"\"\""
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/dcf3d09bb76fa9fa5f634b78e5c5e89a8efc2edb/bytemark/scans.py#L389-L389"
+  },
+  {
+    "id": "R1-Q41",
+    "evidence": [
+      {
+        "file": "snapshots/R1/opencode/packages/cli/src/run/run.ts",
+        "line": 224,
+        "quote": "export function reportRunError(input: Pick<RunCommandInput, \"format\">, message: string, sessionID?: string) {\n  process.exitCode = 1"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/cli/src/run/run.ts#L224-L225"
+  },
+  {
+    "id": "R1-Q42",
+    "evidence": [
+      {
+        "file": "snapshots/R1/opencode/packages/cli/src/run/noninteractive.ts",
+        "line": 98,
+        "quote": "    const approve = input.auto && request.metadata?.required !== true"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/cli/src/run/noninteractive.ts#L98-L98"
+  },
+  {
+    "id": "R1-Q43",
+    "evidence": [
+      {
+        "file": "snapshots/R1/opencode/packages/cli/src/run/noninteractive.ts",
+        "line": 304,
+        "quote": "    if (!error) return\n    process.exitCode = 1"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/cli/src/run/noninteractive.ts#L304-L305"
+  },
+  {
+    "id": "R1-Q46",
+    "evidence": [
+      {
+        "file": "snapshots/R1/opencode/packages/cli/src/server-process.ts",
+        "line": 124,
+        "quote": "            project: !truthy(\n              process.env.OPENCODE_CONFIG_PROJECT_DISABLE ?? process.env.OPENCODE_DISABLE_PROJECT_CONFIG,"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/cli/src/server-process.ts#L124-L125"
+  },
+  {
+    "id": "R1-Q48",
+    "evidence": [
+      {
+        "file": "snapshots/R1/opencode/packages/core/src/shell.ts",
+        "line": 896,
+        "quote": "          env: { ...baseEnv, TERM: \"xterm-256color\", OPENCODE_TERMINAL: \"1\" },"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/core/src/shell.ts#L896-L896"
+  },
+  {
+    "id": "R1-Q51",
+    "evidence": [
+      {
+        "file": "snapshots/R1/opencode/packages/core/src/tool-output.ts",
+        "line": 13,
+        "quote": "export const MAX_LINES = 2_000\nexport const MAX_BYTES = 50 * 1024 // 50 KiB"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/core/src/tool-output.ts#L13-L14"
+  },
+  {
+    "id": "R1-Q53",
+    "evidence": [
+      {
+        "file": "snapshots/R1/opencode/packages/core/src/tool/plugin/grep.ts",
+        "line": 53,
+        "quote": "  `(Results are truncated: showing first ${shown} results. Consider using a more specific path or pattern.)`"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/core/src/tool/plugin/grep.ts#L53-L53"
+  },
+  {
+    "id": "R1-Q57",
+    "evidence": [
+      {
+        "file": "snapshots/R1/web/bytemark-issue-9.txt",
+        "line": 15,
+        "quote": "- A prompt over 128 KiB: every model tier fails and the log blames the models."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/issues/9"
+  },
+  {
+    "id": "R1-Q58",
+    "evidence": [
+      {
+        "file": "snapshots/R1/web/bytemark-issue-9.txt",
+        "line": 17,
+        "quote": "- A stream error from OpenCode exits 0 and is not reported."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/issues/9"
+  },
+  {
+    "id": "R1-Q60",
+    "evidence": [
+      {
+        "file": "snapshots/R1/web/bytemark-pr-10.txt",
+        "line": 35,
+        "quote": "- Live run with a real OpenCode model (2.5.1) on a synthetic repo with a 294 KB doc: the model read the docs manifest, found the stale line, and the posted review carried the Scans row and the state block. No `gh` argument held doc text."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/pull/10"
+  },
+  {
+    "id": "R2-Q01",
+    "evidence": [
+      {
+        "file": "snapshots/R2/opencode-action/scripts/run-v2-review.py",
+        "line": 40,
+        "quote": "response = self.server.run_adapter(raw, stderr=subprocess.DEVNULL)"
+      }
+    ],
+    "source_url": "https://github.com/dceoy/opencode-action/blob/cda16d479232f0998a3046425dc43747f1c4c66e/scripts/run-v2-review.py#L40"
+  },
+  {
+    "id": "R2-Q02",
+    "evidence": [
+      {
+        "file": "snapshots/R2/opencode-action/scripts/run-v2-review.py",
+        "line": 45,
+        "quote": "self.send_error(422, \"Scoped GitHub read failed\")"
+      }
+    ],
+    "source_url": "https://github.com/dceoy/opencode-action/blob/cda16d479232f0998a3046425dc43747f1c4c66e/scripts/run-v2-review.py#L45"
+  },
+  {
+    "id": "R2-Q03",
+    "evidence": [
+      {
+        "file": "snapshots/R2/opencode-action/.opencode/plugins/pr-review-api/index.js",
+        "line": 17,
+        "quote": "if (!response.ok) throw new Error(`Review request failed: ${response.statusText}`);"
+      }
+    ],
+    "source_url": "https://github.com/dceoy/opencode-action/blob/cda16d479232f0998a3046425dc43747f1c4c66e/.opencode/plugins/pr-review-api/index.js#L17"
+  },
+  {
+    "id": "R2-Q04",
+    "evidence": [
+      {
+        "file": "snapshots/R2/opencode-action/.opencode/scripts/pr-review-gh.sh",
+        "line": 38,
+        "quote": "offset, limit = request.get(\"offset\", 0), request.get(\"limit\", 4096)"
+      }
+    ],
+    "source_url": "https://github.com/dceoy/opencode-action/blob/cda16d479232f0998a3046425dc43747f1c4c66e/.opencode/scripts/pr-review-gh.sh#L38"
+  },
+  {
+    "id": "R2-Q06",
+    "evidence": [
+      {
+        "file": "snapshots/R2/logs/home-repo-47482220459.txt",
+        "line": 519,
+        "quote": "Review request failed: Scoped GitHub read failed"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/actions/runs/47482220459"
+  },
+  {
+    "id": "R2-Q07",
+    "evidence": [
+      {
+        "file": "snapshots/R2/logs/josh-skills-47473272638.txt",
+        "line": 568,
+        "quote": "repos/Bytefloww1013/josh-skills/commits/fab3f3148d426d783092e9d385421b567e8e1901/check-runs"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/josh-skills/actions/runs/47473272638"
+  },
+  {
+    "id": "R2-Q08",
+    "evidence": [
+      {
+        "file": "snapshots/R2/logs/copper2cap-47699865327.txt",
+        "line": 551,
+        "quote": "OpenCode Go weekly usage limit reached."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/copper2cap/actions/runs/47699865327"
+  },
+  {
+    "id": "R2-Q09",
+    "evidence": [
+      {
+        "file": "snapshots/R2/meta/annotations/copper2cap-47643566771-a1.txt",
+        "line": 1,
+        "quote": "Canceling since a higher priority waiting request for opencode-review-Bytefloww1013/copper2cap-116 exists"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/copper2cap/actions/runs/47643566771"
+  },
+  {
+    "id": "R2-Q12",
+    "evidence": [
+      {
+        "file": "snapshots/R2/logs/home-repo-48441881110.txt",
+        "line": 333,
+        "quote": "Running OpenCode tier 1/3 with model 'anthropic/claude-sonnet-5-5#high' and agent 'general-reviewer'."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/actions/runs/48441881110"
+  },
+  {
+    "id": "R2-Q13",
+    "evidence": [
+      {
+        "file": "snapshots/R2/logs/home-repo-48404288910.txt",
+        "line": 334,
+        "quote": "Model 'anthropic/claude-sonnet-4-5' exited with status 1; falling back if another tier is available."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/actions/runs/48404288910"
+  },
+  {
+    "id": "R2-Q15",
+    "evidence": [
+      {
+        "file": "snapshots/R2/ByteMark@be373a70f5d076f02a60b7909b48c99a5da5c9af/scripts/run-opencode.sh",
+        "line": 405,
+        "quote": ") >\"${raw_out}\" 2>\"${err_out}\""
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/ByteMark/blob/be373a70f5d076f02a60b7909b48c99a5da5c9af/scripts/run-opencode.sh#L405"
+  },
+  {
+    "id": "R2-Q18",
+    "evidence": [
+      {
+        "file": "snapshots/R2/web/reviews/review-6271838059.txt",
+        "line": 28,
+        "quote": "The `gh`, `curl`, and test commands were blocked."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/pull/86#pullrequestreview-6271838059"
+  },
+  {
+    "id": "R2-Q19",
+    "evidence": [
+      {
+        "file": "snapshots/R2/web/reviews/review-6262589764.txt",
+        "line": 9,
+        "quote": "Limitations: I did not read the whole 168 KB `discovery.rs` blob, and the check-runs endpoint was unavailable."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/copper2cap/pull/127#pullrequestreview-6262589764"
+  },
+  {
+    "id": "R2-Q21",
+    "evidence": [
+      {
+        "file": "snapshots/R2/web/reviews/review-6266672747.txt",
+        "line": 19,
+        "quote": "Now I have all the evidence for the complete review. Let me summarize everything:"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/pull/82#pullrequestreview-6266672747"
+  },
+  {
+    "id": "R2-Q22",
+    "evidence": [
+      {
+        "file": "snapshots/R2/web/reviews/review-comments-4813930632.txt",
+        "line": 1,
+        "quote": "but `rethrow: true` makes `loadScreen` reject as well."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/copper2cap/pull/106#discussion_r4813930632"
+  },
+  {
+    "id": "R2-Q23",
+    "evidence": [
+      {
+        "file": "snapshots/R2/web/reviews/review-comments-4813955510.txt",
+        "line": 1,
+        "quote": "Not a bug, but the path had no test, so f2c7372 adds one."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/copper2cap/pull/106#discussion_r4813955510"
+  },
+  {
+    "id": "R2-Q25",
+    "evidence": [
+      {
+        "file": "snapshots/R2/copper2cap@b5fb420/static/app.js",
+        "line": 389,
+        "quote": "async function runScreenLoad(id, load, part = \"main\", { rethrow = false } = {}) {"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/copper2cap/blob/b5fb42091c2edf8b295f0ce2a8df3b4eeee29c29/static/app.js#L389"
+  },
+  {
+    "id": "R2-Q26",
+    "evidence": [
+      {
+        "file": "snapshots/R2/logs/home-repo-48372899984.txt",
+        "line": 353,
+        "quote": "Merge Risk 4/5 meets or exceeds fail-on-risk threshold (4)."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/actions/runs/48372899984"
+  },
+  {
+    "id": "R2-Q27",
+    "evidence": [
+      {
+        "file": "snapshots/R2/logs/home-repo-47482220459.txt",
+        "line": 39,
+        "quote": "Uses: Bytefloww1013/josh-skills/.github/workflows/opencode-review.yml@5a060bd0dee280132bedab696abda6a5500a25f1"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/actions/runs/47482220459"
+  },
+  {
+    "id": "R2-Q28",
+    "evidence": [
+      {
+        "file": "snapshots/R2/meta/latest-runs-2026-12-10.tsv",
+        "line": 1,
+        "quote": "48454704810\tByteMark PR review"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/actions/runs/48454704810"
+  },
+  {
+    "id": "R2-Q29",
+    "evidence": [
+      {
+        "file": "snapshots/R2/copper2cap@12592fe/scripts/tooltip-audit.cjs",
+        "line": 1058,
+        "quote": "checks.contrast = min.ratio >= WCAG_AA ?"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/copper2cap/blob/12592fef4ba1d245f1674513e42dd87ab23d5cd1/scripts/tooltip-audit.cjs#L1058"
+  },
+  {
+    "id": "R2-Q30",
+    "evidence": [
+      {
+        "file": "snapshots/R2/josh-skills@be138d2/plugins/byte-stack/hooks/claims-guard.py",
+        "line": 216,
+        "quote": "title = title if isinstance(title, str) else \"\"  # a computed title is not scanned"
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/josh-skills/blob/be138d289d45d8fa6e07a17f9d06330fe60453e2/plugins/byte-stack/hooks/claims-guard.py#L216"
+  },
+  {
+    "id": "R2-Q33",
+    "evidence": [
+      {
+        "file": "snapshots/R2/opencode-action/scripts/run-opencode.sh",
+        "line": 436,
+        "quote": "edit: \"deny\", bash: \"deny\", \"pr-review-api\": \"allow\""
+      }
+    ],
+    "source_url": "https://github.com/dceoy/opencode-action/blob/cda16d479232f0998a3046425dc43747f1c4c66e/scripts/run-opencode.sh#L436"
+  },
+  {
+    "id": "R3-Q52",
+    "evidence": [
+      {
+        "file": "snapshots/R3/opencode/packages/cli/src/commands/commands.ts",
+        "line": 50,
+        "quote": "Flag.withDescription(\"Auto-approve permissions that are not explicitly denied\"),"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/cli/src/commands/commands.ts#L50"
+  },
+  {
+    "id": "R3-Q56",
+    "evidence": [
+      {
+        "file": "snapshots/R3/opencode/packages/plugin/src/effect/shell.ts",
+        "line": 8,
+        "quote": "env: Record<string, string | undefined>"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/plugin/src/effect/shell.ts#L8"
+  },
+  {
+    "id": "R3-Q87",
+    "evidence": [
+      {
+        "file": "snapshots/R3/gh/issue-65932.txt",
+        "line": 8,
+        "quote": "In headless runs (`opencode run --standalone --format json`), roughly 10% of fresh sessions never get their local stdio MCP servers registered into the session tool pool — for the *entire* session — so every MCP tool call fails with `No tool named \"<server>_<tool>\" is currently available. Please use a tool from the available tool list.` while identical sessions minutes apart on the same machine/config work. We hit it at 2/21 sessions in each of two independent benchmark waves; it did not occur in any wave on the 2.3.2-era build."
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/issues/65932"
+  },
+  {
+    "id": "R3-Q108",
+    "evidence": [
+      {
+        "file": "snapshots/R3/gh/releases/v2.4.4.txt",
+        "line": 38,
+        "quote": "- Respected `metadata.required` approval policies in `autoaccept` mode and `opencode run --auto`. ([#67687](https://github.com/anomalyco/opencode/pull/67687), [#67867](https://github.com/anomalyco/opencode/pull/67867))"
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/opencode/releases/tag/v2.4.4"
+  },
+  {
+    "id": "R4-Q41",
+    "evidence": [
+      {
+        "file": "snapshots/R4/web/opencode-console-harnesses-md.txt",
+        "line": 18,
+        "quote": "Free-tier chat models are only available from within OpenCode. Other harnesses receive HTTP `403` for those models,"
+      }
+    ],
+    "source_url": "https://opencode.ai/docs/console/harnesses.md"
+  },
+  {
+    "id": "R4-Q55",
+    "evidence": [
+      {
+        "file": "snapshots/R4/models.dev/providers/opencode/models/deepseek-v4.1-flash-free.toml",
+        "line": 3,
+        "quote": "the free tier itself only serves OpenCode clients, so it wasn't probed."
+      }
+    ],
+    "source_url": "https://github.com/anomalyco/models.dev/blob/cdfa741e8162d3e1b7ba9e67eb289c87875e0253/providers/opencode/models/deepseek-v4.1-flash-free.toml#L3"
+  },
+  {
+    "id": "R5-Q21",
+    "evidence": [
+      {
+        "file": "snapshots/R5/codex/codex-rs/model-provider-info/src/lib.rs",
+        "line": 120,
+        "quote": "pub enum WireApi { /// The Responses API exposed by OpenAI at `/v1/responses`. #[default] Responses, }"
+      }
+    ],
+    "source_url": "https://github.com/openai/codex/blob/3ce49efb2151da65cd03d45b6ba46441b7edcfcd/codex-rs/model-provider-info/src/lib.rs#L120-L124"
+  },
+  {
+    "id": "R7-Q24",
+    "evidence": [
+      {
+        "file": "snapshots/R7/revera/src/tools.rs",
+        "line": 70,
+        "quote": "/// Reviewed head commit: file reads come from this immutable tree\n/// (tracked regular files only) rather than the working directory.\nhead: Option<String>,"
+      }
+    ],
+    "source_url": "https://github.com/VeraTools/revera/blob/445c106b4e7bbaeb5f960d9bf0ea0d0365ba0364/src/tools.rs#L70-L72"
+  },
+  {
+    "id": "R7-Q25",
+    "evidence": [
+      {
+        "file": "snapshots/R7/revera/src/provider/mod.rs",
+        "line": 1,
+        "quote": "pub mod anthropic;\npub mod fallback;\npub mod gemini;\npub mod http;\npub mod openai_chat;\npub mod openai_responses;"
+      }
+    ],
+    "source_url": "https://github.com/VeraTools/revera/blob/445c106b4e7bbaeb5f960d9bf0ea0d0365ba0364/src/provider/mod.rs#L1-L8"
+  },
+  {
+    "id": "WO-Q01",
+    "evidence": [
+      {
+        "file": "snapshots/WO/home-repo/GLOSSARY.md",
+        "line": 28,
+        "quote": "A change that is hard to walk back once done, such as a schema, on-disk format, public API or ABI, or real funds."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/blob/66a67e1c5c684cc6abf7fa4d03f683f3275ab87b/GLOSSARY.md#L28"
+  },
+  {
+    "id": "WO-Q02",
+    "evidence": [
+      {
+        "file": "snapshots/WO/home-repo/GLOSSARY.md",
+        "line": 32,
+        "quote": "A change that is easy to undo or change later."
+      }
+    ],
+    "source_url": "https://github.com/Bytefloww1013/home-repo/blob/66a67e1c5c684cc6abf7fa4d03f683f3275ab87b/GLOSSARY.md#L32"
+  },
+  {
+    "id": "WO-Q03",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 5,
+        "quote": "the loop, the tool set, tool output limits, context handling, the provider layer, the permission model or the run time"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q04",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 11,
+        "quote": "At least two distinct ByteMark review weaknesses"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q05",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 1,
+        "quote": "written 2026-12-10, before research"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q06",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 40,
+        "quote": "\"OpenCode PR review\""
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q07",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 28,
+        "quote": "Recommend \"not yet\" if neither \"build\" nor \"do not build\" is proven"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q08",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 18,
+        "quote": "Do not build"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q09",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 26,
+        "quote": "Not yet"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q10",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 15,
+        "quote": "two wire formats (OpenAI-compatible and Anthropic-compatible)"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q11",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 15,
+        "quote": "so model-catalog changes do not need harness code changes"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  },
+  {
+    "id": "WO-Q12",
+    "evidence": [
+      {
+        "file": "00-criteria.md",
+        "line": 15,
+        "quote": "The provider APIs and the OpenCode provider"
+      }
+    ],
+    "source_url": "00-criteria.md (frozen local file; sha256 in 00-criteria.sha256)"
+  }
+]
