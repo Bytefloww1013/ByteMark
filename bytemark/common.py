@@ -46,7 +46,9 @@ PROVIDER_KEY_VARS: dict[str, str] = {
     "mistral": "MISTRAL_API_KEY",
 }
 
-SECRET_ENV_VAR_RE = re.compile(r"(_API_KEY|_TOKEN|_SECRET|_PASSWORD|_PRIVATE_KEY)$", re.IGNORECASE)
+# Keep in step with SECRET_NAME_RE in opencode-plugins/bytemark-scrub-env.js (tests/test_hardening.py checks it).
+SECRET_ENV_VAR_PATTERN = r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS?|AUTH)(?:_|$)|_KEY(?:_ID)?$"
+SECRET_ENV_VAR_RE = re.compile(SECRET_ENV_VAR_PATTERN, re.IGNORECASE)
 KNOWN_SECRET_ENV_VARS: frozenset[str] = frozenset(PROVIDER_KEY_VARS.values()) | {"GOOGLE_GENERATIVE_AI_API_KEY"}
 
 

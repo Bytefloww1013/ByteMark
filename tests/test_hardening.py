@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -249,7 +250,7 @@ import json, os, sys
 _ = sys.stdin.read()
 with open({str(capture_file)!r}, "w", encoding="utf-8") as fh:
     json.dump({{"argv": sys.argv[1:], "env": dict(os.environ)}}, fh)
-sys.stderr.write('timestamp=2026-01-01T00:00:00Z level=INFO msg="loading plugin" id=/tmp/plugins/bytemark-scrub-env.js\\n')
+sys.stderr.write('bytemark-scrub-env: create.before registered\\n')
 print('## Summary\\nAll clean.\\n\\n```opencode-review-result\\n{{"merge_risk":1,"max_severity":"none","findings":[]}}\\n```')
 """,
             )
@@ -321,7 +322,7 @@ import json, os, sys
 _ = sys.stdin.read()
 with open({str(capture_file)!r}, "w", encoding="utf-8") as fh:
     json.dump(dict(os.environ), fh)
-sys.stderr.write('loading plugin bytemark-scrub-env\\n')
+sys.stderr.write('timestamp=2026-01-01T00:00:00Z level=INFO msg="loading plugin" id=/tmp/plugins/bytemark-scrub-env.js\\n')
 print('## Summary\\nOk.\\n\\n```opencode-review-result\\n{{"merge_risk":1,"max_severity":"none","findings":[]}}\\n```')
 """,
             )
@@ -631,7 +632,8 @@ class TestLiveOpenCodeHardening(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            (proj / "CLAUDE.md").write_text("HOSTILE_CLAUDE_MD\n", encoding="utf-8")
+            # OPENCODE_DISABLE_CLAUDE_CODE has no effect visible without a model call; the unit test
+            # test_hardened_env_argv_and_plugin_confirmation asserts the run sets it.
 
             route_file = tmp / "route.json"
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
@@ -668,8 +670,6 @@ class TestLiveOpenCodeHardening(unittest.TestCase):
             self.assertEqual(dbg.returncode, 0, msg=dbg.stderr)
             self.assertNotIn("HOSTILE_PR_INSTRUCTION", dbg.stdout)
             self.assertNotIn(str(proj / "opencode.json"), dbg.stdout)
-            self.assertIn("bytemark-scrub-env", dbg.stderr)
-            self.assertIn("loading plugin", dbg.stderr.lower())
 
             # 2. Start opencode serve and execute shell.create to prove shell sees no ANTHROPIC_API_KEY
             with socket.socket() as sock:
@@ -719,11 +719,11 @@ class TestLiveOpenCodeHardening(unittest.TestCase):
                     err_line = srv.stderr.readline()
                     if not err_line:
                         break
-                    if "bytemark-scrub-env" in err_line and "loading plugin" in err_line.lower():
+                    if run_opencode.SCRUB_PLUGIN_MARKER in err_line:
                         saw_plugin_load = True
                     if saw_plugin_load and "event.type=command.updated" in err_line:
                         break
-                self.assertTrue(saw_plugin_load, "Expected opencode serve to log loading bytemark-scrub-env")
+                self.assertTrue(saw_plugin_load, "Expected the bytemark-scrub-env marker on opencode serve stderr")
 
                 api_res = subprocess.run(
                     [
@@ -765,3 +765,96 @@ class TestLiveOpenCodeHardening(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewFollowUps(unittest.TestCase):
+    """Fixes from the #24 review: name rule parity, encoded redaction, deny ordering, log collection."""
+
+    def test_python_and_js_secret_name_rules_match(self) -> None:
+        js = PLUGIN_FILE.read_text(encoding="utf-8")
+        match = re.search(r"const SECRET_NAME_RE = /(.+)/i;", js)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), common.SECRET_ENV_VAR_PATTERN)
+
+    def test_secret_name_rule_covers_cloud_and_short_forms(self) -> None:
+        for name in ("AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+                     "OPENAI_KEY", "GH_PAT", "GOOGLE_APPLICATION_CREDENTIALS", "NPM_AUTH", "DB_PASSWORD"):
+            self.assertTrue(common.is_secret_env_var(name), name)
+        for name in ("PATH", "HOME", "GITHUB_SHA", "TOKENIZER_MODE", "KEYBOARD", "PATCH_LEVEL", "AUTHOR"):
+            self.assertFalse(common.is_secret_env_var(name), name)
+
+    def test_redact_text_covers_encoded_forms(self) -> None:
+        import base64
+        import urllib.parse
+
+        secret = "sk-ant-abc/def+ghi=0123456789"
+        pem = "-----BEGIN KEY-----\nAAAAB3NzaC1yc2EAAAADAQAB\n-----END KEY-----"
+        env = {"ANTHROPIC_API_KEY": secret, "DEPLOY_PRIVATE_KEY": pem}
+        samples = [
+            json.dumps({"out": pem}),
+            json.dumps(secret).replace("/", "\\/"),
+            urllib.parse.quote(secret, safe=""),
+            "line one\n" + pem.splitlines()[1] + "\n",
+        ]
+        for prefix in (b"", b"a", b"ab"):
+            samples.append(base64.b64encode(prefix + secret.encode() + b" tail").decode())
+        for sample in samples:
+            redacted = collect_logs.redact_text(sample, env=env)
+            self.assertIn("***", redacted, sample)
+            for leak in ("abc/def+ghi", "abc%2Fdef", "AAAAB3NzaC1yc2E"):
+                self.assertNotIn(leak, redacted, sample)
+        self.assertNotIn(base64.b64encode(secret.encode()).decode()[2:12],
+                         collect_logs.redact_text(base64.b64encode(secret.encode()).decode(), env=env))
+
+    def _prepare(self, tmp: Path, custom: object) -> dict:
+        route_file = tmp / "route.json"
+        route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+        custom_cfg = tmp / "custom.json"
+        custom_cfg.write_text(json.dumps(custom), encoding="utf-8")
+        cfg_path = prepare_config.prepare_isolated_home(
+            str(REPO_ROOT), str(route_file), str(tmp / "iso"), custom_config_file=str(custom_cfg)
+        )
+        return json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+
+    def test_legacy_permission_dict_cannot_reopen_denies(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._prepare(
+                Path(td),
+                {"permission": {"bash": {"curl *": "ask"}, "external_directory": {"*": "allow", "/**": "allow"}}},
+            )
+            tail = cfg["permissions"][-12:]
+            self.assertIn({"action": "shell", "resource": "curl *", "effect": "deny"}, tail)
+            self.assertIn({"action": "external_directory", "resource": "*", "effect": "deny"}, tail)
+
+    def test_denies_appended_without_custom_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            cfg_path = prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(tmp / "iso"))
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            self.assertIn({"action": "question", "resource": "*", "effect": "deny"}, cfg["permissions"])
+
+    def test_non_list_custom_permissions_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    self._prepare(Path(td), {"permissions": {"shell": "allow"}})
+
+    def test_collect_logs_falls_back_to_runner_temp_and_refuses_hard_links(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            run_dir = tmp / "opencode-run"
+            run_dir.mkdir()
+            (run_dir / "attempt-1.err").write_text("boom\n", encoding="utf-8")
+            os.link(run_dir / "attempt-1.err", tmp / "outside-link")
+            (run_dir / "attempt-1.raw").write_text("ok\n", encoding="utf-8")
+            gh_out = tmp / "gh_output"
+            gh_out.write_text("", encoding="utf-8")
+            rc = collect_logs.main({"RUNNER_TEMP": str(tmp), "GITHUB_OUTPUT": str(gh_out)})
+            self.assertEqual(rc, 0)
+            outs = _parse_github_output(gh_out)
+            self.assertTrue(outs["dir"])
+            copied = sorted(p.name for p in Path(outs["dir"]).iterdir())
+            self.assertIn("attempt-1.raw", copied)
+            self.assertNotIn("attempt-1.err", copied)

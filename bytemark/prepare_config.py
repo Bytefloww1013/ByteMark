@@ -245,16 +245,23 @@ def prepare_isolated_home(
             merged_skills = list(custom_skills) if isinstance(custom_skills, list) else []
             merged_skills.extend(base_config["skills"])
             final_config["skills"] = sorted(set(merged_skills))
-            custom_permissions = custom_data.get("permissions")
-            if isinstance(custom_permissions, list):
-                final_config["permissions"] = [
-                    *custom_permissions,
-                    *_native_hardening_permissions(
-                        skills_dir,
-                        allow_bash_commands=allow_bash_commands,
-                        allow_web_tools=allow_web_tools,
-                    ),
-                ]
+            custom_permissions = custom_data.get("permissions", [])
+            if not isinstance(custom_permissions, list):
+                msg = f"Custom OpenCode config '{custom_config_file}': 'permissions' must be a list of rules."
+                common.error(msg)
+                raise ValueError(msg)
+            final_config["permissions"] = list(custom_permissions)
+
+    # OpenCode evaluates legacy `permission`, then the `permissions` list, and the last matching rule wins.
+    # Always end the list with ByteMark's denies, so no custom `permission` or `permissions` entry can reopen them.
+    final_config["permissions"] = [
+        *final_config.get("permissions", []),
+        *_native_hardening_permissions(
+            skills_dir,
+            allow_bash_commands=allow_bash_commands,
+            allow_web_tools=allow_web_tools,
+        ),
+    ]
 
     cfg_path = str(Path(config_dir) / "opencode.json")
     common.write_json_file(cfg_path, final_config, compact=False)

@@ -1,7 +1,8 @@
 // Scrubs provider API keys and secret environment variables from shell tool subprocesses.
 // OpenCode v2.4.5 requires plain ESM with a .js extension for local plugins.
 
-const SECRET_NAME_RE = /(_API_KEY|_TOKEN|_SECRET|_PASSWORD|_PRIVATE_KEY)$/i;
+// Keep in step with SECRET_ENV_VAR_PATTERN in bytemark/common.py (tests/test_hardening.py checks it).
+const SECRET_NAME_RE = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS?|AUTH)(?:_|$)|_KEY(?:_ID)?$/i;
 
 function parseNameList(raw) {
   if (!raw || typeof raw !== "string") {
@@ -38,5 +39,6 @@ export default {
         }
       }
     });
+    process.stderr.write("bytemark-scrub-env: create.before registered\n");
   },
 };

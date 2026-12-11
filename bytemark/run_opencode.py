@@ -29,6 +29,7 @@ RESULT_FENCE_START_RE = re.compile(r"^```opencode-review-result[ \t]*$")
 FENCE_END_RE = re.compile(r"^```[ \t]*$")
 HEADING_RE = re.compile(r"^## (Summary|Action items|What changed|Blast Radius|Findings)([ \t]|$)")
 SCRUB_PLUGIN_ID = "bytemark-scrub-env"
+SCRUB_PLUGIN_MARKER = "bytemark-scrub-env: create.before registered"
 STRIPPED_ENV_VARS: tuple[str, ...] = (
     "CUSTOM_PROMPT",
     "ACTIONS_RUNTIME_TOKEN",
@@ -40,11 +41,14 @@ STRIPPED_ENV_VARS: tuple[str, ...] = (
 
 
 def _scrub_plugin_confirmed(err_path: str | Path) -> bool:
-    """Return True when OpenCode stderr logs confirm loading the bytemark-scrub-env plugin."""
+    """Return True when OpenCode stderr holds the marker the scrub plugin writes after it registers its hook.
+
+    A "loading plugin" log line is not proof: OpenCode logs it even when the plugin's setup throws.
+    """
     try:
         with open(err_path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if SCRUB_PLUGIN_ID in line and "loading plugin" in line.lower():
+                if SCRUB_PLUGIN_MARKER in line:
                     return True
     except OSError:
         return False  # quiet-ok: missing or unreadable stderr means plugin load is unconfirmed
@@ -781,6 +785,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
 
     base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
     out_dir = common.env_str(source, "RUN_OUTPUT_DIR") or os.path.join(base_tmp, "opencode-run")
+    common.set_output("run-output-dir", out_dir, env=source)
     timeout_raw = common.env_str(source, "TIMEOUT_MINUTES", "30")
     try:
         timeout_minutes = float(timeout_raw)
@@ -813,11 +818,8 @@ def main(env: Mapping[str, str] | None = None) -> int:
         return 1
     except OSError as exc:
         common.error(f"Failed to run OpenCode review chain: {exc}")
-        if os.path.isdir(out_dir):
-            common.set_output("run-output-dir", out_dir, env=source)
         return 1
 
-    common.set_output("run-output-dir", out_dir, env=source)
     if not ok:
         return 1
 

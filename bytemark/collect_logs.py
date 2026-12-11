@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import json
 import os
 import re
 import secrets
+import stat
 import tempfile
+import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -23,6 +26,7 @@ LOG_FILENAME_PATTERNS: tuple[str, ...] = (
 GITHUB_TOKEN_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+)")
 ARTIFACT_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 MIN_SECRET_VALUE_LEN = 8
+MAX_LOG_FILE_BYTES = 20 * 1024 * 1024
 MAX_ARTIFACT_NAME_LEN = 120
 MAX_JOB_SEGMENT_LEN = 40
 
@@ -93,14 +97,63 @@ def _secret_values_for_redaction(env: Mapping[str, str]) -> list[str]:
     return sorted(values, key=len, reverse=True)
 
 
+def _encoded_forms(value: str) -> set[str]:
+    """Return the forms a secret value can take in a log: raw, JSON-escaped, URL-encoded and base64."""
+    forms = {value}
+    json_form = json.dumps(value)[1:-1]
+    forms.add(json_form)
+    forms.add(json_form.replace("/", "\\/"))
+    forms.add(urllib.parse.quote(value, safe=""))
+    forms.add(urllib.parse.quote_plus(value))
+    raw = value.encode("utf-8")
+    for offset in range(3):
+        # The value can start at any byte offset in a base64 stream. Keep only the characters whose
+        # 6 bits come wholly from the value: index ceil(8*offset/6) up to floor(8*(offset+len)/6).
+        encoded = base64.b64encode(b"\0" * offset + raw).decode("ascii")
+        start = -(-8 * offset // 6)
+        end = (8 * (offset + len(raw))) // 6
+        forms.add(encoded[start:end])
+    for line in value.splitlines():
+        if len(line.strip()) >= MIN_SECRET_VALUE_LEN:
+            forms.add(line.strip())
+    return {form for form in forms if len(form) >= MIN_SECRET_VALUE_LEN}
+
+
 def redact_text(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Redact known secret env var values and GitHub token patterns from text."""
+    """Redact secret env var values (raw and encoded forms) and GitHub token patterns from text."""
     source = os.environ if env is None else env
-    redacted = text
+    forms: set[str] = set()
     for secret_val in _secret_values_for_redaction(source):
-        if secret_val in redacted:
-            redacted = redacted.replace(secret_val, "***")
+        forms |= _encoded_forms(secret_val)
+    redacted = text
+    for form in sorted(forms, key=len, reverse=True):
+        if form in redacted:
+            redacted = redacted.replace(form, "***")
     return GITHUB_TOKEN_RE.sub("***", redacted)
+
+
+def _read_regular_file(path: Path) -> str:
+    """Read a log file without following symlinks, refusing non-regular or hard-linked files, up to MAX_LOG_FILE_BYTES."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"not a single-link regular file: {path.name}")
+        chunks: list[bytes] = []
+        remaining = MAX_LOG_FILE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    text = data[:MAX_LOG_FILE_BYTES].decode("utf-8", errors="replace")
+    if len(data) > MAX_LOG_FILE_BYTES:
+        text += "\n[bytemark: log truncated]\n"
+    return text
 
 
 def collect_logs(
@@ -140,8 +193,7 @@ def collect_logs(
     copied: list[str] = []
     for src_file in candidates:
         try:
-            with open(src_file, "r", encoding="utf-8", errors="replace") as fh:
-                raw_text = fh.read()
+            raw_text = _read_regular_file(src_file)
             redacted_text = redact_text(raw_text, env=source_env)
             with open(out_dir / src_file.name, "w", encoding="utf-8", errors="replace") as fh:
                 fh.write(redacted_text)
@@ -157,8 +209,9 @@ def collect_logs(
 def main(env: Mapping[str, str] | None = None) -> int:
     """CLI entry point for the collect-logs command. Never fails the job."""
     source = os.environ if env is None else env
-    run_output_dir = common.env_str(source, "RUN_OUTPUT_DIR", "")
     base_tmp = common.env_str(source, "RUNNER_TEMP", "") or tempfile.gettempdir()
+    # The run step sets RUN_OUTPUT_DIR first thing; a cancelled or killed run may still leave it unset.
+    run_output_dir = common.env_str(source, "RUN_OUTPUT_DIR", "") or os.path.join(base_tmp, "opencode-run")
     artifact_name = build_artifact_name(source)
 
     collected_dir = ""
