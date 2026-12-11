@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from bytemark import common, scans
+from bytemark import common, sandbox, scans
 
 SEVERITY_RANKS: dict[str, int] = {
     "none": 0,
@@ -37,7 +37,12 @@ STRIPPED_ENV_VARS: tuple[str, ...] = (
     "ACTIONS_ID_TOKEN_REQUEST_URL",
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_CONFIG_CONTENT",
+    # Runner file-command paths: a shell that writes them changes the env or PATH of later steps.
+    *sandbox.RUNNER_FILE_COMMAND_VARS,
 )
+# A path that can never exist (/dev/null is not a directory), so OpenCode cannot start its opencode-pty daemon and
+# runs each shell command itself through the create.before hook (shell.ts:947-955, UnavailableError fallback).
+OPENCODE_PTY_BIN_DISABLED = "/dev/null/opencode-pty"
 
 
 def _scrub_plugin_confirmed(err_path: str | Path) -> bool:
@@ -503,6 +508,45 @@ def build_prompt(
     )
 
 
+def build_opencode_env(
+    source: Mapping[str, str],
+    isolated_home: str,
+    *,
+    expose_gh: bool = False,
+    trust_pr_config: bool = False,
+) -> dict[str, str]:
+    """Return the OpenCode child env: isolated home, hardening flags, shell mode, and stripped variables."""
+    sub_env = dict(source)
+    sub_env["HOME"] = isolated_home
+    sub_env["XDG_CONFIG_HOME"] = os.path.join(isolated_home, ".config")
+    sub_env["XDG_DATA_HOME"] = os.path.join(isolated_home, ".local", "share")
+    sub_env["XDG_CACHE_HOME"] = os.path.join(isolated_home, ".cache")
+    sub_env["XDG_STATE_HOME"] = os.path.join(isolated_home, ".local", "state")
+    sub_env["OPENCODE_CONFIG"] = os.path.join(isolated_home, ".config", "opencode", "opencode.json")
+    sub_env["OPENCODE_PTY_BIN"] = OPENCODE_PTY_BIN_DISABLED
+    if not trust_pr_config:
+        sub_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        sub_env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+        sub_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+    for stripped_key in STRIPPED_ENV_VARS:
+        sub_env.pop(stripped_key, None)
+    if not expose_gh:
+        sub_env.pop("GH_TOKEN", None)
+        sub_env.pop("GITHUB_TOKEN", None)
+        sub_env.pop("BYTEMARK_SHELL_KEEP", None)
+    else:
+        sub_env["BYTEMARK_SHELL_KEEP"] = "GH_TOKEN,GITHUB_TOKEN"
+    shell_mode, shell_wrapper = sandbox.read_state(isolated_home)
+    sub_env["BYTEMARK_SHELL_SANDBOX"] = shell_mode
+    sub_env["BYTEMARK_SHELL_WRAPPER"] = shell_wrapper
+    if shell_wrapper:
+        # OpenCode falls back to $SHELL until its config and plugins load (select.ts:190-199); an early shell
+        # command must still go through the wrapper.
+        sub_env["SHELL"] = shell_wrapper
+    sub_env["BYTEMARK_SHELL_SCRUB"] = ",".join(common.secret_env_var_names(sub_env))
+    return sub_env
+
+
 def run_opencode_chain(
     opencode_bin: str,
     route_file: str,
@@ -587,26 +631,7 @@ def run_opencode_chain(
         if agent:
             cmd.extend(["--agent", agent])
 
-        sub_env = dict(source)
-        sub_env["HOME"] = isolated_home
-        sub_env["XDG_CONFIG_HOME"] = os.path.join(isolated_home, ".config")
-        sub_env["XDG_DATA_HOME"] = os.path.join(isolated_home, ".local", "share")
-        sub_env["XDG_CACHE_HOME"] = os.path.join(isolated_home, ".cache")
-        sub_env["XDG_STATE_HOME"] = os.path.join(isolated_home, ".local", "state")
-        sub_env["OPENCODE_CONFIG"] = os.path.join(isolated_home, ".config", "opencode", "opencode.json")
-        if not trust_pr_config:
-            sub_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
-            sub_env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
-            sub_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
-        for stripped_key in STRIPPED_ENV_VARS:
-            sub_env.pop(stripped_key, None)
-        if not expose_gh:
-            sub_env.pop("GH_TOKEN", None)
-            sub_env.pop("GITHUB_TOKEN", None)
-            sub_env.pop("BYTEMARK_SHELL_KEEP", None)
-        else:
-            sub_env["BYTEMARK_SHELL_KEEP"] = "GH_TOKEN,GITHUB_TOKEN"
-        sub_env["BYTEMARK_SHELL_SCRUB"] = ",".join(common.secret_env_var_names(sub_env))
+        sub_env = build_opencode_env(source, isolated_home, expose_gh=expose_gh, trust_pr_config=trust_pr_config)
 
         rc = 0
         start_error_detail = ""

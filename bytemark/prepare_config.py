@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from bytemark import common
+from bytemark import common, post_review, sandbox
 
 DENIED_BASH_PATTERNS: tuple[str, ...] = (
     "git push*",
@@ -22,6 +22,7 @@ DENIED_BASH_PATTERNS: tuple[str, ...] = (
     "wget *",
 )
 SCRUB_PLUGIN_FILENAME = "bytemark-scrub-env.js"
+TRUSTED_DIFF_FILENAME = "trusted-review.diff"
 
 
 def _normalize_root_for_link_check(path: str) -> str:
@@ -117,13 +118,34 @@ def prepare_isolated_home(
     custom_config_file: str = "",
     allow_bash_commands: bool = True,
     allow_web_tools: bool = False,
+    shell_wrapper: str = "",
 ) -> str:
     """Build isolated OpenCode config, copy routed skills, agents, and plugins, and return opencode.json path."""
     if allow_web_tools:
         common.warn(
             "allow-web-tools is enabled; OpenCode may access external URLs via webfetch and websearch during review."
         )
+    config_dir, skills_dir = populate_isolated_home(
+        action_path, route_file, isolated_home, extra_skills_dir=extra_skills_dir, extra_agents_dir=extra_agents_dir
+    )
+    return write_opencode_config(
+        config_dir,
+        skills_dir,
+        custom_config_file=custom_config_file,
+        allow_bash_commands=allow_bash_commands,
+        allow_web_tools=allow_web_tools,
+        shell_wrapper=shell_wrapper,
+    )
 
+
+def populate_isolated_home(
+    action_path: str,
+    route_file: str,
+    isolated_home: str,
+    extra_skills_dir: str = "",
+    extra_agents_dir: str = "",
+) -> tuple[str, str]:
+    """Create the isolated home and copy routed skills, agents, and plugins; return (config dir, skills dir)."""
     isolated_home_root = _normalize_root_for_link_check(isolated_home)
     if isolated_home_root and os.path.islink(isolated_home_root):
         msg = f"Isolated home path '{isolated_home}' is a symlink; refusing to proceed."
@@ -204,7 +226,19 @@ def prepare_isolated_home(
         msg = "Isolated skills, agents, or plugins directory contains symlinks; aborting."
         common.error(msg)
         raise ValueError(msg)
+    return config_dir, skills_dir
 
+
+def write_opencode_config(
+    config_dir: str,
+    skills_dir: str,
+    *,
+    custom_config_file: str = "",
+    allow_bash_commands: bool = True,
+    allow_web_tools: bool = False,
+    shell_wrapper: str = "",
+) -> str:
+    """Write opencode.json with ByteMark's permissions and, in sandbox mode, the wrapper as OpenCode's shell."""
     bash_perm: Any
     if allow_bash_commands:
         bash_perm = {"*": "allow", **{pattern: "deny" for pattern in DENIED_BASH_PATTERNS}}
@@ -263,6 +297,18 @@ def prepare_isolated_home(
         ),
     ]
 
+    if shell_wrapper and allow_bash_commands:
+        # Plugins from a custom config load beside ByteMark's and could set the shell back after its hook runs.
+        for key in ("plugin", "plugins"):
+            if key in final_config:
+                common.warn(
+                    f"Ignoring '{key}' from the custom OpenCode config while bash runs in the shell sandbox."
+                )
+                del final_config[key]
+    if shell_wrapper:
+        # Set after the custom merge, so a custom `shell` cannot replace the wrapper.
+        final_config["shell"] = shell_wrapper
+
     cfg_path = str(Path(config_dir) / "opencode.json")
     common.write_json_file(cfg_path, final_config, compact=False)
     return cfg_path
@@ -286,18 +332,39 @@ def main(env: Mapping[str, str] | None = None) -> int:
     extra_agents_dir = common.env_str(source, "EXTRA_AGENTS_DIR")
     custom_config_file = common.env_str(source, "CUSTOM_CONFIG_FILE")
     allow_bash = common.env_bool(source, "ALLOW_BASH", True)
+    allow_unsandboxed = common.env_bool(source, "ALLOW_UNSANDBOXED_BASH", False)
     allow_web_tools = common.env_bool(source, "ALLOW_WEB_TOOLS", False)
+    repo_root = common.env_str(source, "REPO_ROOT", ".")
 
+    if allow_web_tools:
+        common.warn(
+            "allow-web-tools is enabled; OpenCode may access external URLs via webfetch and websearch during review."
+        )
     try:
-        cfg_path = prepare_isolated_home(
+        config_dir, skills_dir = populate_isolated_home(
             action_path,
             route_file,
             iso_home,
             extra_skills_dir=extra_skills_dir,
             extra_agents_dir=extra_agents_dir,
+        )
+        diff_file = _save_trusted_diff(route_file, repo_root, iso_home, source)
+        mode, wrapper = sandbox.setup_shell(
+            action_path,
+            iso_home,
+            skills_dir,
+            os.path.abspath(repo_root),
+            source,
+            allow_bash=allow_bash,
+            allow_unsandboxed=allow_unsandboxed,
+        )
+        cfg_path = write_opencode_config(
+            config_dir,
+            skills_dir,
             custom_config_file=custom_config_file,
-            allow_bash_commands=allow_bash,
+            allow_bash_commands=mode != sandbox.MODE_DENY,
             allow_web_tools=allow_web_tools,
+            shell_wrapper=wrapper,
         )
     except json.JSONDecodeError as exc:
         common.error(f"Failed to parse route file '{route_file}': {exc}")
@@ -310,4 +377,14 @@ def main(env: Mapping[str, str] | None = None) -> int:
 
     common.set_output("isolated-home", iso_home, env=source)
     common.set_output("config-file", cfg_path, env=source)
+    common.set_output("shell-mode", mode, env=source)
+    common.set_output("diff-file", diff_file, env=source)
     return 0
+
+
+def _save_trusted_diff(route_file: str, repo_root: str, isolated_home: str, env: Mapping[str, str]) -> str:
+    """Save the inline-comment diff now, before any model shell runs; return its path or '' when it failed."""
+    route = common.read_json_file(route_file)
+    base_ref = str(route.get("base_ref") or "main")
+    diff_path = os.path.join(isolated_home, TRUSTED_DIFF_FILENAME)
+    return diff_path if post_review.precompute_diff(repo_root, base_ref, diff_path, env) else ""
