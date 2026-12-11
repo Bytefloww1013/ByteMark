@@ -88,7 +88,7 @@ The door turns one-way if either of these happens:
 - Positive: no current `uses:` reference changes. The harness can release `harness-v0.x` as often as it needs without an Action release. Shared files change in one pull request.
 - Costs we accept: two release streams to run, each with its own tag and "Latest" checks, and a Rust toolchain in a Python repo's CI. Harness CI must track the shared paths. If ByteMark is ever listed on Marketplace, the Rust workspace conflicts with the guidance that a Marketplace repo holds only the files the action needs.
 - Three later decisions stay separate, and this ADR makes none of them:
-	- #23 chooses whether to build the harness at all. If it chooses MCP tools first or stop, `harness/` is not created. The checks that pass today keep running.
+	- #23 chooses whether to build the harness at all. If it chooses MCP tools first or stop, `harness/` is not created, and FF-0002-1 to FF-0002-4 still apply to the layout and the tags.
 	- [#26](https://github.com/Bytefloww1013/ByteMark/issues/26) sets the v1 exit test: on the replay set, recall at least that of the ByteMark Action on OpenCode, and no more false findings.
 	- Retiring OpenCode is a later decision under P4, with its own ADR.
 - For #12's release and tag item: the tag shapes, the publisher tag check and the explicit "Latest" setting are fixed. The release tooling, the binary assets, immutable releases and the moving harness tag, if any, stay open.
@@ -99,14 +99,14 @@ The door turns one-way if either of these happens:
 
 ## Fitness functions
 
-FF-0002-1 to FF-0002-4 pass today. FF-0002-5 and FF-0002-6 start with the harness work.
+No CI job runs these checks yet. The queries in FF-0002-1 to FF-0002-4 pass on today's files, tags and release. FF-0002-3 and FF-0002-4 also need publisher steps, and the repo has no release workflow yet. FF-0002-5 and FF-0002-6 start with the harness work.
 
 | ID | Invariant | Check | Runs |
 |---|---|---|---|
-| FF-0002-1 | Only the root action metadata file exists | `git ls-files \| rg '(^\|/)action\.ya?ml$'` prints only `action.yml` | General pull request CI, passes today |
-| FF-0002-2 | Rust lives only under `harness/` | `git ls-files \| rg '(\.rs\|(^\|/)(Cargo\.toml\|Cargo\.lock\|rust-toolchain(\.toml)?))$' \| rg -v '^harness/'` prints nothing | General pull request CI, passes today |
-| FF-0002-3 | Each product publishes only its own tag shapes | Before it creates a tag, the harness publisher requires `^harness-v[0-9]+\.[0-9]+\.[0-9]+$`. The Action publisher requires `^v[0-9]+\.[0-9]+\.[0-9]+$` for a release and `^v[0-9]+$` for the major tag. An audit reads the full remote list with `git ls-remote --tags --refs origin`, fails if that read fails, and fails on any name that matches none of the three shapes. | Each release workflow, before it publishes. The audit passes today. |
-| FF-0002-4 | Harness releases never take "Latest" | The harness publisher passes "Latest" as false, and the Action publisher passes it as true. After a harness release, `gh api repos/Bytefloww1013/ByteMark/releases/latest --jq .tag_name` returns the Action release that held "Latest" before it. After an Action release, it returns the new Action tag. | Each release workflow, after it publishes. Passes today: `v2.0.0`. |
+| FF-0002-1 | Only the root action metadata file exists | `git ls-files \| rg '(^\|/)action\.ya?ml$'` prints only `action.yml` | General pull request CI. The query passes on today's files. |
+| FF-0002-2 | Rust lives only under `harness/` | `git ls-files \| rg '(\.rs\|(^\|/)(Cargo\.toml\|Cargo\.lock\|rust-toolchain(\.toml)?))$' \| rg -v '^harness/'` prints nothing | General pull request CI. The query passes on today's files. |
+| FF-0002-3 | Each product publishes only its own tag shapes | Before it creates a tag, the harness publisher requires `^harness-v[0-9]+\.[0-9]+\.[0-9]+$`. The Action publisher requires `^v[0-9]+\.[0-9]+\.[0-9]+$` for a release and `^v[0-9]+$` for the major tag. An audit reads the full remote list with `git ls-remote --tags --refs origin`, fails if that read fails, and fails on any name that matches none of the three shapes. | Each release workflow, before it publishes. The audit query passes on today's tags. |
+| FF-0002-4 | Harness releases never take "Latest" | The harness publisher passes "Latest" as false, and the Action publisher passes it as true. After a harness release, `gh api repos/Bytefloww1013/ByteMark/releases/latest --jq .tag_name` returns the Action release that held "Latest" before it. After an Action release, it returns the new Action tag. | Each release workflow, after it publishes. The query returns `v2.0.0`, the only release, today. |
 | FF-0002-5 | The ByteMark Action runs only a pinned, released harness | A CI test runs the Action's harness entry point through its own scripts. A pinned asset with a matching SHA-256 runs. A SHA-256 mismatch and a missing release both stop before the harness runs, also with `harness/` source in the checkout. `rg -i cargo action.yml scripts bytemark` finds nothing. | A required check from the first pull request that lets the Action run the harness, and on each Action release after it |
 | FF-0002-6 | Harness CI covers the shared files | A test reads the harness workflow's pull request path filter, checks that it lists `harness/**`, `agents/**`, `skills/**` and `bytemark/post_review.py`, and checks that the job loads every profile under `agents/` and `skills/` | CI, from the first harness pull request |
 
