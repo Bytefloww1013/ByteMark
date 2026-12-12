@@ -1,0 +1,398 @@
+# Harness v1 spec
+
+- Status: ready to build, 2026-12-12.
+- Charts: [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12). Builds: [Build harness v1 from the wayfinder spec](https://github.com/Bytefloww1013/ByteMark/issues/26).
+- Gate: [#23](https://github.com/Bytefloww1013/ByteMark/issues/23#issuecomment-7639583435) decided that harness v1 comes first, so the build under #26 starts from this spec. The old #12 note "build only after the gate opens" is met. #23 also says that the #22 result can reopen that order. Its example is A1 triggering #25 and A2 or A2s then meeting its threshold. #22 met #25 trigger 1, but its results cover A1 only, and #23 is still closed.
+
+This spec collects the decisions that make the **harness** build-ready. Each decision lives in its issue comment or ADR. The spec gives the gist and links the source, so the source stays the one place to change. Where this spec and a linked decision differ, the decision wins, and the spec needs a fix.
+
+## Problem statement
+
+The **ByteMark Action** reviews pull requests through OpenCode, a **review engine** that ByteMark does not own. On 2026-12-11 the maintainer [made the harness the goal](https://github.com/Bytefloww1013/ByteMark/issues/12#issuecomment-7639149967): the harness is the target review engine, and OpenCode is the interim review engine and the baseline. The first replay-set run ([#22](https://github.com/Bytefloww1013/ByteMark/issues/22#issuecomment-7641559768)) showed one cost of the interim engine. In 3 strict misses, OpenCode cut a long `git diff` output, and the cut hid the bug's code.
+
+The decisions for the harness sit in about twenty issues and three ADRs. A build ticket that starts from those comments has to find which answer is current, which one an amendment replaced, and which open points a later comment settled. The build needs one document that says what v1 is, what each part must do and how each part is tested.
+
+## Solution
+
+Harness v1 is a Rust review engine in `harness/`, built from a small kernel and plugins ([ADR-0003](adr/0003-plugin-kernel-shape.md)). It ships as a released binary that the ByteMark Action pins by version and SHA-256 ([ADR-0002](adr/0002-harness-repo-layout.md)). An operator picks it with a new `engine` input. OpenCode stays the default until the harness meets the switch condition on the replay set.
+
+For an operator, a harness review looks like an OpenCode review. The harness writes the same result block and review body. The Action normalizes the result with the same function, scores Merge Risk with the same rules and posts with the same poster. The harness differs in what it guarantees. The kernel enforces four safety rules that no repo config can relax. Repo config is data only and loads from the base commit. The model's shell runs only inside a sandbox that holds no secret and has no network.
+
+## User stories
+
+1. As an operator, I want to pick the review engine with one `engine` input, so that I can try the harness without changing the rest of my workflow.
+2. As an operator, I want `opencode` to stay the default engine until the harness meets the switch condition, so that my reviews do not change before the harness is measured.
+3. As an operator, I want the job to fail when the harness binary cannot run, so that a supply-chain fault never hides behind a normal review.
+4. As an operator on an unsupported runner, I want the error to name my platform and point to `engine: opencode`, so that I know how to get a review.
+5. As an operator, I want a warning for each OpenCode-only input that I set under `engine: harness`, so that I know which settings the harness ignores.
+6. As an operator, I want `allow-bash: "false"` to turn off the harness shell too, so that one input keeps its meaning for both engines.
+7. As an operator, I want my `review.yaml` to win over the Action's inputs, so that the file I wrote is the file that applies.
+8. As an operator, I want repo config to only tighten what I set, so that a repo cannot widen a limit or turn back on a plugin that I turned off.
+9. As an operator, I want a named grant for each relaxed safety rule, with a warning in the job log and the step summary, so that every relaxation is visible.
+10. As an operator, I want to add a non-secret environment variable to the shell sandbox by name, so that tests that need it can run.
+11. As an operator, I want the loader to refuse a grant for a secret name, so that no grant can put a provider key into the sandbox.
+12. As an operator, I want each run to print the merged config with secrets removed and the layer that set each value, so that I can see why a value applies.
+13. As an operator, I want one time budget for the whole run, so that a model chain cannot run for the sum of every model's timeout.
+14. As an operator, I want a provider failure to move to the next model in the model chain, so that one bad provider does not fail the review.
+15. As an operator, I want every failed attempt in the job log and the step summary, so that a working fallback does not hide a 401.
+16. As an operator, I want a failed run to post no review and to write no result, so that an empty review never reads as "nothing found".
+17. As an operator, I want the shell denied with a warning when the sandbox cannot start, so that no command ever runs outside the sandbox.
+18. As an operator, I want a one-command time limit that I can set, so that one stuck test cannot use the whole run budget.
+19. As a repo owner, I want to change review profiles, prompts and rules in data files, so that I can tune reviews without running code in the plugin host.
+20. As a repo owner, I want repo config to load from the base commit, so that a pull request cannot change how it is reviewed.
+21. As a repo owner, I want config errors that name the key path, the file and the layer, so that I can fix a typo in one step.
+22. As a repo owner, I want a JSON Schema for `review.yaml`, so that my editor checks the file before I push it.
+23. As a repo owner, I want the loader to reject an unknown `version`, with the supported versions in the error, so that an old file fails clearly.
+24. As a pull request author, I want the model to run my tests in a sandbox, so that the review can prove a safety fact by running code.
+25. As a pull request author, I want inline comments that point at a line range, so that a finding over several lines shows where it ends.
+26. As an operator, I want an unproven one-way-door change floored at Merge Risk 3 when the shell was denied, so that under default settings a run that could not try the proof posts a comment instead of failing the job.
+27. As the maintainer, I want the replay set scored for both engines through the same normalizer and poster, so that a difference comes from the engine.
+28. As the maintainer, I want a release workflow that checks the tag shape and never takes "Latest", so that harness releases cannot collide with Action releases.
+29. As the maintainer, I want the release workflow to open the pin-bump pull request, so that I never copy a SHA-256 by hand.
+30. As the maintainer, I want immutable releases, so that no one can swap an asset under a pinned release.
+31. As the maintainer, I want each kernel fitness function to block merge from the pull request that adds the code it guards, so that a rule cannot erode during the build.
+32. As a harness developer, I want each feature to be one plugin crate and one registry line, so that adding a tool does not touch the kernel.
+33. As a harness developer, I want the loop core to do no I/O, so that I can test the retry policy and the loop with a fake provider.
+34. As a harness developer, I want one `PluginError` enum with fixed classes, so that every provider reports failures the same way.
+35. As a plugin author, I want the kernel to refuse a plugin whose manifest `api` does not match, with both numbers in the error, so that I know which side to update.
+36. As a plugin author, I want public types to be `#[non_exhaustive]`, so that a new field in a later release does not break my plugin.
+37. As a scorer author, I want `schema_version` on every JSON output and every run event, so that I can tell formats apart.
+38. As a scorer author, I want a run-event schema whose additions keep the version, so that a new optional field does not break my reader.
+39. As an observer author, I want observers to be read-only, so that tracing can never change the findings or the exit status.
+
+## Implementation decisions
+
+### Kernel contracts
+
+#### The kernel and its four safety rules
+
+The kernel owns the run lifecycle, the plugin host, the config loader, the `Finding` contract, the event bus and four safety rules: read-only tools, secret isolation, hardened git and bounded output. Every rule is on by default, and only a named, narrow operator grant relaxes one. See [ADR-0003 invariant 1](adr/0003-plugin-kernel-shape.md#decision) and the [#13 amendment](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748). The v1 grants are environment allowlist extensions and per-tool output bound adjustments. The sandboxed shell needs no grant, because the sandbox keeps all four rules ([#13 shell amendment](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7641563926)).
+
+#### Nine traits and their shape rules
+
+Every review feature is a plugin that implements one of nine traits in the `plugin-api` crate ([ADR-0003 invariants 2 to 4](adr/0003-plugin-kernel-shape.md#decision)). The [#47 decision](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomment-7641175670) took option B: this spec fixes the shape rules and sketches the traits, and the build tickets settle the exact signatures while `plugin-api` is at `0.x`. The shape rules, from the [#47 recommendation](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomment-7640644816):
+
+- Every trait is dyn compatible, because the registry holds `Box<dyn Trait>`. Traits that do I/O return a boxed future defined in `plugin-api` with the standard library only.
+- `Provider`, `Tool`, `ContextPack`, `FindingFilter` and `Sink` are async. `Catalog`, `Profile`, `Guard` and `Observer` are sync.
+- `FindingFilter` takes the final answer as raw text and, if it parsed, as the parsed result. The `schema` filter must check a result that did not parse.
+- `Sink` takes a `Review`: the model's Markdown with the result block cut out by the kernel, and the parsed `ReviewResult`.
+- One error enum, `PluginError`, holds the six error classes from #45. The resend and fallback policy stays in the kernel.
+- Every public struct and enum is `#[non_exhaustive]`. Plugins build a `Finding` through a constructor.
+- Each async trait takes a context argument. The context holds origin-bound handles and the output bound, and never a token value.
+
+The sketch from the #47 recommendation:
+
+```rust
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait Plugin: Send + Sync { fn manifest(&self) -> &Manifest; }
+pub trait Provider: Plugin {
+	fn send<'a>(&'a self, ctx: &'a ProviderCtx, req: &'a Request) -> BoxFuture<'a, Result<Response, PluginError>>;
+}
+pub trait Tool: Plugin {
+	fn call<'a>(&'a self, ctx: &'a ToolCtx, call: &'a ToolCall) -> BoxFuture<'a, Result<ToolOutput, PluginError>>;
+}
+pub trait FindingFilter: Plugin {
+	fn filter<'a>(&'a self, ctx: &'a FilterCtx, answer: Answer) -> BoxFuture<'a, Result<Answer, PluginError>>;
+}
+pub trait Sink: Plugin {
+	fn write<'a>(&'a self, ctx: &'a SinkCtx, review: &'a Review) -> BoxFuture<'a, Result<(), PluginError>>;
+}
+pub trait Observer: Plugin {
+	fn level(&self) -> Level;
+	fn on_event(&self, event: &RunEvent);
+}
+```
+
+The contracts for the other four traits:
+
+| Trait | Input | Output | Who does the I/O |
+| --- | --- | --- | --- |
+| `Catalog` (sync) | A model name | Its wire format, base URL, key name, limits and quirks, or none | The kernel loads the rows, and any later `models-dev` refresh, and passes them in at load |
+| `ContextPack` (async) | The pull request context: diff, base commit, origin-bound read handles | Bounded prompt text | The plugin, through the handles in its context |
+| `Profile` (sync) | The text of its Markdown files, at construction | One review pass: system prompt, skills, tool allowlist, budget, model tier | The kernel reads the files from the base commit |
+| `Guard` (sync) | A planned call at `Gate`, with the run's counters | Allow, or refuse with a reason | None |
+
+The built-in `shell` Tool reaches the kernel's sandbox service only through a handle in its `ToolCtx`. The handle's trait lives in `plugin-api` ([ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#how-the-kernel-provides-the-shell)).
+
+#### The manifest and its effects
+
+Each plugin has a manifest with an `api` version and declared effects from a closed set ([ADR-0003 invariant 6](adr/0003-plugin-kernel-shape.md#decision)). The kernel refuses `write`. It refuses `exec` and `net`, because no v1 grant allows them. It accepts `sandboxed-exec` only from the built-in `shell` plugin, and only when the sandbox probe passed in that run. A v1 plugin is built in or declarative. The process form and the WASM form come later, and dynamic libraries never ([invariant 5](adr/0003-plugin-kernel-shape.md#decision)).
+
+#### Config comes from the base commit
+
+The kernel resolves one base SHA and passes it to the config loader, the diff tool and the git service. Repo config, repo-supplied profiles and prompts, and repo plugins load from the base commit. Under the operator setting `repo-config-source: head`, the loader takes only the repo config file from the PR head, and only for trusted authors on same-repo pull requests. See [ADR-0003 invariant 7](adr/0003-plugin-kernel-shape.md#decision) and the [#14 resolution](https://github.com/Bytefloww1013/ByteMark/issues/14#issuecomment-7608849402). Repo config is data only from either source, and it cannot add a provider origin ([invariant 9](adr/0003-plugin-kernel-shape.md#decision), [#15 decision](https://github.com/Bytefloww1013/ByteMark/issues/15#issuecomment-7639709654)).
+
+#### The `Finding` contract and the final result
+
+The [#47 decision](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomment-7641175670) took option A: `Finding` keeps today's keys and adds three. The types live in `plugin-api`, and the kernel checks every finding against the contract before filters and sinks see it.
+
+| JSON key | Type |
+| --- | --- |
+| `id` | string, unique in the run |
+| `file` | string, path from the repo root |
+| `line` | optional integer, 1 or more |
+| `end_line` | optional integer, `line` or more |
+| `severity` | `low`, `medium`, `high` or `critical` |
+| `confidence` | optional: `low`, `medium` or `high` |
+| `title` | string |
+| `summary` | string |
+| `evidence` | optional list of strings |
+
+Rust field names match the JSON keys, so the body field is `summary`, not `body`. `ReviewResult` in `plugin-api` types the result block as the model writes it, with the review-level keys beside `findings`: `merge_risk`, `max_severity`, `verdict`, `blast_radius`, `risk_breakdown`, `resolved_findings`, `cleared` and `not_checked`. The model's block carries no `schema_version`. The `json-file` sink adds it.
+
+#### One version per boundary
+
+The [#47 decision](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomment-7641175670) took option A for versioning:
+
+- `plugin-api` keeps its own semver, stays at `0.x` and is not published in v1.
+- The kernel checks each manifest's `api` integer at load. A mismatch refuses the plugin with an error that names the plugin and both numbers.
+- Each declarative file kind carries `api`.
+- Each JSON output carries `schema_version`: the `json-file` result and every run event.
+- `review.yaml` carries its own required integer `version` (see [Config schema](#config-schema)).
+
+An added optional field keeps a version. A rename, a removal, or a change of type or meaning bumps it.
+
+#### Retry, fallback and errors
+
+The [#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372) sorts each failure into one of six classes: `transient`, `quota`, `auth`, `request`, `bad-result` and `config`. The kernel applies one policy:
+
+- It resends a `transient` request at most 2 times, and at most 6 times in a run.
+- It gives a failed final result one repair turn on the same model.
+- It moves to the next model in the model chain on any other provider error, or on a result that still fails.
+- It stops the run with a visible failure when the chain or the run's time budget runs out. The default budget is 30 minutes for the whole run.
+
+The decision function lives in `review-core` and does no I/O. On failure the harness exits non-zero, writes no result and runs no `Sink`.
+
+#### Run events and observers
+
+The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) fixes one versioned run-event schema for the event bus and the later trace file. Every event carries `schema_version`, `run_id`, `seq`, `time` and `event`. There are nine events, `run_started` to `run_finished`, including `plugin_loaded` with `form` and `source`. The event types live in `plugin-api` beside the `Observer` trait.
+
+- Observers are read-only and built in. An observer failure changes neither the findings nor the exit status.
+- The kernel removes every secret value it holds from event text before an observer sees the event.
+- `finding_produced` carries `summary` in place of `body`, from the first schema version ([#47 decision](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomment-7641175670)).
+- Attempt and model-move fields on `response_received` are optional additions that keep `schema_version` ([#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372)).
+- v1 builds the bus, every event and `usage-log`. The `trace` plugin, its levels, its writer redaction and its file cap ship later, after their own event-schema ADR.
+
+#### The YAML crate
+
+The config loader reads YAML with `serde-saphyr`, set to strict booleans, a tight parse budget and an error on duplicate keys ([#44 decision](https://github.com/Bytefloww1013/ByteMark/issues/44#issuecomment-7640536888)). The `include` and `properties` features stay off. Only the config loader names the crate.
+
+#### Fitness functions in CI
+
+The [#46 decision](https://github.com/Bytefloww1013/ByteMark/issues/46#issuecomment-7640618300) puts FF-0003-1 to FF-0003-3 and FF-0003-5 to FF-0003-8 in the harness CI job for v1. Each check starts in the pull request that adds the code it guards, and each blocks merge. FF-0003-4 waits for the process form. FF-0003-9 starts after `harness-v0.1.0`, in its own workflow file.
+
+The #46 decision predates FF-0003-10 to FF-0003-12, which the [ADR-0003 shell amendment](adr/0003-plugin-kernel-shape.md#fitness-functions) added. They also run in harness CI and block merge. Each starts in the pull request that adds the code it guards:
+
+- FF-0003-10 (the sandbox holds no secret, cannot see protected paths, cannot write the checkout and has no network) runs on a GitHub-hosted runner, after the same bwrap provisioning that the Action runs.
+- FF-0003-11 (an operator disable wins over a repo enable, and a failed probe denies the shell) starts with the `shell` Tool.
+- FF-0003-12 (only the built-in `shell` may declare `sandboxed-exec`) starts with the manifest check.
+
+All v1 checks pass before the first harness release. FF-0002-1 to FF-0002-6 belong to [#37](https://github.com/Bytefloww1013/ByteMark/issues/37).
+
+### Every v1 plugin
+
+This list holds every plugin that v1 builds. Each is built in. The `markdown` Profile also reads declarative files. The list comes from the Must rows of the [v1 scope](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/v1-scope-and-layout.md#L16-L52), with two changes that later decisions made.
+
+| Trait | Plugin | What it does | Source |
+| --- | --- | --- | --- |
+| `Provider` | `anthropic-messages` | Speaks the Anthropic Messages wire format | v1 scope |
+| `Provider` | `openai-chat` | Speaks the OpenAI Chat Completions wire format | v1 scope |
+| `Provider` | `openai-responses` | Speaks the OpenAI Responses wire format | v1 scope. Two free models are Responses-only ([#18](https://github.com/Bytefloww1013/ByteMark/issues/18#issuecomment-7608898737)) |
+| `Catalog` | `opencode`, `opencode-go` | Rows for `opencode.ai/inference` and `/inference/go` | v1 scope and [#18](https://github.com/Bytefloww1013/ByteMark/issues/18#issuecomment-7608898737) |
+| `Catalog` | `custom` | Rows from config for any compatible provider | v1 scope |
+| `Tool` | `read` | Reads the head tree, paged | v1 scope |
+| `Tool` | `grep` | Searches with `grep-searcher`, with match caps | v1 scope |
+| `Tool` | `find` | Finds files | v1 scope |
+| `Tool` | `diff` | Returns changed files with hunk context | v1 scope |
+| `Tool` | `git-log`, `git-blame` | Read the commit history and line history | v1 scope |
+| `Tool` | `github-pr` | Reads the PR body, comments and check runs | v1 scope |
+| `Tool` | `jq` | Queries JSON with `jaq`, with limits | v1 scope |
+| `Tool` | `shell` | Runs one command in the kernel's bwrap sandbox | [ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#amendment-2026-12-12-a-sandboxed-shell-tool) (added) |
+| `ContextPack` | `pr-context` | Adds diff stats, the merge base and labels | v1 scope |
+| `Profile` | `markdown` | Reads the review profiles in `workflows/*.json`, the reviewers in `agents/*.md` and the skills in `skills/` | v1 scope and [ADR-0002 invariant 6](adr/0002-harness-repo-layout.md#decision) |
+| `Profile` | subagent runner | Runs a subagent reviewer such as `docs-refuter` | [#19](https://github.com/Bytefloww1013/ByteMark/issues/19#issuecomment-7608849831) made it Must, because the replay set holds the docs workflow (changed) |
+| `Guard` | `budget` | Enforces turns, time and tokens | v1 scope |
+| `FindingFilter` | `schema` | Checks the result block, with one repair turn | v1 scope and [#45](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372) |
+| `FindingFilter` | `in-diff` | Checks each finding against the diff | v1 scope |
+| `Sink` | `json-file` | Writes the result block and `review-body.md` | v1 scope and [#49](https://github.com/Bytefloww1013/ByteMark/issues/49#issuecomment-7641549312) |
+| `Observer` | `usage-log` | Logs tokens, cost and errors per attempt | v1 scope and [#21](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) |
+
+Plugin ids are stable API. A rename keeps the old id as an alias for one major version ([ADR-0003 connascence row 4](adr/0003-plugin-kernel-shape.md#connascence-across-the-boundaries)).
+
+### Config schema
+
+The [#48 decision](https://github.com/Bytefloww1013/ByteMark/issues/48#issuecomment-7641195445) sets the schema rules, and the maintainer's [answer on question 4](https://github.com/Bytefloww1013/ByteMark/issues/48#issuecomment-7642008880) sets the order inside the operator layer.
+
+- **One file per layer.** Each layer has one `review.yaml`. It names profiles and rules by path.
+- **Three layers, in order.** First the built-in defaults. Second the operator layer, where the operator file wins over the ByteMark Action's workflow inputs, and an Action input fills only a key that the file leaves unset. Third repo config, from the base commit (see [Config comes from the base commit](#config-comes-from-the-base-commit)).
+- **Merge key by key.** Maps merge key by key. A later layer replaces a scalar or an ordered list.
+- **Enable and disable sets.** Each plugin kind has `enable` and `disable` sets that every layer adds to. A disable from any layer wins over an enable from a later one. Nothing disables a `require` entry. The built-in defaults require the `budget` Guard and the `schema` filter.
+- **Tighten-only limits.** The operator layer may raise or lower a retry or budget limit. The repo layer may only lower one. An output bound in `settings` may only lower the kernel bound. Only an operator `grants.output-bounds` entry raises it, with a warning.
+- **Operator-only keys.** `providers`, `grants`, `require` and `repo-config-source` are errors in repo config.
+- **A required integer `version`.** An optional new key keeps the version. A removed or renamed key, or a changed meaning, raises it. The loader rejects an unknown version with an error that lists the supported ones.
+- **The #45 numbers.** `models.retry` and `settings.budget` hold them, and `models.chains` holds one model chain per tier. The loader checks every chain entry against the catalog at load.
+- **Built-in loader limits.** The parse budget and the file size cap are constants, not config keys. The build ticket sizes them at about ten times the largest example config.
+- **A generated JSON Schema.** CI generates the schema from the Rust config types with `schemars` and compares it with the committed `harness/schemas/review.schema.json` (FF-0003-8). Each harness release attaches that file. Unknown keys and duplicate keys are errors.
+- **Errors and the printed config.** Every error names the key path, the file and the layer. Each run prints the merged config, with secrets removed and the layer that set each value.
+
+The shell switch needs no new key. `plugins.tools.disable: [shell]` in the operator layer turns the shell off, and repo config cannot enable it again ([ADR-0003 amendment, item 4](adr/0003-plugin-kernel-shape.md#how-the-kernel-provides-the-shell)). In the ByteMark Action, `allow-bash: "false"` maps to that operator-layer disable. The other key names in the #48 sketch are illustrative. The build ticket fixes them when it commits the schema.
+
+### Repo layout
+
+The harness is a Cargo workspace under `harness/`, and every Rust file lives there ([ADR-0002 invariant 2](adr/0002-harness-repo-layout.md#decision)). ADR-0003 names the crates:
+
+| Crate | Holds | Depends on |
+| --- | --- | --- |
+| `plugin-api` | The nine traits, the manifest, `Finding`, `ReviewResult`, `PluginError`, the run-event types and the sandbox handle trait | No other workspace crate |
+| `review-core` | The loop state machine and the retry decision, with no I/O | `plugin-api` |
+| `review-kernel` | The plugin host, the config loader, the safety rules, the git service, the secret store, the sandbox service, the event bus and the HTTP client | `review-core`, `plugin-api` |
+| Plugin crates, under `harness/crates/plugins/` | One crate per plugin | `plugin-api` only |
+| The binary crate | The composition root: the registry that names each concrete plugin and its form | `review-kernel` and the plugin crates |
+
+The JSON Schema for `review.yaml` is `harness/schemas/review.schema.json`. The dependency arrows point at `plugin-api`, and no plugin crate depends on `review-kernel` ([ADR-0003 dependency direction](adr/0003-plugin-kernel-shape.md#dependency-direction)). The first harness pull request also starts ADR-0002 invariants 5 and 6.
+
+### Sink format and Merge Risk
+
+The [#49 decision](https://github.com/Bytefloww1013/ByteMark/issues/49#issuecomment-7641549312) took option 2 for the `json-file` sink:
+
+- The sink writes the result block's keys, `schema_version: 1` and the optional finding keys from #47. It also writes `review-body.md` from the Markdown that the kernel passes in the `Review`.
+- The block schema moves into one shared JSON Schema file. The Python prompt, the harness prompt and the harness `schema` filter all read it.
+- The ByteMark Action normalizes harness output with `validate_and_normalize_result`, the function that it runs for OpenCode. The Action computes the final Merge Risk, `max_severity`, `verdict` and `blast_radius`, so the floors and verdict rules stay in one place. The model's values are claims.
+- The kernel records the run's shell state, on or denied with the reason, and passes it to sinks. The sink writes it beside `schema_version`. A sink never takes the shell state from the model's output. The build ticket names the key.
+
+The Merge Risk floor for an unproven safety fact on a `one-way-door` change depends on the shell state. The rule applies to both review engines, because the Action applies the floors in one function.
+
+| Shell state | Floor | Source |
+| --- | --- | --- |
+| Available | 4 | Unchanged |
+| Denied: the operator turned it off | 3, with a guardrail note that the proof could not run | [#49 decision](https://github.com/Bytefloww1013/ByteMark/issues/49#issuecomment-7641549312) |
+| Denied: the sandbox could not start | 3, with the same note | [#49 decision](https://github.com/Bytefloww1013/ByteMark/issues/49#issuecomment-7641549312) |
+| Denied: repo config turned it off | 3, with the same note | [Maintainer's answer on #49](https://github.com/Bytefloww1013/ByteMark/issues/49#issuecomment-7642008085) |
+
+When the shell is denied, the proof step stays capped at 3 and never counts as proven. The `critical` and `high` severity floors do not change. The maintainer accepted one cost. Under `repo-config-source: head`, a trusted author's same-repo pull request can turn its own shell off and so lower its own Merge Risk from 4 to 3.
+
+### Release scheme
+
+The [#50 decision](https://github.com/Bytefloww1013/ByteMark/issues/50#issuecomment-7641207861) settles what ADR-0002 left open:
+
+- **One hand-written release workflow**, started by `workflow_dispatch` with a version. In order, it checks the tag shape, builds each target, creates a draft release, uploads the assets and the checksum file, attests, publishes with `--latest=false` and checks the "Latest" mark.
+- **Two targets.** Linux x64 and Linux arm64, as static musl builds on `ubuntu-24.04` and `ubuntu-24.04-arm`. Each release has one bare executable per target, a `SHA256SUMS` asset and `actions/attest` build provenance on each asset.
+- **Immutable releases**, turned on for the repo before the first harness release.
+- **No moving harness tag.** ADR-0002 invariant 3 and FF-0002-3 stay as they are.
+- **A pin-bump pull request.** The release workflow opens it with a GitHub App token, and the maintainer merges it. The pin holds the harness version and one SHA-256 per target.
+
+Each pin bump ships in an Action release. While `opencode` is the default engine, a pin bump is a patch release ([#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7641540278)). After the default flips, the release follows the harness change: a patch for fixes only, a minor for features and a major for a breaking change ([maintainer's answer on #51](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7642009310)).
+
+Two setup steps fall to the maintainer before the first harness release: turn on immutable releases, and create the GitHub App token for the pin-bump workflow.
+
+### The `engine` input
+
+The [#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7641540278) and the [maintainer's answers on questions 5 to 7](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7642009310) set the `engine` input:
+
+- **The input.** `engine` takes `opencode` or `harness`, and `opencode` is the default. It ships alone, in a minor `v2` release. FF-0002-5 becomes a required check from the pull request that adds it. The operator config file input comes later, with the #48 schema.
+- **When the binary cannot run, the job fails.** With no asset for the runner's OS and architecture, the error names the platform and points to `engine: opencode`. A SHA-256 mismatch, or a missing release or asset, fails the job with no fallback to OpenCode.
+- **Inputs for one engine.** Under `engine: harness`, each OpenCode-only input with a non-default value gets a warning in the job log and the step summary. `allow-unsandboxed-bash` is one of them. `allow-bash` applies to both engines, and so do the log inputs `upload-logs`, `log-retention-days` and `log-artifact-name`. The same rule applies in reverse to inputs that only the harness uses.
+- **Routing config.** Under `engine: harness` in `v2`, the Action's routing also reads its repo config from the base commit, so the routing and the harness read the same commit.
+- **The default flip.** The default flips to `harness` in its own major release as soon as the switch condition holds. If `v3.0.0`, the #14 flip of `repo-config-source`, has not shipped by then, the two ship together.
+
+### The replay-set exit test
+
+v1 is done when the harness meets the switch condition from the [ADR-0002 amendment](adr/0002-harness-repo-layout.md#amendment-2026-12-11-the-harness-is-the-goal):
+
+> On the replay set, the harness's recall is no more than 5 percentage points lower than that of the ByteMark Action on OpenCode, and its false findings are no more than 10% higher.
+
+The review run's [reading](adr/0002-harness-repo-layout.md#follow-up-2026-12-12-23-is-a-sequencing-gate) applies. The 5 points are an absolute difference in recall, and the 10% is a relative rise in the count of false findings on the same replay set.
+
+The OpenCode baseline is arm A1 from the [#22 results](https://github.com/Bytefloww1013/ByteMark/issues/22#issuecomment-7641559768). It ran ByteMark on OpenCode 2.4.5 with the model `anthropic/claude-sonnet-5-5#high` on every tier and no fallback model, for 75 runs: 25 heads, 3 runs each.
+
+| Measure | A1 result |
+| --- | --- |
+| Strict pairs found | 0.67 of 40 on average (1.7%), spread 1 pair |
+| All pairs found | 5.67 of 53 on average (10.7%), spread 1 pair |
+| Findings | 121: 64 true, 7 false and 50 unverifiable |
+| False findings per run | 0.09 on average |
+| Failed runs, fallbacks, timeouts | 0, 0 and 0 |
+
+The #22 comment adds a note after scoring: 3 of the 7 false findings trace to the replay setup, and without them the mean is 0.05 per run. The comment says that this split is not a frozen rule. The harness arm must be scored by the same frozen rules as A1.
+
+The replay set itself stays outside this public repo, because it names pull requests in private repos.
+
+### Build details delegated to the review run
+
+ADR-0003's shell amendment left three points to this spec. The review run decided them.
+
+#### The environment allowlist grant reaches the shell sandbox, narrowly
+
+An operator name in `grants.env-allowlist` adds that variable, with the harness process's value, to the sandbox's fixed non-secret environment. The loader refuses three kinds of name, with an error that names the key and the file:
+
+- A name that matches the repo's existing secret-name rule: `SECRET_ENV_VAR_PATTERN` in `bytemark/common.py`, mirrored in `opencode-plugins/bytemark-scrub-env.js`.
+- A name that the kernel's secret store binds as a provider credential.
+- The GitHub and runner token names.
+
+v1 has no override for those names. Each granted name logs the grant warning. The grant adds names to the sandbox's environment only. If the kernel's git service starts a child process, the grant does not reach it.
+
+Delegated to the review run on 2026-12-12 by ADR-0003's shell amendment (last bullet of *What the shell means for a review*). The reasons:
+
+- In v1 the sandbox is the place where the harness passes an environment to PR code. The process form and the pre-loop test step are deferred.
+- Tests often need variables that trusted setup steps set. The #48 sketch's own example grants `RUST_LOG`.
+- The grant is operator-only, named and logged with a warning. That is the mechanism that [ADR-0001](adr/0001-safe-by-default-operator-opt-in.md) and ADR-0003 invariant 1 set.
+- Refusing secret names keeps FF-0003-10 true as written. A dummy provider key is a bound credential and matches the secret-name rule, so no grant can put it in the sandbox.
+
+#### The ByteMark Action installs bwrap, and the harness never does
+
+In the Action, the prepare step that provisions bubblewrap for the OpenCode engine today runs before the Action starts the harness binary. That step is in `bytemark/sandbox.py`. It runs `apt-get install bubblewrap` and loads the AppArmor profile, only on GitHub-hosted runners with passwordless sudo. Self-hosted runners are probed only. Harness CI runs the same provisioning before the FF-0003-10 test, so CI tests the setup that the Action uses. The harness binary only probes. When the probe fails, it denies the shell with a warning ([ADR-0003 invariant 6](adr/0003-plugin-kernel-shape.md#decision)). Outside the Action, the operator installs bwrap.
+
+Delegated to the review run on 2026-12-12 by ADR-0003's shell amendment (last bullet of *What the shell means for a review*). The reasons:
+
+- Both engines get one provisioning path. #34 and #39 built it, and the Action's CI already runs it on GitHub-hosted runners.
+- The kernel needs no `sudo`, no package manager and no network access.
+- A failed install degrades the same way for both engines: the shell is denied, and the Merge Risk floor of 3 applies.
+
+#### A per-command time limit of 120 seconds, and at most 600 seconds on request
+
+A shell command gets 120 seconds by default. The model may ask for a longer limit, up to 600 seconds. Operator config sets both numbers, and repo config can only lower them, as #48's tighten-only rule says. The time limit is a limit, not a grant. When a command runs past its limit, the kernel kills the sandbox's whole process tree. It returns the bounded output so far, with a note that names the limit. The run budget from #45 still bounds the total.
+
+Delegated to the review run on 2026-12-12 by ADR-0003's shell amendment (last bullet of *What the shell means for a review*). The reasons:
+
+- The #22 baseline ran on OpenCode 2.4.5. Its shell tool defaults to 120 seconds (`DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000` in `packages/core/src/tool/plugin/shell.ts` at that version) and lets the model ask for a longer limit. Matching the default keeps the harness comparable with the baseline on the replay set.
+- The 600-second cap bounds a single command. OpenCode 2.4.5 sets no upper limit on the timeout that the model asks for.
+- OpenCode moves a timed-out foreground command to the background in some contexts. The harness has no background jobs, so it kills the command.
+
+## Testing decisions
+
+A good test checks what a user of the harness can observe: the result file, the body file, the exit status, the job log, the run events and what the sandbox lets a command see. It does not check private kernel state. Each seam below exists in a decision, and the highest one comes first.
+
+- **The binary on the fake provider.** This is the main seam. A review runs end to end on a fake provider with no network and no secret. FF-0003-7 uses it to disable each plugin in turn. #21's two observer checks use it: a review gives the same findings with every observer on and with none, and a test observer at `full` on a run with a planted dummy key receives no event that holds the key.
+- **The harness output through the Action.** A contract test passes harness output through the current normalizer and poster in a stubbed run ([ADR-0002 coupling row 2](adr/0002-harness-repo-layout.md#coupling-across-the-boundary)). It checks the output against the shared block schema, and it supplies the route file from an existing routing fixture, as the Action's stubbed run-and-post test does. Cases cover each shell state and its Merge Risk floor.
+- **The config loader.** The #44 contract tests cover an unknown key, a duplicate key in a struct and in a map, `enabled: no`, an alias bomb under the budget, and an error that carries line, column and key path. FF-0003-5 uses a fixture repo whose PR head edits the config, a profile and a plugin file. FF-0003-8 generates the schema and diffs it. The merge rules get one case each: a repo disable, an operator disable against a repo enable (FF-0003-11), a repo attempt to raise a limit, an operator-only key in repo config, and the operator file against an Action input.
+- **The retry decision.** The decision function in `review-core` takes a class, an attempt count, a wait hint and the time left, and returns resend, move or stop. It is tested with no I/O, as #45 sets.
+- **The sandbox.** FF-0003-10 runs on a GitHub-hosted runner after the Action's provisioning. One added case covers the allowlist grant: a config that grants the dummy provider key's name fails to load, with an error that names the key and the file. Another case runs a command past its time limit and asserts that the process tree is gone and that the note names the limit. FF-0003-11 stubs a failed probe. FF-0003-12 loads a declarative fixture plugin that declares `sandboxed-exec`.
+- **The dependency graph.** FF-0003-2 and FF-0003-3 read `cargo metadata` from the workspace skeleton on.
+- **The git service.** FF-0003-6 uses a fixture repo with a hook, a filter driver and `core.fsmonitor` set, and asserts that none ran.
+- **The release.** FF-0002-3 and FF-0002-4 run in the release workflow. FF-0002-5 runs from the pull request that adds the `engine` input.
+
+Prior art in this repo: the Action's shell sandbox tests and its live OpenCode CI job, which provisions the sandbox as the prepare step does, and the stubbed run-and-post test that ADR-0002 row 2 names.
+
+## Out of scope
+
+- Writing v1 itself. That is [#26](https://github.com/Bytefloww1013/ByteMark/issues/26).
+- The plugins marked Later in the v1 scope: `models-dev`, `outline`, `code-graph`, `bytemark-scans`, `test-run`, `spin-loop`, `refuter`, `github-review` and `trace`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans tracing, the code graph and the other post-v1 plugins.
+- The process plugin form, the WASM form, and any `exec` or `net` grant ([#13 amendment](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748)).
+- A pre-loop test step. The model runs tests through the sandboxed shell instead.
+- An unsandboxed shell mode. It would need a named operator grant through a new amendment to #13.
+- An observer from outside the binary, and the event-schema ADR that it needs first.
+- Porting the Action's routing, scans or posting to Rust.
+- Removing the OpenCode path. That needs its own ADR after the switch.
+- macOS and Windows assets, and a moving harness tag.
+- The replay set's contents.
+
+## Further notes
+
+These points have no decision yet. The build tickets propose them, and the maintainer confirms:
+
+- **Exit status numbers.** The [#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372) says that they go in this spec. No decision sets them.
+- **Event and output bounds.** The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks this spec for the bound numbers, the trace cap and the default level. No decision sets them, and none sets the kernel's default per-tool output bound. The trace cap and the levels ship with `trace`, after v1. No v1 observer subscribes at `full`, so a v1 run fills no text fields on the bus.
+- **Names.** The config key names other than those above, the shell-state key in the result, the binary crate's name, the pin file's path and the FF-0003-9 label are left to the build tickets.
+- **Required plugins and FF-0003-7.** The built-in defaults require `budget` and `schema`, and nothing disables a `require` entry. FF-0003-7 runs a review with each non-kernel plugin disabled. The build ticket for FF-0003-7 says how the matrix treats required plugins.
+- **The recall band on the strict set.** The A1 strict baseline is 1.7%. A band of 5 percentage points is then met even at zero strict recall, so the switch condition as written does not test recall on the strict set. The switch condition also names neither the pair set (strict or all) nor which false-finding figure counts. This spec sets no new threshold.
