@@ -1,6 +1,6 @@
 # A small kernel owns the safety rules, and every review feature is a plugin behind one of nine traits
 
-- Status: Accepted, 2026-12-12.
+- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool).
 - Decides: [Accept the kernel-plus-plugins shape?](https://github.com/Bytefloww1013/ByteMark/issues/20), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Decision type: Type 1
 - Deciders: the ByteMark maintainer delegated this decision to the 2026-12-12 review run, which took it following the [recommendation on #20](https://github.com/Bytefloww1013/ByteMark/issues/20#issuecomment-7637957369); agent-drafted: yes
@@ -29,12 +29,12 @@ Quality attribute scenarios:
 
 The harness has a kernel and plugins. These invariants hold:
 
-1. The kernel owns the run lifecycle, the plugin host, the config loader, the `Finding` contract, the event bus and four safety rules: read-only tools, secret isolation, hardened git and bounded output. Every safety rule is on by default. Only a named, narrow operator grant relaxes one. No blanket switch exists. The v1 grants are environment allowlist extensions (non-secret names by default) and per-tool output bound adjustments. A grant leaves that list only by an explicit amendment to #13. Repo config, caller-owned plugins, PR-head content and model output can only tighten a rule. Each active grant logs a warning in the job log and the step summary that names the relaxed rule and its trade-off. Untrusted PR content cannot activate, widen or suppress a grant or its warning. The kernel enforces the rules for built-in and declarative plugins. No `Tool` gives the model a shell.
+1. The kernel owns the run lifecycle, the plugin host, the config loader, the `Finding` contract, the event bus and four safety rules: read-only tools, secret isolation, hardened git and bounded output. Every safety rule is on by default. Only a named, narrow operator grant relaxes one. No blanket switch exists. The v1 grants are environment allowlist extensions (non-secret names by default) and per-tool output bound adjustments. A grant leaves that list only by an explicit amendment to #13. Repo config, caller-owned plugins, PR-head content and model output can only tighten a rule. Each active grant logs a warning in the job log and the step summary that names the relaxed rule and its trade-off. Untrusted PR content cannot activate, widen or suppress a grant or its warning. The kernel enforces the rules for built-in and declarative plugins. Only the built-in `shell` Tool gives the model a shell, and every command runs in the kernel's sandbox, which keeps all four rules. The shell is on by default, and the operator can turn it off ([amendment](#amendment-2026-12-12-a-sandboxed-shell-tool)).
 2. Every review feature is a plugin that implements exactly one of nine traits in the `plugin-api` crate: `Provider`, `Catalog`, `Tool`, `ContextPack`, `Profile`, `Guard`, `FindingFilter`, `Sink` and `Observer`.
 3. Plugin crates depend on `plugin-api` only. They never depend on `review-kernel`, and `review-kernel` never depends on a plugin crate. Only the binary crate (the composition root) names concrete plugins.
 4. The loop core is its own crate, `review-core`, and does no I/O. HTTP, git and file access live in `review-kernel` services that the loop calls through traits.
 5. A plugin comes in one of two forms in v1: built-in (compiled in) or declarative (a YAML or Markdown file read by a built-in plugin). Process (an MCP server over stdio, `Tool` only) is a later form. It needs a named operator grant for the plugin artifact and its effects. It also needs a boundary verified to enforce the approved effects and to keep provider and GitHub credentials out of the process's reach. WASM is a later form. Dynamic libraries are never a form.
-6. Each plugin has a manifest with an `api` version and declared effects from a closed set. The kernel refuses to load a plugin that declares `write`, and refuses `exec` and `net` unless a named operator grant allows them. No v1 grant allows `exec` or `net`. The declared-effect check applies to every plugin form.
+6. Each plugin has a manifest with an `api` version and declared effects from a closed set. The kernel refuses to load a plugin that declares `write`, and refuses `exec` and `net` unless a named operator grant allows them. No v1 grant allows `exec` or `net`. The kernel accepts the effect `sandboxed-exec` only from the built-in `shell` plugin, and only when the sandbox probe passed in that run. Any other plugin that declares `sandboxed-exec` fails to load. When the probe fails, the kernel does not load the `shell` plugin for that run, and the review runs without it. The declared-effect check applies to every plugin form.
 7. The kernel resolves one base SHA. By default, repo-level config, repo-supplied review profiles and prompts, and repo plugins load from the base commit at that SHA, never from the PR head. An operator can set `repo-config-source: head`. It applies only to trusted authors on same-repo PRs, and it takes only the repo config file from the PR head. Profiles, prompts and plugins still load from the base commit. The review then warns that repo config came from the PR head and lists the keys that differ from the base commit.
 8. The config has a JSON Schema generated from the Rust config types. Unknown keys are errors.
 9. Repo config is data only, from either config source. The config loader refuses a declaration that names a process plugin or a dynamic library, or that registers or invokes a command. The error names the key and the file. Repo config cannot add a provider origin.
@@ -42,13 +42,13 @@ The harness has a kernel and plugins. These invariants hold:
 The resolution of #13 listed two more v1 grants. Under the maintainer's delegation, the 2026-12-12 review run moved both past v1 by an [amendment to #13](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748):
 
 - **`exec` and `net` for an operator-enabled process plugin.** Invariant 5 states what the later process form needs.
-- **`exec` for a token-free pre-loop test step.** A later test step needs an operator `exec` grant and a separate job, or an independently verified equivalent boundary, as section 3 of the [recommendation on #17](https://github.com/Bytefloww1013/ByteMark/issues/17#issuecomment-7632931432) proposes. A `ContextPack` stays its intended extension point.
+- **`exec` for a token-free pre-loop test step.** A later test step needs an operator `exec` grant and a separate job, or an independently verified equivalent boundary, as section 3 of the [recommendation on #17](https://github.com/Bytefloww1013/ByteMark/issues/17#issuecomment-7632931432) proposes. A `ContextPack` stays its intended extension point. Until that step ships, the model can run tests itself through the sandboxed `shell` Tool. The shell is not this test step and needs no grant, because it relaxes no safety rule.
 
 ## Options considered
 
 | Option | Pros | Cons | Why not chosen |
 |---|---|---|---|
-| A. Kernel with safety rules + nine traits + two v1 forms (chosen) | Safety rules are on by default, and only named operator grants can relax them; features add without kernel edits; repo plugins possible without running PR code | More up-front design; the nine traits become a public API | - |
+| A. Kernel with safety rules + nine traits + two v1 forms (chosen) | Safety rules are on by default, and only named operator grants can relax them; features add without kernel edits; repo plugins possible without the plugin host running PR code (the sandboxed shell runs PR code by design) | More up-front design; the nine traits become a public API | - |
 | B. Everything a plugin, safety included | The policy reads literally | A config that drops the read-only or secret plugin removes a guarantee on untrusted PRs ([conflict C1](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/potential-requirements.md#L131)) | Fails Q1 and criterion B6 |
 | C. Fork revera, add Cargo feature flags per feature | Fastest start; review loop already works | Features toggle at build time only, not from user YAML (fails A5); no repo plugins; a single crate, so features couple through shared modules | Fails A4 and A5 |
 | D. Do nothing: keep OpenCode, add a Rust MCP tool server | Cheapest; the study's recommended path | Not the project the user wants ([P3](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/potential-requirements.md#L29)); OpenCode's plugins are TypeScript and load from the PR head | Kept as the interim review engine and the baseline until the harness meets the [switch condition](0002-harness-repo-layout.md#amendment-2026-12-11-the-harness-is-the-goal) |
@@ -59,7 +59,7 @@ The resolution of #13 listed two more v1 grants. Under the maintainer's delegati
 |---|---|---|---|---|---|---|
 | 1 | plugin crates → `plugin-api` traits | Type | across crates, one repo | all plugins (~20 in v1) | OK | none |
 | 2 | binary crate registry → concrete plugin constructors | Name | across crates | ~20 | OK | none |
-| 3 | plugin manifest effect strings → kernel capability check | Meaning | across orgs (repo plugins) | every manifest | Fix | Closed enum in the manifest schema; unknown effect is a load error |
+| 3 | plugin manifest effect strings → kernel capability check | Meaning | across orgs (repo plugins) | every manifest | Fix | Closed enum in the manifest schema; unknown effect is a load error. The enum includes `sandboxed-exec`, which only the built-in `shell` plugin may declare (row 12) |
 | 4 | user `review.yaml` plugin ids → registered plugin names | Name | across teams | every config | Watch | Ids are stable API; a rename keeps the old id as an alias for one major version |
 | 5 | `Catalog` rows → `Provider` wire format ids | Meaning | across crates and data files | every catalog row | Fix | Wire format is an enum in `plugin-api`; catalog schema lists its values |
 | 6 | `FindingFilter` order → config list order | Execution order | across modules | filters in a run (~4) | Watch | Config uses a list; schema documents that order is execution order; no filter reads another filter's private state |
@@ -68,12 +68,15 @@ The resolution of #13 listed two more v1 grants. Under the maintainer's delegati
 | 9 | process plugin ↔ kernel over MCP (applies once the later process form ships) | Type (JSON Schema per tool) | across processes | each process plugin | OK | MCP owns the protocol; the kernel validates each tool's input and output schema |
 | 10 | event bus schema → observers and an outside scorer | Meaning | across processes (trace file, later) | observers + scorer | Watch | Version the event schema; the trace file carries `schema_version` |
 | 11 | Rust config types → published JSON Schema | Value | across repos (users' editors) | 1 schema | Fix | Generate the schema from the types in CI and fail on drift |
+| 12 | kernel `sandboxed-exec` check → the built-in `shell` plugin | Identity | across crates | 1 plugin | Fix | The binary crate's registry gives each plugin its form. The kernel accepts `sandboxed-exec` only from form built-in with id `shell`, and the `shell` plugin reaches the sandbox only through a handle in its `ToolCtx`, whose trait lives in `plugin-api` (FF-0003-12) |
+| 13 | kernel shell state (on, or denied and why) → sinks | Value | across modules | every sink | Watch | The kernel records the state once per run and passes it to sinks. No sink reads it from model output. #49 sets the format |
 
 Identity: tokens have one owner, the kernel's secret store, and plugins get origin-bound handles, not the token value. No shared mutable singletons cross a boundary.
 
 ## Information hiding
 
 - `review-kernel` hides the loop's state machine and the safety rules.
+- The kernel's sandbox service hides bwrap: the namespaces, the mounts, the protected paths and the environment list. The `shell` Tool knows none of these, so a different sandbox changes only the service.
 - Each `Provider` hides one wire format. Each `Catalog` hides one vendor's endpoints and model quirks.
 - Each `Tool` hides its library (`gix`, `grep-searcher`, `jaq`, `tree-sitter`).
 - `github-review` (a `Sink`) hides the GitHub API and its posting fallbacks.
@@ -81,20 +84,23 @@ Identity: tokens have one owner, the kernel's secret store, and plugins get orig
 
 ## Dependency direction
 
-`binary → {review-kernel, plugins/*} → plugin-api`, and `review-kernel → review-core → plugin-api`. The arrows point at `plugin-api`, the most stable crate. No cycles. The loop core has no I/O dependency. HTTP and git clients sit in kernel service modules or in plugins, not in the loop core. This is qualitative: no code exists to measure.
+`binary → {review-kernel, plugins/*} → plugin-api`, and `review-kernel → review-core → plugin-api`. The arrows point at `plugin-api`, the most stable crate. No cycles. The loop core has no I/O dependency. HTTP and git clients sit in kernel service modules or in plugins, not in the loop core. The sandbox adds no arrow: its handle trait lives in `plugin-api`, `review-kernel` implements it, and the `shell` plugin uses it. This is qualitative: no code exists to measure.
 
 ## Consequences
 
 - Positive:
 	- Repo config, plugins and PR content cannot relax a safety rule. Only a named operator grant from #13's list can, and it logs a warning.
 	- A new tool, provider, filter or sink is one new crate plus one registry line.
-	- Repo owners can change prompts, rules and checks without running code from the PR.
+	- Repo owners can change prompts, rules and checks without the plugin host running code from the PR. Only the sandboxed `shell` Tool runs PR code.
 	- The event bus gives tracing ([backlog O6](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/potential-requirements.md#L98)) a place to attach with no kernel change.
 - Negative and costs we accept:
 	- The nine traits and the manifest are a public API from the first outside plugin. Changing them needs a major version.
 	- The later process form will cost a process start per run and need an environment allowlist.
-	- Repo-supplied code waits for a later WASM decision. In v1 a repo can add data plugins only, which narrows policy A5 until then. An operator's route to code is the later process form.
-	- With no shell and no test step in v1, the model cannot run tests, and the study's weakness S4 comes back ([R7](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/architecture-review.md#L178-L186)).
+	- Repo-supplied code waits for a later WASM decision. In v1 a repo can add data plugins only, which narrows policy A5 until then. An operator's route to repo-supplied plugin code is the later process form.
+	- In v1 the model runs tests through the sandboxed shell, and no test step runs before the loop. The study's weakness S4 ([R7](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/architecture-review.md#L178-L186)) comes back only on runs where the shell is denied, and for tests that need the network or dependencies that trusted steps did not install before the review.
+	- The shell runs only on Linux runners where bwrap can start, because bwrap needs unprivileged user namespaces. On other runners, every run is a shell-denied run.
+	- Each shell command waits for the sandbox to start. No measurement of that wait exists yet. Limit: TBD (owner: maintainer).
+	- With the shell on, the harness runs PR code on every review. The sandbox keeps that code away from secrets, the checkout and the network, so the risk that remains is a sandbox escape.
 	- Base-commit config changes ByteMark's current behavior, where `route.py` reads the repo config from the checked-out PR. The ByteMark Action keeps `head` as its `v2.x.x` default and flips to `base` in `v3.0.0`, as #14 decided.
 - Trade-off points:
 	- Number of traits: fewer traits make plugins coarser; more traits make the kernel harder to read.
@@ -107,20 +113,26 @@ Type 1. The plugin API, the manifest, the config format and the trust boundary b
 
 - Keep `plugin-api` at `0.x` and keep repo plugins behind an experimental flag until two outside plugins exist. When the process form ships, it starts behind the same flag.
 - Evidence that settles it: the replay set (14 PRs, 33 known bugs) run on the harness and checked against the [switch condition](0002-harness-repo-layout.md#amendment-2026-12-11-the-harness-is-the-goal), and two plugins written by someone other than the kernel author. Date: TBD (owner: maintainer).
+- The default-on shell from the [amendment](#amendment-2026-12-12-a-sandboxed-shell-tool) is Type 1 too. Repos and prompts will come to rely on the model running tests, and `sandboxed-exec` is public in the manifest. The `ToolCtx` handle is the thin port: the sandbox can change without a plugin change. Evidence that settles it: the replay set run with the shell on and off, and FF-0003-10 passing on GitHub-hosted runners. Date: TBD (owner: maintainer).
 
 ## Fitness functions
 
 | ID | Invariant | Check | Runs in |
 |---|---|---|---|
-| FF-0003-1 | No built-in tool declares `write`. No built-in tool declares `exec` or `net` without a named operator grant, and no v1 grant allows them | `const` assertion over the built-in tool table, plus a `cargo test` that loads every built-in manifest | CI |
+| FF-0003-1 | No built-in tool declares `write`. No built-in tool declares `exec` or `net` without a named operator grant, and no v1 grant allows them. Only the built-in `shell` tool declares `sandboxed-exec` | `const` assertion over the built-in tool table, plus a `cargo test` that loads every built-in manifest | CI |
 | FF-0003-2 | Plugin crates never depend on `review-kernel`; `review-kernel` never depends on a plugin crate | `cargo metadata --format-version 1` read by a test script that walks the dependency graph and fails on a forbidden edge | CI |
 | FF-0003-3 | The loop core has no HTTP or git crate in its dependency tree | Same script: fail if `review-core` depends on `reqwest`, `gix`, `git2` or `octocrab` | CI |
 | FF-0003-4 | Applies once the later process form ships. A process plugin's environment holds only allowlisted names and no token | Integration test with a fixture MCP server that reports its environment | CI |
 | FF-0003-5 | Repo config, profiles, prompts and repo plugins come from the base commit. `head` takes only the config file from the PR head, and only for trusted same-repo authors | Fixture repo whose PR head edits the config, a profile and a plugin file. By default, the test asserts that every base copy applies. Under `head` with a trusted same-repo author, it asserts that only the config file comes from the PR head and that the warning lists the differing keys. For a fork or untrusted author, it asserts that the base config applies | CI |
-| FF-0003-6 | git calls run no repository code | Fixture repo with a hook, a filter driver and `core.fsmonitor` set; the test asserts none ran | CI |
+| FF-0003-6 | The kernel's git service runs no repository code. The `shell` Tool runs repository code inside the sandbox by design, and FF-0003-10 covers it | Fixture repo with a hook, a filter driver and `core.fsmonitor` set; the test asserts none ran | CI |
 | FF-0003-7 | Turning off any one plugin leaves a working review | Test matrix: for each non-kernel plugin, run a review on the fake provider with that plugin disabled | CI |
 | FF-0003-8 | The published JSON Schema matches the Rust config types | Generate the schema in CI and fail on a diff with `harness/schemas/review.schema.json` | CI |
 | FF-0003-9 | Adding a plugin does not edit the kernel | CI script: a PR that adds a crate under `harness/crates/plugins/` and changes `harness/crates/review-kernel/**` needs a reviewer label | CI |
+| FF-0003-10 | The sandbox's environment holds no provider key or other secret, the sandbox cannot see protected paths, no write reaches the checkout, and the sandbox has no network | Integration test: set a dummy provider key in the parent process, then run `env`, a read of each protected path, a write of a sentinel file in the workspace and one network connection through the `shell` Tool. Assert that the key is absent, that every read fails, that the host checkout is unchanged and that the connection fails. Positive control: the same dummy key is visible to a child process that runs outside the sandbox | Harness CI on a GitHub-hosted runner, because bwrap needs user namespaces |
+| FF-0003-11 | An operator disable wins over a repo enable, and a failed sandbox probe denies the shell for the run with no fallback | Config fixture with the operator layer disabling `shell` and the repo layer enabling it: assert that no `shell` Tool loads. Probe stub that fails: assert one warning, no `shell` Tool and no command run outside the sandbox, and that the review completes | Harness CI |
+| FF-0003-12 | A plugin other than the built-in `shell` that declares `sandboxed-exec` fails to load | `cargo test` with a declarative fixture plugin that declares the effect: assert a load error that names the effect | Harness CI |
+
+[#46](https://github.com/Bytefloww1013/ByteMark/issues/46#issuecomment-7640618300) decided which of FF-0003-1 to FF-0003-9 run in CI before FF-0003-10 to FF-0003-12 existed. Its list does not cover the new checks.
 
 ## Revisit when
 
@@ -128,3 +140,42 @@ Type 1. The plugin API, the manifest, the config format and the trust boundary b
 - A needed feature fits none of the nine traits, twice.
 - A repo needs to supply code (not data) before the WASM form exists.
 - Rust gains a stable ABI for dynamic libraries.
+- A supported runner cannot start bwrap, for example because it does not allow unprivileged user namespaces.
+- Tests that need the network, or dependencies that trusted steps do not install, account for most of the bugs the harness misses on the replay set.
+- A command escapes the sandbox, or a secret becomes visible inside it.
+- An operator needs a shell without the sandbox. That needs a named operator grant through an amendment to #13.
+
+## Amendment 2026-12-12: a sandboxed shell tool
+
+On 2026-12-12 the maintainer decided that the harness gives the model a shell as a tool. This overrides the delegated [decision on #17](https://github.com/Bytefloww1013/ByteMark/issues/17#issuecomment-7639716081) that "the model loop gets no shell". The maintainer set these defaults, which follow the ByteMark Action's shell sandbox from #34:
+
+- A built-in `shell` Tool. Every command runs in a bubblewrap sandbox with the rules that the README states at commit `e90df19` under [OpenCode hardening and log artifacts](https://github.com/Bytefloww1013/ByteMark/blob/e90df19dd71d0f07d391e0127d1b609659514e11/README.md#L149-L156) and [Upgrading within v2: the shell sandbox](https://github.com/Bytefloww1013/ByteMark/blob/e90df19dd71d0f07d391e0127d1b609659514e11/README.md#L211-L217). The sandbox holds no provider key or other secret. It has a read-only runtime, an empty `/tmp`, a private copy of the checkout with credential-free git metadata ([`bytemark/sandbox.py`](https://github.com/Bytefloww1013/ByteMark/blob/e90df19dd71d0f07d391e0127d1b609659514e11/bytemark/sandbox.py#L5) at the same commit), and no network. The per-tool output bound applies to its output.
+- The shell is on by default, as the ByteMark Action's `allow-bash: "true"` is. The operator can turn it off. Repo config cannot turn it on after the operator turned it off.
+- v1 has no unsandboxed mode. If the sandbox cannot start, the kernel denies the shell for that run with a warning, as the ByteMark Action does.
+- The pre-loop test step stays deferred. The model can run tests itself through the shell.
+
+### The sandbox keeps the four safety rules
+
+A review run chose the mechanism below. It compared it with a named operator grant for `exec` that is on by default. A grant relaxes a safety rule, so a grant that is on by default relaxes a rule by default. That breaks invariant 1, the [amendment to #13](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748) and [ADR-0001](0001-safe-by-default-operator-opt-in.md). The sandbox keeps all four rules, so the shell needs no grant:
+
+- **Read-only tools.** A command writes only to the private copy and to the sandbox's tmpfs mounts (`/tmp` and `/run`, as in the Action). No write reaches the checkout, the repo or GitHub. For the shell, "read-only" means no write outside the sandbox.
+- **Secret isolation.** The kernel's secret store passes no provider key or GitHub token into the sandbox. The sandbox's environment starts from a fixed list of non-secret names, and the sandbox cannot see protected paths.
+- **Hardened git.** The kernel's git service does not change. The copy's git metadata holds no credentials.
+- **Bounded output.** The per-tool output bound applies to the output of every command.
+
+### How the kernel provides the shell
+
+1. The kernel (`review-kernel`) owns the sandbox service. The service runs the probe, builds the mounts and the environment, and spawns bwrap. The built-in `shell` Tool reaches the service only through a handle in its `ToolCtx`. The handle's trait lives in `plugin-api`, so invariant 3 holds.
+2. The `shell` manifest declares the effect `sandboxed-exec`. The kernel accepts it only from the plugin that the binary crate's registry lists as the built-in `shell`, and only when the probe passed. Any other plugin that declares it fails to load. `exec` and `net` stay refused, and no v1 grant allows them.
+3. If the probe fails, the kernel does not load the `shell` Tool for that run and logs a warning. The review runs without the shell. Nothing falls back to a shell outside the sandbox.
+4. An operator disable wins over a repo enable. Repo config can disable `shell`, but it cannot enable `shell` again. The switch only tightens, so it is not a grant and logs no grant warning. Repo config stays data only (invariant 9), and it cannot widen what the operator set. The [#48 decision](https://github.com/Bytefloww1013/ByteMark/issues/48#issuecomment-7641195445) took option A, under which "a disable from any layer wins over an enable from a later one". With that rule, `plugins.tools.disable: [shell]` in the operator layer turns the shell off, and no new key is needed. The build ticket fixes the exact key names when it commits the config schema. In the ByteMark Action, `allow-bash: "false"` maps to that operator-layer disable.
+5. The kernel records the run's shell state, on or denied with the reason, and passes it to sinks. A sink never takes the shell state from the model's output. [#49](https://github.com/Bytefloww1013/ByteMark/issues/49) decides how the result carries that state, and it sets the floor for runs where the shell was denied.
+
+### What the shell means for a review
+
+- The shell runs PR code inside the sandbox by design. FF-0003-6 covers the kernel's git service, not the shell.
+- The sandbox has no network. Dependencies that tests need come from trusted steps before the review.
+- "No unsandboxed mode" is v1 scope, not a lock. A later unsandboxed mode would be a named operator grant with its warning, added by an amendment to #13, as ADR-0001 expects.
+- The #12 spec decides three open points: whether the environment allowlist grant reaches the sandbox, which step installs bwrap on the runner, and the time limit for one command.
+
+The amendment changes the Status line, the last sentence of invariant 1, invariant 6, the test-step bullet under Decision, connascence row 3, Information hiding, Dependency direction, the positive item on repo owners and the S4 item under Consequences, Reversibility, FF-0003-1, FF-0003-6 and Revisit when. It adds connascence rows 12 and 13, three costs under Consequences, and FF-0003-10 to FF-0003-12. It also qualifies the chosen option's Pros cell and the repo-supplied code item under Consequences. Invariants 2 to 5 and 7 to 9, the rest of the options table, and FF-0003-2 to FF-0003-5 and FF-0003-7 to FF-0003-9 do not change. The maintainer decided the shell and its defaults. The review run chose the mechanism.

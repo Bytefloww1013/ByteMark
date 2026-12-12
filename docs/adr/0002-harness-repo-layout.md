@@ -100,9 +100,9 @@ The door turns one-way if a split would remove a supported ref or move it to a c
 	- Removing the OpenCode path after the switch is a later decision, with its own ADR. The engine switch itself follows the switch condition.
 - For #12's release and tag item: the tag shapes, the publisher tag check and the explicit "Latest" setting are fixed. The release tooling, the binary assets, immutable releases and the moving harness tag, if any, stay open.
 - For #12's `engine` item: the ByteMark Action keeps its root `action.yml`, so the choice of **review engine** can ship as a new optional input with OpenCode as its default. Its design stays open.
-- For #12's CI item: FF-0002-1 to FF-0002-6 add to the list of checks. Which kernel checks (FF-0001-1 to FF-0001-9) run in CI stays open.
+- For #12's CI item: FF-0002-1 to FF-0002-6 add to the list of checks. [#46](https://github.com/Bytefloww1013/ByteMark/issues/46#issuecomment-7640618300) decided which of the kernel checks FF-0003-1 to FF-0003-9 in [ADR-0003](0003-plugin-kernel-shape.md) run in CI. Its decision does not cover FF-0003-10 to FF-0003-12, which the ADR-0003 shell amendment added later.
 - For #26, when the order that #23 sets reaches it: the v1 build goes in `harness/`, with CI on the paths in invariant 6. Its first release takes the tag `harness-v0.1.0`.
-- The draft kernel ADR ([#20](https://github.com/Bytefloww1013/ByteMark/issues/20)) takes the next free number, `0003`, not `0002` as the follow-up on #13 planned.
+- The kernel ADR for [#20](https://github.com/Bytefloww1013/ByteMark/issues/20) is [ADR-0003](0003-plugin-kernel-shape.md), accepted on 2026-12-12.
 
 ## Fitness functions
 
