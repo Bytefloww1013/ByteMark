@@ -182,7 +182,7 @@ The config loader reads YAML with `serde-saphyr`, set to strict booleans, a tigh
 
 The [#46 decision](https://github.com/Bytefloww1013/ByteMark/issues/46#issuecomment-7640618300) puts FF-0003-1 to FF-0003-3 and FF-0003-5 to FF-0003-8 in the harness CI job for v1. Each check starts in the pull request that adds the code it guards, and each blocks merge. FF-0003-4 waits for the process form. FF-0003-9 starts after `harness-v0.1.0`, in its own workflow file.
 
-The #46 decision predates FF-0003-10 to FF-0003-12, which the [ADR-0003 shell amendment](adr/0003-plugin-kernel-shape.md#fitness-functions) added. They also run in harness CI and block merge. Each starts in the pull request that adds the code it guards:
+The #46 decision predates FF-0003-10 to FF-0003-12. The [ADR-0003 shell amendment](adr/0003-plugin-kernel-shape.md#fitness-functions) added them and places them in harness CI, with FF-0003-10 on a GitHub-hosted runner. The amendment leaves to a follow-up decision when each starts and whether it blocks a merge. This spec makes that decision with the rule that #46 set for the other checks: each starts in the pull request that adds the code it guards, and each blocks merge.
 
 - FF-0003-10 (the sandbox holds no secret, cannot see protected paths, cannot write the checkout and has no network) runs on a GitHub-hosted runner, after the same bwrap provisioning that the Action runs.
 - FF-0003-11 (an operator disable wins over a repo enable, and a failed probe denies the shell) starts with the `shell` Tool.
@@ -259,7 +259,7 @@ The [#49 decision](https://github.com/Bytefloww1013/ByteMark/issues/49#issuecomm
 - The sink writes the result block's keys, `schema_version: 1` and the optional finding keys from #47. It also writes `review-body.md` from the Markdown that the kernel passes in the `Review`.
 - The block schema moves into one shared JSON Schema file. The Python prompt, the harness prompt and the harness `schema` filter all read it.
 - The ByteMark Action normalizes harness output with `validate_and_normalize_result`, the function that it runs for OpenCode. One new Action step checks `schema_version`, calls that function with the route's door and the shell state that the harness recorded, and writes the normalized result to `RESULT_FILE`. Both arguments default to off, so a call with the defaults would skip the one-way-door floor and the proof-step cap. The Action computes the final Merge Risk, `max_severity`, `verdict` and `blast_radius`, so the floors and verdict rules stay in one place. The model's values are claims.
-- The kernel records the run's shell state, on or denied with the reason, and passes it to sinks. The sink writes it beside `schema_version`. A sink never takes the shell state from the model's output. The build ticket names the key.
+- The kernel records the run's shell state, on or denied with one reason, and passes it to sinks. When the operator and repo config both turn the shell off, the reason is the operator's (see [the build detail](#when-the-operator-and-repo-config-both-turn-the-shell-off-the-kernel-records-the-operator-reason)). The sink writes it beside `schema_version`. A sink never takes the shell state from the model's output. The build ticket names the key.
 
 The Merge Risk floor for an unproven safety fact on a `one-way-door` change depends on the shell state. The rule applies to both review engines, because the Action applies the floors in one function.
 
@@ -298,11 +298,16 @@ The [#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomm
 
 ### The replay-set exit test
 
-v1 is done when the harness meets the switch condition from the [ADR-0002 amendment](adr/0002-harness-repo-layout.md#amendment-2026-12-11-the-harness-is-the-goal):
+v1 is done when the harness meets the switch condition. The maintainer set it in the [ADR-0002 amendment](adr/0002-harness-repo-layout.md#amendment-2026-12-11-the-harness-is-the-goal):
 
 > On the replay set, the harness's recall is no more than 5 percentage points lower than that of the ByteMark Action on OpenCode, and its false findings are no more than 10% higher.
 
-The review run's [reading](adr/0002-harness-repo-layout.md#follow-up-2026-12-12-23-is-a-sequencing-gate) applies. The 5 points are an absolute difference in recall, and the 10% is a relative rise in the count of false findings on the same replay set.
+On 2026-12-12, after the #22 baseline came in very low, the maintainer [refined the condition](adr/0002-harness-repo-layout.md#follow-up-2026-12-12-the-maintainer-refines-the-switch-condition). While the OpenCode baseline's strict-pair recall is below 20%, the refinement governs:
+
+- **Recall.** On the strict pairs and on all pairs, the harness's recall must each be at least the OpenCode baseline's. No drop is allowed. The 5-point band applies once the baseline's strict-pair recall reaches 20% or more.
+- **False findings.** The count is the number of verified false findings over the same design of 25 heads with 3 runs each. Findings that a scorer traces to the replay setup do not count. The harness may have no more than 10% more than the baseline.
+
+The review run's [reading](adr/0002-harness-repo-layout.md#follow-up-2026-12-12-23-is-a-sequencing-gate) applies. The 5 points are an absolute difference in recall, and the 10% is a relative rise in the false-finding count.
 
 The OpenCode baseline is arm A1 from the [#22 results](https://github.com/Bytefloww1013/ByteMark/issues/22#issuecomment-7641559768). It ran ByteMark on OpenCode 2.4.5 with the model `anthropic/claude-sonnet-5-5#high` on every tier and no fallback model, for 75 runs: 25 heads, 3 runs each.
 
@@ -314,13 +319,21 @@ The OpenCode baseline is arm A1 from the [#22 results](https://github.com/Bytefl
 | False findings per run | 0.09 on average |
 | Failed runs, fallbacks, timeouts | 0, 0 and 0 |
 
-The #22 comment adds a note after scoring: 3 of the 7 false findings trace to the replay setup, and without them the mean is 0.05 per run. The comment says that this split is not a frozen rule. Score the harness arm by the same frozen rules as A1.
+The #22 comment adds a note after scoring: 3 of the 7 false findings trace to the replay setup, and without them the mean is 0.05 per run. The comment says that this split is not a frozen rule. The maintainer's refinement makes the split part of the measure, so the false-finding baseline is 4. Score the harness arm by the same frozen rules as A1, and leave out the false findings that a scorer traces to the replay setup.
+
+Against A1, the exit test is:
+
+| Measure | A1 baseline | The harness needs |
+| --- | --- | --- |
+| Strict-pair recall | 0.67 of 40 (1.7%) | At least 1.7% |
+| All-pair recall | 5.67 of 53 (10.7%) | At least 10.7% |
+| False findings over 75 runs | 4: 7 scored, minus 3 that trace to the replay setup | At most 4. 10% more than 4 is 4.4, which rounds to 4 |
 
 The replay set itself stays outside this public repo, because it names pull requests in private repos.
 
 ### Build details delegated to the review run
 
-ADR-0003's shell amendment left three points to this spec. The review run decided them.
+ADR-0003's shell amendment left three points to this spec. A fourth point came up while the spec was written. The review run decided all four.
 
 #### The environment allowlist grant reaches the shell sandbox, narrowly
 
@@ -359,6 +372,16 @@ Delegated to the review run on 2026-12-12 by ADR-0003's shell amendment (last bu
 - The 600-second cap bounds a single command. In OpenCode 2.4.5, the `shell.ts` input schema sets no upper limit on the timeout that the model asks for.
 - OpenCode moves a timed-out foreground command to the background in some contexts. The harness has no background jobs, so it kills the command.
 
+#### When the operator and repo config both turn the shell off, the kernel records the operator reason
+
+The operator layer and repo config can each disable `shell`. When both do, the shell is denied, and the Merge Risk floor is 3 whichever reason the kernel records (see [Sink format and Merge Risk](#sink-format-and-merge-risk)). The kernel records one reason, the operator reason.
+
+ADR-0003 does not decide this case. It falls under the maintainer's 2026-12-11 delegation of the remaining harness choices to the review run, which [ADR-0002](adr/0002-harness-repo-layout.md#follow-up-2026-12-12-23-is-a-sequencing-gate) records. The review run decided it on 2026-12-12. The reasons:
+
+- The operator disable alone denies the shell, whatever repo config says, because a disable from any layer wins and repo config cannot enable the shell again. The operator reason names the setting that decides the result.
+- Under `repo-config-source: head`, a pull request can change repo config but not the operator layer. A pull request therefore cannot change the recorded reason when the operator turned the shell off.
+- The reason matches FF-0003-11's first fixture, in which an operator disable records the operator reason.
+
 ## Testing decisions
 
 A good test checks what a user of the harness can observe: the result file, the body file, the exit status, the job log, the run events and what the sandbox lets a command see. It does not check private kernel state. Each seam below exists in a decision, and the highest one comes first.
@@ -367,7 +390,7 @@ A good test checks what a user of the harness can observe: the result file, the 
 - **The harness output through the Action.** A contract test passes harness output through the current normalizer and poster in a stubbed run ([ADR-0002 coupling row 2](adr/0002-harness-repo-layout.md#coupling-across-the-boundary)). It checks the output against the shared block schema, and it supplies the route file from an existing routing fixture, as the Action's stubbed run-and-post test does. Cases cover each shell state and its Merge Risk floor.
 - **The config loader.** The #44 contract tests cover an unknown key, a duplicate key in a struct and in a map, `enabled: no`, an alias bomb under the budget, and an error that carries line, column and key path. FF-0003-5 uses a fixture repo whose PR head edits the config, a profile and a plugin file. FF-0003-8 generates the schema and diffs it. A repo declaration of executable content fails with a named error from either config source, and a skill with an inert `scans/` directory and text that documents a command still loads ([#15 recommendation](https://github.com/Bytefloww1013/ByteMark/issues/15#issuecomment-7633034711)). The merge rules get one case each: a repo disable, an operator disable against a repo enable (FF-0003-11), a repo attempt to raise a limit, an operator-only key in repo config, and the operator file against an Action input.
 - **The retry decision.** The decision function in `review-core` takes a class, an attempt count, a wait hint and the time left, and returns resend, move or stop. It is tested with no I/O, as #45 sets.
-- **The sandbox.** FF-0003-10 runs on a GitHub-hosted runner after the Action's provisioning. One added case covers the allowlist grant: a config that grants the dummy provider key's name fails to load, with an error that names the key and the file. Another case runs a command past its time limit and asserts that the process tree is gone and that the note names the limit. FF-0003-11 stubs a failed probe. FF-0003-12 loads a declarative fixture plugin that declares `sandboxed-exec`.
+- **The sandbox.** FF-0003-10 runs on a GitHub-hosted runner after the Action's provisioning. One added case covers the allowlist grant: a config that grants the dummy provider key's name fails to load, with an error that names the key and the file. Another case runs a command past its time limit and asserts that the process tree is gone and that the note names the limit. FF-0003-11 stubs a failed probe. One added FF-0003-11 case has the operator layer and repo config both disable `shell`, and asserts that the recorded state is denied with the operator reason. FF-0003-12 loads a declarative fixture plugin that declares `sandboxed-exec`.
 - **The dependency graph.** FF-0003-2 and FF-0003-3 read `cargo metadata` from the workspace skeleton on.
 - **The git service.** FF-0003-6 uses a fixture repo with a hook, a filter driver and `core.fsmonitor` set, and asserts that none ran.
 - **The release.** FF-0002-3 and FF-0002-4 run in the release workflow. FF-0002-5 runs from the pull request that adds the `engine` input.
@@ -398,4 +421,4 @@ These points have no decision yet. The build tickets propose them, and the maint
 - **`allow-bash` and the operator file.** An Action input fills only a key that the operator file leaves unset. If the operator file sets `plugins.tools.disable`, the build ticket must still apply `allow-bash: "false"` as a disable of `shell`. Otherwise the input is ignored with no warning. The maintainer confirms how a disable set from an input merges with one from the file.
 - **Declarative rules.** Repo config may load structural rules and finding-filter rules ([#15 recommendation](https://github.com/Bytefloww1013/ByteMark/issues/15#issuecomment-7633034711)), and ADR-0003 keeps declarative structural rules in v1. No plugin in the v1 list reads them. A build ticket either adds that reader to a listed plugin or defers the rule kinds.
 - **Shared paths for harness CI.** After #49, the Action's normalizer and the shared block-schema file also read harness output. [ADR-0002 invariant 6](adr/0002-harness-repo-layout.md#decision) and the #46 selector name only `bytemark/post_review.py` among the Action's files. The build ticket for harness CI proposes whether to add them.
-- **The recall band on the strict set.** The A1 strict baseline is 1.7%. A band of 5 percentage points is then met even at zero strict recall, so the switch condition as written does not test recall on the strict set. The switch condition also names neither the pair set (strict or all) nor which false-finding figure counts. This spec sets no new threshold.
+- **The refined switch condition.** The refinement does not say whether the 5-point band, once it applies, covers both pair sets or the strict set only. It also does not say whether recall compares the mean over the 3 runs per head, as the #22 results report it. The maintainer confirms both before the switch.

@@ -131,7 +131,7 @@ The fixed set of past pull requests and their known bugs on which ByteMark measu
 _Avoid_: benchmark, eval set, test corpus
 
 **Switch condition**:
-The maintainer's rule for when the **ByteMark Action** switches its **review engine** to the **harness**: on the **replay set**, the harness's recall is no more than 5 percentage points lower than that of the ByteMark Action on OpenCode, and its false **findings** are no more than 10% higher.
+The maintainer's rule for when the **ByteMark Action** switches its **review engine** to the **harness**: on the **replay set**, the harness's recall is no more than 5 percentage points lower than that of the ByteMark Action on OpenCode, and its false **findings** are no more than 10% higher. The maintainer refined it on 2026-12-12 (ADR-0002): recall counts on both strict pairs and all pairs, and neither may drop while the OpenCode baseline's strict-pair recall is below 20%. False findings that a scorer traces to the replay setup do not count.
 _Avoid_: win condition, parity test
 
 ### Trust and ownership
