@@ -188,13 +188,13 @@ On 2026-12-12 the maintainer set the final form of the switch condition. This se
 
 - **Same setup.** The harness and the ByteMark Action on OpenCode run with the same model on the same pull requests of the replay set.
 - **Recall.** Recall compares the average over the 3 runs per head, as the [#22 results](https://github.com/Bytefloww1013/ByteMark/issues/22#issuecomment-7641559768) report it. The harness's average count of known bugs found must be at least 80% of OpenCode's. The maintainer calls this band "within 20%". It is relative to OpenCode's count, not a difference in percentage points.
-- **Low baseline.** While OpenCode's strict-pair recall is low, the harness must match OpenCode's count instead. No drop is allowed. Run assumption: "low" means that OpenCode's strict-pair recall is under 20%.
-- **Pair sets.** Run assumption: the rule applies to both pair sets, the strict pairs and all pairs.
+- **Low baseline.** While OpenCode's strict-pair recall is low, the harness must match OpenCode's count instead. No drop is allowed. The maintainer confirmed on 2026-12-12 that "low" means OpenCode's strict-pair recall is under 20%.
+- **Pair sets.** The maintainer confirmed on 2026-12-12 that the rule applies to both pair sets, the strict pairs and all pairs.
 - **False findings.** These do not change. The count is the number of verified false findings over the same design of 25 heads with 3 runs each. Findings that a scorer traces to the replay setup do not count. The baseline is 4. 10% more than 4 rounds to 4, so the harness may have at most 4.
 
-The two run assumptions are not the maintainer's words. A review run stated them to the maintainer, and the maintainer did not contradict them.
+A review run first stated these two points to the maintainer. The maintainer confirmed both on 2026-12-12.
 
-Applied to the #22 baseline, arm A1 found on average 0.67 of 40 strict pairs (1.7%) and 5.67 of all 53 pairs (10.7%). A1's strict-pair recall is under 20%, so the low-baseline rule applies today, under the first run assumption. The harness needs on average at least 0.67 strict pairs and, under the second run assumption, at least 5.67 of all pairs. It may have at most 4 false findings. The 80% band applies once OpenCode's strict-pair recall reaches 20%. The [harness v1 spec](../harness-v1-spec.md#the-replay-set-exit-test) states the exit test with these numbers.
+Applied to the #22 baseline, arm A1 found on average 0.67 of 40 strict pairs (1.7%) and 5.67 of all 53 pairs (10.7%). A1's strict-pair recall is under 20%, so the low-baseline rule applies today. The harness needs on average at least 0.67 strict pairs and at least 5.67 of all pairs. It may have at most 4 false findings. The 80% band applies once OpenCode's strict-pair recall reaches 20%. The [harness v1 spec](../harness-v1-spec.md#the-replay-set-exit-test) states the exit test with these numbers.
 
 The review run's reading in [Follow-up 2026-12-12: #23 is a sequencing gate](#follow-up-2026-12-12-23-is-a-sequencing-gate) still applies to false findings: the 10% is a relative rise in the count. Its reading of the 5-point band no longer applies, because the final condition has no such band.
 
