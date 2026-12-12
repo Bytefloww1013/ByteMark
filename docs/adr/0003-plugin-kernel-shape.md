@@ -39,7 +39,7 @@ The harness has a kernel and plugins. These invariants hold:
 8. The config has a JSON Schema generated from the Rust config types. Unknown keys are errors.
 9. Repo config is data only, from either config source. The config loader refuses a declaration that names a process plugin or a dynamic library, or that registers or invokes a command. The error names the key and the file. Repo config cannot add a provider origin.
 
-The resolution of #13 listed two more v1 grants. Under the maintainer's delegation, the 2026-12-12 review run moved both past v1 by an [amendment to #13](https://github.com/Bytefloww1013/ByteMark/issues/13):
+The resolution of #13 listed two more v1 grants. Under the maintainer's delegation, the 2026-12-12 review run moved both past v1 by an [amendment to #13](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748):
 
 - **`exec` and `net` for an operator-enabled process plugin.** Invariant 5 states what the later process form needs.
 - **`exec` for a token-free pre-loop test step.** A later test step needs an operator `exec` grant and a separate job, or an independently verified equivalent boundary, as section 3 of the [recommendation on #17](https://github.com/Bytefloww1013/ByteMark/issues/17#issuecomment-7632931432) proposes. A `ContextPack` stays its intended extension point.
