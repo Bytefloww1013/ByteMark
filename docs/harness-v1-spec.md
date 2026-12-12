@@ -306,11 +306,11 @@ On 2026-12-12, after the #22 baseline came in very low, the maintainer set the [
 
 - **Same setup.** The harness and the ByteMark Action on OpenCode run with the same model on the same pull requests of the replay set.
 - **Recall.** Recall compares the average over the 3 runs per head, as the #22 results report it. The harness's average count of known bugs found must be at least 80% of OpenCode's. The maintainer calls this band "within 20%". It is relative to OpenCode's count, not a difference in percentage points.
-- **Low baseline.** While OpenCode's strict-pair recall is low, the harness must match OpenCode's count instead. No drop is allowed. Run assumption: "low" means that OpenCode's strict-pair recall is under 20%.
-- **Pair sets.** Run assumption: the rule applies to both pair sets, the strict pairs and all pairs.
+- **Low baseline.** While OpenCode's strict-pair recall is low, the harness must match OpenCode's count instead. No drop is allowed. The maintainer confirmed on 2026-12-12 that "low" means OpenCode's strict-pair recall is under 20%.
+- **Pair sets.** The maintainer confirmed on 2026-12-12 that the rule applies to both pair sets, the strict pairs and all pairs.
 - **False findings.** The count is the number of verified false findings over the same design of 25 heads with 3 runs each. Findings that a scorer traces to the replay setup do not count. The harness may have no more than 10% more than the baseline.
 
-The two run assumptions are not the maintainer's words. A review run stated them to the maintainer, and the maintainer did not contradict them.
+A review run first stated these two points to the maintainer. The maintainer confirmed both on 2026-12-12.
 
 The review run's [reading](adr/0002-harness-repo-layout.md#follow-up-2026-12-12-23-is-a-sequencing-gate) of the 10% still applies: it is a relative rise in the false-finding count. Its reading of the 5 points as an absolute difference in recall no longer applies, because the final condition has no 5-point band.
 
@@ -326,7 +326,7 @@ The OpenCode baseline is arm A1 from the [#22 results](https://github.com/Bytefl
 
 The #22 comment adds a note after scoring: 3 of the 7 false findings trace to the replay setup, and without them the mean is 0.05 per run. The comment says that this split is not a frozen rule. The maintainer's switch condition makes the split part of the measure, so the false-finding baseline is 4. Score the harness arm by the same frozen rules as A1, and leave out the false findings that a scorer traces to the replay setup.
 
-A1's strict-pair recall is under 20%, so the low-baseline rule applies today, under the first run assumption. The all-pair row rests on the second run assumption. The 80% band applies once OpenCode's strict-pair recall reaches 20%. Against A1, the exit test is:
+A1's strict-pair recall is under 20%, so the low-baseline rule applies today, to both pair sets. The 80% band applies once OpenCode's strict-pair recall reaches 20%. Against A1, the exit test is:
 
 | Measure | A1 baseline | The harness needs |
 | --- | --- | --- |
@@ -426,4 +426,3 @@ These points have no decision yet. The build tickets propose them, and the maint
 - **`allow-bash` and the operator file.** An Action input fills only a key that the operator file leaves unset. If the operator file sets `plugins.tools.disable`, the build ticket must still apply `allow-bash: "false"` as a disable of `shell`. Otherwise the input is ignored with no warning. The maintainer confirms how a disable set from an input merges with one from the file.
 - **Declarative rules.** Repo config may load structural rules and finding-filter rules ([#15 recommendation](https://github.com/Bytefloww1013/ByteMark/issues/15#issuecomment-7633034711)), and ADR-0003 keeps declarative structural rules in v1. No plugin in the v1 list reads them. A build ticket either adds that reader to a listed plugin or defers the rule kinds.
 - **Shared paths for harness CI.** After #49, the Action's normalizer and the shared block-schema file also read harness output. [ADR-0002 invariant 6](adr/0002-harness-repo-layout.md#decision) and the #46 selector name only `bytemark/post_review.py` among the Action's files. The build ticket for harness CI proposes whether to add them.
-- **The run assumptions in the switch condition.** The [final switch condition](adr/0002-harness-repo-layout.md#follow-up-2026-12-12-the-maintainer-sets-the-final-switch-condition) answers the two questions that the refinement left open. In the maintainer's words, recall compares the average over the 3 runs per head. The condition rests on two run assumptions that the maintainer heard and did not contradict, but did not state: "low" means a strict-pair recall under 20%, and the rule covers both pair sets. The maintainer confirms both before the switch.
