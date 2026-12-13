@@ -153,14 +153,29 @@ impl Config {
             .map_or(DEFAULT_OUTPUT_BOUND, |g| g.value)
     }
 
-    /// One warning for each granted environment variable, and one for each grant that raises a
-    /// kernel bound.
+    /// The name of each active operator grant, such as `grants.env-allowlist.RUST_LOG`, with no
+    /// value. `run_started` reports them.
+    pub fn grants(&self) -> Vec<String> {
+        self.active_grants().map(|(name, _)| name).collect()
+    }
+
+    /// One warning for each active grant: each granted environment variable, and each grant that
+    /// raises a kernel bound.
     pub fn warnings(&self) -> Vec<String> {
+        self.active_grants().map(|(_, warning)| warning).collect()
+    }
+
+    /// The name and the warning of each active grant. A bound that only lowers relaxes nothing,
+    /// so it is not one.
+    fn active_grants(&self) -> impl Iterator<Item = (String, String)> + '_ {
         let allow = &self.env_allowlist;
         let env = allow.value.iter().enumerate().map(|(i, name)| {
-            format!(
-                "grants.env-allowlist[{i}] passes `{name}`, with its value from the harness process, into the shell sandbox; set by {}",
-                allow.source
+            (
+                format!("grants.env-allowlist.{name}"),
+                format!(
+                    "grants.env-allowlist[{i}] passes `{name}`, with its value from the harness process, into the shell sandbox; set by {}",
+                    allow.source
+                ),
             )
         });
         let bounds = self
@@ -168,12 +183,15 @@ impl Config {
             .iter()
             .filter(|(_, g)| g.value > DEFAULT_OUTPUT_BOUND)
             .map(|(id, g)| {
-                format!(
-                    "grants.output-bounds.{id} raises the output bound of `{id}` from {DEFAULT_OUTPUT_BOUND} to {} bytes, set by {}",
-                    g.value, g.source
+                (
+                    format!("grants.output-bounds.{id}"),
+                    format!(
+                        "grants.output-bounds.{id} raises the output bound of `{id}` from {DEFAULT_OUTPUT_BOUND} to {} bytes, set by {}",
+                        g.value, g.source
+                    ),
                 )
             });
-        env.chain(bounds).collect()
+        env.chain(bounds)
     }
 }
 

@@ -160,22 +160,42 @@ impl std::error::Error for ConfigError {}
 /// What [`load`] found.
 #[derive(Debug)]
 pub struct Loaded {
-    /// The credential variables that the operator file and the Action inputs bind, from each of
-    /// the two that is readable YAML, even when its strict parse or a later step fails, or the
-    /// operator file's `providers` replaces the inputs' list. Only these trusted sources name credentials: repo config never
-    /// does. The caller reads these variables to remove their values from every line it prints.
+    /// The credential variables that the operator layer binds, as [`Operator::credential_envs`].
     pub credential_envs: Vec<EnvName>,
     /// The merged config, or the first error.
     pub config: Result<Config, ConfigError>,
 }
 
 /// Reads each given file and merges the layers over the defaults that `catalog` gives. The
-/// operator sources are read first, so their credential bindings are known before repo config
-/// is opened. The first error stops the load.
+/// first error stops the load. A caller that must know the credential bindings before it builds
+/// the catalog calls [`read_operator`] and [`Operator::merge`] instead.
 pub fn load(sources: &Sources, catalog: &Catalog) -> Loaded {
+    let operator = read_operator(sources);
+    Loaded {
+        credential_envs: operator.credential_envs.clone(),
+        config: operator.merge(catalog),
+    }
+}
+
+/// The operator layer, read before anything else, and the repo file still to read.
+#[derive(Debug)]
+pub struct Operator {
+    /// The credential variables that the operator file and the Action inputs bind, from each of
+    /// the two that is readable YAML, even when its strict parse or a later step fails, or the
+    /// operator file's `providers` replaces the inputs' list. Only these trusted sources name
+    /// credentials: repo config never does. The caller reads these variables to remove their
+    /// values from every line it prints.
+    pub credential_envs: Vec<EnvName>,
+    files: Vec<(Source, Result<ReviewFile, ConfigError>)>,
+    repo_file: Option<PathBuf>,
+}
+
+/// Reads the operator layer's two files, each once, and learns their credential bindings. Repo
+/// config is not opened yet.
+pub fn read_operator(sources: &Sources) -> Operator {
     // The Action inputs go first, so the operator file merges over them and wins.
     let mut credential_envs = Vec::new();
-    let operator: Vec<(Source, Result<ReviewFile, ConfigError>)> = [
+    let files = [
         sources.action_inputs.clone().map(Source::ActionInputs),
         sources.operator_file.clone().map(Source::OperatorFile),
     ]
@@ -193,21 +213,27 @@ pub fn load(sources: &Sources, catalog: &Catalog) -> Loaded {
     .collect();
     credential_envs.sort();
     credential_envs.dedup();
-    let config = (|| {
+    Operator {
+        credential_envs,
+        files,
+        repo_file: sources.repo_file.clone(),
+    }
+}
+
+impl Operator {
+    /// Reads repo config and merges the layers over the defaults that `catalog` gives. The first
+    /// error stops the merge.
+    pub fn merge(self, catalog: &Catalog) -> Result<Config, ConfigError> {
         let mut files = Vec::with_capacity(3);
-        for (source, file) in operator {
+        for (source, file) in self.files {
             files.push((source, file?));
         }
-        if let Some(path) = &sources.repo_file {
-            let source = Source::Repo(path.clone());
+        if let Some(path) = self.repo_file {
+            let source = Source::Repo(path);
             let file = yaml::read_file(&source)?;
             files.push((source, file));
         }
-        merge::merge(files, catalog, &credential_envs)
-    })();
-    Loaded {
-        credential_envs,
-        config,
+        merge::merge(files, catalog, &self.credential_envs)
     }
 }
 

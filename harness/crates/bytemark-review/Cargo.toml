@@ -16,7 +16,11 @@ review-kernel.workspace = true
 plugin-api.workspace = true
 plugin-schema.workspace = true
 plugin-json-file.workspace = true
+plugin-usage-log.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 plugin-schema.workspace = true
@@ -25,4 +29,8 @@ tempfile.workspace = true
 
 [[test]]
 name = "review"
+required-features = ["test-provider"]
+
+[[test]]
+name = "events"
 required-features = ["test-provider"]

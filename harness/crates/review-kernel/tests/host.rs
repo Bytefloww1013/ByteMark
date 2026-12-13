@@ -6,7 +6,8 @@ use std::sync::Mutex;
 
 use plugin_api::{
     API_VERSION, Answer, BoxFuture, Effect, FilterCtx, Finding, FindingFilter, Form, Manifest,
-    Plugin, PluginError, Provider, ProviderCtx, Request, Response, Review, Severity, Sink, SinkCtx,
+    Plugin, PluginError, Provider, ProviderCtx, Request, Response, Review, SendError, Severity,
+    Sink, SinkCtx,
 };
 use review_kernel::config::{self, Catalog, Sources};
 use review_kernel::{Host, LoadError, PluginSlot, Registered, RunError};
@@ -44,7 +45,7 @@ impl Provider for Fixture {
         &'a self,
         _ctx: &'a ProviderCtx,
         _req: &'a Request,
-    ) -> BoxFuture<'a, Result<Response, PluginError>> {
+    ) -> BoxFuture<'a, Result<Response, SendError>> {
         Box::pin(async move { Ok(Response::new(self.answer.clone())) })
     }
 }
@@ -461,8 +462,8 @@ fn filter_run_order(operator: &str) -> Vec<String> {
     ];
     let mut catalog = Catalog::default();
     for entry in &registry {
-        if let Some(kind) = entry.config_kind() {
-            catalog.add(kind, entry.id());
+        if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
+            catalog.add(kind, id);
         }
     }
     let dir = tempfile::tempdir().unwrap();

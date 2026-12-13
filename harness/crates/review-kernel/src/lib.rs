@@ -4,37 +4,68 @@
 //! `review-core`, checks every finding against the `Finding` contract, passes the answer through
 //! each filter, checks the findings again after each one and, only when a result survives, hands
 //! the review to each sink.
+//!
+//! Each run publishes the run events on the event bus, from `run_started` to `run_finished`.
+//! Observers see each event only after the kernel has removed its secret values and bounded its
+//! text, and nothing an observer does changes the run.
 
+mod bus;
 pub mod config;
+mod secrets;
+mod totals;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
+use std::time::Instant;
 
 use config::{Config, PluginKind};
 use plugin_api::{
-    API_VERSION, Answer, Effect, FilterCtx, FindingFilter, Form, Manifest, PluginError, Provider,
-    ProviderCtx, Request, Review, ReviewResult, Sink, SinkCtx,
+    API_VERSION, Answer, Effect, Event, EventError, FilterCtx, FindingFilter, Form, Manifest,
+    Observer, PluginError, Point, Provider, ProviderCtx, Request, Response, Review, ReviewResult,
+    RunStatus, SendError, Sink, SinkCtx, Source, ToolCall, ToolOutcome, ToolStatus,
 };
+
+use bus::Bus;
+pub use bus::{log_warning, panic_message};
+pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
+use totals::{UsageTotals, attempt_usage};
 
 /// A plugin as the binary's registry hands it to the kernel.
 pub enum PluginSlot {
     Provider(Box<dyn Provider>),
     FindingFilter(Box<dyn FindingFilter>),
     Sink(Box<dyn Sink>),
+    Observer(Box<dyn Observer>),
 }
 
 impl PluginSlot {
-    fn manifest(&self) -> &Manifest {
+    /// The plugin's manifest, read once. An observer's call is guarded: `None` means it
+    /// panicked. A panic in any other plugin's manifest is not caught, as a panic in its work
+    /// is not.
+    fn manifest(&self) -> Option<Manifest> {
         match self {
-            PluginSlot::Provider(p) => p.manifest(),
-            PluginSlot::FindingFilter(f) => f.manifest(),
-            PluginSlot::Sink(s) => s.manifest(),
+            PluginSlot::Provider(p) => Some(p.manifest().clone()),
+            PluginSlot::FindingFilter(f) => Some(f.manifest().clone()),
+            PluginSlot::Sink(s) => Some(s.manifest().clone()),
+            PluginSlot::Observer(o) => {
+                panic::catch_unwind(AssertUnwindSafe(|| o.manifest().clone())).ok()
+            }
+        }
+    }
+
+    fn point(&self) -> Point {
+        match self {
+            PluginSlot::Provider(_) => Point::Provider,
+            PluginSlot::FindingFilter(_) => Point::FindingFilter,
+            PluginSlot::Sink(_) => Point::Sink,
+            PluginSlot::Observer(_) => Point::Observer,
         }
     }
 
@@ -46,24 +77,34 @@ impl PluginSlot {
             PluginSlot::Provider(_) => None,
             PluginSlot::FindingFilter(_) => Some(PluginKind::Filters),
             PluginSlot::Sink(_) => Some(PluginKind::Sinks),
+            PluginSlot::Observer(_) => Some(PluginKind::Observers),
         }
     }
 }
 
-/// One registry entry: a plugin and its form.
+/// One registry entry: a plugin, its form and its manifest.
 pub struct Registered {
     pub form: Form,
     pub plugin: PluginSlot,
+    // Read once here, so the config, `active` and the host never call the plugin again.
+    manifest: Option<Manifest>,
 }
 
 impl Registered {
+    /// Reads the plugin's manifest once. An observer whose manifest panics gets `None`, and the
+    /// host skips it with a warning at load.
     pub fn new(form: Form, plugin: PluginSlot) -> Self {
-        Registered { form, plugin }
+        let manifest = plugin.manifest();
+        Registered {
+            form,
+            plugin,
+            manifest,
+        }
     }
 
-    /// The plugin's id, from its manifest.
-    pub fn id(&self) -> &str {
-        &self.plugin.manifest().id
+    /// The plugin's id, from its manifest, or `None` for an observer whose manifest panicked.
+    pub fn id(&self) -> Option<&str> {
+        self.manifest.as_ref().map(|m| m.id.as_str())
     }
 
     pub fn config_kind(&self) -> Option<PluginKind> {
@@ -71,8 +112,9 @@ impl Registered {
     }
 }
 
-/// The registry entries that the config leaves on: every provider, and each other plugin whose
-/// kind's sets make it active. With `plugins.filters.order` set, the filters come in that order,
+/// The registry entries that the config leaves on: every provider, each other plugin whose
+/// kind's sets make it active, and each observer whose manifest panicked, which the host skips
+/// with a warning. With `plugins.filters.order` set, the filters come in that order,
 /// which is the order they run in; the loader has checked that it names each active filter once.
 /// The host keeps each slot kind in its own list, so only the order among filters matters.
 pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
@@ -81,19 +123,37 @@ pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
         .filter(|entry| {
             entry
                 .config_kind()
-                .is_none_or(|kind| config.is_active(kind, entry.id()))
+                .zip(entry.id())
+                .is_none_or(|(kind, id)| config.is_active(kind, id))
         })
         .collect();
     if let Some(order) = &config.filter_order {
         // A stable sort: other plugins keep their registry order.
         entries.sort_by_key(|entry| match entry.config_kind() {
-            Some(PluginKind::Filters) => {
-                order.value.iter().position(|id| id.as_str() == entry.id())
-            }
+            Some(PluginKind::Filters) => order
+                .value
+                .iter()
+                .position(|id| Some(id.as_str()) == entry.id()),
             _ => None,
         });
     }
     entries
+}
+
+/// What `plugin_loaded` reports for one plugin.
+struct Loaded {
+    point: Point,
+    id: String,
+    api: u32,
+    effects: Vec<Effect>,
+    form: Form,
+}
+
+/// A loaded observer and the id from its manifest, read once at load so the bus never calls
+/// the manifest again.
+pub(crate) struct LoadedObserver {
+    pub(crate) id: String,
+    pub(crate) observer: Box<dyn Observer>,
 }
 
 /// Why the host refused a plugin.
@@ -107,6 +167,9 @@ pub enum LoadError {
     ForbiddenEffect {
         plugin: String,
         effect: Effect,
+    },
+    ObserverMustBeBuiltIn {
+        plugin: String,
     },
     DuplicateId {
         plugin: String,
@@ -135,6 +198,9 @@ impl fmt::Display for LoadError {
                 f,
                 "plugin `{plugin}` declares the effect `{effect}`, which the harness refuses"
             ),
+            LoadError::ObserverMustBeBuiltIn { plugin } => {
+                write!(f, "observer `{plugin}` must be built-in")
+            }
             LoadError::DuplicateId { plugin } => {
                 write!(f, "two plugins share the id `{plugin}`")
             }
@@ -166,63 +232,173 @@ pub fn check_manifest(manifest: &Manifest, _form: Form) -> Result<(), LoadError>
     Ok(())
 }
 
-/// The loaded plugins.
+/// The loaded plugins and the secret values that the kernel holds.
 pub struct Host {
     providers: Vec<Box<dyn Provider>>,
     filters: Vec<Box<dyn FindingFilter>>,
     sinks: Vec<Box<dyn Sink>>,
+    observers: Vec<LoadedObserver>,
+    loaded: Vec<Loaded>,
+    secrets: Secrets,
+    grants: Vec<String>,
 }
 
 impl Host {
     /// Checks every manifest and loads the plugins. One refused plugin refuses the whole load.
+    ///
+    /// The host skips an observer whose manifest panics and logs a warning. The review goes on
+    /// without that observer, as it does when an observer fails during the run.
     pub fn load(registry: Vec<Registered>) -> Result<Host, LoadError> {
         let mut ids = HashSet::new();
-        for entry in &registry {
-            let manifest = entry.plugin.manifest();
-            check_manifest(manifest, entry.form)?;
-            if !ids.insert(manifest.id.clone()) {
-                return Err(LoadError::DuplicateId {
-                    plugin: manifest.id.clone(),
+        let mut checked = Vec::new();
+        for (position, mut entry) in registry.into_iter().enumerate() {
+            let is_observer = matches!(entry.plugin, PluginSlot::Observer(_));
+            let manifest = entry.manifest.take();
+            if is_observer && entry.form != Form::BuiltIn {
+                return Err(LoadError::ObserverMustBeBuiltIn {
+                    plugin: manifest.map_or_else(|| "unknown".to_string(), |m| m.id),
                 });
             }
+            let Some(manifest) = manifest else {
+                // The secret store is not set yet, so the warning quotes no plugin text. The
+                // binary's panic hook logs the panic itself, with the secrets removed.
+                log_warning(
+                    &Secrets::default(),
+                    &format!(
+                        "the observer at registry position {} panicked while it reported its manifest. The host skips it, and the review goes on",
+                        position + 1
+                    ),
+                );
+                continue;
+            };
+            check_manifest(&manifest, entry.form)?;
+            if !ids.insert(manifest.id.clone()) {
+                return Err(LoadError::DuplicateId {
+                    plugin: manifest.id,
+                });
+            }
+            checked.push((manifest, entry));
         }
         let mut host = Host {
             providers: Vec::new(),
             filters: Vec::new(),
             sinks: Vec::new(),
+            observers: Vec::new(),
+            loaded: Vec::new(),
+            secrets: Secrets::default(),
+            grants: Vec::new(),
         };
-        for entry in registry {
+        for (manifest, entry) in checked {
+            host.loaded.push(Loaded {
+                point: entry.plugin.point(),
+                id: manifest.id.clone(),
+                api: manifest.api,
+                effects: manifest.effects,
+                form: entry.form,
+            });
             match entry.plugin {
                 PluginSlot::Provider(p) => host.providers.push(p),
                 PluginSlot::FindingFilter(f) => host.filters.push(f),
                 PluginSlot::Sink(s) => host.sinks.push(s),
+                PluginSlot::Observer(observer) => host.observers.push(LoadedObserver {
+                    id: manifest.id,
+                    observer,
+                }),
             }
         }
         Ok(host)
     }
 
+    /// Gives the kernel the secret values it holds. The kernel removes each of them from every
+    /// event before an observer sees it, and from its own log lines.
+    pub fn with_secrets(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
+    /// Gives the kernel the names of the active operator grants, which `run_started` reports.
+    pub fn with_grants(mut self, grants: Vec<String>) -> Self {
+        self.grants = grants;
+        self
+    }
+
     /// Runs one review on the provider with id `provider` and writes it through every sink.
     ///
-    /// On any failure the run stops before the sinks, so a failed run writes no result.
+    /// On any failure the run stops before the sinks, so a failed run writes no result. Every
+    /// run, failed or not, publishes `run_started` first and `run_finished` last.
     pub fn review(
         &self,
         provider: &str,
         request: &Request,
         out_dir: &Path,
     ) -> Result<ReviewResult, RunError> {
+        let mut bus = Bus::new(&self.observers, &self.secrets);
+        bus.emit(|_| Event::run_started(self.grants.clone()));
+        for plugin in &self.loaded {
+            bus.emit(|_| {
+                Event::plugin_loaded(
+                    plugin.point,
+                    plugin.id.clone(),
+                    plugin.api,
+                    plugin.effects.clone(),
+                    plugin.form,
+                    // Every v1 plugin in the registry is compiled in.
+                    Source::BuiltIn,
+                )
+            });
+        }
+        let mut tally = Tally::default();
+        let outcome = self.run(&mut bus, &mut tally, provider, request, out_dir);
+        bus.emit(|_| {
+            let (status, error, kept) = match &outcome {
+                Ok(result) => (RunStatus::Ok, None, result.findings().len() as u64),
+                Err(e) => (RunStatus::Failed, Some(e.to_string()), 0),
+            };
+            Event::run_finished(status, error, &tally.usage.usage(), kept, tally.dropped)
+        });
+        outcome
+    }
+
+    fn run(
+        &self,
+        bus: &mut Bus<'_>,
+        tally: &mut Tally,
+        provider_id: &str,
+        request: &Request,
+        out_dir: &Path,
+    ) -> Result<ReviewResult, RunError> {
+        for skill in &request.skills {
+            bus.emit(|_| {
+                Event::skill_loaded(
+                    skill.profile.clone(),
+                    skill.name.clone(),
+                    skill.source,
+                    skill.sha.clone(),
+                    skill.text.len() as u64,
+                )
+            });
+        }
         let provider = self
             .providers
             .iter()
-            .find(|p| p.manifest().id == provider)
-            .ok_or_else(|| RunError::UnknownProvider(provider.to_string()))?;
+            .find(|p| p.manifest().id == provider_id)
+            .ok_or_else(|| RunError::UnknownProvider(provider_id.to_string()))?;
 
+        let mut turns = KernelTurns {
+            bus,
+            usage: &mut tally.usage,
+            provider: provider_id,
+            requests: 0,
+            started: None,
+        };
         let text = block_on(review_core::run(
             provider.as_ref(),
             &ProviderCtx::new(),
             request,
+            &mut turns,
         ))
         .map_err(|error| RunError::Plugin {
-            plugin: provider.manifest().id.clone(),
+            plugin: provider_id.to_string(),
             error,
         })?;
 
@@ -234,12 +410,19 @@ impl Host {
 
         let mut answer = Answer::new(text, result);
         for filter in &self.filters {
+            let before = bus.active().then(|| finding_count(&answer));
             answer = block_on(filter.filter(&FilterCtx::new(), answer)).map_err(|error| {
                 RunError::Plugin {
                     plugin: filter.manifest().id.clone(),
                     error,
                 }
             })?;
+            if let Some(before) = before {
+                *tally
+                    .dropped
+                    .entry(filter.manifest().id.clone())
+                    .or_insert(0) += before.saturating_sub(finding_count(&answer));
+            }
             // A filter may change the findings, so the contract holds again before the next
             // filter or any sink sees them.
             if let Some(result) = &answer.result {
@@ -248,6 +431,9 @@ impl Host {
         }
 
         let result = answer.result.ok_or(RunError::NoResult)?;
+        for finding in result.findings() {
+            bus.emit(|full| Event::finding_produced(finding, full));
+        }
         let review = Review::new(strip_result_block(&answer.text), result);
         let ctx = SinkCtx::new(out_dir);
         for sink in &self.sinks {
@@ -258,6 +444,88 @@ impl Host {
         }
         Ok(review.result)
     }
+}
+
+/// What a run counts for `run_finished`.
+#[derive(Default)]
+struct Tally {
+    usage: UsageTotals,
+    dropped: BTreeMap<String, u64>,
+}
+
+fn finding_count(answer: &Answer) -> u64 {
+    answer.result.as_ref().map_or(0, |r| r.findings().len()) as u64
+}
+
+/// The kernel's side of the review loop: it publishes each request, response and tool call, and
+/// it is the gate that every planned tool call passes.
+struct KernelTurns<'a, 'h> {
+    bus: &'a mut Bus<'h>,
+    usage: &'a mut UsageTotals,
+    provider: &'a str,
+    requests: u64,
+    started: Option<Instant>,
+}
+
+impl review_core::Turns for KernelTurns<'_, '_> {
+    fn request_sent(&mut self, turn: u32, _request: &Request) {
+        let active = self.bus.emit(|_| {
+            self.requests += 1;
+            Event::request_sent(self.requests, self.provider, turn)
+        });
+        self.started = active.then(Instant::now);
+    }
+
+    fn response_received(&mut self, result: &Result<Response, SendError>) {
+        self.bus.emit(|_| {
+            let duration_ms = elapsed_ms(self.started.take());
+            // A failed request keeps the usage it reported: the provider can bill a request that
+            // fails.
+            let (usage, error) = match result {
+                Ok(response) => (response.usage.as_ref(), None),
+                Err(failure) => (
+                    failure.usage.as_ref(),
+                    Some(EventError::from(&failure.error)),
+                ),
+            };
+            // The total sees the cost as reported, so a cost that is not finite leaves the total
+            // unavailable; the attempt's event leaves that cost off.
+            if let Some(usage) = usage {
+                self.usage.add(usage);
+            }
+            let usage = usage.map(attempt_usage);
+            Event::response_received(self.requests, usage.as_ref(), duration_ms, error)
+        });
+    }
+
+    fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
+        let active = self.bus.emit(|full| {
+            Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
+        });
+        let started = active.then(Instant::now);
+        // No Tool plugin exists yet, so every planned call ends as an error that names the tool.
+        let outcome = ToolOutcome::new(
+            &call.id,
+            ToolStatus::Error,
+            format!("no tool named `{}` is available in this review", call.tool),
+        );
+        self.bus.emit(|full| {
+            Event::tool_result(
+                &call.id,
+                outcome.status,
+                elapsed_ms(started),
+                outcome.output.len() as u64,
+                full.then(|| outcome.output.clone()),
+            )
+        });
+        outcome
+    }
+}
+
+fn elapsed_ms(started: Option<Instant>) -> u64 {
+    started.map_or(0, |s| {
+        s.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+    })
 }
 
 /// Why a run failed.

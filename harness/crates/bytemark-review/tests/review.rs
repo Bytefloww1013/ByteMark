@@ -421,8 +421,7 @@ fn a_file_size_limit_cannot_publish_a_partial_result() {
         .arg(&answer)
         .output()
         .unwrap();
-    assert_ne!(output.status.code(), Some(125));
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(out.is_dir());
     Run {
         out_dir: out,
@@ -463,6 +462,38 @@ fn closed_log_streams_preserve_the_exit_status_and_outputs() {
         assert_eq!(status.code(), Some(code));
         for name in ["result.json", "review-body.md"] {
             assert_eq!(out.join(name).is_file(), code == 0);
+        }
+    }
+
+    // `usage-log` and the kernel's observer warnings write to the closed stream too.
+    let turn = |text: &str| serde_json::json!({"text": text, "usage": {"input_tokens": 5}});
+    for (answer, code) in [(with_block(GOOD_BLOCK), 0), ("no block".to_owned(), 1)] {
+        for mode in ["panic", "error"] {
+            let dir = scratch();
+            let script = dir.join("script.json");
+            let out = dir.join("out");
+            fs::write(
+                &script,
+                serde_json::json!({"turns": [turn(&answer)]}).to_string(),
+            )
+            .unwrap();
+            let status = command()
+                .arg("--out-dir")
+                .arg(&out)
+                .args([
+                    "--provider",
+                    "fake",
+                    "--fake-observers",
+                    mode,
+                    "--fake-script",
+                ])
+                .arg(script)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code), "{mode}");
+            for name in ["result.json", "review-body.md"] {
+                assert_eq!(out.join(name).is_file(), code == 0, "{mode}");
+            }
         }
     }
 }
@@ -878,15 +909,16 @@ fn a_reserved_plugin_prints_as_not_built() {
     let line = lines_with(&run, "not built into this binary yet");
     assert_eq!(line.len(), 1, "{stderr}");
     let line = &line[0];
-    for id in [
-        "tools.read",
-        "guards.budget",
-        "filters.in-diff",
-        "observers.usage-log",
-    ] {
+    for id in ["tools.read", "guards.budget", "filters.in-diff"] {
         assert!(line.contains(id), "{line}");
     }
-    for id in ["tools.shell", "filters.schema", "sinks.json-file"] {
+    // `usage-log` is built, so it runs and is not on the line.
+    for id in [
+        "tools.shell",
+        "filters.schema",
+        "sinks.json-file",
+        "observers.usage-log",
+    ] {
         assert!(!line.contains(id), "{line}");
     }
 }

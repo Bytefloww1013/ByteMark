@@ -15,8 +15,6 @@ use std::path::{Path, PathBuf};
 
 use review_kernel::config::{Config, PluginKind};
 
-use crate::secrets::Secrets;
-
 use super::*;
 
 const ANSWER: &str =
@@ -44,7 +42,12 @@ impl Case {
             out_dir: self.out(),
             provider: plugin_fake_provider::ID.to_string(),
             config,
-            fake_answer: Some(self.answer.clone()),
+            fake: FakeArgs {
+                answer: Some(self.answer.clone()),
+                script: None,
+                events: None,
+                observers: None,
+            },
         }
     }
 
@@ -69,10 +72,13 @@ fn disable(kind: PluginKind, id: &str) -> String {
 /// Every row: each registered plugin with a `plugins` block, and each required plugin.
 fn rows() -> BTreeSet<(PluginKind, String)> {
     let case = Case::new();
-    let registry = registry(&case.args(Sources::default())).unwrap();
+    let registry = setup(&case.args(Sources::default()), &Secrets::default())
+        .unwrap()
+        .registry;
     let mut rows: BTreeSet<(PluginKind, String)> = registry
         .iter()
-        .filter_map(|e| e.config_kind().map(|kind| (kind, e.id().to_string())))
+        .filter_map(|e| e.config_kind().zip(e.id()))
+        .map(|(kind, id)| (kind, id.to_string()))
         .collect();
     assert!(!rows.is_empty(), "the registry lists no plugin to turn off");
     let catalog = catalog(&registry);
@@ -91,7 +97,9 @@ fn rows() -> BTreeSet<(PluginKind, String)> {
 
 fn is_required(kind: PluginKind, id: &str) -> bool {
     let case = Case::new();
-    let registry = registry(&case.args(Sources::default())).unwrap();
+    let registry = setup(&case.args(Sources::default()), &Secrets::default())
+        .unwrap()
+        .registry;
     catalog(&registry)
         .required()
         .any(|(k, r)| k == kind && r.as_str() == id)
@@ -100,13 +108,15 @@ fn is_required(kind: PluginKind, id: &str) -> bool {
 #[test]
 fn the_reserved_ids_are_not_registered_and_the_required_ids_are_known() {
     let case = Case::new();
-    let registry = registry(&case.args(Sources::default())).unwrap();
+    let registry = setup(&case.args(Sources::default()), &Secrets::default())
+        .unwrap()
+        .registry;
     for (kind, ids) in RESERVED {
         for id in *ids {
             assert!(
                 !registry
                     .iter()
-                    .any(|e| e.config_kind() == Some(*kind) && e.id() == *id),
+                    .any(|e| e.config_kind() == Some(*kind) && e.id() == Some(*id)),
                 "`{id}` is in the registry; remove it from RESERVED"
             );
         }
@@ -146,18 +156,23 @@ fn check_row(kind: PluginKind, id: &str) {
         ..Sources::default()
     });
     // The plugin leaves the active registry, not only the printed config.
-    let registry = registry(&args).unwrap();
+    let registry = setup(&args, &Secrets::default()).unwrap().registry;
     let config = config::load(&args.config, &catalog(&registry))
         .config
         .unwrap();
     assert!(
         !review_kernel::active(registry, &config)
             .iter()
-            .any(|e| e.config_kind() == Some(kind) && e.id() == id),
+            .any(|e| e.config_kind() == Some(kind) && e.id() == Some(id)),
         "`{id}` is still active"
     );
     let mut log = Vec::new();
-    let result = run(&args, &mut log, &mut Secrets::default());
+    let result = run(
+        &args,
+        config::read_operator(&args.config),
+        &mut log,
+        &Secrets::default(),
+    );
     let log = String::from_utf8(log).unwrap();
     let wrote = match result {
         Ok(wrote) => wrote,
@@ -199,8 +214,9 @@ fn check_required_row(kind: PluginKind, id: &str) {
                 ..Sources::default()
             },
         };
-        let Err((code, message)) =
-            run(&case.args(config), &mut Vec::new(), &mut Secrets::default())
+        let args = case.args(config);
+        let operator = review_kernel::config::read_operator(&args.config);
+        let Err((code, message)) = run(&args, operator, &mut Vec::new(), &Secrets::default())
         else {
             panic!("a disable of the required `{id}` in {name} loaded");
         };
