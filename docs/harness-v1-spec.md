@@ -162,7 +162,7 @@ The [#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomm
 - It moves to the next model in the model chain on any other provider error, or on a result that still fails.
 - It stops the run with a visible failure when the chain or the run's time budget runs out. The default budget is 30 minutes for the whole run.
 
-The decision function lives in `review-core` and does no I/O. When the run fails, the harness exits non-zero, writes no result and runs no `Sink`.
+The decision function lives in `review-core` and does no I/O. The binary exits with 0 after it writes the review, 1 if the review fails, and 2 for invalid input or config. A failed review writes no result and runs no `Sink`.
 
 #### Run events and observers
 
@@ -248,7 +248,7 @@ The harness is a Cargo workspace under `harness/`, and every Rust file lives the
 | `review-core`, at `harness/crates/review-core/` | The loop state machine and the retry decision, with no I/O | `plugin-api` |
 | `review-kernel`, at `harness/crates/review-kernel/` | The plugin host, the config loader, the safety rules, the git service, the secret store, the sandbox service, the event bus and the HTTP client | `review-core`, `plugin-api` |
 | Plugin crates, under `harness/crates/plugins/` | One crate per plugin | `plugin-api` only |
-| The binary crate | The composition root: the registry that names each concrete plugin and its form | `review-kernel` and the plugin crates |
+| `bytemark-review`, at `harness/crates/bytemark-review/` | The composition root: the registry that names each concrete plugin and its form | `review-kernel` and the plugin crates |
 
 The JSON Schema for `review.yaml` is `harness/schemas/review.schema.json`. The dependency arrows point at `plugin-api`, and no plugin crate depends on `review-kernel` ([ADR-0003 dependency direction](adr/0003-plugin-kernel-shape.md#dependency-direction)). The first harness pull request also starts ADR-0002 invariants 5 and 6.
 
@@ -419,10 +419,8 @@ The prior art in this repo is the Action's shell sandbox tests, its live OpenCod
 
 These points have no decision yet. The build tickets propose them, and the maintainer confirms:
 
-- **Exit status numbers.** The [#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372) says that they go in this spec. No decision sets them.
 - **Event and output bounds.** The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks this spec for the bound numbers, the trace cap and the default level. No decision sets them, and none sets the kernel's default per-tool output bound. The trace cap and the levels ship with `trace`, after v1. No v1 observer subscribes at `full`, so a v1 run fills no text fields on the bus.
-- **Names.** The config key names other than those above, the shell-state key in the result, the binary crate's name and path, the pin file's path and the FF-0003-9 label are left to the build tickets.
+- **Names.** The config key names other than those above, the shell-state key in the result, the pin file's path and the FF-0003-9 label are left to the build tickets.
 - **Required plugins and FF-0003-7.** The built-in defaults require `budget` and `schema`, and nothing disables a `require` entry. FF-0003-7 runs a review with each non-kernel plugin disabled. The build ticket for FF-0003-7 says how the matrix treats required plugins.
 - **`allow-bash` and the operator file.** An Action input fills only a key that the operator file leaves unset. If the operator file sets `plugins.tools.disable`, the build ticket must still apply `allow-bash: "false"` as a disable of `shell`. Otherwise the input is ignored with no warning. The maintainer confirms how a disable set from an input merges with one from the file.
 - **Declarative rules.** Repo config may load structural rules and finding-filter rules ([#15 recommendation](https://github.com/Bytefloww1013/ByteMark/issues/15#issuecomment-7633034711)), and ADR-0003 keeps declarative structural rules in v1. No plugin in the v1 list reads them. A build ticket either adds that reader to a listed plugin or defers the rule kinds.
-- **Shared paths for harness CI.** After #49, the Action's normalizer and the shared block-schema file also read harness output. [ADR-0002 invariant 6](adr/0002-harness-repo-layout.md#decision) and the #46 selector name only `bytemark/post_review.py` among the Action's files. The build ticket for harness CI proposes whether to add them.

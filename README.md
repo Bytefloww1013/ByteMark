@@ -218,9 +218,17 @@ Callers on the moving `@v2` tag get these changes without editing their workflow
 
 ## Local verification
 
-Run the compile check and full Python test suite (PyYAML is required only for `tests/test_action_wiring.py`, and jsonschema only for `tests/test_result_schema.py`):
+Run the compile check and full Python test suite (PyYAML is required only for `tests/test_action_wiring.py` and `tests/test_harness_ci.py`, and jsonschema only for `tests/test_result_schema.py`):
 
 ```bash
-python3 -m compileall -q bytemark scripts skills tests
+python3 -m compileall -q bytemark scripts skills tests .github/scripts harness/scripts
 python3 -m unittest discover -s tests -t .
+```
+
+Run the harness tests, including the reviews on the test-only fake provider, and the crate-graph check:
+
+```bash
+cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locked
+python3 harness/scripts/check_crate_graph.py
+BYTEMARK_HARNESS_CARGO_TESTS=1 python3 -m unittest tests.test_harness_crate_graph
 ```

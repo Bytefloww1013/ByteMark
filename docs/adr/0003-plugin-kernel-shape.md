@@ -180,3 +180,11 @@ A review run chose the mechanism below. It compared it with a named operator gra
 - The #12 spec decides three open points: whether the environment allowlist grant reaches the sandbox, which step installs bwrap on the runner, and the time limit for one command.
 
 The amendment changes the Status line, the last two sentences of invariant 1, invariant 6, the test-step bullet under Decision, connascence row 3, Information hiding, Dependency direction, the positive item on repo owners and the S4 item under Consequences, Reversibility, FF-0003-1, FF-0003-6 and Revisit when. It adds connascence rows 12 and 13, four costs under Consequences, FF-0003-10 to FF-0003-12 and the placement sentence below the fitness functions table. It also qualifies the chosen option's Pros cell and the repo-supplied code item under Consequences. Invariants 2 to 5 and 7 to 9, the rest of the options table, and FF-0003-2 to FF-0003-5 and FF-0003-7 to FF-0003-9 do not change. The maintainer decided the shell and its defaults, and the floor for a run where repo config turned the shell off. The review run chose the mechanism.
+
+## Implementation status
+
+This section tracks which fitness functions run. It changes no decision above.
+
+- **FF-0003-2 and FF-0003-3** run since #57 in the `harness` job through `harness/scripts/check_crate_graph.py`, which reads `cargo metadata`. `tests/test_harness_crate_graph.py` plants each forbidden edge in a copy of the workspace.
+- **FF-0003-12** has its manifest half since #57. `harness/crates/review-kernel/tests/host.rs` loads a declarative fixture plugin that declares `sandboxed-exec` and checks that the error names the effect. No sandbox service exists yet, so the kernel refuses every `sandboxed-exec` declaration. The `ToolCtx` half starts with the `shell` Tool.
+- The other checks start with the code they guard.

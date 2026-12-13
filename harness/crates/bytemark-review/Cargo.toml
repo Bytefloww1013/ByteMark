@@ -1,0 +1,27 @@
+[package]
+name = "bytemark-review"
+description = "The harness binary: the registry that names each concrete plugin and its form."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Links the scripted fake provider. Tests turn it on; a release build leaves it off.
+test-provider = ["dep:plugin-fake-provider"]
+
+[dependencies]
+review-kernel.workspace = true
+plugin-api.workspace = true
+plugin-schema.workspace = true
+plugin-json-file.workspace = true
+plugin-fake-provider = { workspace = true, optional = true }
+
+[dev-dependencies]
+plugin-schema.workspace = true
+serde_json.workspace = true
+
+[[test]]
+name = "review"
+required-features = ["test-provider"]

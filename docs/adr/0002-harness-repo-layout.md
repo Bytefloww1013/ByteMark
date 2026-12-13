@@ -38,7 +38,7 @@ Invariants 1 to 4 hold from the moment this ADR is accepted, whatever order #23 
 	- If the SHA-256 does not match, or the release or asset is missing, the Action does not run the harness. Source under `harness/` in the checkout does not change that.
 	- The ByteMark Action never builds `harness/` while a review runs. The OpenCode path stays available.
 6. Harness CI must pass against the pull request's current base before a change to the harness or a shared file can merge.
-	- The shared paths are `harness/**`, the reviewer files `agents/**` and the skills `skills/**` that the harness reads, the review profiles `workflows/**` that pick a reviewer and skills for each review, and `bytemark/post_review.py`, which reads the harness's output.
+	- The shared paths are `harness/**`, the reviewer files `agents/**` and the skills `skills/**` that the harness reads, the review profiles `workflows/**` that pick a reviewer and skills for each review, `bytemark/post_review.py`, the normalizer in `bytemark/run_opencode.py`, and `schemas/review-result.schema.json`.
 	- Harness CI is a required check. It must run again when the pull request changes base branches, even if the head commit stays the same. A previous pass against a different base does not count.
 	- Harness CI may skip its checks only when the full list of changes contains no affected path. If the list is empty or unavailable, run the checks. Always run them on pushes to `main`.
 	- The harness `markdown` plugin must load every review profile in `workflows/*.json` and resolve its reviewer and skills. It must also load every `agents/*.md` and `skills/<name>/SKILL.md`. A missing or unreadable input fails the checks. Changes to scan scripts and support files under `skills/` also require harness CI, even though the plugin does not load them.
@@ -106,7 +106,7 @@ The door turns one-way if a split would remove a supported ref or move it to a c
 
 ## Fitness functions
 
-No CI job runs these checks yet, and the repo has no release workflow. FF-0002-3 and FF-0002-4 need publisher steps. FF-0002-5 and FF-0002-6 start with the harness work. The follow-up issue #37 tracks the exact commands, fixtures and edge cases.
+Issue #37 tracks the commands, fixtures and edge cases. See [Implementation status](#implementation-status) for the checks that run in CI.
 
 | ID | Invariant | Check | Runs |
 |---|---|---|---|
@@ -199,3 +199,11 @@ Applied to the #22 baseline, arm A1 found on average 0.67 of 40 strict pairs (1.
 The review run's reading in [Follow-up 2026-12-12: #23 is a sequencing gate](#follow-up-2026-12-12-23-is-a-sequencing-gate) still applies to false findings: the 10% is a relative rise in the count. Its reading of the 5-point band no longer applies, because the final condition has no such band.
 
 A review run recorded this follow-up. It changes the Status line and the #26 item under Consequences. It also adds one line under the heading of the earlier refinement section, and that section's body does not change. The layout decision, invariants 1 to 6 and FF-0002-1 to FF-0002-6 do not change. The other dated sections above stay as they were written.
+
+## Implementation status
+
+This section tracks which fitness functions run. It changes no decision above.
+
+- **FF-0002-1 and FF-0002-2** run since #57 in the `verify` job of `.github/workflows/ci.yml`, on every pull request, through `.github/scripts/check_layout.py`. `tests/test_repo_layout.py` covers the #37 fixtures.
+- **FF-0002-6** started in #57 with the `harness` job, its selector in `.github/scripts/harness_select.py`, and the selector and workflow-value tests in `tests/test_harness_ci.py`. In #57 the maintainer confirmed the normalizer and the shared schema as additional paths in invariant 6. Changes to the workflow, selector or crate graph tests also run the harness checks. The loader half waits for the `markdown` Profile. The maintainer makes the `harness` job a required check and records the date and evidence on #37.
+- **FF-0002-3 and FF-0002-4** wait for the release workflow. **FF-0002-5** waits for the pull request that lets the ByteMark Action run the harness.

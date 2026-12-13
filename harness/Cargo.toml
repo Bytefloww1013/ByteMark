@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/plugin-api",
+    "crates/review-core",
+    "crates/review-kernel",
+    "crates/plugins/*",
+    "crates/bytemark-review",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+plugin-api = { path = "crates/plugin-api" }
+review-core = { path = "crates/review-core" }
+review-kernel = { path = "crates/review-kernel" }
+plugin-fake-provider = { path = "crates/plugins/fake-provider" }
+plugin-schema = { path = "crates/plugins/schema" }
+plugin-json-file = { path = "crates/plugins/json-file" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# No default features: they add an HTTP resolver for remote references, and the shared schema has none.
+jsonschema = { version = "0.66", default-features = false }
+tempfile = { version = "3", default-features = false }
