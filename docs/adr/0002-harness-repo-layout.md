@@ -199,3 +199,11 @@ Applied to the #22 baseline, arm A1 found on average 0.67 of 40 strict pairs (1.
 The review run's reading in [Follow-up 2026-12-12: #23 is a sequencing gate](#follow-up-2026-12-12-23-is-a-sequencing-gate) still applies to false findings: the 10% is a relative rise in the count. Its reading of the 5-point band no longer applies, because the final condition has no such band.
 
 A review run recorded this follow-up. It changes the Status line and the #26 item under Consequences. It also adds one line under the heading of the earlier refinement section, and that section's body does not change. The layout decision, invariants 1 to 6 and FF-0002-1 to FF-0002-6 do not change. The other dated sections above stay as they were written.
+
+## Implementation status
+
+This section tracks which fitness functions run. It changes no decision above.
+
+- **FF-0002-1 and FF-0002-2** run since #57 in the `verify` job of `.github/workflows/ci.yml`, on every pull request, through `.github/scripts/check_layout.py`. `tests/test_repo_layout.py` covers the #37 fixtures.
+- **FF-0002-6** started in #57 with the `harness` job, its selector in `.github/scripts/harness_select.py`, and the selector and workflow-value tests in `tests/test_harness_ci.py`. Besides the invariant 6 paths, the selector treats `bytemark/run_opencode.py`, which holds the Action's normalizer, and `schemas/review-result.schema.json` as shared paths. #57 proposed both, and the maintainer confirmed them. The loader half waits for the `markdown` Profile. The maintainer makes the `harness` job a required check and records the date and evidence on #37.
+- **FF-0002-3 and FF-0002-4** wait for the release workflow. **FF-0002-5** waits for the pull request that lets the ByteMark Action run the harness.
