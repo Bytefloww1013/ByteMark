@@ -1007,6 +1007,44 @@ fn a_grant_refuses_secret_and_token_names_and_warns_for_each_name() {
 }
 
 #[test]
+fn a_grant_key_cannot_be_null_and_an_empty_list_replaces_the_input_list() {
+    const INPUT: &str = "version: 1\ngrants:\n  env-allowlist: [RUST_LOG]\n";
+    for (key, path) in [
+        ("env-allowlist", "grants.env-allowlist"),
+        ("output-bounds", "grants.output-bounds"),
+    ] {
+        for value in ["null", "~", ""] {
+            let operator = format!("version: 1\ngrants:\n  {key}: {value}\n");
+            let e = Layers {
+                inputs: Some(INPUT),
+                operator: Some(&operator),
+                ..Default::default()
+            }
+            .err();
+            assert_names(&e, path, "operator.yaml", FILE);
+            assert!(e.message.contains("this key has no value"), "{e}");
+        }
+    }
+
+    // Leaving the key out keeps the Action input grant; `[]` replaces it.
+    for (operator, grants) in [
+        (
+            "version: 1\ngrants:\n  output-bounds: {}\n",
+            vec!["grants.env-allowlist.RUST_LOG"],
+        ),
+        ("version: 1\ngrants:\n  env-allowlist: []\n", vec![]),
+    ] {
+        let config = Layers {
+            inputs: Some(INPUT),
+            operator: Some(operator),
+            ..Default::default()
+        }
+        .ok();
+        assert_eq!(config.grants(), grants, "{operator}");
+    }
+}
+
+#[test]
 fn the_credential_bindings_of_both_operator_sources_are_known_even_when_the_load_fails() {
     let (_dir, loaded) = Layers {
         inputs: Some("version: 1\nproviders:\n  - id: a\n    origin: https://a.test\n    credential-env: INPUT_KEY\n"),

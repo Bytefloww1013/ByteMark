@@ -415,11 +415,23 @@ pub struct ProviderEntry {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct GrantsFile {
-    /// Environment variables added to the allowlist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Environment variables added to the allowlist. The key needs a value: `null` or no value
+    /// at all is an error. `[]` replaces an earlier list.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Vec<EnvName>")]
     pub env_allowlist: Option<Vec<EnvName>>,
     /// The kernel output bound of each tool, in bytes. A bound above the default logs a warning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The key needs a value: `null` or no value at all is an error.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "BTreeMap<PluginId, u64>")]
     pub output_bounds: Option<BTreeMap<PluginId, u64>>,
 }
 

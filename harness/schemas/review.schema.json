@@ -83,18 +83,15 @@
       "description": "The grants from the #13 amendment: environment allowlist extensions and output bounds.",
       "properties": {
         "env-allowlist": {
-          "description": "Environment variables added to the allowlist.",
+          "description": "Environment variables added to the allowlist. The key needs a value: `null` or no value\nat all is an error. `[]` replaces an earlier list.",
           "items": {
             "$ref": "#/$defs/EnvName"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         },
         "output-bounds": {
           "additionalProperties": false,
-          "description": "The kernel output bound of each tool, in bytes. A bound above the default logs a warning.",
+          "description": "The kernel output bound of each tool, in bytes. A bound above the default logs a warning.\nThe key needs a value: `null` or no value at all is an error.",
           "patternProperties": {
             "^[a-z][a-z0-9-]*$": {
               "format": "uint64",
@@ -102,10 +99,7 @@
               "type": "integer"
             }
           },
-          "type": [
-            "object",
-            "null"
-          ]
+          "type": "object"
         }
       },
       "type": "object"
