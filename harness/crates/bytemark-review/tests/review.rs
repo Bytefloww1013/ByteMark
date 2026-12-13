@@ -535,7 +535,7 @@ fn a_run_prints_the_merged_config_with_the_source_of_each_value() {
             "repo.yaml (repo layer)",
         ),
         (
-            "plugins.load.rules: rules/***.yml  # ",
+            "plugins.load.rules: rules/[REDACTED].yml  # ",
             "repo.yaml (repo layer)",
         ),
         (
@@ -661,5 +661,199 @@ fn closed_log_streams_preserve_the_exit_status_of_config_runs() {
             .unwrap();
         assert_eq!(status.code(), Some(code), "{config}");
         assert_eq!(out.join("result.json").is_file(), code == 0);
+    }
+}
+
+/// The lines of both streams that hold `text`.
+fn lines_with(run: &Run, text: &str) -> Vec<String> {
+    let stdout = String::from_utf8_lossy(&run.output.stdout).to_string();
+    stdout
+        .lines()
+        .chain(run.stderr().lines())
+        .filter(|l| l.contains(text))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
+    // The Action inputs bind the credential, and the operator file replaces their providers:
+    // the value is still a secret. File names, a tool id and a load path carry it.
+    let secret = "dummy-token-59";
+    let inputs = "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\n";
+    let operator = "version: 1\nproviders: []\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n";
+    let op_name = format!("{secret}-op.yaml");
+    let repo_name = format!("{secret}-repo.yaml");
+    for (repo, code) in [
+        ("version: 1\n".to_string(), 0),
+        (
+            "version: 1\nplugins:\n  load:\n    - profile: dummy-token-59.md\n".to_string(),
+            0,
+        ),
+        (
+            "version: 1\nplugins:\n  tools:\n    disable: [schema]\n".to_string(),
+            2,
+        ),
+        (
+            format!("version: 1\nplugins:\n  tools:\n    {secret}: []\n"),
+            2,
+        ),
+    ] {
+        let run = review_with_config(
+            &[
+                ("--action-inputs", "inputs.yaml", inputs),
+                ("--operator-config", &op_name, operator),
+                ("--repo-config", &repo_name, &repo),
+            ],
+            &[("BYTEMARK_TEST_BINDING", secret)],
+        );
+        assert_eq!(run.code(), Some(code), "{}", run.stderr());
+        assert_eq!(lines_with(&run, secret), Vec::<String>::new(), "{repo}");
+        assert!(
+            !lines_with(&run, "[REDACTED]").is_empty(),
+            "{}",
+            run.stderr()
+        );
+        if code == 0 {
+            let warnings = lines_with(&run, "bytemark-review: warning: ");
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(
+                warnings[0].contains("grants.env-allowlist[0] passes `RUST_LOG`"),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings[1].contains("[REDACTED]-op.yaml (operator layer, operator file)"),
+                "{warnings:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_grant_of_a_secret_or_token_name_fails_with_its_index() {
+    for (grant, reason) in [
+        ("[RUST_LOG, GITHUB_TOKEN]", "is a GitHub or runner token"),
+        (
+            "[RUST_LOG, AWS_SECRET_ACCESS_KEY]",
+            "matches the secret-name rule",
+        ),
+        (
+            "[RUST_LOG, OWN_BINDING]",
+            "is the `credential-env` of a provider",
+        ),
+    ] {
+        let operator = format!(
+            "version: 1\nproviders:\n  - id: x\n    origin: https://example.test\n    credential-env: OWN_BINDING\ngrants:\n  env-allowlist: {grant}\n"
+        );
+        let run = review_with_config(&[("--operator-config", "operator.yaml", &operator)], &[]);
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains(
+                "operator.yaml (operator layer, operator file): grants.env-allowlist[1]: "
+            ),
+            "{stderr}"
+        );
+        assert!(stderr.contains(reason), "{stderr}");
+        run.assert_wrote_nothing();
+    }
+}
+
+#[test]
+fn a_config_error_names_the_exact_key() {
+    for (repo, expect) in [
+        (
+            "plugins:\n  tools:\n    disable: [shel]\n",
+            "repo.yaml (repo layer): plugins.tools.disable[0]: `shel` is not a known tool",
+        ),
+        (
+            "plugins:\n  tools:\n    disable: [schema]\n",
+            "repo.yaml (repo layer): plugins.tools.disable[0]: `schema` is a filter, not a tool",
+        ),
+        (
+            "providers: null\n",
+            "repo.yaml:2:12 (repo layer): providers: this key cannot be `null` or empty",
+        ),
+        (
+            "plugins:\n  sinks:\n    require:\n",
+            "(repo layer): plugins.sinks.require: this key cannot be `null` or empty",
+        ),
+        (
+            "models:\n  chains:\n    light: [a]\n    light: [b]\n",
+            "repo.yaml:5:5 (repo layer): models.chains.light: duplicate mapping key: light",
+        ),
+        (
+            "plugins:\n  load:\n    - rules: r.yml\n      command: x\n",
+            "(repo layer): plugins.load[0].command: `command` registers or runs a command",
+        ),
+        (
+            "plugins:\n  filters:\n    order: [schema]\n",
+            "repo.yaml (repo layer): plugins.filters.order: the enabled filter `in-diff` is missing",
+        ),
+    ] {
+        let repo = format!("version: 1\n{repo}");
+        let run = review_with_config(&[("--repo-config", "repo.yaml", &repo)], &[]);
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(expect), "`{expect}` not in:\n{stderr}");
+        run.assert_wrote_nothing();
+    }
+}
+
+#[test]
+fn a_later_load_list_and_filter_order_replace_the_earlier_ones() {
+    let run = review_with_config(
+        &[
+            (
+                "--action-inputs",
+                "inputs.yaml",
+                "version: 1\nplugins:\n  load:\n    - rules: inputs.yml\n",
+            ),
+            (
+                "--operator-config",
+                "operator.yaml",
+                "version: 1\nplugins:\n  load:\n    - rules: operator.yml\n  filters:\n    order: [schema, in-diff]\n",
+            ),
+            (
+                "--repo-config",
+                "repo.yaml",
+                "version: 1\nplugins:\n  load: []\n  filters:\n    order: [in-diff, schema]\n",
+            ),
+        ],
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("plugins.load"), "{stderr}");
+    let order = lines_with(&run, "plugins.filters.order: in-diff, schema  # ");
+    assert_eq!(order.len(), 1, "{stderr}");
+    assert!(order[0].ends_with("repo.yaml (repo layer)"), "{stderr}");
+}
+
+#[test]
+fn a_reserved_plugin_prints_as_not_built() {
+    let run = review_with_config(
+        &[(
+            "--operator-config",
+            "operator.yaml",
+            "version: 1\nplugins:\n  tools:\n    disable: [shell]\n",
+        )],
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    let line = lines_with(&run, "not built into this binary yet");
+    assert_eq!(line.len(), 1, "{stderr}");
+    let line = &line[0];
+    for id in [
+        "tools.read",
+        "guards.budget",
+        "filters.in-diff",
+        "observers.usage-log",
+    ] {
+        assert!(line.contains(id), "{line}");
+    }
+    for id in ["tools.shell", "filters.schema", "sinks.json-file"] {
+        assert!(!line.contains(id), "{line}");
     }
 }

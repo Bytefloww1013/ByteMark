@@ -226,8 +226,8 @@ The [#48 decision](https://github.com/Bytefloww1013/ByteMark/issues/48#issuecomm
 
 - **One file per layer.** Each layer has one `review.yaml`. It names profiles and rules by path.
 - **Three layers, in order.** First the built-in defaults. Second the operator layer, where the operator file wins over the ByteMark Action's workflow inputs, and an Action input fills only a key that the file leaves unset. Third repo config, from the base commit (see [Config comes from the base commit](#config-comes-from-the-base-commit)).
-- **Merge key by key.** Maps merge key by key. A later layer replaces a scalar or an ordered list.
-- **Enable and disable sets.** Each plugin kind has `enable` and `disable` sets that every layer adds to. A disable from any layer wins over an enable from a later one. Nothing disables a `require` entry. The built-in defaults require the `budget` Guard and the `schema` filter.
+- **Merge key by key.** Maps merge key by key. A later layer replaces a scalar or an ordered list, such as `plugins.load` or `plugins.filters.order`, even with an empty list.
+- **Enable and disable sets.** Each plugin kind has `enable` and `disable` sets that every layer adds to. A disable from any layer wins over an enable from a later one. Nothing disables a `require` entry. The built-in defaults require the `budget` Guard and the `schema` filter. Inside the operator layer, the operator file's `enable` or `require` list replaces the Action inputs' list, even an empty one, and the two `disable` lists add up.
 - **Tighten-only limits.** The operator layer may raise or lower a retry or budget limit. The repo layer may only lower one. An output bound in `settings` may only lower the kernel bound. Only an operator `grants.output-bounds` entry raises it, with a warning.
 - **Operator-only keys.** `providers`, `grants`, `require` and `repo-config-source` are errors in repo config.
 - **A required integer `version`.** An optional new key keeps the version. A removed or renamed key, or a changed meaning, raises it. The loader rejects an unknown version with an error that lists the supported ones.
@@ -235,6 +235,7 @@ The [#48 decision](https://github.com/Bytefloww1013/ByteMark/issues/48#issuecomm
 - **Built-in loader limits.** The parse budget and the file size cap are constants, not config keys. The build ticket sizes them at about ten times the largest example config.
 - **A generated JSON Schema.** CI generates the schema from the Rust config types with `schemars` and compares it with the committed `harness/schemas/review.schema.json` (FF-0003-8). Each harness release attaches that file. Unknown keys and duplicate keys are errors.
 - **Errors and the printed config.** Every error names the key path, the file and the layer. Each run prints the merged config, with secrets removed and the layer that set each value.
+- **Secrets in the log.** Only the operator file and the Action inputs name credential variables, through `providers[].credential-env`. The binary reads those variables, from both sources and even when the operator file's `providers` replaces the inputs' list, and removes their values from every line it prints: the merged config, warnings and errors. It never reads a variable that repo config names.
 
 The shell switch needs no new key. `plugins.tools.disable: [shell]` in the operator layer turns the shell off, and repo config cannot enable it again ([ADR-0003 amendment, item 4](adr/0003-plugin-kernel-shape.md#how-the-kernel-provides-the-shell)). In the ByteMark Action, `allow-bash: "false"` maps to that operator-layer disable.
 
@@ -246,24 +247,27 @@ The shell switch needs no new key. `plugins.tools.disable: [shell]` in the opera
 | --- | --- | --- |
 | `version` | The config version, `1` | Every layer, required |
 | `plugins.<kind>.enable`, `.disable` | Plugin ids. `<kind>` is `tools`, `context-packs`, `guards`, `filters`, `sinks` or `observers` | Every layer |
-| `plugins.<kind>.require` | Plugin ids that nothing can disable | Operator layer |
-| `plugins.load` | Declarative plugins, each one key from `profile`, `skill`, `rules` or `catalog` with a path | Every layer, added up across layers |
+| `plugins.<kind>.require` | Plugin ids that nothing can disable. Not `null` or empty | Operator layer |
+| `plugins.filters.order` | The execution order of the filters. It names each enabled filter once and no other filter. With no list, the filters run in the registry order | Every layer. A later layer's list replaces it |
+| `plugins.load` | Declarative plugins, each one key from `profile`, `skill`, `rules` or `catalog` with a path | Every layer. A later layer's list replaces it, even an empty one |
 | `settings.budget.run-time` | The run's time budget, default `30m` | Every layer. The repo layer may only lower it |
 | `settings.output-bounds.<tool>` | A tool's output bound in bytes | Every layer, at most the kernel bound. The repo layer may only lower it |
 | `models.chains.<tier>` | One model chain per tier | Every layer. A later layer replaces a tier's whole chain |
 | `models.retry` | `resends-per-request` (2), `resends-per-run` (6), `backoff-start` (`1s`), `backoff-max` (`20s`), `retry-after-max` (`60s`) | Every layer. The repo layer may only lower them |
-| `providers` | Each provider's `id`, `https://` `origin` and `credential-env`, the name of the variable that holds the credential | Operator layer |
-| `grants.env-allowlist`, `grants.output-bounds.<tool>` | The v1 grants | Operator layer |
-| `repo-config-source` | `base` or `head` | Operator layer |
+| `providers` | Each provider's `id`, `https://` `origin` and `credential-env`, the name of the variable that holds the credential. Not `null` or empty | Operator layer |
+| `grants.env-allowlist`, `grants.output-bounds.<tool>` | The v1 grants. Not `null` or empty | Operator layer |
+| `repo-config-source` | `base` or `head`. Not `null` or empty | Operator layer |
 
-The built-in defaults turn on every v1 plugin of these kinds from [Every v1 plugin](#every-v1-plugin), `shell` included, and require `budget` and `schema`. An id with no plugin in the binary's registry does nothing. No decision sets the kernel's default output bound, so the loader uses 16 KiB until one does.
+The built-in defaults turn on every v1 plugin of these kinds from [Every v1 plugin](#every-v1-plugin), `shell` included, and require `budget` and `schema`. The binary gives the loader the plugin ids that config may name: each plugin in its registry, and the v1 ids that it reserves for plugins not built yet. So a new plugin needs no kernel edit. An unknown id, or an id under the wrong kind such as `plugins.tools.disable: [schema]`, is an error, so a typo such as `shel` cannot leave the shell on. A reserved id does nothing, and each run prints the reserved ids that the config leaves on as not built. A `null` or empty value for an operator-only key is an error in every layer, so a repo file cannot name one and pass.
+
+No decision sets the kernel's default output bound for a tool, so the loader uses a provisional 16 KiB until one does. It is separate from the provisional 4 KiB cut of a run-event text field from #58 and from the 16 KiB cap on a `review.yaml` file.
 
 #### Decisions from the build of the loader
 
 The maintainer decided the first two on 2026-12-12 in #59 and confirmed the third during its build.
 
 - **The Action inputs are a file.** The Action's prepare step is to write a `review.yaml` from its workflow inputs, as `prepare_config.py` writes the OpenCode config today. That Action step is not built yet. The binary reads it with `--action-inputs` and the operator file with `--operator-config`, and it reads repo config with `--repo-config`. The operator file merges over the Action-input file. An input fills only a key that the file leaves unset.
-- **The two operator disable sets merge as a union.** `allow-bash: "false"` writes `plugins.tools.disable: [shell]` into the Action-input file. The shell stays off when the operator file has its own `plugins.tools.disable` list.
+- **The two operator disable sets merge as a union.** `allow-bash: "false"` writes `plugins.tools.disable: [shell]` into the Action-input file. The shell stays off when the operator file has its own `plugins.tools.disable` list. Only `disable` merges this way. For `enable`, `require`, `plugins.load` and `plugins.filters.order`, the operator file's list wins over the inputs' list, as any other key does.
 - **A disable of a required plugin is an error.** It does not leave the plugin on in silence. The error names the key path, the file and the layer. FF-0003-7 checks a disable of `budget` and of `schema` from the Action inputs, the operator file and repo config.
 
 FF-0003-7 reads the binary's own registry. Each registered plugin with a `plugins` block is one row, so a new plugin joins the matrix when it joins the registry. Providers are not rows: a run picks its provider by id. A run with a sink turned off finishes with exit 0 and writes no file.

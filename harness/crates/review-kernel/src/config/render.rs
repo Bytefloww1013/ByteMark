@@ -10,12 +10,13 @@ impl Config {
     /// each source that added to it.
     ///
     /// Config holds no secret by design: a provider names the variable that holds its credential.
-    /// Each line still has every value in `secrets` replaced with `***`, and its control
-    /// characters escaped, so no line can carry a secret or start a log line of its own.
-    pub fn render(&self, secrets: &[&str]) -> Vec<String> {
+    /// Each line has its control characters escaped, so it cannot start a log line of its own.
+    /// The caller still removes the credential values, as from every line it prints, because a
+    /// path or an id may hold one.
+    pub fn render(&self) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = |key: &str, value: String, source: &Source| {
-            lines.push(scrub(&format!("{key}: {value}  # {source}"), secrets));
+            lines.push(escape(&format!("{key}: {value}  # {source}")));
         };
         line(
             "version",
@@ -43,6 +44,10 @@ impl Config {
                     );
                 }
             }
+        }
+        if let Some(order) = &self.filter_order {
+            let ids: Vec<&str> = order.value.iter().map(|id| id.as_str()).collect();
+            line("plugins.filters.order", ids.join(", "), &order.source);
         }
         for entry in &self.load {
             line(
@@ -148,12 +153,4 @@ fn map<K: std::fmt::Display, V>(
             &value.source,
         );
     }
-}
-
-fn scrub(line: &str, secrets: &[&str]) -> String {
-    let mut line = line.to_string();
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
-        line = line.replace(secret, "***");
-    }
-    escape(&line)
 }

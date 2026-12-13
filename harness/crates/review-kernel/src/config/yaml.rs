@@ -70,17 +70,36 @@ pub(crate) fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
         T::deserialize(serde_path_to_error::Deserializer::new(de, &mut track))
     });
     result.map_err(|error| ParseError {
-        // `.` is the root and `?` an unknown place; both print as the top level.
-        path: match track.path().to_string() {
-            p if p == "." || p == "?" => String::new(),
-            p => p,
-        },
+        path: error_path(&track.path().to_string(), &error),
         location: error
             .location()
             .filter(|l| l.line() > 0)
             .map(|l| (l.line(), l.column())),
         message: safe_message(&error.without_snippet().to_string()),
     })
+}
+
+/// The key path of a parse error. `.` is the root, and `?` a map key that the parser had not
+/// read yet; a trailing `?` is dropped, and an empty path prints as the top level. A duplicate key gets its own name in place of `?`, or
+/// after the path, so the path names the key to remove: `models.chains.light`, not
+/// `models.chains.?`.
+fn error_path(tracked: &str, error: &serde_saphyr::Error) -> String {
+    let parent = match tracked {
+        "." | "?" => "",
+        p => p.strip_suffix(".?").unwrap_or(p),
+    };
+    match error.without_snippet() {
+        serde_saphyr::Error::DuplicateMappingKey { key: Some(key), .. } => {
+            if parent.is_empty() {
+                key.clone()
+            } else if parent.ends_with(&format!(".{key}")) || parent == key {
+                parent.to_string()
+            } else {
+                format!("{parent}.{key}")
+            }
+        }
+        _ => parent.to_string(),
+    }
 }
 
 /// Drops any scalar that a serde message quotes, such as `invalid type: string "..."`, so an
@@ -349,15 +368,16 @@ mod tests {
     }
 
     #[test]
-    fn root_level_errors_read_as_the_top_level() {
+    fn root_level_errors_read_as_the_top_level_and_a_duplicate_names_its_key() {
         let e = parse_err::<ReviewFile>("version: 1\n---\nversion: 1\n");
         assert_eq!(e.path, "");
         assert_eq!(
             e.message,
             "the file holds more than one YAML document; keep one"
         );
+        // A duplicate key names itself, at the top level too.
         let e = parse_err::<VersionProbe>("version: 1\nversion: 1\n");
-        assert_eq!(e.path, "");
+        assert_eq!(e.path, "version");
         assert_eq!(e.message, "duplicate mapping key: version");
     }
 

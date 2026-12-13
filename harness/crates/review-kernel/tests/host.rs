@@ -8,6 +8,7 @@ use plugin_api::{
     API_VERSION, Answer, BoxFuture, Effect, FilterCtx, Finding, FindingFilter, Form, Manifest,
     Plugin, PluginError, Provider, ProviderCtx, Request, Response, Review, Severity, Sink, SinkCtx,
 };
+use review_kernel::config::{self, Catalog, Sources};
 use review_kernel::{Host, LoadError, PluginSlot, Registered, RunError};
 
 struct Fixture {
@@ -406,5 +407,92 @@ fn a_finding_that_one_filter_breaks_never_reaches_the_next_filter() {
         *SECOND.lock().unwrap(),
         0,
         "the second filter saw a finding that the first filter broke"
+    );
+}
+
+/// A filter that writes its id to a shared log when it runs.
+struct OrderFilter {
+    manifest: Manifest,
+    ran: &'static Mutex<Vec<String>>,
+}
+
+impl Plugin for OrderFilter {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl FindingFilter for OrderFilter {
+    fn filter<'a>(
+        &'a self,
+        _ctx: &'a FilterCtx,
+        answer: Answer,
+    ) -> BoxFuture<'a, Result<Answer, PluginError>> {
+        self.ran.lock().unwrap().push(self.manifest.id.clone());
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+/// The run order of two filters that the registry lists as `first`, `second`, under the given
+/// operator `review.yaml`, through the loader, `active` and the host.
+fn filter_run_order(operator: &str) -> Vec<String> {
+    let ran: &'static Mutex<Vec<String>> = Box::leak(Box::new(Mutex::new(Vec::new())));
+    let order_filter = |id: &str| {
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::FindingFilter(Box::new(OrderFilter {
+                manifest: Manifest::new(id, API_VERSION, []),
+                ran,
+            })),
+        )
+    };
+    let sink: &'static Fixture =
+        Box::leak(Box::new(Fixture::new("fixture-sink", API_VERSION, &[])));
+    let registry = vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(Fixture::answering(&answer_with(
+                r#"{"merge_risk":1}"#,
+            )))),
+        ),
+        order_filter("first"),
+        order_filter("second"),
+        Registered::new(Form::BuiltIn, PluginSlot::Sink(Box::new(sink))),
+    ];
+    let mut catalog = Catalog::default();
+    for entry in &registry {
+        if let Some(kind) = entry.config_kind() {
+            catalog.add(kind, entry.id());
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("operator.yaml");
+    std::fs::write(&file, operator).unwrap();
+    let sources = Sources {
+        operator_file: Some(file),
+        ..Sources::default()
+    };
+    let config = config::load(&sources, &catalog)
+        .config
+        .unwrap_or_else(|e| panic!("{e}"));
+    let host = Host::load(review_kernel::active(registry, &config)).unwrap();
+    host.review("fixture-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    assert_eq!(sink.sink_calls.lock().unwrap().len(), 1);
+    ran.lock().unwrap().clone()
+}
+
+#[test]
+fn filters_run_in_the_configured_order() {
+    assert_eq!(filter_run_order("version: 1\n"), ["first", "second"]);
+    assert_eq!(
+        filter_run_order("version: 1\nplugins:\n  filters:\n    order: [second, first]\n"),
+        ["second", "first"]
+    );
+    assert_eq!(
+        filter_run_order(
+            "version: 1\nplugins:\n  filters:\n    disable: [first]\n    order: [second]\n"
+        ),
+        ["second"]
     );
 }

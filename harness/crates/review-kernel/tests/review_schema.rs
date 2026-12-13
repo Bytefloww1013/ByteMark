@@ -64,10 +64,19 @@ fn the_schema_refuses_what_the_loader_refuses() {
         json!({"version": 1, "models": {"retry": {"resends-per-run": -1}}}),
         json!({"version": 1, "models": {"chains": {"default": []}}}),
         json!({"version": 1, "plugins": {"load": [{"profile": ""}]}}),
+        json!({"version": 1, "providers": null}),
+        json!({"version": 1, "grants": null}),
+        json!({"version": 1, "repo-config-source": null}),
+        json!({"version": 1, "plugins": {"guards": {"require": null}}}),
+        json!({"version": 1, "plugins": {"filters": {"require": null}}}),
+        json!({"version": 1, "plugins": {"tools": {"order": ["shell"]}}}),
     ] {
         assert!(!validator.is_valid(&bad), "the schema accepts {bad}");
     }
     assert!(
         validator.is_valid(&json!({"version": 1, "plugins": {"tools": {"disable": ["shell"]}}}))
     );
+    assert!(validator.is_valid(
+        &json!({"version": 1, "plugins": {"filters": {"order": ["schema", "in-diff"]}}})
+    ));
 }

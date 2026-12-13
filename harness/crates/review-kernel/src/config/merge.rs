@@ -1,8 +1,12 @@
 //! Merges the layers into one [`Config`] and keeps the source of every value.
 //!
-//! - Maps merge key by key. A later layer replaces a scalar or an ordered list.
+//! - Maps merge key by key. A later layer replaces a scalar or an ordered list, such as
+//!   `plugins.load` or `plugins.filters.order`, even with an empty list.
 //! - `enable`, `disable` and `require` are sets that every layer adds to. A disable wins over any
-//!   enable, and a disable of a required plugin is an error.
+//!   enable, and a disable of a required plugin is an error. Inside the operator layer, the
+//!   operator file's `enable` or `require` list replaces the Action inputs' list; the two
+//!   `disable` lists add up.
+//! - Every plugin id must be one that the binary's [`Catalog`] lists for that kind.
 //! - The operator layer may raise or lower a retry or budget limit; the repo layer may only lower
 //!   one. A `settings` output bound may only lower the kernel bound.
 //! - `providers`, `grants`, `require` and `repo-config-source` are errors in repo config.
@@ -10,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
+use super::catalog::Catalog;
 use super::types::{
     BudgetFile, Duration, EnvName, GrantsFile, LoadEntry, ModelId, ModelsFile, PluginId,
     PluginKind, ProviderEntry, RepoConfigSource, RetryFile, ReviewFile, SettingsFile, Tier,
@@ -76,6 +81,8 @@ pub struct Retry {
 pub struct Config {
     pub version: Sourced<u32>,
     pub plugins: BTreeMap<PluginKind, KindSets>,
+    /// The execution order of the filters, or `None` for the registry order.
+    pub filter_order: Option<Sourced<Vec<PluginId>>>,
     pub load: Vec<Sourced<LoadEntry>>,
     pub run_time: Sourced<Duration>,
     pub output_bounds: BTreeMap<PluginId, Sourced<u64>>,
@@ -87,61 +94,28 @@ pub struct Config {
     pub repo_config_source: Sourced<RepoConfigSource>,
 }
 
-/// The plugins that the built-in defaults turn on: every v1 plugin of a kind that the `plugins`
-/// block controls, from the spec's "Every v1 plugin" table. An id with no plugin in the registry
-/// yet does nothing.
-const DEFAULT_ENABLED: &[(PluginKind, &[&str])] = &[
-    (
-        PluginKind::Tools,
-        &[
-            "read",
-            "grep",
-            "find",
-            "diff",
-            "git-log",
-            "git-blame",
-            "github-pr",
-            "jq",
-            "shell",
-        ],
-    ),
-    (PluginKind::ContextPacks, &["pr-context"]),
-    (PluginKind::Guards, &["budget"]),
-    (PluginKind::Filters, &["schema", "in-diff"]),
-    (PluginKind::Sinks, &["json-file"]),
-    (PluginKind::Observers, &["usage-log"]),
-];
-
-/// The plugins that the built-in defaults require. Nothing can disable them.
-pub(crate) const DEFAULT_REQUIRED: &[(PluginKind, &str)] = &[
-    (PluginKind::Guards, "budget"),
-    (PluginKind::Filters, "schema"),
-];
-
-fn id(text: &str) -> PluginId {
-    PluginId::try_from(text.to_string()).expect("a built-in plugin id is valid")
-}
-
-impl Default for Config {
-    /// The built-in defaults, with the #45 numbers.
-    fn default() -> Self {
+impl Config {
+    /// The built-in defaults: every plugin in `catalog` on, its required plugins required, and
+    /// the #45 numbers.
+    pub fn defaults(catalog: &Catalog) -> Self {
         let mut plugins: BTreeMap<PluginKind, KindSets> = PluginKind::ALL
             .iter()
             .map(|&k| (k, KindSets::default()))
             .collect();
-        for (kind, ids) in DEFAULT_ENABLED {
-            let sets = plugins.get_mut(kind).expect("every kind has sets");
-            for name in *ids {
-                sets.enable.insert(id(name), Source::Defaults);
+        for kind in PluginKind::ALL {
+            let sets = plugins.get_mut(&kind).expect("every kind has sets");
+            for id in catalog.ids(kind) {
+                sets.enable.insert(id.clone(), Source::Defaults);
             }
         }
-        for (kind, name) in DEFAULT_REQUIRED {
-            let sets = plugins.get_mut(kind).expect("every kind has sets");
-            sets.require.insert(id(name), Source::Defaults);
+        for (kind, id) in catalog.required() {
+            let sets = plugins.get_mut(&kind).expect("every kind has sets");
+            sets.require.insert(id.clone(), Source::Defaults);
         }
         Config {
             version: Sourced::default(1),
             plugins,
+            filter_order: None,
             load: Vec::new(),
             run_time: Sourced::default(Duration::from_secs(30 * 60)),
             output_bounds: BTreeMap::new(),
@@ -179,9 +153,18 @@ impl Config {
             .map_or(DEFAULT_OUTPUT_BOUND, |g| g.value)
     }
 
-    /// One warning for each active grant that raises a kernel bound.
+    /// One warning for each granted environment variable, and one for each grant that raises a
+    /// kernel bound.
     pub fn warnings(&self) -> Vec<String> {
-        self.granted_output_bounds
+        let allow = &self.env_allowlist;
+        let env = allow.value.iter().enumerate().map(|(i, name)| {
+            format!(
+                "grants.env-allowlist[{i}] passes `{name}`, with its value from the harness process, into the shell sandbox; set by {}",
+                allow.source
+            )
+        });
+        let bounds = self
+            .granted_output_bounds
             .iter()
             .filter(|(_, g)| g.value > DEFAULT_OUTPUT_BOUND)
             .map(|(id, g)| {
@@ -189,23 +172,36 @@ impl Config {
                     "grants.output-bounds.{id} raises the output bound of `{id}` from {DEFAULT_OUTPUT_BOUND} to {} bytes, set by {}",
                     g.value, g.source
                 )
-            })
-            .collect()
+            });
+        env.chain(bounds).collect()
     }
 }
 
-/// Merges the files over the built-in defaults, in the order given.
-pub(crate) fn merge(files: Vec<(Source, ReviewFile)>) -> Result<Config, ConfigError> {
-    let mut config = Config::default();
+/// Merges the files over the built-in defaults, in the order given: the Action inputs, the
+/// operator file, then repo config. `credential_envs` holds the credential variables that the
+/// operator sources bind, which no grant may pass to the shell.
+pub(crate) fn merge(
+    files: Vec<(Source, ReviewFile)>,
+    catalog: &Catalog,
+    credential_envs: &[EnvName],
+) -> Result<Config, ConfigError> {
+    let mut config = Config::defaults(catalog);
     for (source, file) in files {
-        apply(&mut config, file, &source)?;
+        apply(&mut config, file, &source, catalog)?;
     }
     check_required(&config)?;
+    check_filter_order(&config)?;
     check_output_bounds(&config)?;
+    check_env_allowlist(&config, credential_envs)?;
     Ok(config)
 }
 
-fn apply(config: &mut Config, file: ReviewFile, source: &Source) -> Result<(), ConfigError> {
+fn apply(
+    config: &mut Config,
+    file: ReviewFile,
+    source: &Source,
+    catalog: &Catalog,
+) -> Result<(), ConfigError> {
     if source.is_repo() {
         refuse_operator_only(&file, source)?;
     }
@@ -216,19 +212,34 @@ fn apply(config: &mut Config, file: ReviewFile, source: &Source) -> Result<(), C
                 continue;
             };
             let merged = config.plugins.get_mut(&kind).expect("every kind has sets");
-            for (list, into) in [
-                (&sets.enable, &mut merged.enable),
-                (&sets.disable, &mut merged.disable),
-                (&sets.require, &mut merged.require),
+            for (name, list, into, replaces_inputs) in [
+                ("enable", &sets.enable, &mut merged.enable, true),
+                ("disable", &sets.disable, &mut merged.disable, false),
+                ("require", &sets.require, &mut merged.require, true),
             ] {
-                for id in list.iter().flatten() {
+                let Some(list) = list else {
+                    continue;
+                };
+                check_ids(catalog, kind, name, list, source)?;
+                // Inside the operator layer the operator file's list wins over the Action
+                // inputs' list, even when it is empty. The disable lists add up instead, so
+                // `allow-bash: "false"` keeps the shell off.
+                if replaces_inputs && matches!(source, Source::OperatorFile(_)) {
+                    into.retain(|_, from| !matches!(from, Source::ActionInputs(_)));
+                }
+                for id in list {
                     into.entry(id.clone()).or_insert_with(|| source.clone());
                 }
             }
         }
-        // Each layer adds its own declarations; a path resolves against that layer's root.
-        for entry in plugins.load.into_iter().flatten() {
-            config.load.push(Sourced::new(entry, source));
+        if let Some(order) = plugins.filters.and_then(|f| f.order) {
+            check_ids(catalog, PluginKind::Filters, "order", &order, source)?;
+            config.filter_order = Some(Sourced::new(order, source));
+        }
+        // An ordered list: a later list replaces it, even an empty one. A path resolves against
+        // the root of the layer that names it.
+        if let Some(load) = plugins.load {
+            config.load = load.into_iter().map(|e| Sourced::new(e, source)).collect();
         }
     }
     if let Some(SettingsFile {
@@ -246,6 +257,7 @@ fn apply(config: &mut Config, file: ReviewFile, source: &Source) -> Result<(), C
         }
         for (id, bound) in output_bounds.into_iter().flatten() {
             let path = format!("settings.output-bounds.{id}");
+            check_tool(catalog, &id, source, &path)?;
             match config.output_bounds.get_mut(&id) {
                 Some(current) => set_limit(current, Some(bound), source, &path)?,
                 None => {
@@ -320,6 +332,7 @@ fn apply(config: &mut Config, file: ReviewFile, source: &Source) -> Result<(), C
             config.env_allowlist = Sourced::new(names, source);
         }
         for (id, bound) in output_bounds.into_iter().flatten() {
+            check_tool(catalog, &id, source, &format!("grants.output-bounds.{id}"))?;
             config
                 .granted_output_bounds
                 .insert(id, Sourced::new(bound, source));
@@ -329,6 +342,39 @@ fn apply(config: &mut Config, file: ReviewFile, source: &Source) -> Result<(), C
         config.repo_config_source = Sourced::new(choice, source);
     }
     Ok(())
+}
+
+/// Refuses an id that the catalog does not list under `kind`, so a typo such as `shel` cannot
+/// leave the shell on in silence.
+fn check_ids(
+    catalog: &Catalog,
+    kind: PluginKind,
+    list: &str,
+    ids: &[PluginId],
+    source: &Source,
+) -> Result<(), ConfigError> {
+    for (i, id) in ids.iter().enumerate() {
+        if let Some(refusal) = catalog.refusal(kind, id) {
+            return Err(ConfigError::at(
+                source,
+                format!("plugins.{}.{list}[{i}]", kind.key()),
+                refusal,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_tool(
+    catalog: &Catalog,
+    id: &PluginId,
+    source: &Source,
+    path: &str,
+) -> Result<(), ConfigError> {
+    match catalog.refusal(PluginKind::Tools, id) {
+        Some(refusal) => Err(ConfigError::at(source, path, refusal)),
+        None => Ok(()),
+    }
 }
 
 /// Sets a limit. The operator layer may raise or lower it; the repo layer may only lower it.
@@ -356,7 +402,8 @@ fn set_limit<T: PartialOrd + Display>(
     Ok(())
 }
 
-/// The keys that only the operator layer may set.
+/// The keys that only the operator layer may set. The parser has already refused a `null` or
+/// empty value for each, so a repo file cannot name one and pass.
 fn refuse_operator_only(file: &ReviewFile, source: &Source) -> Result<(), ConfigError> {
     let operator_only = |path: &str| {
         ConfigError::at(
@@ -403,6 +450,49 @@ fn check_required(config: &Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// `plugins.filters.order` names each enabled filter once and no other filter. The error names
+/// the layer that set the order, and the layer of a disable that clashes with it.
+fn check_filter_order(config: &Config) -> Result<(), ConfigError> {
+    let Some(order) = &config.filter_order else {
+        return Ok(());
+    };
+    let sets = config.sets(PluginKind::Filters);
+    let mut seen = BTreeMap::new();
+    for (i, id) in order.value.iter().enumerate() {
+        let path = format!("plugins.filters.order[{i}]");
+        if let Some(first) = seen.insert(id, i) {
+            return Err(ConfigError::at(
+                &order.source,
+                path,
+                format!("`{id}` is already at position {first}; name each filter once"),
+            ));
+        }
+        if let Some(disabled_by) = sets.disable.get(id) {
+            return Err(ConfigError::at(
+                &order.source,
+                path,
+                format!(
+                    "`{id}` is disabled by {disabled_by}, so the order cannot name it; remove it from this list or from that disable"
+                ),
+            ));
+        }
+    }
+    let enabled = sets.enable.keys().chain(sets.require.keys());
+    if let Some(missing) = enabled
+        .into_iter()
+        .find(|id| sets.is_active(id.as_str()) && !seen.contains_key(id))
+    {
+        return Err(ConfigError::at(
+            &order.source,
+            "plugins.filters.order",
+            format!(
+                "the enabled filter `{missing}` is missing; name every enabled filter once, in the order they run"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A `settings` output bound may only lower the kernel bound.
 fn check_output_bounds(config: &Config) -> Result<(), ConfigError> {
     for (id, bound) in &config.output_bounds {
@@ -419,4 +509,98 @@ fn check_output_bounds(config: &Config) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+/// The words of the repo's secret-name rule, `SECRET_ENV_VAR_PATTERN` in `bytemark/common.py`.
+pub(crate) const SECRET_NAME_WORDS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PAT",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "AUTH",
+];
+
+/// The GitHub and runner token names, from the variables that `bytemark/run_opencode.py` strips.
+pub(crate) const TOKEN_NAMES: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+];
+
+/// The repo's secret-name rule for a name that [`EnvName`] already limits to `A-Z`, `0-9` and
+/// `_`: one `_`-separated part is a secret word, or the name ends in `_KEY` or `_KEY_ID`.
+pub(crate) fn is_secret_name(name: &str) -> bool {
+    name.split('_')
+        .any(|part| SECRET_NAME_WORDS.contains(&part))
+        || name.ends_with("_KEY")
+        || name.ends_with("_KEY_ID")
+}
+
+/// `grants.env-allowlist` may not name a credential binding, a GitHub or runner token, or a name
+/// that the secret-name rule matches. v1 has no override.
+fn check_env_allowlist(config: &Config, credential_envs: &[EnvName]) -> Result<(), ConfigError> {
+    let allow = &config.env_allowlist;
+    for (i, name) in allow.value.iter().enumerate() {
+        let reason = if credential_envs.contains(name) {
+            "is the `credential-env` of a provider in the operator layer"
+        } else if TOKEN_NAMES.contains(&name.as_str()) {
+            "is a GitHub or runner token"
+        } else if is_secret_name(name.as_str()) {
+            "matches the secret-name rule"
+        } else {
+            continue;
+        };
+        return Err(ConfigError::at(
+            &allow.source,
+            format!("grants.env-allowlist[{i}]"),
+            format!(
+                "`{name}` {reason}, and no grant passes a secret into the shell sandbox; remove it from this list"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rule must match the repo's: if `bytemark/common.py` changes its pattern, change
+    /// `SECRET_NAME_WORDS` and `is_secret_name` with it, then this literal.
+    #[test]
+    fn the_secret_name_rule_matches_the_python_pattern() {
+        let common = include_str!("../../../../../bytemark/common.py");
+        let pattern = r#"SECRET_ENV_VAR_PATTERN = r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS?|AUTH)(?:_|$)|_KEY(?:_ID)?$""#;
+        assert!(
+            common.contains(pattern),
+            "bytemark/common.py changed SECRET_ENV_VAR_PATTERN"
+        );
+        for name in [
+            "GITHUB_TOKEN",
+            "TOKEN",
+            "MY_SECRET_VALUE",
+            "PAT",
+            "DB_CREDENTIAL",
+            "DB_CREDENTIALS",
+            "AUTH_HEADER",
+            "OPENCODE_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "_KEY",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in [
+            "RUST_LOG", "KEY", "KEYS", "MONKEY", "TOKENS", "PATH", "AUTHOR", "KEY_ID",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+        for name in TOKEN_NAMES {
+            assert!(EnvName::try_from(name.to_string()).is_ok(), "{name}");
+        }
+    }
 }

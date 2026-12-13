@@ -8,6 +8,7 @@
 //!
 //! Every error names the key path, the file and the layer. Only [`yaml`] names the YAML crate.
 
+mod catalog;
 mod merge;
 mod render;
 mod types;
@@ -16,10 +17,11 @@ mod yaml;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub use catalog::Catalog;
 pub use merge::{Config, KindSets, Retry, Sourced};
 pub use types::{
-    Chain, Duration, EnvName, LoadEntry, ModelId, Origin, PluginId, PluginKind, PluginSets,
-    PluginsFile, ProviderEntry, RepoConfigSource, ReviewFile, Tier,
+    Chain, Duration, EnvName, FilterSets, LoadEntry, ModelId, Origin, PluginId, PluginKind,
+    PluginSets, PluginsFile, ProviderEntry, RepoConfigSource, ReviewFile, Tier,
 };
 pub use yaml::{BUDGET_MAX_ALIASES, BUDGET_MAX_DEPTH, BUDGET_MAX_EVENTS, BUDGET_MAX_NODES};
 
@@ -31,8 +33,12 @@ pub const MAX_FILE_BYTES: u64 = 16 * 1024;
 
 /// The kernel's output bound for a tool, in bytes, when no operator grant changes it.
 ///
-/// No decision sets this number yet (harness v1 spec, "Further notes"). The `settings` bounds
-/// may only lower it, and only an operator `grants.output-bounds` entry raises it.
+/// Provisional: no decision sets this number yet (harness v1 spec, "Further notes"), so it may
+/// change before the first release. It bounds one tool's output. It is not the provisional 4 KiB
+/// cut of a run-event text field that #58 adds, and it is not [`MAX_FILE_BYTES`], although both
+/// are 16 KiB today. The
+/// `settings` bounds may only lower it, and only an operator `grants.output-bounds` entry
+/// raises it.
 pub const DEFAULT_OUTPUT_BOUND: u64 = 16 * 1024;
 
 /// Where a value or a file came from.
@@ -151,25 +157,58 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Reads each given file and merges the layers. The first error stops the load.
-pub fn load(sources: &Sources) -> Result<Config, ConfigError> {
-    let mut layers = Vec::new();
+/// What [`load`] found.
+#[derive(Debug)]
+pub struct Loaded {
+    /// The credential variables that the operator file and the Action inputs bind, from each of
+    /// the two that parsed, even when a later step fails or the operator file's `providers`
+    /// replaces the inputs' list. Only these trusted sources name credentials: repo config never
+    /// does. The caller reads these variables to remove their values from every line it prints.
+    pub credential_envs: Vec<EnvName>,
+    /// The merged config, or the first error.
+    pub config: Result<Config, ConfigError>,
+}
+
+/// Reads each given file and merges the layers over the defaults that `catalog` gives. The
+/// operator sources are read first, so their credential bindings are known before repo config
+/// is opened. The first error stops the load.
+pub fn load(sources: &Sources, catalog: &Catalog) -> Loaded {
     // The Action inputs go first, so the operator file merges over them and wins.
-    if let Some(path) = &sources.action_inputs {
-        layers.push(Source::ActionInputs(path.clone()));
+    let operator: Vec<(Source, Result<ReviewFile, ConfigError>)> = [
+        sources.action_inputs.clone().map(Source::ActionInputs),
+        sources.operator_file.clone().map(Source::OperatorFile),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|source| {
+        let file = yaml::read_file(&source);
+        (source, file)
+    })
+    .collect();
+    let mut credential_envs: Vec<EnvName> = operator
+        .iter()
+        .filter_map(|(_, file)| file.as_ref().ok()?.providers.as_ref())
+        .flatten()
+        .filter_map(|p| p.credential_env.clone())
+        .collect();
+    credential_envs.sort();
+    credential_envs.dedup();
+    let config = (|| {
+        let mut files = Vec::with_capacity(3);
+        for (source, file) in operator {
+            files.push((source, file?));
+        }
+        if let Some(path) = &sources.repo_file {
+            let source = Source::Repo(path.clone());
+            let file = yaml::read_file(&source)?;
+            files.push((source, file));
+        }
+        merge::merge(files, catalog, &credential_envs)
+    })();
+    Loaded {
+        credential_envs,
+        config,
     }
-    if let Some(path) = &sources.operator_file {
-        layers.push(Source::OperatorFile(path.clone()));
-    }
-    if let Some(path) = &sources.repo_file {
-        layers.push(Source::Repo(path.clone()));
-    }
-    let mut files = Vec::with_capacity(layers.len());
-    for source in layers {
-        let file = yaml::read_file(&source)?;
-        files.push((source, file));
-    }
-    merge::merge(files)
 }
 
 /// Parses one `review.yaml` text. `source` only labels the errors.
@@ -211,7 +250,7 @@ fn sort_keys(value: serde_json::Value) -> serde_json::Value {
 }
 
 /// Escapes control characters, so a value from a file stays on one log line.
-pub(crate) fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     if !text.chars().any(char::is_control) {
         return text.to_string();
     }

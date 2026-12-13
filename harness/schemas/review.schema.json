@@ -36,6 +36,48 @@
       "pattern": "^[A-Z_][A-Z0-9_]*$",
       "type": "string"
     },
+    "FilterSets": {
+      "additionalProperties": false,
+      "description": "The filter sets, and the order in which the filters run.",
+      "properties": {
+        "disable": {
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "enable": {
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "order": {
+          "description": "The execution order of the filters, first filter first. It names every enabled filter once\nand no other filter. A later layer's list replaces it, and inside the operator layer the\noperator file's list replaces the Action inputs' list. With no list, the filters run in\nthe binary's registry order.",
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "require": {
+          "description": "Operator layer only. Nothing can disable a required plugin. It cannot be `null` or empty.",
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "GrantsFile": {
       "additionalProperties": false,
       "description": "The grants from the #13 amendment: environment allowlist extensions and output bounds.",
@@ -177,7 +219,7 @@
     },
     "PluginSets": {
       "additionalProperties": false,
-      "description": "The `enable`, `disable` and `require` sets of one plugin kind. Every layer adds to them, and a\ndisable from any layer wins over an enable.",
+      "description": "The `enable`, `disable` and `require` sets of one plugin kind. Every layer adds to them, and a\ndisable from any layer wins over an enable. Inside the operator layer, the operator file's\n`enable` or `require` list replaces the Action inputs' list, and the two `disable` lists add\nup.",
       "properties": {
         "disable": {
           "items": {
@@ -198,14 +240,11 @@
           ]
         },
         "require": {
-          "description": "Operator layer only. Nothing can disable a required plugin.",
+          "description": "Operator layer only. Nothing can disable a required plugin. It cannot be `null` or empty.",
           "items": {
             "$ref": "#/$defs/PluginId"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         }
       },
       "type": "object"
@@ -227,7 +266,7 @@
         "filters": {
           "anyOf": [
             {
-              "$ref": "#/$defs/PluginSets"
+              "$ref": "#/$defs/FilterSets"
             },
             {
               "type": "null"
@@ -245,7 +284,7 @@
           ]
         },
         "load": {
-          "description": "Declarative plugins, each named by a path. Config is data only, so no entry may name a\nprocess plugin, a dynamic library or a command.",
+          "description": "Declarative plugins, each named by a path. Config is data only, so no entry may name a\nprocess plugin, a dynamic library or a command. An ordered list: a later layer's list,\neven an empty one, replaces it, and inside the operator layer the operator file's list\nreplaces the Action inputs' list.",
           "items": {
             "$ref": "#/$defs/LoadEntry"
           },
@@ -428,15 +467,8 @@
   "description": "The ByteMark harness config for one layer.",
   "properties": {
     "grants": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/GrantsFile"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Operator layer only: the grants that relax a kernel safety rule."
+      "$ref": "#/$defs/GrantsFile",
+      "description": "Operator layer only: the grants that relax a kernel safety rule. It cannot be `null` or\nempty."
     },
     "models": {
       "anyOf": [
@@ -461,25 +493,15 @@
       "description": "Which plugins are on, and the declarative plugins to load."
     },
     "providers": {
-      "description": "Operator layer only: the provider origins and their credential bindings.",
+      "description": "Operator layer only: the provider origins and their credential bindings. It cannot be\n`null` or empty, so a repo file cannot hide the key.",
       "items": {
         "$ref": "#/$defs/ProviderEntry"
       },
-      "type": [
-        "array",
-        "null"
-      ]
+      "type": "array"
     },
     "repo-config-source": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/RepoConfigSource"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Operator layer only: where repo config comes from, `base` (the default) or `head`."
+      "$ref": "#/$defs/RepoConfigSource",
+      "description": "Operator layer only: where repo config comes from, `base` (the default) or `head`. It\ncannot be `null` or empty."
     },
     "settings": {
       "anyOf": [

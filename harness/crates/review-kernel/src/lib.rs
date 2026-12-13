@@ -72,16 +72,28 @@ impl Registered {
 }
 
 /// The registry entries that the config leaves on: every provider, and each other plugin whose
-/// kind's sets make it active.
+/// kind's sets make it active. With `plugins.filters.order` set, the filters come in that order,
+/// which is the order they run in; the loader has checked that it names each active filter once.
+/// The host keeps each slot kind in its own list, so only the order among filters matters.
 pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
-    registry
+    let mut entries: Vec<Registered> = registry
         .into_iter()
         .filter(|entry| {
             entry
                 .config_kind()
                 .is_none_or(|kind| config.is_active(kind, entry.id()))
         })
-        .collect()
+        .collect();
+    if let Some(order) = &config.filter_order {
+        // A stable sort: other plugins keep their registry order.
+        entries.sort_by_key(|entry| match entry.config_kind() {
+            Some(PluginKind::Filters) => {
+                order.value.iter().position(|id| id.as_str() == entry.id())
+            }
+            _ => None,
+        });
+    }
+    entries
 }
 
 /// Why the host refused a plugin.

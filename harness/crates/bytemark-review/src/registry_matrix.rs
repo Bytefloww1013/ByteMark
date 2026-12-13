@@ -1,18 +1,21 @@
 //! FF-0003-7: turning off any one plugin leaves a working review.
 //!
-//! The matrix reads the same `registry()` that a run uses, so each plugin joins it when it joins
-//! the registry. `PluginSlot::config_kind` matches every slot, so a new kind of plugin cannot
-//! skip it. Providers have no `plugins` block: the run picks one by id, so they are not rows.
+//! The matrix reads the same `registry()` and `catalog()` that a run uses, so each plugin joins it
+//! when it joins the registry. `PluginSlot::config_kind` matches every slot, so a new kind of
+//! plugin cannot skip it. Providers have no `plugins` block: the run picks one by id, so they are
+//! not rows.
 //!
-//! A required plugin cannot be turned off. For each one (the built-in defaults require the
-//! `budget` Guard and the `schema` filter), a disable from each source must fail the run with
-//! exit 2 and an error that names the key path, the file and the layer.
+//! A required plugin cannot be turned off. For each one in the catalog (the built-in defaults
+//! require the `budget` Guard and the `schema` filter), a disable from each source must fail the
+//! run with exit 2 and an error that names the key path, the file and the layer.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use review_kernel::config::{Config, PluginKind};
+
+use crate::secrets::Secrets;
 
 use super::*;
 
@@ -72,27 +75,46 @@ fn rows() -> BTreeSet<(PluginKind, String)> {
         .filter_map(|e| e.config_kind().map(|kind| (kind, e.id().to_string())))
         .collect();
     assert!(!rows.is_empty(), "the registry lists no plugin to turn off");
-    let defaults = Config::default();
+    let catalog = catalog(&registry);
+    let defaults = Config::defaults(&catalog);
     for (kind, id) in &rows {
         assert!(
             defaults.is_active(*kind, id),
             "the built-in defaults leave `{id}` off, so turning it off tests nothing"
         );
     }
-    for kind in PluginKind::ALL {
-        for id in defaults.sets(kind).require.keys() {
-            rows.insert((kind, id.to_string()));
-        }
+    for (kind, id) in catalog.required() {
+        rows.insert((kind, id.to_string()));
     }
     rows
 }
 
 fn is_required(kind: PluginKind, id: &str) -> bool {
-    Config::default()
-        .sets(kind)
-        .require
-        .keys()
-        .any(|k| k.as_str() == id)
+    let case = Case::new();
+    let registry = registry(&case.args(Sources::default())).unwrap();
+    catalog(&registry)
+        .required()
+        .any(|(k, r)| k == kind && r.as_str() == id)
+}
+
+#[test]
+fn the_reserved_ids_are_not_registered_and_the_required_ids_are_known() {
+    let case = Case::new();
+    let registry = registry(&case.args(Sources::default())).unwrap();
+    for (kind, ids) in RESERVED {
+        for id in *ids {
+            assert!(
+                !registry
+                    .iter()
+                    .any(|e| e.config_kind() == Some(*kind) && e.id() == *id),
+                "`{id}` is in the registry; remove it from RESERVED"
+            );
+        }
+    }
+    let catalog = catalog(&registry);
+    for (kind, id) in REQUIRED {
+        assert!(catalog.ids(*kind).any(|k| k.as_str() == *id), "{id}");
+    }
 }
 
 #[test]
@@ -119,14 +141,23 @@ fn ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review() {
 fn check_row(kind: PluginKind, id: &str) {
     let case = Case::new();
     let operator = case.file("operator.yaml", &disable(kind, id));
-    let mut log = Vec::new();
-    let result = run(
-        &case.args(Sources {
-            operator_file: Some(operator),
-            ..Sources::default()
-        }),
-        &mut log,
+    let args = case.args(Sources {
+        operator_file: Some(operator),
+        ..Sources::default()
+    });
+    // The plugin leaves the active registry, not only the printed config.
+    let registry = registry(&args).unwrap();
+    let config = config::load(&args.config, &catalog(&registry))
+        .config
+        .unwrap();
+    assert!(
+        !review_kernel::active(registry, &config)
+            .iter()
+            .any(|e| e.config_kind() == Some(kind) && e.id() == id),
+        "`{id}` is still active"
     );
+    let mut log = Vec::new();
+    let result = run(&args, &mut log, &mut Secrets::default());
     let log = String::from_utf8(log).unwrap();
     let wrote = match result {
         Ok(wrote) => wrote,
@@ -168,7 +199,9 @@ fn check_required_row(kind: PluginKind, id: &str) {
                 ..Sources::default()
             },
         };
-        let Err((code, message)) = run(&case.args(config), &mut Vec::new()) else {
+        let Err((code, message)) =
+            run(&case.args(config), &mut Vec::new(), &mut Secrets::default())
+        else {
             panic!("a disable of the required `{id}` in {name} loaded");
         };
         assert_eq!(code, EXIT_INVALID_INPUT, "{message}");

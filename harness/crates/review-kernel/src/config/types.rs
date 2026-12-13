@@ -33,14 +33,32 @@ pub struct ReviewFile {
     /// The model chains and the retry limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<ModelsFile>,
-    /// Operator layer only: the provider origins and their credential bindings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Operator layer only: the provider origins and their credential bindings. It cannot be
+    /// `null` or empty, so a repo file cannot hide the key.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Vec<ProviderEntry>")]
     pub providers: Option<Vec<ProviderEntry>>,
-    /// Operator layer only: the grants that relax a kernel safety rule.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Operator layer only: the grants that relax a kernel safety rule. It cannot be `null` or
+    /// empty.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "GrantsFile")]
     pub grants: Option<GrantsFile>,
-    /// Operator layer only: where repo config comes from, `base` (the default) or `head`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Operator layer only: where repo config comes from, `base` (the default) or `head`. It
+    /// cannot be `null` or empty.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "RepoConfigSource")]
     pub repo_config_source: Option<RepoConfigSource>,
 }
 
@@ -55,32 +73,36 @@ pub struct PluginsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guards: Option<PluginSets>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filters: Option<PluginSets>,
+    pub filters: Option<FilterSets>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sinks: Option<PluginSets>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observers: Option<PluginSets>,
     /// Declarative plugins, each named by a path. Config is data only, so no entry may name a
-    /// process plugin, a dynamic library or a command.
+    /// process plugin, a dynamic library or a command. An ordered list: a later layer's list,
+    /// even an empty one, replaces it, and inside the operator layer the operator file's list
+    /// replaces the Action inputs' list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Vec<LoadEntry>>,
 }
 
 impl PluginsFile {
-    pub(crate) fn sets(&self, kind: PluginKind) -> Option<&PluginSets> {
+    pub(crate) fn sets(&self, kind: PluginKind) -> Option<PluginSets> {
         match kind {
-            PluginKind::Tools => self.tools.as_ref(),
-            PluginKind::ContextPacks => self.context_packs.as_ref(),
-            PluginKind::Guards => self.guards.as_ref(),
-            PluginKind::Filters => self.filters.as_ref(),
-            PluginKind::Sinks => self.sinks.as_ref(),
-            PluginKind::Observers => self.observers.as_ref(),
+            PluginKind::Tools => self.tools.clone(),
+            PluginKind::ContextPacks => self.context_packs.clone(),
+            PluginKind::Guards => self.guards.clone(),
+            PluginKind::Filters => self.filters.as_ref().map(FilterSets::sets),
+            PluginKind::Sinks => self.sinks.clone(),
+            PluginKind::Observers => self.observers.clone(),
         }
     }
 }
 
 /// The `enable`, `disable` and `require` sets of one plugin kind. Every layer adds to them, and a
-/// disable from any layer wins over an enable.
+/// disable from any layer wins over an enable. Inside the operator layer, the operator file's
+/// `enable` or `require` list replaces the Action inputs' list, and the two `disable` lists add
+/// up.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PluginSets {
@@ -88,9 +110,62 @@ pub struct PluginSets {
     pub enable: Option<Vec<PluginId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable: Option<Vec<PluginId>>,
-    /// Operator layer only. Nothing can disable a required plugin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Operator layer only. Nothing can disable a required plugin. It cannot be `null` or empty.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Vec<PluginId>")]
     pub require: Option<Vec<PluginId>>,
+}
+
+/// The filter sets, and the order in which the filters run.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FilterSets {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable: Option<Vec<PluginId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable: Option<Vec<PluginId>>,
+    /// Operator layer only. Nothing can disable a required plugin. It cannot be `null` or empty.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Vec<PluginId>")]
+    pub require: Option<Vec<PluginId>>,
+    /// The execution order of the filters, first filter first. It names every enabled filter once
+    /// and no other filter. A later layer's list replaces it, and inside the operator layer the
+    /// operator file's list replaces the Action inputs' list. With no list, the filters run in
+    /// the binary's registry order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<PluginId>>,
+}
+
+impl FilterSets {
+    fn sets(&self) -> PluginSets {
+        PluginSets {
+            enable: self.enable.clone(),
+            disable: self.disable.clone(),
+            require: self.require.clone(),
+        }
+    }
+}
+
+/// Reads a key that the file names. `null` and an empty value are errors, so a file cannot name
+/// a key and still read as if it left the key out. A missing key stays `None` through
+/// `#[serde(default)]`.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(de::Error::custom(
+            "this key cannot be `null` or empty; leave it out or give it a value",
+        )),
+    }
 }
 
 /// A plugin kind that the `plugins` block turns on and off. Providers are not a kind here: the
@@ -114,6 +189,18 @@ impl PluginKind {
         PluginKind::Sinks,
         PluginKind::Observers,
     ];
+
+    /// One plugin of the kind, as messages name it.
+    pub fn noun(self) -> &'static str {
+        match self {
+            PluginKind::Tools => "tool",
+            PluginKind::ContextPacks => "context pack",
+            PluginKind::Guards => "guard",
+            PluginKind::Filters => "filter",
+            PluginKind::Sinks => "sink",
+            PluginKind::Observers => "observer",
+        }
+    }
 
     /// The kind's key under `plugins`.
     pub fn key(self) -> &'static str {
@@ -174,6 +261,34 @@ fn code_kind(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Why a load entry key is refused, or `None` for a declarative kind.
+fn load_key_refusal(key: &str) -> Option<String> {
+    if let Some(what) = code_kind(key) {
+        return Some(format!(
+            "`{key}` {what}; config is data only, so it can load only a profile, a skill, rules or catalog rows"
+        ));
+    }
+    if LoadEntry::KINDS.contains(&key) {
+        return None;
+    }
+    Some(format!(
+        "unknown load kind `{key}`; expected one of {}",
+        LoadEntry::KINDS.join(", ")
+    ))
+}
+
+/// Fails as it reads a map value, so the error path ends in that value's key, such as
+/// `plugins.load[0].command`.
+struct Refuse(String);
+
+impl<'de> de::DeserializeSeed<'de> for Refuse {
+    type Value = std::convert::Infallible;
+
+    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<Self::Value, D::Error> {
+        Err(de::Error::custom(self.0))
+    }
+}
+
 impl<'de> Deserialize<'de> for LoadEntry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct EntryVisitor;
@@ -191,31 +306,28 @@ impl<'de> Deserialize<'de> for LoadEntry {
                         "a load entry needs one key: profile, skill, rules or catalog",
                     ));
                 };
-                if let Some(what) = code_kind(&key) {
-                    return Err(de::Error::custom(format_args!(
-                        "`{key}` {what}; config is data only, so it can load only a profile, a skill, rules or catalog rows"
-                    )));
+                if let Some(refusal) = load_key_refusal(&key) {
+                    match map.next_value_seed(Refuse(refusal))? {}
                 }
                 let path: String = map.next_value()?;
                 let entry = match key.as_str() {
                     "profile" => LoadEntry::Profile(path),
                     "skill" => LoadEntry::Skill(path),
                     "rules" => LoadEntry::Rules(path),
-                    "catalog" => LoadEntry::Catalog(path),
-                    _ => {
-                        return Err(de::Error::custom(format_args!(
-                            "unknown load kind `{key}`; expected one of {}",
-                            LoadEntry::KINDS.join(", ")
-                        )));
-                    }
+                    _ => LoadEntry::Catalog(path),
                 };
                 if entry.path().is_empty() {
                     return Err(de::Error::custom("the path is empty"));
                 }
-                if map.next_key::<String>()?.is_some() {
-                    return Err(de::Error::custom(
-                        "a load entry has exactly one key; give each plugin its own entry",
-                    ));
+                // A second key is refused too, and a code key with its own message, so the
+                // error names the key to remove.
+                if let Some(second) = map.next_key::<String>()? {
+                    let refusal = match code_kind(&second) {
+                        Some(_) => load_key_refusal(&second).unwrap_or_default(),
+                        None => "a load entry has exactly one key; give each plugin its own entry"
+                            .to_string(),
+                    };
+                    match map.next_value_seed(Refuse(refusal))? {}
                 }
                 Ok(entry)
             }

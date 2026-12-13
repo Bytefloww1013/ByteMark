@@ -4,10 +4,13 @@
 //! config. A failed run writes no result and runs no sink. An output directory that already holds
 //! `result.json` or `review-body.md` is invalid input, and the run leaves it as it was.
 //!
-//! Each run prints the merged config to stderr, with the source of each value.
+//! Each run prints the merged config to stderr, with the source of each value. Every line the
+//! run prints passes one redactor, which removes the values of the credential variables that the
+//! operator layer binds.
 
 #[cfg(all(test, feature = "test-provider"))]
 mod registry_matrix;
+mod secrets;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -15,8 +18,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use plugin_api::{Form, PluginError, Request};
-use review_kernel::config::{self, Config, Sources};
+use review_kernel::config::{self, Catalog, Config, PluginKind, Sources, escape};
 use review_kernel::{Host, PluginSlot, Registered, RunError};
+
+use secrets::Secrets;
 
 const EXIT_REVIEW_FAILED: u8 = 1;
 const EXIT_INVALID_INPUT: u8 = 2;
@@ -147,27 +152,99 @@ fn test_providers(_args: &Args) -> Result<Option<Registered>, String> {
     Ok(None)
 }
 
-/// Prints the merged config, then any grant warning. A closed log stream is ignored.
-fn print_config(log: &mut dyn Write, config: &Config) {
-    // Config holds only the names of credential variables; their values are removed if they
-    // appear anywhere.
-    let secrets: Vec<String> = config
-        .providers
-        .value
-        .iter()
-        .filter_map(|p| p.credential_env.as_ref())
-        .filter_map(|name| std::env::var(name.as_str()).ok())
-        .collect();
-    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let _ = writeln!(
+/// The v1 plugins that this binary does not build yet, from the spec's "Every v1 plugin" table.
+/// Config may name them, and they do nothing. When one joins the registry, remove it here.
+const RESERVED: &[(PluginKind, &[&str])] = &[
+    (
+        PluginKind::Tools,
+        &[
+            "read",
+            "grep",
+            "find",
+            "diff",
+            "git-log",
+            "git-blame",
+            "github-pr",
+            "jq",
+            "shell",
+        ],
+    ),
+    (PluginKind::ContextPacks, &["pr-context"]),
+    (PluginKind::Guards, &["budget"]),
+    (PluginKind::Filters, &["in-diff"]),
+    (PluginKind::Observers, &["usage-log"]),
+];
+
+/// The plugins that the built-in defaults require. Nothing can disable them.
+const REQUIRED: &[(PluginKind, &str)] = &[
+    (PluginKind::Guards, "budget"),
+    (PluginKind::Filters, "schema"),
+];
+
+/// The plugin ids that config may name: each registered plugin with a `plugins` block, and the
+/// reserved v1 ids. The defaults, the id checks, `active` and FF-0003-7 all read it.
+fn catalog(registry: &[Registered]) -> Catalog {
+    let mut catalog = Catalog::default();
+    for entry in registry {
+        if let Some(kind) = entry.config_kind() {
+            catalog.add(kind, entry.id());
+        }
+    }
+    for (kind, ids) in RESERVED {
+        for id in *ids {
+            catalog.add(*kind, id);
+        }
+    }
+    for (kind, id) in REQUIRED {
+        catalog.require(*kind, id);
+    }
+    catalog
+}
+
+/// Writes one line with every secret value removed and control characters escaped. A closed
+/// stream is ignored, so it cannot change the status of the review.
+fn say(out: &mut dyn Write, secrets: &Secrets, text: &str) {
+    let _ = writeln!(out, "{}", escape(&secrets.redact(text)));
+}
+
+/// Prints the merged config, the reserved plugins that the config leaves on, then each grant
+/// warning.
+fn print_config(log: &mut dyn Write, secrets: &Secrets, config: &Config, registry: &[Registered]) {
+    say(
         log,
-        "bytemark-review: merged config, secrets removed. After each `#` is the source of the value:"
+        secrets,
+        "bytemark-review: merged config, secrets removed. After each `#` is the source of the value:",
     );
-    for line in config.render(&secrets) {
-        let _ = writeln!(log, "  {line}");
+    for line in config.render() {
+        say(log, secrets, &format!("  {line}"));
+    }
+    let unbuilt: Vec<String> = RESERVED
+        .iter()
+        .flat_map(|(kind, ids)| ids.iter().map(move |id| (*kind, *id)))
+        .filter(|(kind, id)| {
+            config.is_active(*kind, id)
+                && !registry
+                    .iter()
+                    .any(|e| e.config_kind() == Some(*kind) && e.id() == *id)
+        })
+        .map(|(kind, id)| format!("{}.{id}", kind.key()))
+        .collect();
+    if !unbuilt.is_empty() {
+        say(
+            log,
+            secrets,
+            &format!(
+                "bytemark-review: not built into this binary yet, so they do not run: {}",
+                unbuilt.join(", ")
+            ),
+        );
     }
     for warning in config.warnings() {
-        let _ = writeln!(log, "bytemark-review: warning: {warning}");
+        say(
+            log,
+            secrets,
+            &format!("bytemark-review: warning: {warning}"),
+        );
     }
 }
 
@@ -178,15 +255,22 @@ enum Wrote {
     Nothing,
 }
 
-fn run(args: &Args, log: &mut dyn Write) -> Result<Wrote, (u8, String)> {
+/// Runs one review. It sets `secrets` as soon as the operator layer names its credential
+/// variables, so the caller can remove them from the final message too.
+fn run(args: &Args, log: &mut dyn Write, secrets: &mut Secrets) -> Result<Wrote, (u8, String)> {
     let invalid = |message: String| (EXIT_INVALID_INPUT, message);
-    let config = config::load(&args.config).map_err(|e| invalid(format!("invalid config: {e}")))?;
-    print_config(log, &config);
+    let registry = registry(args).map_err(invalid)?;
+    let loaded = config::load(&args.config, &catalog(&registry));
+    *secrets = Secrets::from_env(&loaded.credential_envs);
+    let config = loaded
+        .config
+        .map_err(|e| invalid(format!("invalid config: {e}")))?;
+    print_config(log, secrets, &config, &registry);
     // Refuse a reused output directory before the review starts, so a failed run cannot leave
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
-    let registry = review_kernel::active(registry(args).map_err(invalid)?, &config);
+    let registry = review_kernel::active(registry, &config);
     let wrote = if registry.iter().any(|e| e.id() == plugin_json_file::ID) {
         Wrote::Files
     } else {
@@ -220,25 +304,31 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_INVALID_INPUT);
         }
     };
-    match run(&args, &mut io::stderr()) {
+    let mut secrets = Secrets::default();
+    match run(&args, &mut io::stderr(), &mut secrets) {
         Ok(Wrote::Files) => {
-            let _ = writeln!(
-                io::stdout(),
+            let text = format!(
                 "bytemark-review: wrote {} and {}",
                 args.out_dir.join(plugin_json_file::RESULT_FILE).display(),
                 args.out_dir.join(plugin_json_file::BODY_FILE).display()
             );
+            say(&mut io::stdout(), &secrets, &text);
             ExitCode::SUCCESS
         }
         Ok(Wrote::Nothing) => {
-            let _ = writeln!(
-                io::stdout(),
-                "bytemark-review: the review finished, but no sink is on, so it wrote no file"
+            say(
+                &mut io::stdout(),
+                &secrets,
+                "bytemark-review: the review finished, but no sink is on, so it wrote no file",
             );
             ExitCode::SUCCESS
         }
         Err((code, message)) => {
-            let _ = writeln!(io::stderr(), "bytemark-review: {message}");
+            say(
+                &mut io::stderr(),
+                &secrets,
+                &format!("bytemark-review: {message}"),
+            );
             ExitCode::from(code)
         }
     }
