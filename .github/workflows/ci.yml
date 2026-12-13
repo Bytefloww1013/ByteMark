@@ -143,7 +143,7 @@ jobs:
         if: steps.selector.outputs.run == 'true'
         run: |
           cargo tree --manifest-path harness/Cargo.toml -p bytemark-review -e normal --locked > "$RUNNER_TEMP/tree.txt"
-          if grep -q plugin-fake-provider "$RUNNER_TEMP/tree.txt"; then
+          if [[ $(<"$RUNNER_TEMP/tree.txt") == *plugin-fake-provider* ]]; then
             echo "::error::A default build of bytemark-review links plugin-fake-provider."
             exit 1
           fi

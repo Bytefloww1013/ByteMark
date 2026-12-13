@@ -159,6 +159,9 @@ class SelectorTests(unittest.TestCase):
     def test_each_shared_path_runs(self) -> None:
         for i, path in enumerate(
             (
+                ".github/workflows/ci.yml",
+                ".github/scripts/harness_select.py",
+                "tests/test_harness_crate_graph.py",
                 "harness/Cargo.toml",
                 "agents/new.md",
                 "skills/review/SKILL.md",

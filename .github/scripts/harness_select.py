@@ -19,6 +19,10 @@ from typing import Mapping
 # ADR-0002 invariant 6, plus the Action normalizer and the shared result-block schema (#57).
 SHARED_PREFIXES = (b"harness/", b"agents/", b"skills/", b"workflows/")
 SHARED_FILES = (
+    # Changes to the harness job and the checks it runs must exercise them, too.
+    b".github/workflows/ci.yml",
+    b".github/scripts/harness_select.py",
+    b"tests/test_harness_crate_graph.py",
     b"bytemark/post_review.py",
     b"bytemark/run_opencode.py",
     b"schemas/review-result.schema.json",
