@@ -352,7 +352,7 @@ impl Operator {
         let base_keys = match &base {
             Some(text) => keys(&yaml::parse_review_file(text, &source).map_err(|mut e| {
                 e.message = format!(
-                    "{} (in the base commit's copy, which the PR head's copy is compared with)",
+                    "{} (in the base commit's copy, which `repo-config-source: head` compares with the PR head)",
                     e.message
                 );
                 e
@@ -360,7 +360,14 @@ impl Operator {
             None => BTreeMap::new(),
         };
         let head_keys = match &head {
-            Some(text) => keys(&yaml::parse_review_file(text, &source)?),
+            Some(text) => keys(&yaml::parse_review_file(text, &source).map_err(|mut e| {
+                e.message = format!(
+                    "{} (in the PR head commit {}'s copy, which `repo-config-source: head` selects)",
+                    e.message,
+                    repo.head().short()
+                );
+                e
+            })?),
             None => BTreeMap::new(),
         };
         let mut differ: Vec<&str> = base_keys

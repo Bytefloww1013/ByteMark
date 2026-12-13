@@ -156,6 +156,7 @@ fn ff_0003_5_repo_files_and_config_come_from_the_base_commit() {
     assert_eq!(e.path.as_deref(), Some("plugins.load[0].process"), "{e}");
     assert_eq!(e.source.file(), Some(Path::new("review.yaml")), "{e}");
     assert!(e.message.contains("names a process plugin"), "{e}");
+    assert!(e.message.contains("in the PR head commit"), "{e}");
     // The same file in the base commit fails the same way under the default.
     let invalid_base = repo(&fixture.repo, &fixture.invalid, &fixture.invalid);
     let e = operator(&fixture.root, None)

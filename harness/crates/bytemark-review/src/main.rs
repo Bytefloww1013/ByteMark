@@ -56,7 +56,7 @@ fn usage() -> String {
         "Usage: bytemark-review --out-dir <dir> --provider <id> [--operator-config <file>]\n\
          \x20                      [--action-inputs <file>]\n\
          \x20                      [--repo <dir> --base <rev> --head <rev> [--repo-config <path>]\n\
-         \x20                       [--pr-author <trust>] [--pr-from <repo>]]{fake}\n\n\
+         \x20                       [--pr-author <trust>] [--pr-from <origin>]]{fake}\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
@@ -67,14 +67,14 @@ fn usage() -> String {
          \x20 --action-inputs <file>\n\
          \x20                       The review.yaml that the ByteMark Action writes from its inputs.\n\
          \x20 --repo <dir>          The repository under review. Git reads it and runs none of its code.\n\
-         \x20 --base <rev>         The base commit. Repo config, profiles and plugins load from it.\n\
-         \x20 --head <rev>         The PR head commit.\n\
+         \x20 --base <rev>          The base commit. Repo config loads from it.\n\
+         \x20 --head <rev>          The PR head commit.\n\
          \x20 --repo-config <path>  The path of the repo's review.yaml inside the repository. It\n\
          \x20                       loads from the base commit, or from the PR head when the\n\
          \x20                       operator sets `repo-config-source: head` and the PR is from a\n\
          \x20                       trusted author in the same repository.\n\
-         \x20 --pr-author <trust>  trusted or untrusted (the default).\n\
-         \x20 --pr-from <repo>     same-repo or fork (the default).\n\
+         \x20 --pr-author <trust>   trusted or untrusted. The default is untrusted.\n\
+         \x20 --pr-from <origin>    same-repo or fork. The default is fork.\n\
          {fake_option}\
          \x20 -h, --help            Print this help.\n\n\
          Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or config."

@@ -187,9 +187,14 @@ fn ff_0003_5_the_binary_reviews_under_the_base_config() {
     );
     let stderr = run.stderr();
     assert_eq!(run.code(), Some(2), "{stderr}");
+    let copy = format!(
+        "(in the PR head commit {}'s copy, which `repo-config-source: head` selects)",
+        short(&fixture.invalid)
+    );
     for part in [
         "review.yaml:2:",
         " (repo layer): plugins.load[0].process: `process` names a process plugin",
+        &copy,
     ] {
         assert!(stderr.contains(part), "`{part}` not in:\n{stderr}");
     }
