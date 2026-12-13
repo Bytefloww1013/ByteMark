@@ -24,7 +24,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The one environment variable that git inherits from the harness process. Nothing else passes.
@@ -325,30 +325,125 @@ impl Repo {
     }
 }
 
+/// The most symbolic links [`resolve_outside`] follows for one path, matching Linux's `ELOOP`
+/// limit.
+const MAX_SYMLINKS: usize = 40;
+
+enum PathStep {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_components(pending: &mut Vec<PathStep>, path: &Path) {
+    let steps: Vec<PathStep> = path
+        .components()
+        .map(|component| match component {
+            Component::Prefix(prefix) => PathStep::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => PathStep::RootDir,
+            Component::CurDir => PathStep::CurDir,
+            Component::ParentDir => PathStep::ParentDir,
+            Component::Normal(name) => PathStep::Normal(name.to_os_string()),
+        })
+        .collect();
+    pending.extend(steps.into_iter().rev());
+}
+
+/// Resolves `path` one component at a time against the canonical `repo` root. Returns `None` if
+/// `path` is not absolute, fails to resolve, loops past [`MAX_SYMLINKS`], or enters `repo` at
+/// any component or intermediate symlink target.
+fn resolve_outside(path: &Path, repo: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut pending = Vec::new();
+    push_components(&mut pending, path);
+    let mut resolved = PathBuf::new();
+    let mut symlinks = 0usize;
+
+    while let Some(step) = pending.pop() {
+        match step {
+            PathStep::Prefix(prefix) => {
+                resolved.push(prefix);
+            }
+            PathStep::RootDir => {
+                resolved.push(Component::RootDir.as_os_str());
+            }
+            PathStep::CurDir => {
+                if !std::fs::symlink_metadata(&resolved).ok()?.is_dir() {
+                    return None;
+                }
+            }
+            PathStep::ParentDir => {
+                if !std::fs::symlink_metadata(&resolved).ok()?.is_dir() {
+                    return None;
+                }
+                resolved.pop();
+            }
+            PathStep::Normal(name) => {
+                resolved.push(name);
+                if resolved.starts_with(repo) {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&resolved).ok()?;
+                if meta.file_type().is_symlink() {
+                    symlinks += 1;
+                    if symlinks > MAX_SYMLINKS {
+                        return None;
+                    }
+                    let target = std::fs::read_link(&resolved).ok()?;
+                    if target.as_os_str().is_empty() {
+                        return None;
+                    }
+                    if target.is_absolute() {
+                        resolved.clear();
+                    } else if target.has_root() {
+                        let prefix = resolved.components().next().and_then(|c| match c {
+                            Component::Prefix(p) => Some(PathBuf::from(p.as_os_str())),
+                            _ => None,
+                        });
+                        resolved = prefix.unwrap_or_default();
+                    } else {
+                        resolved.pop();
+                    }
+                    push_components(&mut pending, &target);
+                    continue;
+                }
+            }
+        }
+        if resolved.starts_with(repo) {
+            return None;
+        }
+    }
+
+    if resolved.as_os_str().is_empty() || resolved.starts_with(repo) {
+        return None;
+    }
+    if std::fs::canonicalize(path).ok()? != resolved {
+        return None;
+    }
+    Some(resolved)
+}
+
 /// Finds the git program once: the first executable `git` in an absolute `PATH` directory
 /// outside `repo`. Returns its resolved path with the `PATH` that git gets, which holds only the
 /// resolved directories. An empty or relative entry would resolve against the working directory,
 /// and an entry inside `repo` holds files that the pull request controls, so neither is searched
-/// or passed on. An entry is inside `repo` when it, or any directory on the way to it, resolves
-/// into `repo`: a symlink that the pull request commits cannot lead the search out of the repo.
+/// or passed on. Both search directories and the `git` candidate resolve symlinks one component
+/// at a time and are rejected if any component or intermediate symlink target enters `repo`,
+/// fails to resolve, or loops.
 fn find_git(path_env: Option<&OsStr>, repo: &Path) -> Option<(PathBuf, OsString)> {
-    let resolved_outside = |path: &Path| -> Option<PathBuf> {
-        let inside = path
-            .ancestors()
-            .any(|a| std::fs::canonicalize(a).is_ok_and(|real| real.starts_with(repo)));
-        if inside {
-            return None;
-        }
-        std::fs::canonicalize(path).ok()
-    };
+    let repo = std::fs::canonicalize(repo).ok()?;
     let dirs: Vec<PathBuf> = std::env::split_paths(path_env?)
-        .filter(|dir| dir.is_absolute())
-        .filter_map(|dir| resolved_outside(&dir))
+        .filter_map(|dir| resolve_outside(&dir, &repo))
+        .filter(|dir| dir.is_dir())
         .collect();
     let program = dirs
         .iter()
         .map(|dir| dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
-        .filter_map(|path| resolved_outside(&path))
+        .filter_map(|path| resolve_outside(&path, &repo))
         .find(|path| is_executable_file(path))?;
     let path_env = std::env::join_paths(&dirs).ok()?;
     Some((program, path_env))
@@ -550,6 +645,96 @@ mod tests {
         let (found, path_env) = find_git(Some(&path), &repo).unwrap();
         assert_eq!(found, root.join("good").join("git"));
         assert_eq!(path_env, root.join("good").into_os_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_indirect_link_through_the_checkout_or_a_loop_is_dropped() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let inert = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            let git = dir.join("git");
+            std::fs::write(&git, "inert\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+            git
+        };
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let outside = root.join("outside");
+        let outside_git = inert(&outside);
+        // External symlink -> checkout symlink -> outside directory with an inert `git`.
+        symlink(&outside, repo.join("escape_dir")).unwrap();
+        symlink(repo.join("escape_dir"), root.join("hop_dir")).unwrap();
+        // External approved directory whose `git` bounces through a checkout symlink back outside.
+        let ext_bin = root.join("ext_bin");
+        std::fs::create_dir_all(&ext_bin).unwrap();
+        symlink(&outside_git, repo.join("escape_git")).unwrap();
+        symlink(repo.join("escape_git"), ext_bin.join("git")).unwrap();
+        // Relative symlink from an external directory through the checkout back outside.
+        let rel_bin = root.join("rel_bin");
+        std::fs::create_dir_all(&rel_bin).unwrap();
+        symlink("../repo/escape_git", rel_bin.join("git")).unwrap();
+        // Symlink loop in a search directory and in a `git` executable candidate.
+        symlink(root.join("loop_b"), root.join("loop_a")).unwrap();
+        symlink(root.join("loop_a"), root.join("loop_b")).unwrap();
+        let loop_bin = root.join("loop_bin");
+        std::fs::create_dir_all(&loop_bin).unwrap();
+        symlink("git", loop_bin.join("git")).unwrap();
+        // External symlink chain staying entirely outside the checkout is accepted.
+        let good_bin = root.join("good_bin");
+        let good_git = inert(&root.join("good_real"));
+        std::fs::create_dir_all(&good_bin).unwrap();
+        symlink(&good_git, good_bin.join("git")).unwrap();
+        symlink(&good_bin, root.join("via_good")).unwrap();
+
+        let path = std::env::join_paths([
+            root.join("hop_dir"),
+            ext_bin.clone(),
+            rel_bin.clone(),
+            root.join("loop_a"),
+            loop_bin.clone(),
+            root.join("via_good"),
+        ])
+        .unwrap();
+        let (found, path_env) = find_git(Some(&path), &repo).unwrap();
+        assert_eq!(found, good_git);
+        let passed: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
+        assert_eq!(passed, [ext_bin, rel_bin, loop_bin, good_bin]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_trailing_slash_symlink_is_skipped_for_valid_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let bin = root.join("bin");
+        let next = root.join("next");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&next).unwrap();
+        let target_file = root.join("file");
+        let fallback = next.join("git");
+        for path in [&target_file, &fallback] {
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let candidate = bin.join("git");
+        let path_env = std::env::join_paths([&bin, &next]).unwrap();
+
+        for broken in ["../file/", "../file/."] {
+            std::os::unix::fs::symlink(broken, &candidate).unwrap();
+            let (found, _) = find_git(Some(&path_env), &repo).unwrap();
+            assert_eq!(found, fallback, "broken target {broken} must fall back");
+            std::fs::remove_file(&candidate).unwrap();
+        }
+
+        std::os::unix::fs::symlink("../file", &candidate).unwrap();
+        let (found, _) = find_git(Some(&path_env), &repo).unwrap();
+        assert_eq!(found, target_file, "valid external symlink must succeed");
     }
 
     #[cfg(unix)]

@@ -165,6 +165,39 @@ fn ff_0003_5_repo_files_and_config_come_from_the_base_commit() {
         .unwrap_err();
     assert_eq!(e.path.as_deref(), Some("plugins.load[0].process"), "{e}");
     assert!(e.message.contains("names a process plugin"), "{e}");
+
+    // Adding or removing an empty mapping is reported in the changed-key warning.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_root = fs::canonicalize(empty_dir.path()).unwrap();
+    let empty_repo = empty_root.join("repo");
+    init(&empty_repo);
+    let plain = commit(
+        &empty_repo,
+        &[("review.yaml", Some("version: 1\n"))],
+        "plain",
+    );
+    let empty_map = commit(
+        &empty_repo,
+        &[("review.yaml", Some("version: 1\nmodels: {retry: {}}\n"))],
+        "empty map",
+    );
+    for (label, base, head) in [("add", &plain, &empty_map), ("remove", &empty_map, &plain)] {
+        let pinned = repo(&empty_repo, base, head);
+        let op = operator(&empty_root, Some(HEAD_MODE));
+        let layer = op
+            .read_repo(&pinned, &path("review.yaml"), TRUSTED_SAME_REPO)
+            .unwrap();
+        let config = op.merge(&catalog(), Some(layer.clone())).unwrap();
+        let [note] = layer.notes() else {
+            panic!("{label}: {:?}", layer.notes())
+        };
+        let want = format!(
+            "the keys that differ from the base commit {}: models.retry",
+            short(base)
+        );
+        assert!(note.ends_with(&want), "{label}: `{note}` lacks `{want}`");
+        assert!(config.warnings().contains(note), "{label}");
+    }
 }
 
 #[test]
@@ -205,6 +238,69 @@ fn a_head_config_that_adds_or_removes_the_file_lists_every_key() {
         .read_repo(&pinned, &path("review.yaml"), TRUSTED_SAME_REPO)
         .unwrap();
     assert!(!layer.has_file());
+}
+
+#[test]
+fn an_invalid_base_copy_with_operator_key_fails_in_both_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let grants_base = commit(
+        &repo_dir,
+        &[("review.yaml", Some("version: 1\ngrants: {}\n"))],
+        "grants base",
+    );
+    let unknown_plugin_base = commit(
+        &repo_dir,
+        &[(
+            "review.yaml",
+            Some("version: 1\nplugins: {tools: {disable: [unknown]}}\n"),
+        )],
+        "unknown plugin base",
+    );
+    let valid_base = commit(
+        &repo_dir,
+        &[("review.yaml", Some(git_fixture::BASE_CONFIG))],
+        "valid base",
+    );
+    let head = commit(
+        &repo_dir,
+        &[("review.yaml", Some("version: 1\n"))],
+        "valid head",
+    );
+    let run = |base: &str, op_text: Option<&str>| {
+        let pinned = repo(&repo_dir, base, &head);
+        let op = operator(&root, op_text);
+        let layer = op.read_repo(&pinned, &path("review.yaml"), TRUSTED_SAME_REPO)?;
+        op.merge(&catalog(), Some(layer))
+    };
+    for (base, want_path, want_msg) in [
+        (
+            &grants_base,
+            "grants",
+            "only the operator layer may set this key",
+        ),
+        (&unknown_plugin_base, "plugins.tools.disable[0]", "unknown"),
+    ] {
+        let default_err = run(base, None).unwrap_err();
+        assert_eq!(
+            default_err.path.as_deref(),
+            Some(want_path),
+            "{default_err}"
+        );
+        assert!(default_err.message.contains(want_msg), "{default_err}");
+        let head_err = run(base, Some(HEAD_MODE)).unwrap_err();
+        assert_eq!(head_err.path.as_deref(), Some(want_path), "{head_err}");
+        assert!(head_err.message.contains(want_msg), "{head_err}");
+        assert!(
+            head_err.message.contains("in the base commit's copy"),
+            "{head_err}"
+        );
+    }
+    // Validating the base copy discards its merged config: only the head copy applies.
+    let merged = run(&valid_base, Some(HEAD_MODE)).unwrap();
+    assert_eq!(merged.retry.resends_per_request.value, 2);
 }
 
 #[test]
