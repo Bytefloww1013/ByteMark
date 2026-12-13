@@ -16,13 +16,13 @@ def patch_unprepared_shell_state() -> None:
     that). These tests check the model chain, not the shell, so they get the operator opt-in mode, which sets no
     wrapper. A state file that exists is still checked as in production.
     """
-    real = sandbox.require_shell_state
+    real = sandbox._read_shell_record
 
-    def _require(isolated_home: str) -> tuple[str, str]:
+    def _require(isolated_home: str) -> tuple[str, str, object]:
         if not os.path.lexists(sandbox.SandboxPaths.under(isolated_home).state):
-            return sandbox.MODE_UNSANDBOXED, ""
+            return sandbox.MODE_UNSANDBOXED, "", None
         return real(isolated_home)
 
-    patcher = mock.patch.object(sandbox, "require_shell_state", _require)
+    patcher = mock.patch.object(sandbox, "_read_shell_record", _require)
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
