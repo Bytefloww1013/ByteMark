@@ -466,13 +466,48 @@ fn git_never_starts_in_the_work_tree() {
     let seen = fs::read_to_string(&log).unwrap();
     // Open, two resolves, and a list and a read at each commit.
     assert!(seen.lines().count() >= 7, "{seen}");
-    let work_tree = fixture.repo.display().to_string();
+    // Open starts in the file system root; every later command starts in the git directory.
+    let git_dir = fixture.repo.join(".git").display().to_string();
     for line in seen.lines() {
-        assert_ne!(
-            line, work_tree,
-            "a git command started in the work tree:\n{seen}"
+        assert!(
+            line == "/" || line == git_dir,
+            "a git command started in `{line}`:\n{seen}"
         );
     }
+}
+
+#[test]
+fn a_checkout_that_another_user_owns_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path());
+    // Git's own test switch makes the checkout look owned by another user. A global
+    // `safe.directory = *`, as actions/checkout writes one, sits in `HOME`, which git never sees.
+    let home = fixture.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".gitconfig"), "[safe]\n\tdirectory = *\n").unwrap();
+    let shim_dir = fixture.root.join("shim");
+    fs::create_dir_all(&shim_dir).unwrap();
+    script(
+        &shim_dir.join("git"),
+        &format!(
+            "GIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec '{}' \"$@\"\n",
+            real_git().display()
+        ),
+    );
+    let path = path_with(&[shim_dir.as_os_str()]);
+    let home = home.into_os_string();
+    let env = [("PATH", &path), ("HOME", &home)];
+    let run = review(
+        &fixture,
+        "owner",
+        None,
+        &["--base", "main", "--head", "topic"],
+        &env,
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    let want = "invalid input: `--repo`: git cannot open the directory as a repository";
+    assert!(run.stderr().contains(want), "{}", run.stderr());
+    assert!(run.events.is_empty());
 }
 
 #[test]

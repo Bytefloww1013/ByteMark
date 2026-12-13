@@ -337,7 +337,7 @@ fn find_git(path_env: Option<&OsStr>, repo: &Path) -> Option<(PathBuf, OsString)
         .collect();
     let program = dirs
         .iter()
-        .map(|dir| dir.join("git"))
+        .map(|dir| dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
         .find(|path| outside(path) && is_executable_file(path))?;
     let path_env = std::env::join_paths(&dirs).ok()?;
     Some((program, path_env))
