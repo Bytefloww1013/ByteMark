@@ -430,3 +430,39 @@ fn a_file_size_limit_cannot_publish_a_partial_result() {
     }
     .assert_wrote_nothing();
 }
+
+#[cfg(unix)]
+#[test]
+fn closed_log_streams_preserve_the_exit_status_and_outputs() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    fn command() -> Command {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let mut cmd = Command::new(BIN);
+        cmd.stdout(OwnedFd::from(writer.try_clone().unwrap()))
+            .stderr(OwnedFd::from(writer));
+        cmd
+    }
+
+    assert_eq!(command().arg("--help").status().unwrap().code(), Some(0));
+    assert_eq!(command().status().unwrap().code(), Some(2));
+    for (answer, code) in [(with_block(GOOD_BLOCK), 0), ("no block".to_owned(), 1)] {
+        let dir = scratch();
+        let source = dir.join("answer.md");
+        let out = dir.join("out");
+        fs::write(&source, answer).unwrap();
+        let status = command()
+            .arg("--out-dir")
+            .arg(&out)
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(source)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code));
+        for name in ["result.json", "review-body.md"] {
+            assert_eq!(out.join(name).is_file(), code == 0);
+        }
+    }
+}

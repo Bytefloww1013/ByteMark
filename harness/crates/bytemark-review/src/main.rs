@@ -5,6 +5,7 @@
 //! `result.json` or `review-body.md` is invalid input, and the run leaves it as it was.
 
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -144,20 +145,22 @@ fn run(args: &Args) -> Result<(), (u8, String)> {
 }
 
 fn main() -> ExitCode {
+    // A closed log stream must not change the status of the review.
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {
-            println!("{}", usage());
+            let _ = writeln!(io::stdout(), "{}", usage());
             return ExitCode::SUCCESS;
         }
         Err(message) => {
-            eprintln!("bytemark-review: {message}\n\n{}", usage());
+            let _ = writeln!(io::stderr(), "bytemark-review: {message}\n\n{}", usage());
             return ExitCode::from(EXIT_INVALID_INPUT);
         }
     };
     match run(&args) {
         Ok(()) => {
-            println!(
+            let _ = writeln!(
+                io::stdout(),
                 "bytemark-review: wrote {} and {}",
                 args.out_dir.join(plugin_json_file::RESULT_FILE).display(),
                 args.out_dir.join(plugin_json_file::BODY_FILE).display()
@@ -165,7 +168,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err((code, message)) => {
-            eprintln!("bytemark-review: {message}");
+            let _ = writeln!(io::stderr(), "bytemark-review: {message}");
             ExitCode::from(code)
         }
     }
