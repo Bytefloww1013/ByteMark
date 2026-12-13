@@ -69,7 +69,7 @@
           ]
         },
         "require": {
-          "description": "Operator layer only. Nothing can disable a required plugin. It cannot be `null` or empty.",
+          "description": "Operator layer only. Nothing can disable a required plugin. The key needs a value: `null`\nor no value at all is an error, and `[]` is a value.",
           "items": {
             "$ref": "#/$defs/PluginId"
           },
@@ -240,7 +240,7 @@
           ]
         },
         "require": {
-          "description": "Operator layer only. Nothing can disable a required plugin. It cannot be `null` or empty.",
+          "description": "Operator layer only. Nothing can disable a required plugin. The key needs a value: `null`\nor no value at all is an error, and `[]` is a value.",
           "items": {
             "$ref": "#/$defs/PluginId"
           },
@@ -468,7 +468,7 @@
   "properties": {
     "grants": {
       "$ref": "#/$defs/GrantsFile",
-      "description": "Operator layer only: the grants that relax a kernel safety rule. It cannot be `null` or\nempty."
+      "description": "Operator layer only: the grants that relax a kernel safety rule. The key needs a value:\n`null` or no value at all is an error."
     },
     "models": {
       "anyOf": [
@@ -493,7 +493,7 @@
       "description": "Which plugins are on, and the declarative plugins to load."
     },
     "providers": {
-      "description": "Operator layer only: the provider origins and their credential bindings. It cannot be\n`null` or empty, so a repo file cannot hide the key.",
+      "description": "Operator layer only: the provider origins and their credential bindings. The key needs a\nvalue: `null` or no value at all is an error, so a repo file cannot hide the key.",
       "items": {
         "$ref": "#/$defs/ProviderEntry"
       },
@@ -501,7 +501,7 @@
     },
     "repo-config-source": {
       "$ref": "#/$defs/RepoConfigSource",
-      "description": "Operator layer only: where repo config comes from, `base` (the default) or `head`. It\ncannot be `null` or empty."
+      "description": "Operator layer only: where repo config comes from, `base` (the default) or `head`. The key\nneeds a value: `null` or no value at all is an error."
     },
     "settings": {
       "anyOf": [

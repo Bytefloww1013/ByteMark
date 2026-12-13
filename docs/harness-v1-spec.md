@@ -247,18 +247,18 @@ The shell switch needs no new key. `plugins.tools.disable: [shell]` in the opera
 | --- | --- | --- |
 | `version` | The config version, `1` | Every layer, required |
 | `plugins.<kind>.enable`, `.disable` | Plugin ids. `<kind>` is `tools`, `context-packs`, `guards`, `filters`, `sinks` or `observers` | Every layer |
-| `plugins.<kind>.require` | Plugin ids that nothing can disable. Not `null` or empty | Operator layer |
+| `plugins.<kind>.require` | Plugin ids that nothing can disable. Never `null` | Operator layer |
 | `plugins.filters.order` | The execution order of the filters. It names each enabled filter once and no other filter. With no list, the filters run in the registry order | Every layer. A later layer's list replaces it |
 | `plugins.load` | Declarative plugins, each one key from `profile`, `skill`, `rules` or `catalog` with a path | Every layer. A later layer's list replaces it, even an empty one |
 | `settings.budget.run-time` | The run's time budget, default `30m` | Every layer. The repo layer may only lower it |
 | `settings.output-bounds.<tool>` | A tool's output bound in bytes | Every layer, at most the kernel bound. The repo layer may only lower it |
 | `models.chains.<tier>` | One model chain per tier | Every layer. A later layer replaces a tier's whole chain |
 | `models.retry` | `resends-per-request` (2), `resends-per-run` (6), `backoff-start` (`1s`), `backoff-max` (`20s`), `retry-after-max` (`60s`) | Every layer. The repo layer may only lower them |
-| `providers` | Each provider's `id`, `https://` `origin` and `credential-env`, the name of the variable that holds the credential. Not `null` or empty | Operator layer |
-| `grants.env-allowlist`, `grants.output-bounds.<tool>` | The v1 grants. Not `null` or empty | Operator layer |
-| `repo-config-source` | `base` or `head`. Not `null` or empty | Operator layer |
+| `providers` | Each provider's `id`, `https://` `origin` and `credential-env`, the name of the variable that holds the credential. Never `null` | Operator layer |
+| `grants.env-allowlist`, `grants.output-bounds.<tool>` | The v1 grants. Never `null` | Operator layer |
+| `repo-config-source` | `base` or `head`. Never `null` | Operator layer |
 
-The built-in defaults turn on every v1 plugin of these kinds from [Every v1 plugin](#every-v1-plugin), `shell` included, and require `budget` and `schema`. The binary gives the loader the plugin ids that config may name: each plugin in its registry, and the v1 ids that it reserves for plugins not built yet. So a new plugin needs no kernel edit. An unknown id, or an id under the wrong kind such as `plugins.tools.disable: [schema]`, is an error, so a typo such as `shel` cannot leave the shell on. A reserved id does nothing, and each run prints the reserved ids that the config leaves on as not built. A `null` or empty value for an operator-only key is an error in every layer, so a repo file cannot name one and pass.
+The built-in defaults turn on every v1 plugin of these kinds from [Every v1 plugin](#every-v1-plugin), `shell` included, and require `budget` and `schema`. The binary gives the loader the plugin ids that config may name: each plugin in its registry, and the v1 ids that it reserves for plugins not built yet. So a new plugin needs no kernel edit. An unknown id, or an id under the wrong kind such as `plugins.tools.disable: [schema]`, is an error, so a typo such as `shel` cannot leave the shell on. A reserved id does nothing, and each run prints the reserved ids that the config leaves on as not built. An operator-only key with `null` or no value is an error in every layer, so a repo file cannot name one and pass. An empty list is a value.
 
 No decision sets the kernel's default output bound for a tool, so the loader uses a provisional 16 KiB until one does. It is separate from the provisional 4 KiB cut of a run-event text field from #58 and from the 16 KiB cap on a `review.yaml` file.
 

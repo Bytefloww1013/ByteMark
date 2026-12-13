@@ -727,6 +727,22 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
             );
         }
     }
+
+    // An operator file that the strict parse refuses still gives its own binding.
+    let operator = "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\nplugins:\n  tools:\n    enabel: []\n";
+    let run = review_with_config(
+        &[("--operator-config", &op_name, operator)],
+        &[("BYTEMARK_TEST_BINDING", secret)],
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    assert_eq!(lines_with(&run, secret), Vec::<String>::new());
+    assert!(
+        run.stderr().contains(
+            "[REDACTED]-op.yaml:8:5 (operator layer, operator file): plugins.tools.enabel"
+        ),
+        "{}",
+        run.stderr()
+    );
 }
 
 #[test]
@@ -772,11 +788,11 @@ fn a_config_error_names_the_exact_key() {
         ),
         (
             "providers: null\n",
-            "repo.yaml:2:12 (repo layer): providers: this key cannot be `null` or empty",
+            "repo.yaml:2:12 (repo layer): providers: this key has no value; leave the key out",
         ),
         (
             "plugins:\n  sinks:\n    require:\n",
-            "(repo layer): plugins.sinks.require: this key cannot be `null` or empty",
+            "(repo layer): plugins.sinks.require: this key has no value",
         ),
         (
             "models:\n  chains:\n    light: [a]\n    light: [b]\n",

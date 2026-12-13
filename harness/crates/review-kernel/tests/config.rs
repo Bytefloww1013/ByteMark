@@ -759,7 +759,7 @@ fn an_operator_only_key_cannot_be_null_or_empty() {
             ] {
                 let e = layers.err();
                 assert_names(&e, &path, file, layer);
-                assert!(e.message.contains("cannot be `null` or empty"), "{e}");
+                assert!(e.message.contains("this key has no value"), "{e}");
                 assert!(e.location.is_some(), "{e}");
             }
         }
@@ -1029,4 +1029,15 @@ fn the_credential_bindings_of_both_operator_sources_are_known_even_when_the_load
     assert!(loaded.config.is_err());
     let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
     assert_eq!(names, ["INPUT_KEY"]);
+
+    // A file that the strict parse refuses still gives its own bindings.
+    let (_dir, loaded) = Layers {
+        operator: Some("version: 1\nproviders:\n  - id: b\n    origin: https://b.test\n    credential-env: FILE_KEY\nplugins:\n  tools:\n    enabel: []\n"),
+        repo: Some("version: 1\nproviders:\n  - id: r\n    origin: https://r.test\n    credential-env: REPO_KEY\n"),
+        ..Default::default()
+    }
+    .load();
+    assert!(loaded.config.is_err());
+    let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["FILE_KEY"]);
 }

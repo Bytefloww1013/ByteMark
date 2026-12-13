@@ -25,6 +25,8 @@ SHARED_FILES = (
     b"tests/test_harness_crate_graph.py",
     b"bytemark/post_review.py",
     b"bytemark/run_opencode.py",
+    # The config loader's secret-name rule must match SECRET_ENV_VAR_PATTERN here (#59).
+    b"bytemark/common.py",
     b"schemas/review-result.schema.json",
 )
 

@@ -161,8 +161,8 @@ impl std::error::Error for ConfigError {}
 #[derive(Debug)]
 pub struct Loaded {
     /// The credential variables that the operator file and the Action inputs bind, from each of
-    /// the two that parsed, even when a later step fails or the operator file's `providers`
-    /// replaces the inputs' list. Only these trusted sources name credentials: repo config never
+    /// the two that is readable YAML, even when its strict parse or a later step fails, or the
+    /// operator file's `providers` replaces the inputs' list. Only these trusted sources name credentials: repo config never
     /// does. The caller reads these variables to remove their values from every line it prints.
     pub credential_envs: Vec<EnvName>,
     /// The merged config, or the first error.
@@ -174,6 +174,7 @@ pub struct Loaded {
 /// is opened. The first error stops the load.
 pub fn load(sources: &Sources, catalog: &Catalog) -> Loaded {
     // The Action inputs go first, so the operator file merges over them and wins.
+    let mut credential_envs = Vec::new();
     let operator: Vec<(Source, Result<ReviewFile, ConfigError>)> = [
         sources.action_inputs.clone().map(Source::ActionInputs),
         sources.operator_file.clone().map(Source::OperatorFile),
@@ -181,16 +182,15 @@ pub fn load(sources: &Sources, catalog: &Catalog) -> Loaded {
     .into_iter()
     .flatten()
     .map(|source| {
-        let file = yaml::read_file(&source);
+        // The bindings come from a lenient read, so a file that fails the strict parse still
+        // gives them, and its own error can be redacted.
+        let file = yaml::read_text(&source).and_then(|text| {
+            credential_envs.extend(yaml::credential_envs(&text));
+            yaml::parse_review_file(&text, &source)
+        });
         (source, file)
     })
     .collect();
-    let mut credential_envs: Vec<EnvName> = operator
-        .iter()
-        .filter_map(|(_, file)| file.as_ref().ok()?.providers.as_ref())
-        .flatten()
-        .filter_map(|p| p.credential_env.clone())
-        .collect();
     credential_envs.sort();
     credential_envs.dedup();
     let config = (|| {

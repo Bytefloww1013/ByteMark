@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_saphyr::options::DuplicateKeyPolicy;
 
-use super::{ConfigError, MAX_FILE_BYTES, ReviewFile, SUPPORTED_VERSIONS, Source};
+use super::{ConfigError, EnvName, MAX_FILE_BYTES, ReviewFile, SUPPORTED_VERSIONS, Source};
 
 /// The most parser events in one file. About ten times the full example config.
 pub const BUDGET_MAX_EVENTS: usize = 2000;
@@ -154,6 +154,11 @@ fn safe_message(message: &str) -> String {
 
 /// Reads one layer's file: caps its size, checks `version`, then parses it strictly.
 pub(crate) fn read_file(source: &Source) -> Result<ReviewFile, ConfigError> {
+    parse_review_file(&read_text(source)?, source)
+}
+
+/// Reads one layer's file as text, after the size cap.
+pub(crate) fn read_text(source: &Source) -> Result<String, ConfigError> {
     let path = source.file().expect("a file source has a path");
     let file = std::fs::File::open(path).map_err(|e| {
         ConfigError::file(source, format!("cannot open the file: {}", io_reason(&e)))
@@ -170,9 +175,33 @@ pub(crate) fn read_file(source: &Source) -> Result<ReviewFile, ConfigError> {
             format!("the file is larger than the {MAX_FILE_BYTES}-byte cap"),
         ));
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| ConfigError::file(source, "the file is not valid UTF-8"))?;
-    parse_review_file(&text, source)
+    String::from_utf8(bytes).map_err(|_| ConfigError::file(source, "the file is not valid UTF-8"))
+}
+
+/// The `providers[].credential-env` names in an operator file's text, read leniently: every
+/// other key, known or not, is skipped. So a file that the strict parse refuses still gives its
+/// bindings, and its own error line can be redacted. Text that is not YAML of this shape gives
+/// none.
+pub(crate) fn credential_envs(text: &str) -> Vec<EnvName> {
+    #[derive(Deserialize)]
+    struct Bindings {
+        #[serde(default)]
+        providers: Option<Vec<Binding>>,
+    }
+
+    #[derive(Deserialize)]
+    struct Binding {
+        #[serde(default, rename = "credential-env")]
+        credential_env: Option<String>,
+    }
+
+    parse::<Bindings>(text)
+        .ok()
+        .and_then(|b| b.providers)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| EnvName::try_from(p.credential_env?).ok())
+        .collect()
 }
 
 /// The reason for an I/O error, without the OS message, which may quote a path or a value.

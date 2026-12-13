@@ -33,8 +33,8 @@ pub struct ReviewFile {
     /// The model chains and the retry limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<ModelsFile>,
-    /// Operator layer only: the provider origins and their credential bindings. It cannot be
-    /// `null` or empty, so a repo file cannot hide the key.
+    /// Operator layer only: the provider origins and their credential bindings. The key needs a
+    /// value: `null` or no value at all is an error, so a repo file cannot hide the key.
     #[serde(
         default,
         deserialize_with = "present",
@@ -42,8 +42,8 @@ pub struct ReviewFile {
     )]
     #[schemars(with = "Vec<ProviderEntry>")]
     pub providers: Option<Vec<ProviderEntry>>,
-    /// Operator layer only: the grants that relax a kernel safety rule. It cannot be `null` or
-    /// empty.
+    /// Operator layer only: the grants that relax a kernel safety rule. The key needs a value:
+    /// `null` or no value at all is an error.
     #[serde(
         default,
         deserialize_with = "present",
@@ -51,8 +51,8 @@ pub struct ReviewFile {
     )]
     #[schemars(with = "GrantsFile")]
     pub grants: Option<GrantsFile>,
-    /// Operator layer only: where repo config comes from, `base` (the default) or `head`. It
-    /// cannot be `null` or empty.
+    /// Operator layer only: where repo config comes from, `base` (the default) or `head`. The key
+    /// needs a value: `null` or no value at all is an error.
     #[serde(
         default,
         deserialize_with = "present",
@@ -110,7 +110,8 @@ pub struct PluginSets {
     pub enable: Option<Vec<PluginId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable: Option<Vec<PluginId>>,
-    /// Operator layer only. Nothing can disable a required plugin. It cannot be `null` or empty.
+    /// Operator layer only. Nothing can disable a required plugin. The key needs a value: `null`
+    /// or no value at all is an error, and `[]` is a value.
     #[serde(
         default,
         deserialize_with = "present",
@@ -128,7 +129,8 @@ pub struct FilterSets {
     pub enable: Option<Vec<PluginId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable: Option<Vec<PluginId>>,
-    /// Operator layer only. Nothing can disable a required plugin. It cannot be `null` or empty.
+    /// Operator layer only. Nothing can disable a required plugin. The key needs a value: `null`
+    /// or no value at all is an error, and `[]` is a value.
     #[serde(
         default,
         deserialize_with = "present",
@@ -154,8 +156,8 @@ impl FilterSets {
     }
 }
 
-/// Reads a key that the file names. `null` and an empty value are errors, so a file cannot name
-/// a key and still read as if it left the key out. A missing key stays `None` through
+/// Reads a key that the file names. `null`, or a key with no value at all, is an error, so a file
+/// cannot name a key and still read as if it left the key out. An empty list is a value. A missing key stays `None` through
 /// `#[serde(default)]`.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
@@ -163,7 +165,7 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     match Option::<T>::deserialize(deserializer)? {
         Some(value) => Ok(Some(value)),
         None => Err(de::Error::custom(
-            "this key cannot be `null` or empty; leave it out or give it a value",
+            "this key has no value; leave the key out or give it a value",
         )),
     }
 }
