@@ -49,12 +49,18 @@ impl Config {
             let ids: Vec<&str> = order.value.iter().map(|id| id.as_str()).collect();
             line("plugins.filters.order", ids.join(", "), &order.source);
         }
-        for entry in &self.load {
-            line(
-                &format!("plugins.load.{}", entry.value.kind()),
-                entry.value.path().to_string(),
-                &entry.source,
-            );
+        if let Some(load) = &self.load {
+            if load.value.is_empty() {
+                line("plugins.load", "[]".into(), &load.source);
+            } else {
+                for entry in &load.value {
+                    line(
+                        &format!("plugins.load.{}", entry.kind()),
+                        entry.path().to_string(),
+                        &load.source,
+                    );
+                }
+            }
         }
         line(
             "settings.budget.run-time",

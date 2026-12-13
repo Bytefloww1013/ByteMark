@@ -159,7 +159,7 @@ fn the_full_example_loads_as_the_operator_file() {
     }
     .ok();
     assert!(!config.is_active(PluginKind::Tools, "jq"));
-    assert_eq!(config.load.len(), 4);
+    assert_eq!(config.load.as_ref().unwrap().value.len(), 4);
     assert_eq!(config.providers.value.len(), 2);
 }
 
@@ -431,6 +431,25 @@ fn an_unknown_version_lists_the_supported_versions() {
     }
     .err();
     assert_names(&e, "version", "operator.yaml", FILE);
+    assert!(e.message.contains("this harness reads version 1"), "{e}");
+
+    // Out-of-range integers and quoted numbers report the supported versions before unknown keys.
+    for bad in [
+        "version: -2\nunknown-future-key: true\n",
+        "version: 18446744073709551616\nunknown-future-key: true\n",
+        "version: \"1\"\nunknown-future-key: true\n",
+    ] {
+        let e = Layers {
+            operator: Some(bad),
+            ..Default::default()
+        }
+        .err();
+        assert_names(&e, "version", "operator.yaml", FILE);
+        assert!(
+            e.message.contains("this harness reads version 1"),
+            "{bad}: {e}"
+        );
+    }
 }
 
 #[test]
@@ -492,6 +511,30 @@ fn output_bounds_only_lower_the_kernel_bound_unless_the_operator_grants_more() {
     }
     .err();
     assert_names(&e, "settings.output-bounds.grep", "repo.yaml", REPO);
+
+    // An invalid operator output bound fails even when repo config tightens it below the default.
+    let e = Layers {
+        operator: Some("version: 1\nsettings:\n  output-bounds:\n    read: 20000\n"),
+        repo: Some("version: 1\nsettings:\n  output-bounds:\n    read: 10\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "settings.output-bounds.read", "operator.yaml", FILE);
+    assert!(
+        e.message
+            .contains("only an operator `grants.output-bounds` entry raises it"),
+        "{e}"
+    );
+
+    // Operator grants from either operator source resolve before validating operator bounds,
+    // and repo config may still tighten the valid operator limit.
+    let config = Layers {
+        inputs: Some("version: 1\nsettings:\n  output-bounds:\n    read: 20000\n"),
+        operator: Some("version: 1\ngrants:\n  output-bounds:\n    read: 32768\n"),
+        repo: Some("version: 1\nsettings:\n  output-bounds:\n    read: 10\n"),
+    }
+    .ok();
+    assert_eq!(config.output_bounds.values().next().unwrap().value, 10);
 }
 
 #[test]
@@ -532,9 +575,14 @@ fn a_later_layer_replaces_a_chain_and_maps_merge_by_key() {
 fn load_kinds(config: &Config) -> Vec<(&'static str, &'static str)> {
     config
         .load
-        .iter()
-        .map(|e| (e.value.kind(), e.source.layer()))
-        .collect()
+        .as_ref()
+        .map(|load| {
+            load.value
+                .iter()
+                .map(|e| (e.kind(), load.source.layer()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[test]
@@ -555,6 +603,16 @@ fn a_later_load_list_replaces_the_earlier_one_even_when_empty() {
     }
     .ok();
     assert_eq!(load_kinds(&config), []);
+    let cleared = config.load.as_ref().expect("explicit clear keeps source");
+    assert!(cleared.value.is_empty());
+    assert_eq!(cleared.source.layer(), REPO);
+    assert!(
+        config
+            .render()
+            .contains(&"plugins.load: []  # repo.yaml (repo layer)".to_string()),
+        "{:?}",
+        config.render()
+    );
 
     // A layer that leaves `load` out keeps the earlier list.
     let config = Layers {
@@ -564,6 +622,20 @@ fn a_later_load_list_replaces_the_earlier_one_even_when_empty() {
     }
     .ok();
     assert_eq!(load_kinds(&config), [("rules", FILE)]);
+
+    // When no layer sets `load`, it is absent and omitted from the printed config.
+    let config = Layers {
+        repo: Some("version: 1\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert!(config.load.is_none());
+    assert!(
+        !config
+            .render()
+            .iter()
+            .any(|l| l.starts_with("plugins.load"))
+    );
 }
 
 #[test]
@@ -679,6 +751,9 @@ fn the_operator_file_list_replaces_the_action_input_list_and_disables_add_up() {
     assert_eq!(order.source.layer(), FILE);
     assert_eq!(order.value[0].as_str(), "in-diff");
     assert_eq!(load_kinds(&config), []);
+    let cleared = config.load.as_ref().expect("operator clear keeps source");
+    assert!(cleared.value.is_empty());
+    assert_eq!(cleared.source.layer(), FILE);
 
     // With the operator `require: []`, a repo disable of the inputs' requirement loads.
     let config = Layers {
@@ -772,6 +847,11 @@ fn a_duplicate_key_error_names_the_duplicated_key() {
         (
             "models:\n  chains:\n    light: [a]\n    light: [b]\n",
             "models.chains.light",
+            5,
+        ),
+        (
+            "models:\n  chains:\n    chains: [a]\n    chains: [b]\n",
+            "models.chains.chains",
             5,
         ),
         (
@@ -1004,6 +1084,41 @@ fn a_grant_refuses_secret_and_token_names_and_warns_for_each_name() {
         warnings[1]
     );
     assert!(warnings[0].ends_with("operator.yaml (operator layer, operator file)"));
+
+    // Duplicate env-allowlist names emit one grant and one warning at the first index, while
+    // preserving original indices for later entries and invalid names.
+    let config = Layers {
+        operator: Some(
+            "version: 1\ngrants:\n  env-allowlist: [RUST_LOG, RUST_LOG, CARGO_TERM_COLOR, RUST_LOG]\n",
+        ),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(
+        config.grants(),
+        [
+            "grants.env-allowlist.RUST_LOG",
+            "grants.env-allowlist.CARGO_TERM_COLOR"
+        ]
+    );
+    let warnings = config.warnings();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("grants.env-allowlist[0] passes `RUST_LOG`"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[1].starts_with("grants.env-allowlist[2] passes `CARGO_TERM_COLOR`"),
+        "{warnings:?}"
+    );
+    let e = Layers {
+        operator: Some(
+            "version: 1\ngrants:\n  env-allowlist: [RUST_LOG, RUST_LOG, GITHUB_TOKEN]\n",
+        ),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "grants.env-allowlist[2]", "operator.yaml", FILE);
 }
 
 #[test]
@@ -1112,4 +1227,142 @@ fn the_credential_bindings_of_both_operator_sources_are_known_even_when_the_load
     assert!(loaded.config.is_err());
     let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
     assert_eq!(names, ["FIRST_KEY", "SECOND_KEY", "THIRD_KEY"]);
+}
+
+#[test]
+fn boolean_named_credential_envs_are_discovered_in_each_operator_source_only() {
+    for name in ["TRUE", "FALSE"] {
+        let text = format!(
+            "version: 1\nproviders:\n  - {{id: x, origin: https://x.test, credential-env: {name}}}\ntypo: 1\n"
+        );
+        // Operator file
+        let (_dir, loaded) = Layers {
+            operator: Some(&text),
+            ..Default::default()
+        }
+        .load();
+        assert!(loaded.config.is_err());
+        let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+        assert_eq!(names, [name], "operator file {name}");
+
+        // Action inputs
+        let (_dir, loaded) = Layers {
+            inputs: Some(&text),
+            ..Default::default()
+        }
+        .load();
+        assert!(loaded.config.is_err());
+        let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+        assert_eq!(names, [name], "action inputs {name}");
+
+        // Repo config never discovers credentials.
+        let (_dir, loaded) = Layers {
+            repo: Some(&text),
+            ..Default::default()
+        }
+        .load();
+        assert!(loaded.config.is_err());
+        assert!(loaded.credential_envs.is_empty(), "repo {name}");
+    }
+}
+
+#[test]
+fn operator_initial_read_failures_recover_prefix_bindings_and_hide_untrusted_paths() {
+    let dir = Dir::new();
+    let secret = "secret-in-filename-59";
+    let binding =
+        "version: 1\nproviders:\n  - {id: x, origin: https://x.test, credential-env: PREFIX_KEY}\n";
+    let valid_inputs = dir.file(
+        "inputs.yaml",
+        "version: 1\nproviders:\n  - {id: a, origin: https://a.test, credential-env: OTHER_KEY}\n",
+    );
+
+    // Oversized operator file recovers prefix bindings, retains the other operator source's
+    // bindings, keeps the byte cap, and uses a safe source identifier.
+    let oversized_path = dir.0.path().join(format!("{secret}-big.yaml"));
+    let mut oversized = String::from(binding);
+    oversized.push('#');
+    oversized.push_str(&"x".repeat(MAX_FILE_BYTES as usize));
+    fs::write(&oversized_path, oversized).unwrap();
+    let loaded = config::load(
+        &Sources {
+            action_inputs: Some(valid_inputs.clone()),
+            operator_file: Some(oversized_path),
+        },
+        None,
+        &catalog(),
+    );
+    let err = loaded.config.unwrap_err();
+    let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["OTHER_KEY", "PREFIX_KEY"]);
+    assert!(!err.to_string().contains(secret), "{err}");
+    assert!(
+        err.to_string()
+            .contains("<operator-config> (operator layer, operator file): the file is larger than the 16384-byte cap"),
+        "{err}"
+    );
+
+    // Invalid UTF-8 in Action inputs recovers prefix bindings, retains the operator file's
+    // bindings, and uses a safe source identifier.
+    let bad_utf8_path = dir.0.path().join(format!("{secret}-utf8.yaml"));
+    let mut bad_bytes = binding.as_bytes().to_vec();
+    bad_bytes.extend_from_slice(b"#\xff");
+    fs::write(&bad_utf8_path, bad_bytes).unwrap();
+    let loaded = config::load(
+        &Sources {
+            action_inputs: Some(bad_utf8_path.clone()),
+            operator_file: Some(valid_inputs.clone()),
+        },
+        None,
+        &catalog(),
+    );
+    let err = loaded.config.unwrap_err();
+    let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["OTHER_KEY", "PREFIX_KEY"]);
+    assert!(!err.to_string().contains(secret), "{err}");
+    assert!(
+        err.to_string().contains(
+            "<action-inputs> (operator layer, Action inputs): the file is not valid UTF-8"
+        ),
+        "{err}"
+    );
+
+    // A truncated identifier right at the byte cap is not bound as a bogus env var.
+    let truncated_path = dir.0.path().join("truncated.yaml");
+    let mut truncated = String::from(
+        "version: 1\nproviders:\n  - {id: x, origin: https://x.test, credential-env: COMPLETE_KEY}\n",
+    );
+    let tail = "  - {id: y, origin: https://y.test, credential-env: HOME_SECRET}\n";
+    let pad_len = (MAX_FILE_BYTES as usize).saturating_sub(
+        truncated.len() + "  - {id: y, origin: https://y.test, credential-env: HOME".len() + 2,
+    );
+    truncated.push('#');
+    truncated.push_str(&"a".repeat(pad_len));
+    truncated.push('\n');
+    truncated.push_str(tail);
+    assert!(truncated.len() as u64 > MAX_FILE_BYTES);
+    fs::write(&truncated_path, truncated).unwrap();
+    let op = config::read_operator(&Sources {
+        operator_file: Some(truncated_path),
+        ..Default::default()
+    });
+    let names: Vec<&str> = op.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["COMPLETE_KEY"]);
+
+    // When one operator source has incomplete discovery and the other has a parse error quoting
+    // an untrusted key and path, untrusted diagnostic text is suppressed.
+    let broken_inputs = dir.file(
+        &format!("{secret}-broken.yaml"),
+        &format!("version: 1\n{secret}: 1\n"),
+    );
+    let loaded = config::load(
+        &Sources {
+            action_inputs: Some(broken_inputs),
+            operator_file: Some(bad_utf8_path),
+        },
+        None,
+        &catalog(),
+    );
+    let err = loaded.config.unwrap_err();
+    assert!(!err.to_string().contains(secret), "{err}");
 }

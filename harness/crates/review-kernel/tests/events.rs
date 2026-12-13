@@ -6,11 +6,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use plugin_api::{
-    API_VERSION, BoxFuture, EVENT_TEXT_LIMIT_BYTES, Form, Level, Manifest, Observer, Plugin,
-    PluginError, Provider, ProviderCtx, Request, Response, Review, RunEvent, SendError, Sink,
-    SinkCtx, Skill, Source, ToolCall, Usage,
+    API_VERSION, Answer, BoxFuture, EVENT_TEXT_LIMIT_BYTES, FilterCtx, FindingFilter, Form, Level,
+    Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx, Request, Response, Review,
+    RunEvent, SendError, Sink, SinkCtx, Skill, Source, ToolCall, Usage,
 };
-use review_kernel::{Host, PluginSlot, REDACTED, Registered, Secrets};
+use review_kernel::{Host, PluginSlot, REDACTED, Registered, RunError, Secrets};
 
 const KEY: &str = "dummy-key-for-tests-58";
 
@@ -427,16 +427,78 @@ fn a_token_total_past_u64_max_is_left_off_and_the_review_goes_on() {
     assert_eq!(finished["output_tokens"], 11);
 }
 
-/// An observer that counts how often its manifest is read.
+/// A plugin that counts how often its manifest is read. Implemented for every slot kind.
 struct Counting {
     manifest: Manifest,
     reads: Arc<std::sync::atomic::AtomicUsize>,
+    answer: String,
+    fail: bool,
+    drop_findings: bool,
+}
+
+impl Counting {
+    fn new(id: &str) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Counting {
+                manifest: Manifest::new(id, API_VERSION, []),
+                reads: Arc::clone(&reads),
+                answer: String::new(),
+                fail: false,
+                drop_findings: false,
+            },
+            reads,
+        )
+    }
 }
 
 impl Plugin for Counting {
     fn manifest(&self) -> &Manifest {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         &self.manifest
+    }
+}
+
+impl Provider for Counting {
+    fn send<'a>(
+        &'a self,
+        _ctx: &'a ProviderCtx,
+        _req: &'a Request,
+    ) -> BoxFuture<'a, Result<Response, SendError>> {
+        let text = self.answer.clone();
+        Box::pin(async move { Ok(Response::new(text)) })
+    }
+}
+
+impl FindingFilter for Counting {
+    fn filter<'a>(
+        &'a self,
+        _ctx: &'a FilterCtx,
+        mut answer: Answer,
+    ) -> BoxFuture<'a, Result<Answer, PluginError>> {
+        if self.fail {
+            return Box::pin(async { Err(PluginError::BadResult("filter failed".into())) });
+        }
+        if self.drop_findings
+            && let Some(result) = answer.result.as_mut()
+            && let Some(findings) = result.findings.as_mut()
+        {
+            findings.clear();
+        }
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+impl Sink for Counting {
+    fn write<'a>(
+        &'a self,
+        _ctx: &'a SinkCtx,
+        _review: &'a Review,
+    ) -> BoxFuture<'a, Result<(), PluginError>> {
+        if self.fail {
+            return Box::pin(async { Err(PluginError::Config("sink failed".into())) });
+        }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -451,42 +513,111 @@ impl Observer for Counting {
 }
 
 #[test]
-fn a_run_reads_an_observer_manifest_once_through_config_active_and_load() {
+fn a_run_reads_each_plugin_manifest_once_across_all_slots_and_failures() {
     use review_kernel::config::{Catalog, Config, PluginKind};
+    use std::sync::atomic::Ordering;
 
-    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counting = Registered::new(
-        Form::BuiltIn,
-        PluginSlot::Observer(Box::new(Counting {
-            manifest: Manifest::new("counting", API_VERSION, []),
-            reads: Arc::clone(&reads),
-        })),
-    );
+    // Normal run: provider lookup/send, filter drop counting, sink write, observer recording.
+    let (mut provider, provider_reads) = Counting::new("counting-provider");
+    provider.answer = answer("Short.");
+    let (mut filter, filter_reads) = Counting::new("counting-filter");
+    filter.drop_findings = true;
+    let (sink, sink_reads) = Counting::new("counting-sink");
+    let (obs, observer_reads) = Counting::new("counting-observer");
+
+    let provider_entry = Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider)));
+    let filter_entry = Registered::new(Form::BuiltIn, PluginSlot::FindingFilter(Box::new(filter)));
+    let sink_entry = Registered::new(Form::BuiltIn, PluginSlot::Sink(Box::new(sink)));
+    let obs_entry = Registered::new(Form::BuiltIn, PluginSlot::Observer(Box::new(obs)));
     let (recorder, seen) = observer("after", Level::Full, Mode::Record);
     // An observer whose manifest panics has no id. `active` keeps it, and the host skips it.
     let (broken, broken_seen) = observer("broken", Level::Full, Mode::PanicOnManifest);
     assert_eq!(broken.id(), None);
+
     let mut catalog = Catalog::default();
-    for entry in [&counting, &recorder] {
+    for entry in [&filter_entry, &sink_entry, &obs_entry, &recorder] {
         let (kind, id) = entry.config_kind().zip(entry.id()).unwrap();
-        assert_eq!(kind, PluginKind::Observers);
         catalog.add(kind, id);
     }
+    assert_eq!(obs_entry.config_kind(), Some(PluginKind::Observers));
     let config = Config::defaults(&catalog);
-    let registry = review_kernel::active(vec![counting, broken, recorder], &config);
-    assert_eq!(registry.len(), 3);
-    let baseline = run(turns("Short."), vec![]);
-    let run = run(turns("Short."), registry);
-    assert_eq!(run.result, baseline.result);
-    assert_eq!(run.reviews, baseline.reviews);
+    let registry = review_kernel::active(
+        vec![
+            provider_entry,
+            filter_entry,
+            sink_entry,
+            obs_entry,
+            broken,
+            recorder,
+        ],
+        &config,
+    );
+    assert_eq!(registry.len(), 6);
+    let host = Host::load(registry)
+        .unwrap()
+        .with_secrets(Secrets::new([KEY.to_string()]));
+    host.review(
+        "counting-provider",
+        &Request::new("review"),
+        Path::new("unused"),
+    )
+    .unwrap();
     assert!(broken_seen.lock().unwrap().is_empty());
-    let loaded: Vec<serde_json::Value> = json(&seen)
-        .into_iter()
+    let events = json(&seen);
+    let loaded: Vec<serde_json::Value> = events
+        .iter()
         .filter(|e| e["event"] == "plugin_loaded")
         .map(|e| e["plugin"].clone())
         .collect();
-    assert_eq!(loaded, ["scripted", "keep", "counting", "after"]);
-    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        loaded,
+        [
+            "counting-provider",
+            "counting-filter",
+            "counting-sink",
+            "counting-observer",
+            "after"
+        ]
+    );
+    let finished = events.last().unwrap();
+    assert_eq!(finished["findings_dropped"]["counting-filter"], 1);
+    assert_eq!(provider_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(filter_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(sink_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(observer_reads.load(Ordering::SeqCst), 1);
+
+    // Failed filter and failed sink must report their stored id without reading `manifest()` again.
+    for (fail_filter, fail_sink, expect_plugin) in [
+        (true, false, "counting-filter"),
+        (false, true, "counting-sink"),
+    ] {
+        let (mut provider, p_reads) = Counting::new("counting-provider");
+        provider.answer = answer("Short.");
+        let (mut filter, f_reads) = Counting::new("counting-filter");
+        filter.fail = fail_filter;
+        let (mut sink, s_reads) = Counting::new("counting-sink");
+        sink.fail = fail_sink;
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(Form::BuiltIn, PluginSlot::FindingFilter(Box::new(filter))),
+            Registered::new(Form::BuiltIn, PluginSlot::Sink(Box::new(sink))),
+        ])
+        .unwrap();
+        let err = host
+            .review(
+                "counting-provider",
+                &Request::new("review"),
+                Path::new("unused"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, RunError::Plugin { plugin, .. } if plugin == expect_plugin),
+            "{err}"
+        );
+        assert_eq!(p_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(f_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(s_reads.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]

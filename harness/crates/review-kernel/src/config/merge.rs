@@ -11,7 +11,7 @@
 //!   one. A `settings` output bound may only lower the kernel bound.
 //! - `providers`, `grants`, `require` and `repo-config-source` are errors in repo config.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Display;
 
 use super::catalog::Catalog;
@@ -83,7 +83,8 @@ pub struct Config {
     pub plugins: BTreeMap<PluginKind, KindSets>,
     /// The execution order of the filters, or `None` for the registry order.
     pub filter_order: Option<Sourced<Vec<PluginId>>>,
-    pub load: Vec<Sourced<LoadEntry>>,
+    /// The declarative plugins to load, or `None` when no layer sets `plugins.load`.
+    pub load: Option<Sourced<Vec<LoadEntry>>>,
     pub run_time: Sourced<Duration>,
     pub output_bounds: BTreeMap<PluginId, Sourced<u64>>,
     pub chains: BTreeMap<Tier, Sourced<Vec<ModelId>>>,
@@ -118,7 +119,7 @@ impl Config {
             version: Sourced::default(1),
             plugins,
             filter_order: None,
-            load: Vec::new(),
+            load: None,
             run_time: Sourced::default(Duration::from_secs(30 * 60)),
             output_bounds: BTreeMap::new(),
             chains: BTreeMap::new(),
@@ -175,15 +176,21 @@ impl Config {
     /// so it is not one.
     fn active_grants(&self) -> impl Iterator<Item = (String, String)> + '_ {
         let allow = &self.env_allowlist;
-        let env = allow.value.iter().enumerate().map(|(i, name)| {
-            (
-                format!("grants.env-allowlist.{name}"),
-                format!(
-                    "grants.env-allowlist[{i}] passes `{name}`, with its value from the harness process, into the shell sandbox; set by {}",
-                    allow.source
-                ),
-            )
-        });
+        let mut seen = HashSet::new();
+        let env = allow
+            .value
+            .iter()
+            .enumerate()
+            .filter(move |(_, name)| seen.insert(*name))
+            .map(|(i, name)| {
+                (
+                    format!("grants.env-allowlist.{name}"),
+                    format!(
+                        "grants.env-allowlist[{i}] passes `{name}`, with its value from the harness process, into the shell sandbox; set by {}",
+                        allow.source
+                    ),
+                )
+            });
         let bounds = self
             .granted_output_bounds
             .iter()
@@ -210,7 +217,12 @@ pub(crate) fn merge(
     credential_envs: &[EnvName],
 ) -> Result<Config, ConfigError> {
     let mut config = Config::defaults(catalog);
+    let mut checked_operator_bounds = false;
     for (source, file) in files {
+        if source.is_repo() && !checked_operator_bounds {
+            check_output_bounds(&config)?;
+            checked_operator_bounds = true;
+        }
         apply(&mut config, file, &source, catalog)?;
     }
     check_required(&config)?;
@@ -263,7 +275,7 @@ fn apply(
         // An ordered list: a later list replaces it, even an empty one. A path resolves against
         // the root of the layer that names it.
         if let Some(load) = plugins.load {
-            config.load = load.into_iter().map(|e| Sourced::new(e, source)).collect();
+            config.load = Some(Sourced::new(load, source));
         }
     }
     if let Some(SettingsFile {

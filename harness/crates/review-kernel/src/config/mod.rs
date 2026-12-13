@@ -79,6 +79,16 @@ impl Source {
     pub(crate) fn is_repo(&self) -> bool {
         matches!(self, Source::Repo(_))
     }
+
+    /// A safe source identifier used when credential discovery did not finish, so the file path
+    /// cannot leak an undiscovered secret.
+    pub(crate) fn redacted_path(&self) -> Self {
+        match self {
+            Source::OperatorFile(_) => Source::OperatorFile(PathBuf::from("<operator-config>")),
+            Source::ActionInputs(_) => Source::ActionInputs(PathBuf::from("<action-inputs>")),
+            other => other.clone(),
+        }
+    }
 }
 
 impl fmt::Display for Source {
@@ -259,14 +269,15 @@ pub struct Operator {
 pub fn read_operator(sources: &Sources) -> Operator {
     // The Action inputs go first, so the operator file merges over them and wins.
     let mut credential_envs = Vec::new();
-    let files = [
+    let mut discovery_incomplete = false;
+    let mut files: Vec<(Source, Result<ReviewFile, ConfigError>, bool)> = [
         sources.action_inputs.clone().map(Source::ActionInputs),
         sources.operator_file.clone().map(Source::OperatorFile),
     ]
     .into_iter()
     .flatten()
-    .map(|source| {
-        let file = yaml::read_text(&source).and_then(|text| {
+    .map(|source| match yaml::read_operator_text(&source) {
+        yaml::OperatorRead::Ok(text) => {
             let parsed = yaml::parse_review_file(&text, &source);
             match &parsed {
                 Ok(file) => credential_envs.extend(
@@ -277,20 +288,55 @@ pub fn read_operator(sources: &Sources) -> Operator {
                 ),
                 Err(_) => credential_envs.extend(yaml::credential_envs(&text)),
             }
-            parsed
-        });
-        (source, file)
+            (source, parsed, false)
+        }
+        yaml::OperatorRead::Failed {
+            prefix,
+            incomplete,
+            error,
+        } => {
+            if !prefix.is_empty() {
+                credential_envs.extend(yaml::credential_envs(&prefix));
+            }
+            if incomplete {
+                discovery_incomplete = true;
+            }
+            (source, Err(error), incomplete)
+        }
     })
     .collect();
+    if discovery_incomplete {
+        for (_, file, already_safe) in &mut files {
+            if !*already_safe && let Err(error) = file {
+                *error = ConfigError::file(
+                    &error.source.redacted_path(),
+                    "cannot load the file; details hidden because another operator file could not be fully read",
+                );
+            }
+        }
+    }
     credential_envs.sort();
     credential_envs.dedup();
     Operator {
         credential_envs,
-        files,
+        files: files
+            .into_iter()
+            .map(|(source, file, _)| (source, file))
+            .collect(),
     }
 }
 
 impl Operator {
+    /// Returns the first read or parse error from the operator layer, if any. Call this before
+    /// plugin setup or repository reads so an incomplete operator read stops before other paths
+    /// can be printed.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        if let Some((_, Err(e))) = self.files.iter().find(|(_, file)| file.is_err()) {
+            return Err(e.clone());
+        }
+        Ok(())
+    }
+
     /// Merges the operator layer and `repo` over the defaults that `catalog` gives. The first
     /// error stops the merge.
     pub fn merge(self, catalog: &Catalog, repo: Option<RepoLayer>) -> Result<Config, ConfigError> {
@@ -353,9 +399,7 @@ impl Operator {
         path: &RepoPath,
         pull_request: PullRequest,
     ) -> Result<RepoLayer, ConfigError> {
-        if let Some((_, Err(e))) = self.files.iter().find(|(_, file)| file.is_err()) {
-            return Err(e.clone());
-        }
+        self.check()?;
         let source = Source::Repo(PathBuf::from(path.as_str()));
         let base = read_at(repo, path, RepoConfigSource::Base, &source)?;
         let chosen = self.repo_config_source();
