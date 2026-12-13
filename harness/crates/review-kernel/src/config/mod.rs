@@ -334,9 +334,9 @@ pub fn read_operator(sources: &Sources) -> Operator {
 }
 
 fn safe_incomplete_reason(message: &str) -> &'static str {
-    if message.contains("more than one YAML document") {
+    if message == "the file holds more than one YAML document; keep one" {
         "the file holds more than one YAML document; keep one"
-    } else if message.contains("parse budget") {
+    } else if message.starts_with("the file is over the loader's parse budget (") {
         "the file is over the loader's parse budget"
     } else {
         "cannot load the file; details hidden because an operator file could not be fully scanned for credentials"

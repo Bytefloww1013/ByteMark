@@ -1349,6 +1349,28 @@ fn boolean_credential_names_and_initial_read_errors_never_leak_secrets() {
         }
     }
 
+    // Unknown keys containing budget/document phrases in one operator source must not trigger
+    // false error categories when the other operator source stops its credential scan early.
+    for key in ["parse budget", "more than one YAML document"] {
+        let action_text = format!("version: 1\n\"{key}\": x\n");
+        let op_text = "version: 1\nproviders: [{credential-env: !!binary ???}]\n";
+        let run = review_with_config(
+            &[
+                ("--action-inputs", "inputs.yaml", &action_text),
+                ("--operator-config", &file_name, op_text),
+            ],
+            &[("TEST_BINDING", secret)],
+        );
+        assert_eq!(run.code(), Some(2), "{key}: {}", run.stderr());
+        assert!(
+            run.stderr().contains(
+                "<action-inputs> (operator layer, Action inputs): cannot load the file; details hidden"
+            ),
+            "{key}: {}",
+            run.stderr()
+        );
+    }
+
     // Invalid operator output bound fails even when repo config tightens it below the default.
     let run = review_with_config(
         &[
