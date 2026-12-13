@@ -16,16 +16,20 @@
 //! request adds never runs. No git command starts in the work tree: [`Git::open`] starts in the
 //! file system root and passes `-C`, and every later command starts in the git directory.
 //!
-//! The kernel resolves the base and head commits once, in [`Repo::resolve`]. Every other part of
-//! the harness gets that one [`Repo`] value and reads repo files at its base commit. Only the
-//! config loader reads the PR head, and only the repo config file, under the operator's
-//! `repo-config-source: head`.
+//! The kernel resolves the base and head commits once, in [`Repo::resolve`]. Repo config,
+//! profiles, prompts and repo plugins read the base commit through [`Repo::read_base_file`]. Only
+//! the config loader (under the operator's `repo-config-source: head`) and [`Repo`]'s read-only
+//! [`plugin_api::RepoFiles`] handle for code-inspection file tools read the PR head tree, always
+//! through this hardened service.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+
+pub use plugin_api::RepoPath;
+use plugin_api::{RepoEntry, RepoEntryKind, RepoFiles, RepoListing, RepoReadError};
 
 /// The one environment variable that git inherits from the harness process. Nothing else passes.
 const INHERITED_ENV: &str = "PATH";
@@ -51,8 +55,14 @@ const FIXED_CONFIG: &[&str] = &[
     "protocol.allow=never",
 ];
 
-/// The most output the service reads from a `rev-parse` or an `ls-tree` command.
+/// The most output the service reads from a `rev-parse` or single-path `ls-tree` command.
 const SMALL_OUTPUT: usize = 8 * 1024;
+
+/// The most output the service reads from a recursive `ls-tree` listing before truncating cleanly.
+const LIST_OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+/// The most entries a single recursive tree listing returns.
+const MAX_LIST_ENTRIES: usize = 50_000;
 
 /// A failure of the git service. The message is the service's own, never git's output, so it
 /// cannot quote repository text.
@@ -89,50 +99,6 @@ impl CommitId {
 }
 
 impl fmt::Display for CommitId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// A path inside the repository: relative, with `/` between plain names. It names one exact
-/// tree entry, with no pattern, no `.` or `..` and no `.git`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RepoPath(String);
-
-impl RepoPath {
-    pub fn new(path: &str) -> Result<RepoPath, String> {
-        if path.is_empty() {
-            return Err("the repo path is empty".into());
-        }
-        if path.len() > 4096 {
-            return Err("the repo path is longer than 4096 bytes".into());
-        }
-        if path.chars().any(|c| c.is_control() || c == '\\') {
-            return Err("the repo path holds a control character or a backslash".into());
-        }
-        if path.starts_with('/') {
-            return Err("the repo path must be relative to the repository root".into());
-        }
-        for part in path.split('/') {
-            if part.is_empty() || part == "." || part == ".." {
-                return Err(
-                    "the repo path must name plain names joined by `/`, with no empty, `.` or `..` part"
-                        .into(),
-                );
-            }
-            if part.eq_ignore_ascii_case(".git") {
-                return Err("the repo path must not name `.git`".into());
-            }
-        }
-        Ok(RepoPath(path.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for RepoPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -270,14 +236,46 @@ impl Git {
         if entry.size > cap {
             return Err(ReadError::TooLarge { cap });
         }
+        self.read_blob(&entry.oid, cap).map(Some)
+    }
+
+    /// Reads one blob by its git object id, up to `cap` bytes.
+    fn read_blob(&self, oid: &str, cap: u64) -> Result<Vec<u8>, ReadError> {
+        let valid_oid = (oid.len() == 40 || oid.len() == 64)
+            && oid
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        if !valid_oid {
+            return Err(ReadError::Git(GitError::new(
+                "the object id is not a valid git object hash",
+            )));
+        }
         let mut command = self.command();
-        command.args(["cat-file", "blob"]).arg(&entry.oid);
+        command.args(["cat-file", "blob"]).arg(oid);
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        let content = run(command, cap_bytes).map_err(|e| match e {
+        run(command, cap_bytes).map_err(|e| match e {
             RunError::TooLarge => ReadError::TooLarge { cap },
             RunError::Failed => ReadError::Git(GitError::new("git cannot read the file")),
-        })?;
-        Ok(Some(content))
+        })
+    }
+
+    /// Lists entries in `commit`'s tree, optionally narrowed to `prefix`. Stops cleanly at the
+    /// listing byte and entry caps instead of failing on a large repository.
+    fn list_tree(
+        &self,
+        commit: &CommitId,
+        prefix: Option<&RepoPath>,
+    ) -> Result<RepoListing, GitError> {
+        let mut command = self.command();
+        command
+            .args(["ls-tree", "-l", "-r", "-z", "--full-tree"])
+            .arg(commit.as_str());
+        if let Some(prefix) = prefix {
+            command.arg("--").arg(prefix.as_str());
+        }
+        let (listing, truncated) = run_bounded(command, LIST_OUTPUT_CAP)
+            .map_err(|_| GitError::new("git cannot list the tree in the commit"))?;
+        parse_listing(&listing, truncated, prefix)
     }
 }
 
@@ -314,14 +312,46 @@ impl Repo {
         self.git.read_file(&self.base, path, cap)
     }
 
-    /// Reads a file at the PR head. Only the config loader calls it, for the repo config file
-    /// under `repo-config-source: head`.
+    /// Reads a file at the PR head. Only the config loader (for `repo-config-source: head`) and
+    /// [`Repo`]'s [`RepoFiles`] implementation for code-inspection file tools call it.
     pub(crate) fn read_head_file(
         &self,
         path: &RepoPath,
         cap: u64,
     ) -> Result<Option<Vec<u8>>, ReadError> {
         self.git.read_file(&self.head, path, cap)
+    }
+}
+
+fn map_read_error(error: ReadError) -> RepoReadError {
+    match error {
+        ReadError::TooLarge { cap } => RepoReadError::TooLarge { cap },
+        ReadError::NotAFile(what) => RepoReadError::NotAFile(what.to_string()),
+        ReadError::Git(err) => RepoReadError::Git(err.to_string()),
+    }
+}
+
+impl RepoFiles for Repo {
+    fn base_sha(&self) -> &str {
+        self.base.as_str()
+    }
+
+    fn head_sha(&self) -> &str {
+        self.head.as_str()
+    }
+
+    fn list_tree(&self, prefix: Option<&RepoPath>) -> Result<RepoListing, RepoReadError> {
+        self.git
+            .list_tree(&self.head, prefix)
+            .map_err(|e| RepoReadError::Git(e.to_string()))
+    }
+
+    fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.read_head_file(path, cap).map_err(map_read_error)
+    }
+
+    fn read_blob(&self, oid: &str, cap: u64) -> Result<Vec<u8>, RepoReadError> {
+        self.git.read_blob(oid, cap).map_err(map_read_error)
     }
 }
 
@@ -509,6 +539,34 @@ fn run(mut command: Command, cap: usize) -> Result<Vec<u8>, RunError> {
     }
 }
 
+/// Runs `command` and reads up to `cap` bytes of standard output. Output beyond `cap` kills the
+/// command and returns the bytes read so far with `truncated = true`, so a large listing degrades
+/// cleanly instead of failing.
+fn run_bounded(mut command: Command, cap: usize) -> Result<(Vec<u8>, bool), ()> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|_| ())?;
+    let mut out = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let read = child
+        .stdout
+        .take()
+        .map(|stdout| stdout.take(limit).read_to_end(&mut out));
+    if out.len() > cap {
+        let _ = child.kill();
+        let _ = child.wait();
+        out.truncate(cap);
+        return Ok((out, true));
+    }
+    let status = child.wait().map_err(|_| ())?;
+    match read {
+        Some(Ok(_)) if status.success() => Ok((out, false)),
+        _ => Err(()),
+    }
+}
+
 fn path_from_line(out: &[u8]) -> Option<PathBuf> {
     let line = out.strip_suffix(b"\n")?;
     #[cfg(unix)]
@@ -569,6 +627,73 @@ fn parse_entry(listing: &[u8], path: &RepoPath) -> Result<Option<Entry>, GitErro
         oid: oid.to_string(),
         size,
     }))
+}
+
+/// Parses a NUL-delimited `ls-tree -l -r -z` listing into [`RepoEntry`] records. When `truncated`
+/// is true, any trailing incomplete record after the last NUL byte is discarded.
+fn parse_listing(
+    listing: &[u8],
+    mut truncated: bool,
+    prefix: Option<&RepoPath>,
+) -> Result<RepoListing, GitError> {
+    let bad = || GitError::new("git listed the tree in an unexpected form");
+    let slice = if truncated {
+        match listing.iter().rposition(|&b| b == 0) {
+            Some(pos) => &listing[..pos],
+            None => &[],
+        }
+    } else {
+        listing
+    };
+    let mut entries = Vec::new();
+    for raw in slice.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let Ok(record) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let (meta, name) = record.split_once('\t').ok_or_else(bad)?;
+        if let Some(prefix) = prefix {
+            let p = prefix.as_str();
+            let under = name == p
+                || name
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !under {
+                continue;
+            }
+        }
+        let mut fields = meta.split_whitespace();
+        let (Some(mode), Some(kind), Some(oid), Some(size), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(bad());
+        };
+        if !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        // A tree or a submodule lists `-` as its size.
+        let size = if size == "-" {
+            0
+        } else {
+            size.parse().map_err(|_| bad())?
+        };
+        let entry_kind = match (mode, kind) {
+            ("100644" | "100755", "blob") => RepoEntryKind::File,
+            ("120000", _) => RepoEntryKind::Symlink,
+            (_, "commit") => RepoEntryKind::Submodule,
+            (_, "tree") => continue,
+            _ => RepoEntryKind::Other,
+        };
+        if entries.len() >= MAX_LIST_ENTRIES {
+            truncated = true;
+            break;
+        }
+        entries.push(RepoEntry::new(name, entry_kind, oid, size));
+    }
+    Ok(RepoListing::new(entries, truncated))
 }
 
 #[cfg(test)]

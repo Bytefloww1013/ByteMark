@@ -30,7 +30,8 @@ use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, ConfigSource, Effect, Event, EventError, FilterCtx, FindingFilter, Form,
     Manifest, Observer, PluginError, Point, Provider, ProviderCtx, Request, Response, Review,
-    ReviewResult, RunStatus, SendError, Sink, SinkCtx, Source, ToolCall, ToolOutcome, ToolStatus,
+    ReviewResult, RunStatus, SendError, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx,
+    ToolOutcome, ToolOutput, ToolStatus,
 };
 
 use bus::Bus;
@@ -42,6 +43,7 @@ use totals::{UsageTotals, attempt_usage};
 /// A plugin as the binary's registry hands it to the kernel.
 pub enum PluginSlot {
     Provider(Box<dyn Provider>),
+    Tool(Box<dyn Tool>),
     FindingFilter(Box<dyn FindingFilter>),
     Sink(Box<dyn Sink>),
     Observer(Box<dyn Observer>),
@@ -54,6 +56,7 @@ impl PluginSlot {
     fn manifest(&self) -> Option<Manifest> {
         match self {
             PluginSlot::Provider(p) => Some(p.manifest().clone()),
+            PluginSlot::Tool(t) => Some(t.manifest().clone()),
             PluginSlot::FindingFilter(f) => Some(f.manifest().clone()),
             PluginSlot::Sink(s) => Some(s.manifest().clone()),
             PluginSlot::Observer(o) => {
@@ -65,6 +68,7 @@ impl PluginSlot {
     fn point(&self) -> Point {
         match self {
             PluginSlot::Provider(_) => Point::Provider,
+            PluginSlot::Tool(_) => Point::Tool,
             PluginSlot::FindingFilter(_) => Point::FindingFilter,
             PluginSlot::Sink(_) => Point::Sink,
             PluginSlot::Observer(_) => Point::Observer,
@@ -77,6 +81,7 @@ impl PluginSlot {
     pub fn config_kind(&self) -> Option<PluginKind> {
         match self {
             PluginSlot::Provider(_) => None,
+            PluginSlot::Tool(_) => Some(PluginKind::Tools),
             PluginSlot::FindingFilter(_) => Some(PluginKind::Filters),
             PluginSlot::Sink(_) => Some(PluginKind::Sinks),
             PluginSlot::Observer(_) => Some(PluginKind::Observers),
@@ -108,6 +113,11 @@ impl Registered {
     /// The plugin's id, from its manifest, or `None` for an observer whose manifest panicked.
     pub fn id(&self) -> Option<&str> {
         self.manifest.as_ref().map(|m| m.id.as_str())
+    }
+
+    /// The plugin's manifest, read once when this entry was constructed.
+    pub fn manifest(&self) -> Option<&Manifest> {
+        self.manifest.as_ref()
     }
 
     pub fn config_kind(&self) -> Option<PluginKind> {
@@ -184,6 +194,12 @@ struct LoadedPlugin<T> {
 pub(crate) struct LoadedObserver {
     pub(crate) id: String,
     pub(crate) observer: Box<dyn Observer>,
+}
+
+/// A loaded tool and the checked id from its manifest.
+struct LoadedTool {
+    id: String,
+    tool: Box<dyn Tool>,
 }
 
 /// Why the host refused a plugin.
@@ -265,13 +281,16 @@ pub fn check_manifest(manifest: &Manifest, _form: Form) -> Result<(), LoadError>
 /// The loaded plugins and the secret values that the kernel holds.
 pub struct Host {
     providers: Vec<LoadedPlugin<Box<dyn Provider>>>,
+    tools: Vec<LoadedTool>,
     filters: Vec<LoadedPlugin<Box<dyn FindingFilter>>>,
     sinks: Vec<LoadedPlugin<Box<dyn Sink>>>,
     observers: Vec<LoadedObserver>,
     loaded: Vec<Loaded>,
     secrets: Secrets,
     grants: Vec<String>,
+    output_bounds: BTreeMap<String, u64>,
     commits: Option<Commits>,
+    repo: Option<Arc<Repo>>,
 }
 
 /// The commits that `run_started` names.
@@ -319,13 +338,16 @@ impl Host {
         }
         let mut host = Host {
             providers: Vec::new(),
+            tools: Vec::new(),
             filters: Vec::new(),
             sinks: Vec::new(),
             observers: Vec::new(),
             loaded: Vec::new(),
             secrets: Secrets::default(),
             grants: Vec::new(),
+            output_bounds: BTreeMap::new(),
             commits: None,
+            repo: None,
         };
         for (manifest, entry) in checked {
             host.loaded.push(Loaded {
@@ -339,6 +361,10 @@ impl Host {
                 PluginSlot::Provider(plugin) => host.providers.push(LoadedPlugin {
                     id: manifest.id,
                     plugin,
+                }),
+                PluginSlot::Tool(tool) => host.tools.push(LoadedTool {
+                    id: manifest.id,
+                    tool,
                 }),
                 PluginSlot::FindingFilter(plugin) => host.filters.push(LoadedPlugin {
                     id: manifest.id,
@@ -370,8 +396,15 @@ impl Host {
         self
     }
 
-    /// Gives the kernel the repository's resolved commits and the commit that repo config came
-    /// from, which `run_started` reports.
+    /// Gives the kernel the effective output bound in bytes for each configured tool. Any tool not
+    /// in `bounds` uses [`config::DEFAULT_OUTPUT_BOUND`].
+    pub fn with_output_bounds(mut self, bounds: BTreeMap<String, u64>) -> Self {
+        self.output_bounds = bounds;
+        self
+    }
+
+    /// Gives the kernel the repository's resolved commits, the read-only repository handle for
+    /// code-inspection tools, and the commit that repo config came from.
     pub fn with_repo(mut self, repo: &Repo, config_source: config::RepoConfigSource) -> Self {
         self.commits = Some(Commits {
             base: repo.base().to_string(),
@@ -381,6 +414,7 @@ impl Host {
                 config::RepoConfigSource::Head => ConfigSource::Head,
             },
         });
+        self.repo = Some(Arc::new(repo.clone()));
         self
     }
 
@@ -438,9 +472,9 @@ impl Host {
         outcome
     }
 
-    fn run(
-        &self,
-        bus: &mut Bus<'_>,
+    fn run<'a>(
+        &'a self,
+        bus: &mut Bus<'a>,
         tally: &mut Tally,
         provider_id: &str,
         request: &Request,
@@ -467,6 +501,9 @@ impl Host {
             bus,
             usage: &mut tally.usage,
             provider: provider_id,
+            tools: &self.tools,
+            output_bounds: &self.output_bounds,
+            repo: self.repo.as_ref(),
             requests: 0,
             started: None,
         };
@@ -541,6 +578,9 @@ struct KernelTurns<'a, 'h> {
     bus: &'a mut Bus<'h>,
     usage: &'a mut UsageTotals,
     provider: &'a str,
+    tools: &'h [LoadedTool],
+    output_bounds: &'h BTreeMap<String, u64>,
+    repo: Option<&'h Arc<Repo>>,
     requests: u64,
     started: Option<Instant>,
 }
@@ -581,18 +621,66 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
         });
         let started = active.then(Instant::now);
-        // No Tool plugin exists yet, so every planned call ends as an error that names the tool.
-        let outcome = ToolOutcome::new(
-            &call.id,
-            ToolStatus::Error,
-            format!("no tool named `{}` is available in this review", call.tool),
-        );
+        let Some(loaded) = self.tools.iter().find(|t| t.id == call.tool) else {
+            let outcome = ToolOutcome::new(
+                &call.id,
+                ToolStatus::Error,
+                format!("no tool named `{}` is available in this review", call.tool),
+            );
+            self.bus.emit(|full| {
+                Event::tool_result(
+                    &call.id,
+                    outcome.status,
+                    elapsed_ms(started),
+                    outcome.output.len() as u64,
+                    0,
+                    None,
+                    full.then(|| outcome.output.clone()),
+                )
+            });
+            return outcome;
+        };
+
+        let effective_bound = self
+            .output_bounds
+            .get(&loaded.id)
+            .copied()
+            .unwrap_or(config::DEFAULT_OUTPUT_BOUND);
+        let mut ctx = ToolCtx::new(effective_bound);
+        if let Some(repo) = self.repo {
+            let handle: Arc<Repo> = Arc::clone(repo);
+            ctx = ctx.with_repo(handle);
+        }
+
+        let output = match block_on(loaded.tool.call(&ctx, call)) {
+            Ok(output) => output,
+            Err(error) => ToolOutput::error(error.to_string()),
+        };
+
+        let limit = effective_bound.min(output.max_bytes.unwrap_or(effective_bound));
+        let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut text = output.text;
+        let bytes = text.len() as u64;
+        let bytes_cut = bound_text(&mut text, limit_bytes);
+        if bytes_cut > 0 {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "[output truncated for `{}` at the {limit}-byte bound; {bytes_cut} bytes omitted]",
+                loaded.id
+            ));
+        }
+
+        let outcome = ToolOutcome::new(&call.id, output.status, text);
         self.bus.emit(|full| {
             Event::tool_result(
                 &call.id,
                 outcome.status,
                 elapsed_ms(started),
-                outcome.output.len() as u64,
+                bytes,
+                bytes_cut,
+                None,
                 full.then(|| outcome.output.clone()),
             )
         });

@@ -1,13 +1,15 @@
 //! Plugin host checks with fixture plugins. The fixtures live here, in the kernel's tests, so no
 //! plugin crate becomes a kernel dependency.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use plugin_api::{
-    API_VERSION, Answer, BoxFuture, Effect, FilterCtx, Finding, FindingFilter, Form, Manifest,
-    Plugin, PluginError, Provider, ProviderCtx, Request, Response, Review, SendError, Severity,
-    Sink, SinkCtx,
+    API_VERSION, Answer, BoxFuture, Effect, Event, FilterCtx, Finding, FindingFilter, Form, Level,
+    Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx, Request, Response, Review,
+    RunEvent, SendError, Severity, Sink, SinkCtx, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
+    ToolStatus,
 };
 use review_kernel::config::{self, Catalog, Sources};
 use review_kernel::{Host, LoadError, PluginSlot, Registered, RunError};
@@ -551,4 +553,217 @@ fn a_filter_order_moves_only_the_filters() {
         .map(|e| e.id().unwrap().to_string())
         .collect();
     assert_eq!(ids, ["second", "fixture-sink", "first", "fixture-provider"]);
+}
+
+struct TurnProvider {
+    manifest: Manifest,
+    responses: Mutex<VecDeque<Response>>,
+    seen_outcomes: Arc<Mutex<Vec<Vec<ToolOutcome>>>>,
+}
+
+impl Plugin for TurnProvider {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Provider for TurnProvider {
+    fn send<'a>(
+        &'a self,
+        _ctx: &'a ProviderCtx,
+        req: &'a Request,
+    ) -> BoxFuture<'a, Result<Response, SendError>> {
+        self.seen_outcomes
+            .lock()
+            .unwrap()
+            .push(req.tool_results.clone());
+        let next = self.responses.lock().unwrap().pop_front().unwrap();
+        Box::pin(async move { Ok(next) })
+    }
+}
+
+struct EchoTool {
+    manifest: Manifest,
+    payload: String,
+    ask_max_bytes: Option<u64>,
+    fail_with_plugin_error: bool,
+    seen_bound: Arc<Mutex<Option<u64>>>,
+}
+
+impl Plugin for EchoTool {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Tool for EchoTool {
+    fn call<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _call: &'a ToolCall,
+    ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
+        *self.seen_bound.lock().unwrap() = Some(ctx.output_bound());
+        if self.fail_with_plugin_error {
+            return Box::pin(async { Err(PluginError::Transient("tool exploded".into())) });
+        }
+        let mut out = ToolOutput::ok(self.payload.clone());
+        if let Some(max_bytes) = self.ask_max_bytes {
+            out = out.with_max_bytes(max_bytes);
+        }
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+struct EventCollector {
+    manifest: Manifest,
+    events: Arc<Mutex<Vec<RunEvent>>>,
+}
+
+impl Plugin for EventCollector {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Observer for EventCollector {
+    fn level(&self) -> Level {
+        Level::Full
+    }
+
+    fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+        self.events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+}
+
+fn run_tool_case(
+    tool: EchoTool,
+    bounds: BTreeMap<String, u64>,
+) -> (Vec<ToolOutcome>, Vec<RunEvent>) {
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![ToolCall::new("c1", "echo", "{}")]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&seen_outcomes),
+    };
+    let registry = vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(Form::BuiltIn, PluginSlot::Tool(Box::new(tool))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(EventCollector {
+                manifest: Manifest::new("collector", API_VERSION, []),
+                events: Arc::clone(&events),
+            })),
+        ),
+    ];
+    let host = Host::load(registry).unwrap().with_output_bounds(bounds);
+    host.review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    let outcomes = seen_outcomes.lock().unwrap()[1].clone();
+    let events = events.lock().unwrap().clone();
+    (outcomes, events)
+}
+
+#[test]
+fn tool_output_bound_enforces_min_of_effective_and_tool_ask_and_records_bytes_cut() {
+    // Effective bound 20, tool asks 100 (cannot raise it) -> cut at 20.
+    let seen_bound = Arc::new(Mutex::new(None));
+    let (outcomes, events) = run_tool_case(
+        EchoTool {
+            manifest: Manifest::new("echo", API_VERSION, []),
+            payload: "a".repeat(50),
+            ask_max_bytes: Some(100),
+            fail_with_plugin_error: false,
+            seen_bound: Arc::clone(&seen_bound),
+        },
+        BTreeMap::from([("echo".into(), 20)]),
+    );
+    assert_eq!(*seen_bound.lock().unwrap(), Some(20));
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].status, ToolStatus::Ok);
+    assert!(outcomes[0].output.starts_with(&"a".repeat(20)));
+    assert!(
+        outcomes[0]
+            .output
+            .contains("[output truncated for `echo` at the 20-byte bound; 30 bytes omitted]"),
+        "{}",
+        outcomes[0].output
+    );
+    let result_event = events
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::ToolResult {
+                bytes,
+                bytes_cut,
+                status,
+                ..
+            } => Some((*bytes, *bytes_cut, *status)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(result_event, (50, 30, ToolStatus::Ok));
+
+    // Effective bound 100, tool asks 10 (can lower it) -> cut at 10.
+    let (outcomes, events) = run_tool_case(
+        EchoTool {
+            manifest: Manifest::new("echo", API_VERSION, []),
+            payload: "b".repeat(25),
+            ask_max_bytes: Some(10),
+            fail_with_plugin_error: false,
+            seen_bound: Arc::new(Mutex::new(None)),
+        },
+        BTreeMap::from([("echo".into(), 100)]),
+    );
+    assert!(
+        outcomes[0]
+            .output
+            .contains("[output truncated for `echo` at the 10-byte bound; 15 bytes omitted]"),
+        "{}",
+        outcomes[0].output
+    );
+    let cut = events.iter().find_map(|e| match &e.event {
+        Event::ToolResult { bytes_cut, .. } => Some(*bytes_cut),
+        _ => None,
+    });
+    assert_eq!(cut, Some(15));
+
+    // Exact match at bound -> no cut and no note.
+    let (outcomes, events) = run_tool_case(
+        EchoTool {
+            manifest: Manifest::new("echo", API_VERSION, []),
+            payload: "c".repeat(20),
+            ask_max_bytes: None,
+            fail_with_plugin_error: false,
+            seen_bound: Arc::new(Mutex::new(None)),
+        },
+        BTreeMap::from([("echo".into(), 20)]),
+    );
+    assert_eq!(outcomes[0].output, "c".repeat(20));
+    let cut = events.iter().find_map(|e| match &e.event {
+        Event::ToolResult { bytes_cut, .. } => Some(*bytes_cut),
+        _ => None,
+    });
+    assert_eq!(cut, Some(0));
+}
+
+#[test]
+fn tool_plugin_error_maps_to_tool_error_without_stopping_review() {
+    let (outcomes, _) = run_tool_case(
+        EchoTool {
+            manifest: Manifest::new("echo", API_VERSION, []),
+            payload: String::new(),
+            ask_max_bytes: None,
+            fail_with_plugin_error: true,
+            seen_bound: Arc::new(Mutex::new(None)),
+        },
+        BTreeMap::new(),
+    );
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].status, ToolStatus::Error);
+    assert!(outcomes[0].output.contains("tool exploded"));
 }

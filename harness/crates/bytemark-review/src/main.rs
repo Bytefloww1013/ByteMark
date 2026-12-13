@@ -9,6 +9,8 @@
 //! every line it writes to the job log passes the kernel's secret store first: the config, the
 //! warnings, the run error, the observer warnings, the `usage-log` lines and any panic message.
 
+mod tools;
+
 #[cfg(all(test, feature = "test-provider"))]
 mod registry_matrix;
 
@@ -274,17 +276,19 @@ struct Setup {
 
 /// Every built-in plugin and its form.
 fn setup(args: &Args, secrets: &Secrets) -> Result<Setup, String> {
+    let mut registry = tools::built_in_tools();
+    registry.extend([
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+        ),
+    ]);
     let mut setup = Setup {
-        registry: vec![
-            Registered::new(
-                Form::BuiltIn,
-                PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
-            ),
-            Registered::new(
-                Form::BuiltIn,
-                PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
-            ),
-        ],
+        registry,
         request: Request::default(),
     };
     // Registered in every mode, so config can always name it. `run` drops it when a test asks
@@ -449,17 +453,7 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
 const RESERVED: &[(PluginKind, &[&str])] = &[
     (
         PluginKind::Tools,
-        &[
-            "read",
-            "grep",
-            "find",
-            "diff",
-            "git-log",
-            "git-blame",
-            "github-pr",
-            "jq",
-            "shell",
-        ],
+        &["diff", "git-log", "git-blame", "github-pr", "shell"],
     ),
     (PluginKind::ContextPacks, &["pr-context"]),
     (PluginKind::Guards, &["budget"]),
@@ -624,7 +618,8 @@ fn run(
     let mut host = Host::load(registry)
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
         .with_secrets(secrets.clone())
-        .with_grants(config.grants());
+        .with_grants(config.grants())
+        .with_output_bounds(config.effective_output_bounds());
     if let Some((repo, layer)) = &repo {
         let side = layer
             .as_ref()

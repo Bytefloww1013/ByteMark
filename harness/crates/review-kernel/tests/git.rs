@@ -492,3 +492,92 @@ fn open_and_resolve_refuse_what_they_cannot_pin() {
     let repo = Repo::resolve(git, "main", "HEAD").unwrap();
     assert_eq!((repo.base().as_str(), repo.head().as_str()), (&*sha, &*sha));
 }
+
+#[test]
+fn repo_files_handle_lists_and_reads_head_tree_only() {
+    use plugin_api::{RepoEntryKind, RepoFiles, RepoReadError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let base = commit(
+        &repo_dir,
+        &[("src/shared.rs", Some("base version\n"))],
+        "base",
+    );
+    let head = commit(
+        &repo_dir,
+        &[
+            ("src/shared.rs", Some("head version\n")),
+            ("src/added_in_head.rs", Some("new file in head\n")),
+        ],
+        "head",
+    );
+    std::os::unix::fs::symlink("src/shared.rs", repo_dir.join("src/link.rs")).unwrap();
+    let head_with_link = commit(&repo_dir, &[], "add symlink");
+    // Uncommitted dirty edit in the work tree must never be seen by RepoFiles.
+    fs::write(repo_dir.join("src/added_in_head.rs"), "DIRTY WORK TREE\n").unwrap();
+    fs::write(repo_dir.join("src/untracked.rs"), "UNTRACKED\n").unwrap();
+
+    let pinned = repo(&repo_dir, &base, &head_with_link);
+    assert_eq!(pinned.base_sha(), base);
+    assert_eq!(pinned.head_sha(), head_with_link);
+    assert_ne!(head, head_with_link);
+
+    // Base read still reads the base commit, while RepoFiles reads the PR head tree.
+    assert_eq!(
+        pinned
+            .read_base_file(&path("src/shared.rs"), 1024)
+            .unwrap()
+            .as_deref(),
+        Some(&b"base version\n"[..])
+    );
+    assert_eq!(
+        pinned
+            .read_file(&path("src/shared.rs"), 1024)
+            .unwrap()
+            .as_deref(),
+        Some(&b"head version\n"[..])
+    );
+    assert_eq!(
+        pinned
+            .read_file(&path("src/added_in_head.rs"), 1024)
+            .unwrap()
+            .as_deref(),
+        Some(&b"new file in head\n"[..])
+    );
+    assert_eq!(
+        pinned.read_file(&path("src/untracked.rs"), 1024).unwrap(),
+        None
+    );
+    assert!(matches!(
+        pinned.read_file(&path("src/link.rs"), 1024),
+        Err(RepoReadError::NotAFile(what)) if what.contains("symbolic link")
+    ));
+
+    let listing = pinned.list_tree(Some(&path("src"))).unwrap();
+    assert!(!listing.truncated);
+    let summary: Vec<(&str, RepoEntryKind)> = listing
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.kind))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("src/added_in_head.rs", RepoEntryKind::File),
+            ("src/link.rs", RepoEntryKind::Symlink),
+            ("src/shared.rs", RepoEntryKind::File),
+        ]
+    );
+    let added = listing
+        .entries
+        .iter()
+        .find(|e| e.path == "src/added_in_head.rs")
+        .unwrap();
+    assert_eq!(
+        pinned.read_blob(&added.oid, 1024).unwrap(),
+        b"new file in head\n"
+    );
+}

@@ -1,15 +1,16 @@
 //! The contract between the review kernel and its plugins.
 //!
 //! Every plugin implements [`Plugin`] and one of the review traits. This crate holds the
-//! `Provider`, `FindingFilter`, `Sink` and `Observer` traits, and the run-event types beside
-//! `Observer`. The other five traits arrive with their first plugin, under the same shape rules:
-//! dyn compatible, a [`BoxFuture`] for async work, a context argument that never holds a token
-//! value, and `#[non_exhaustive]` on every public type.
+//! `Provider`, `Tool`, `FindingFilter`, `Sink` and `Observer` traits, and the run-event types
+//! beside `Observer`. The other four traits arrive with their first plugin, under the same shape
+//! rules: dyn compatible, a [`BoxFuture`] for async work, a context argument that never holds a
+//! token value, and `#[non_exhaustive]` on every public type.
 
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -526,6 +527,237 @@ impl FilterCtx {
     }
 }
 
+/// A path inside the repository: relative, with `/` between plain names. It names one exact
+/// tree entry, with no pattern, no `.` or `..` and no `.git`.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepoPath(String);
+
+impl RepoPath {
+    pub fn new(path: &str) -> Result<RepoPath, String> {
+        if path.is_empty() {
+            return Err("the repo path is empty".into());
+        }
+        if path.len() > 4096 {
+            return Err("the repo path is longer than 4096 bytes".into());
+        }
+        if path.chars().any(|c| c.is_control() || c == '\\') {
+            return Err("the repo path holds a control character or a backslash".into());
+        }
+        if path.starts_with('/') {
+            return Err("the repo path must be relative to the repository root".into());
+        }
+        for part in path.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(
+                    "the repo path must name plain names joined by `/`, with no empty, `.` or `..` part"
+                        .into(),
+                );
+            }
+            if part.eq_ignore_ascii_case(".git") {
+                return Err("the repo path must not name `.git`".into());
+            }
+        }
+        Ok(RepoPath(path.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RepoPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What kind of tree entry a repository listing reports.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoEntryKind {
+    /// A regular file (mode `100644` or `100755`).
+    File,
+    /// A symbolic link (mode `120000`). Never followed.
+    Symlink,
+    /// A submodule entry (kind `commit`). Never entered.
+    Submodule,
+    /// Any other non-regular entry.
+    Other,
+}
+
+/// One entry in a commit's tree listing.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoEntry {
+    pub path: String,
+    pub kind: RepoEntryKind,
+    /// Git object id, used to read regular file blobs without a second listing.
+    pub oid: String,
+    /// Size in bytes, or 0 for entries whose git listing reports `-`.
+    pub size: u64,
+}
+
+impl RepoEntry {
+    pub fn new(
+        path: impl Into<String>,
+        kind: RepoEntryKind,
+        oid: impl Into<String>,
+        size: u64,
+    ) -> Self {
+        RepoEntry {
+            path: path.into(),
+            kind,
+            oid: oid.into(),
+            size,
+        }
+    }
+}
+
+/// The result of listing a commit's tree.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoListing {
+    pub entries: Vec<RepoEntry>,
+    /// True when the listing stopped at the kernel's output cap.
+    pub truncated: bool,
+}
+
+impl RepoListing {
+    pub fn new(entries: Vec<RepoEntry>, truncated: bool) -> Self {
+        RepoListing { entries, truncated }
+    }
+}
+
+/// Why a read through [`RepoFiles`] failed.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoReadError {
+    /// The path failed repository path validation.
+    InvalidPath(String),
+    /// The entry exists, but it is not a regular file (for example a symbolic link, directory or
+    /// submodule).
+    NotAFile(String),
+    /// The file is larger than the requested byte cap.
+    TooLarge { cap: u64 },
+    /// The git service failed to read the repository.
+    Git(String),
+}
+
+impl fmt::Display for RepoReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RepoReadError::InvalidPath(reason) => f.write_str(reason),
+            RepoReadError::NotAFile(what) => write!(f, "it is {what}, not a regular file"),
+            RepoReadError::TooLarge { cap } => {
+                write!(f, "the file is larger than the {cap}-byte cap")
+            }
+            RepoReadError::Git(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for RepoReadError {}
+
+/// Origin-bound read-only handle to the repository under review.
+///
+/// Code-inspection tools read the PR head tree through this handle. The kernel implements it on
+/// top of the hardened git service, so tools never read the working directory on disk and never
+/// follow symbolic links.
+pub trait RepoFiles: Send + Sync {
+    /// The resolved base commit id (full hex SHA).
+    fn base_sha(&self) -> &str;
+    /// The resolved PR head commit id (full hex SHA).
+    fn head_sha(&self) -> &str;
+    /// Lists entries in the PR head tree up to the kernel's listing cap.
+    ///
+    /// When `prefix` is given, only entries equal to `prefix` or under `prefix/` are returned.
+    /// Symbolic links and submodules are reported with their [`RepoEntryKind`] and never
+    /// followed.
+    fn list_tree(&self, prefix: Option<&RepoPath>) -> Result<RepoListing, RepoReadError>;
+    /// Reads a regular file at `path` in the PR head tree, up to `cap` bytes.
+    /// Returns `Ok(None)` when the head tree has no entry at `path`.
+    fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError>;
+    /// Reads a regular blob from the repository by its object id, up to `cap` bytes.
+    fn read_blob(&self, oid: &str, cap: u64) -> Result<Vec<u8>, RepoReadError>;
+}
+
+/// What a [`Tool`] call returns to the kernel before the kernel applies its output bound.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub status: ToolStatus,
+    pub text: String,
+    /// An optional lower byte limit requested by the tool. The kernel enforces the smaller of the
+    /// effective bound and this value, so a tool can only lower the bound, never raise it.
+    pub max_bytes: Option<u64>,
+}
+
+impl ToolOutput {
+    pub fn new(status: ToolStatus, text: impl Into<String>) -> Self {
+        ToolOutput {
+            status,
+            text: text.into(),
+            max_bytes: None,
+        }
+    }
+
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self::new(ToolStatus::Ok, text)
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self::new(ToolStatus::Error, text)
+    }
+
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+}
+
+/// The context of a tool call: origin-bound read handles and the tool's effective output bound.
+/// It never holds a token value.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct ToolCtx {
+    repo: Option<Arc<dyn RepoFiles>>,
+    output_bound: u64,
+}
+
+impl ToolCtx {
+    pub fn new(output_bound: u64) -> Self {
+        ToolCtx {
+            repo: None,
+            output_bound,
+        }
+    }
+
+    pub fn with_repo(mut self, repo: Arc<dyn RepoFiles>) -> Self {
+        self.repo = Some(repo);
+        self
+    }
+
+    /// The origin-bound repository handle, or `None` when the review runs without `--repo`.
+    pub fn repo(&self) -> Option<&dyn RepoFiles> {
+        self.repo.as_deref()
+    }
+
+    /// The tool's effective output bound in bytes.
+    pub fn output_bound(&self) -> u64 {
+        self.output_bound
+    }
+}
+
+impl fmt::Debug for ToolCtx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolCtx")
+            .field("has_repo", &self.repo.is_some())
+            .field("output_bound", &self.output_bound)
+            .finish()
+    }
+}
+
 /// The context of a sink call: the output directory that the kernel was given. It never holds a
 /// token value.
 #[non_exhaustive]
@@ -579,6 +811,16 @@ pub trait Sink: Plugin {
     ) -> BoxFuture<'a, Result<(), PluginError>>;
 }
 
+/// Inspects repository or review data for the model. Every built-in tool is read-only, and the
+/// kernel enforces its output bound.
+pub trait Tool: Plugin {
+    fn call<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        call: &'a ToolCall,
+    ) -> BoxFuture<'a, Result<ToolOutput, PluginError>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,10 +841,14 @@ mod tests {
     #[test]
     fn traits_are_dyn_compatible() {
         fn provider(_: Option<Box<dyn Provider>>) {}
+        fn tool(_: Option<Box<dyn Tool>>) {}
+        fn repo_files(_: Option<Arc<dyn RepoFiles>>) {}
         fn filter(_: Option<Box<dyn FindingFilter>>) {}
         fn sink(_: Option<Box<dyn Sink>>) {}
         fn observer(_: Option<Box<dyn Observer>>) {}
         provider(None);
+        tool(None);
+        repo_files(None);
         filter(None);
         sink(None);
         observer(None);

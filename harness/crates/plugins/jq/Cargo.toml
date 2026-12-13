@@ -1,0 +1,16 @@
+[package]
+name = "plugin-jq"
+description = "The jq Tool: queries JSON files in the PR head tree with jaq."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jaq-core.workspace = true
+jaq-std.workspace = true
+jaq-json.workspace = true

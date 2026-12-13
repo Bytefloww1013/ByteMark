@@ -254,10 +254,14 @@ mod tests {
             }
             assert_eq!(builds, subscribers.len());
             let mut usage = UsageTotals::default();
+            let output_bounds = std::collections::BTreeMap::new();
             let mut turns = KernelTurns {
                 bus: &mut bus,
                 usage: &mut usage,
                 provider: "fake",
+                tools: &[],
+                output_bounds: &output_bounds,
+                repo: None,
                 requests: 0,
                 started: None,
             };
