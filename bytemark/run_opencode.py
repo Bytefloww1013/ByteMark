@@ -26,6 +26,14 @@ RANK_TO_SEVERITY = ("none", "low", "medium", "high", "critical")
 KILL_GRACE_SECONDS = 2.0
 # A review without bash runs no code, so its proof stops at step 3, a failure path walked through code it read.
 DENIED_MAX_PROOF_STEP = 3
+# The floor for an unproven safety fact on a one-way-door change. A shell-denied run cannot prove the fact, so it gets 3.
+ONE_WAY_DOOR_FLOOR = 4
+DENIED_ONE_WAY_DOOR_FLOOR = 3
+DENIAL_CAUSES = {
+    sandbox.ShellDenial.OPERATOR: "the operator turned the shell off",
+    sandbox.ShellDenial.REPO_CONFIG: "repo config turned the shell off",
+    sandbox.ShellDenial.SANDBOX: "the shell sandbox could not start",
+}
 
 RESULT_FENCE_START_RE = re.compile(r"^```opencode-review-result[ \t]*$")
 FENCE_END_RE = re.compile(r"^```[ \t]*$")
@@ -206,12 +214,15 @@ def _parse_proof_step(value: Any) -> int | None:
 
 
 def validate_and_normalize_result(
-    result_input: str | Mapping[str, Any], door: str = "unspecified", *, bash_denied: bool = False
+    result_input: str | Mapping[str, Any], door: str = "unspecified", *, shell_state: sandbox.ShellState = sandbox.SHELL_ON
 ) -> dict[str, Any]:
     """Validate structured review JSON and apply deterministic Merge Risk floor guardrails.
 
-    With bash_denied the review ran no commands, so a proof step above 3 is capped at 3 and never counts as proven.
+    With the shell denied the review ran no commands, so a proof step above 3 is capped at 3 and never counts as
+    proven, and an unproven safety fact on a one-way-door change floors Merge Risk at 3 instead of 4.
     """
+    if not isinstance(shell_state, sandbox.ShellState):
+        raise TypeError(f"shell_state must be a ShellState, not {shell_state!r}")
     if isinstance(result_input, str):
         try:
             data = json.loads(result_input)
@@ -253,7 +264,7 @@ def validate_and_normalize_result(
     parsed_proof_step = _parse_proof_step(br.get("proof_step"))
     normalized_proof_step = parsed_proof_step if parsed_proof_step is not None and 1 <= parsed_proof_step <= 5 else 1
     notes: list[str] = []
-    if bash_denied and normalized_proof_step > DENIED_MAX_PROOF_STEP:
+    if shell_state.denied and normalized_proof_step > DENIED_MAX_PROOF_STEP:
         normalized_proof_step = DENIED_MAX_PROOF_STEP
         notes.append(
             f"Capped the Blast Radius proof step at {DENIED_MAX_PROOF_STEP} because bash was denied for this review."
@@ -268,11 +279,16 @@ def validate_and_normalize_result(
         risk = 4
         notes.append("Raised Merge Risk to 4 because a high-severity finding was confirmed.")
 
-    if door == "one-way-door" and not br_proven and risk < 4:
-        risk = 4
-        notes.append(
-            "Raised Merge Risk to 4 because this one-way-door change has an unproven Blast Radius safety fact."
-        )
+    if door == "one-way-door" and not br_proven:
+        door_floor = DENIED_ONE_WAY_DOOR_FLOOR if shell_state.denied else ONE_WAY_DOOR_FLOOR
+        reasons = []
+        if risk < door_floor:
+            risk = door_floor
+            reasons.append(f"Raised Merge Risk to {risk} because this one-way-door change has an unproven Blast Radius safety fact.")
+        if shell_state.denial is not None:
+            reasons.append(f"The proof could not run because {DENIAL_CAUSES[shell_state.denial]}.")
+        if reasons:
+            notes.append(" ".join(reasons))
 
     if risk >= 5:
         verdict = "BLOCK"
@@ -467,7 +483,13 @@ def build_prompt(
                 if bash_denied
                 else "- You MUST attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). "
             )
-            + "An unproven safety fact on a one-way-door PR automatically sets Merge Risk to at least 4."
+            + (
+                f"With the shell denied, an unproven safety fact on a one-way-door PR automatically sets Merge Risk to "
+                f"at least {DENIED_ONE_WAY_DOOR_FLOOR}."
+                if bash_denied
+                else f"With the shell on, an unproven safety fact on a one-way-door PR automatically sets Merge Risk to "
+                f"at least {ONE_WAY_DOOR_FLOOR}."
+            )
         )
     elif door == "two-way-door":
         door_guidance = (
@@ -648,7 +670,7 @@ def run_opencode_chain(
             effective_phase = source.get("SCAN_PHASE") if "SCAN_PHASE" in source else "done"
 
     try:
-        shell_mode, _ = sandbox.require_shell_state(isolated_home)
+        shell_state = sandbox.recorded_shell_state(isolated_home)
     except sandbox.SandboxError as exc:
         common.error(f"OpenCode does not start: {exc}")
         return False
@@ -662,7 +684,7 @@ def run_opencode_chain(
         repo_root=repo_root,
         scan_statuses=effective_statuses,
         scan_phase=effective_phase,
-        bash_denied=shell_mode == sandbox.MODE_DENY,
+        bash_denied=shell_state.denied,
     )
     with open(prompt_file, "w", encoding="utf-8", errors="replace") as fh:
         fh.write(prompt_text)
@@ -845,7 +867,7 @@ def run_opencode_chain(
             continue
 
         try:
-            normalized = validate_and_normalize_result(raw_result, door, bash_denied=shell_mode == sandbox.MODE_DENY)
+            normalized = validate_and_normalize_result(raw_result, door, shell_state=shell_state)
         except ValueError as exc:
             validate_err = os.path.join(out_dir, f"validate-{idx}.err")
             with open(validate_err, "w", encoding="utf-8", errors="replace") as fh:

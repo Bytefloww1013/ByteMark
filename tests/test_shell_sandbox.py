@@ -362,6 +362,7 @@ class TestSetupShell(unittest.TestCase):
             self.assertIn("::warning::Bash is denied for this review because the shell sandbox could not start", out.getvalue())
             self.assertIn("allow-unsandboxed-bash", out.getvalue())
             self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_DENY, paths.wrapper))
+            self.assertEqual(sandbox.recorded_shell_state(str(iso)), sandbox.ShellState(sandbox.ShellDenial.SANDBOX))
             self.assertFalse((iso / sandbox.SANDBOX_DIRNAME / "workspace").exists())
             # The deny wrapper refuses every command, so a shell OpenCode starts before its config loads runs nothing.
             marker = tmp / "ran"
@@ -378,6 +379,7 @@ class TestSetupShell(unittest.TestCase):
                 mode, _ = sandbox.setup_shell(str(REPO_ROOT), str(iso), str(skills), str(ws), env, allow_bash=False, allow_unsandboxed=True)
             self.assertEqual(mode, sandbox.MODE_DENY)
             self.assertEqual(out.getvalue(), "")
+            self.assertEqual(sandbox.recorded_shell_state(str(iso)), sandbox.ShellState(sandbox.ShellDenial.OPERATOR))
             with quiet() as out:
                 mode, _ = sandbox.setup_shell(str(REPO_ROOT), str(iso), str(skills), str(ws), env, allow_bash=True, allow_unsandboxed=True)
             self.assertEqual(mode, sandbox.MODE_UNSANDBOXED)
@@ -776,7 +778,8 @@ class TestRunStepShellGate(unittest.TestCase):
         return ok, out.getvalue(), marker
 
     def test_missing_state_or_wrapper_stops_the_launch(self) -> None:
-        for case in ("no-state", "deleted-wrapper", "broken-sandbox-config"):
+        # A deny state with no reason is not one prepare writes, so the run step refuses it too.
+        for case in ("no-state", "deleted-wrapper", "broken-sandbox-config", "deny-without-reason"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td)
                 iso = tmp / "iso"
@@ -799,7 +802,7 @@ class TestRunStepShellGate(unittest.TestCase):
             tmp = Path(td)
             iso = tmp / "iso"
             wrapper = sandbox.install_deny_wrapper(str(REPO_ROOT), sandbox.SandboxPaths.under(str(iso)))
-            sandbox.write_state(str(iso), sandbox.MODE_DENY, wrapper)
+            sandbox.write_state(str(iso), sandbox.MODE_DENY, wrapper, sandbox.ShellDenial.OPERATOR)
             _, _, marker = self._chain(tmp, iso)
             self.assertTrue(marker.exists())
 
@@ -962,28 +965,199 @@ class TestPatchWithoutBash(unittest.TestCase):
             for denied in (no_patch, with_patch):
                 self.assertNotIn(duty, denied)
                 self.assertIn("safety fact stays unproven, at proof step 3 or lower", denied)
-                self.assertIn("sets Merge Risk to at least 4", denied)
+                self.assertIn("With the shell denied, an unproven safety fact on a one-way-door PR automatically sets Merge Risk to at least 3.", denied)
+                self.assertNotIn("at least 4", denied)
             # With bash, the one-way-door duty to run code stays and nothing caps it.
             with_bash = run_opencode.build_prompt(str(route), str(iso))
             self.assertNotIn(cap, with_bash)
             self.assertIn(duty, with_bash)
+            self.assertIn("With the shell on, an unproven safety fact on a one-way-door PR automatically sets Merge Risk to at least 4.", with_bash)
+            self.assertNotIn("at least 3", with_bash)
 
     def test_denied_review_cannot_claim_executed_proof(self) -> None:
         claimed = {
             "merge_risk": 2,
             "max_severity": "none",
             "verdict": "CLEAN",
-            "blast_radius": {"reach": "x", "safety_fact": "y", "proof_step": 4, "proven": True},
+            "blast_radius": {"reach": "x", "safety_fact": "y", "proof_step": 5, "proven": True},
             "findings": [],
         }
-        denied = run_opencode.validate_and_normalize_result(claimed, door="one-way-door", bash_denied=True)
-        self.assertEqual(denied["blast_radius"]["proof_step"], 3)
-        self.assertFalse(denied["blast_radius"]["proven"])
-        self.assertEqual(denied["merge_risk"], 4)
+        for reason in sandbox.ShellDenial:
+            with self.subTest(reason=reason):
+                denied = run_opencode.validate_and_normalize_result(
+                    claimed, door="one-way-door", shell_state=sandbox.ShellState(reason)
+                )
+                self.assertEqual(denied["blast_radius"]["proof_step"], 3)
+                self.assertFalse(denied["blast_radius"]["proven"])
+                self.assertEqual(denied["merge_risk"], 3)
         allowed = run_opencode.validate_and_normalize_result(claimed, door="one-way-door")
-        self.assertEqual(allowed["blast_radius"]["proof_step"], 4)
+        self.assertEqual(allowed["blast_radius"]["proof_step"], 5)
         self.assertTrue(allowed["blast_radius"]["proven"])
         self.assertEqual(allowed["merge_risk"], 2)
+        self.assertEqual(allowed["guardrail_notes"], [])
+
+
+UNPROVEN_ONE_WAY_DOOR = {
+    "merge_risk": 2,
+    "max_severity": "none",
+    "blast_radius": {"reach": "contract-or-data", "safety_fact": "old rows still parse", "proof_step": 2, "proven": False},
+    "findings": [],
+}
+
+
+class TestShellDeniedFloor(unittest.TestCase):
+    """An unproven one-way-door safety fact floors Merge Risk at 4 with the shell on and at 3 with it denied."""
+
+    def test_shell_on_floors_at_4(self) -> None:
+        for shell in (None, sandbox.SHELL_ON):
+            with self.subTest(shell=shell):
+                kwargs = {} if shell is None else {"shell_state": shell}
+                norm = run_opencode.validate_and_normalize_result(UNPROVEN_ONE_WAY_DOOR, "one-way-door", **kwargs)
+                self.assertEqual(norm["merge_risk"], 4)
+                self.assertEqual(norm["verdict"], "FIX_BEFORE_MERGE")
+                self.assertEqual(
+                    norm["guardrail_notes"],
+                    ["Raised Merge Risk to 4 because this one-way-door change has an unproven Blast Radius safety fact."],
+                )
+
+    def test_each_denied_reason_floors_at_3_with_the_note(self) -> None:
+        causes = {
+            sandbox.ShellDenial.OPERATOR: "the operator turned the shell off",
+            sandbox.ShellDenial.REPO_CONFIG: "repo config turned the shell off",
+            sandbox.ShellDenial.SANDBOX: "the shell sandbox could not start",
+        }
+        for reason, cause in causes.items():
+            with self.subTest(reason=reason):
+                norm = run_opencode.validate_and_normalize_result(
+                    UNPROVEN_ONE_WAY_DOOR, "one-way-door", shell_state=sandbox.ShellState(reason)
+                )
+                self.assertEqual(norm["merge_risk"], 3)
+                self.assertEqual(norm["raw_merge_risk"], 2)
+                self.assertEqual(norm["verdict"], "MERGE_WITH_CAUTION")
+                self.assertEqual(
+                    norm["guardrail_notes"],
+                    [
+                        "Raised Merge Risk to 3 because this one-way-door change has an unproven Blast Radius safety "
+                        f"fact. The proof could not run because {cause}."
+                    ],
+                )
+
+    def test_denied_proof_note_when_the_score_already_meets_the_floor(self) -> None:
+        for risk in (3, 4, 5):
+            with self.subTest(risk=risk):
+                norm = run_opencode.validate_and_normalize_result(
+                    {**UNPROVEN_ONE_WAY_DOOR, "merge_risk": risk},
+                    "one-way-door",
+                    shell_state=sandbox.ShellState(sandbox.ShellDenial.OPERATOR),
+                )
+                self.assertEqual(norm["merge_risk"], risk)
+                self.assertEqual(norm["guardrail_notes"], ["The proof could not run because the operator turned the shell off."])
+
+    def test_severity_floors_are_unchanged_with_the_shell_denied(self) -> None:
+        for severity, floor, verdict in (("high", 4, "FIX_BEFORE_MERGE"), ("critical", 5, "BLOCK")):
+            for reason in sandbox.ShellDenial:
+                with self.subTest(severity=severity, reason=reason):
+                    result = {
+                        **UNPROVEN_ONE_WAY_DOOR,
+                        "findings": [{"severity": severity, "title": "t", "file": "a.py", "line": 1}],
+                    }
+                    norm = run_opencode.validate_and_normalize_result(
+                        result, "one-way-door", shell_state=sandbox.ShellState(reason)
+                    )
+                    self.assertEqual(norm["merge_risk"], floor)
+                    self.assertEqual(norm["verdict"], verdict)
+
+    def test_two_way_door_gets_no_door_floor_with_the_shell_denied(self) -> None:
+        norm = run_opencode.validate_and_normalize_result(
+            UNPROVEN_ONE_WAY_DOOR, "two-way-door", shell_state=sandbox.ShellState(sandbox.ShellDenial.OPERATOR)
+        )
+        self.assertEqual(norm["merge_risk"], 2)
+        self.assertEqual(norm["guardrail_notes"], [])
+
+    def test_shell_must_be_a_shell_state(self) -> None:
+        # A stray flag must not pass as "on", which would drop the proof-step cap.
+        for bad in (True, "operator", sandbox.ShellDenial.OPERATOR):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                run_opencode.validate_and_normalize_result(UNPROVEN_ONE_WAY_DOOR, "one-way-door", shell_state=bad)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            sandbox.ShellState("operator")  # type: ignore[arg-type]
+
+    def test_allow_bash_false_run_posts_merge_risk_3_with_the_note(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ws = tmp / "ws"
+            make_repo(ws)
+            route_data = {
+                **SAMPLE_ROUTE,
+                "model_chain": ["stub/model"],
+                "door": "one-way-door",
+                "repository": "owner/demo",
+                "pr_number": 7,
+                "head_sha": "deadbeef1234",
+                "workflow": "architecture",
+            }
+            route = tmp / "route.json"
+            route.write_text(json.dumps(route_data), encoding="utf-8")
+            gh_out = tmp / "gh-out"
+            gh_out.write_text("", encoding="utf-8")
+            iso = tmp / "iso"
+            prepare_env = {
+                "ACTION_PATH": str(REPO_ROOT),
+                "ROUTE_FILE": str(route),
+                "RUNNER_TEMP": str(tmp),
+                "ISOLATED_HOME": str(iso),
+                "REPO_ROOT": str(ws),
+                "GITHUB_OUTPUT": str(gh_out),
+                "PATH": os.environ["PATH"],
+                "HOME": str(tmp / "home"),
+                "ALLOW_BASH": "false",
+            }
+            with quiet():
+                self.assertEqual(prepare_config.main(prepare_env), 0)
+            self.assertEqual(sandbox.recorded_shell_state(str(iso)), sandbox.ShellState(sandbox.ShellDenial.OPERATOR))
+
+            block = json.dumps({**UNPROVEN_ONE_WAY_DOOR, "risk_breakdown": {}, "not_checked": ["the proof"]})
+            reply = "## Summary\nChanged the stored format.\n\n```opencode-review-result\n" + block + "\n```\n"
+            event = {"type": "text", "part": {"messageID": "m1", "type": "text", "text": reply}}
+            fake_bin = tmp / "opencode"
+            fake_bin.write_text(
+                "#!/bin/sh\ncat >/dev/null\ncat <<'JSONL'\n" + json.dumps(event) + "\nJSONL\n", encoding="utf-8"
+            )
+            fake_bin.chmod(0o755)
+            run_out = tmp / "run-out"
+            with quiet() as out:
+                ok = run_opencode.run_opencode_chain(
+                    str(fake_bin), str(route), str(iso), str(run_out), timeout_minutes=1, env={"PATH": "/usr/bin:/bin"}
+                )
+            self.assertTrue(ok, out.getvalue())
+            note = (
+                "Raised Merge Risk to 3 because this one-way-door change has an unproven Blast Radius safety fact. "
+                "The proof could not run because the operator turned the shell off."
+            )
+            result = json.loads((run_out / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual((result["merge_risk"], result["raw_merge_risk"]), (3, 2))
+            self.assertEqual(result["guardrail_notes"], [note])
+
+            post_out = tmp / "post-out"
+            post_out.write_text("", encoding="utf-8")
+            post_env = {"PATH": os.environ["PATH"], "OA_DRY_RUN": "true", "RUNNER_TEMP": str(tmp), "GITHUB_OUTPUT": str(post_out)}
+            with quiet():
+                posted = post_review.post_review(
+                    str(route),
+                    str(run_out / "result.json"),
+                    str(run_out / "review-body.md"),
+                    model_used="stub/model",
+                    fail_on_risk=4,
+                    status_context="opencode/review",
+                    review_event_mode="auto",
+                    post_pr_review=True,
+                    fail_job_on_risk=True,
+                    env=post_env,
+                )
+            self.assertTrue(posted)
+            final_md = (tmp / "opencode-review-final.md").read_text(encoding="utf-8")
+            self.assertIn("Merge Risk 3/5", final_md)
+            self.assertIn(note, final_md)
 
 
 class TestPluginShellModes(unittest.TestCase):

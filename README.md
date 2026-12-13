@@ -88,7 +88,7 @@ When multiple workflow labels match on the same PR or its closing issues, the hi
 
 ### Door labels: `one-way-door` and `two-way-door`
 
-- **`one-way-door`** marks a change that is hard or impossible to reverse. It escalates to the `critical` model tier, overlays `architecture-review` and `blast-radius`, requires a full re-review on follow-up commits, and enforces a Merge Risk floor of `4` whenever the Blast Radius safety fact is unproven.
+- **`one-way-door`** marks a change that is hard or impossible to reverse. It escalates to the `critical` model tier, overlays `architecture-review` and `blast-radius`, requires a full re-review on follow-up commits, and sets a Merge Risk floor for an unproven Blast Radius safety fact. The floor is `4` with the shell on and `3` with the shell denied. The shell is denied when the operator sets `allow-bash: "false"`, when repo config turns the shell off (harness reviews only), or when the shell sandbox cannot start.
 - **`two-way-door`** marks a reversible change. It keeps the standard model tier and signals high reversibility in the Merge Risk rubric so clean, verified changes score `1` or `2`.
 
 ## Merge Risk scale (1 to 5)
@@ -105,7 +105,7 @@ Deterministic guardrails in `bytemark/run_opencode.py` enforce these floors:
 
 - Any confirmed `critical` finding forces Merge Risk `5`.
 - Any confirmed `high` finding forces Merge Risk at least `4`.
-- Any `one-way-door` change with an unproven Blast Radius safety fact forces Merge Risk at least `4`.
+- Any `one-way-door` change with an unproven Blast Radius safety fact forces Merge Risk at least `4` with the shell on. When the shell is denied (`allow-bash: "false"`, repo config turned it off, or the sandbox could not start), the floor is `3` and a guardrail note says that the proof could not run.
 
 ## Severity-driven re-reviews
 
