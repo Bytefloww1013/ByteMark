@@ -398,3 +398,35 @@ fn a_failed_review_in_an_existing_directory_leaves_it_as_it_was() {
     assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
     assert_eq!(names(&out_dir), ["notes.txt"]);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_size_limit_cannot_publish_a_partial_result() {
+    let dir = scratch();
+    let answer = dir.join("answer.md");
+    let out = dir.join("out");
+    let block = serde_json::json!({"merge_risk": 2, "cleared": ["x".repeat(16384)]});
+    fs::write(&answer, with_block(&block.to_string())).unwrap();
+    // The body fits. The kernel interrupts the larger JSON write with SIGXFSZ.
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            r#"ulimit -c 0 && ulimit -f 2 || exit 125; exec "$@""#,
+            "review",
+        ])
+        .arg(BIN)
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(125));
+    assert!(!output.status.success());
+    assert!(out.is_dir());
+    Run {
+        out_dir: out,
+        output,
+    }
+    .assert_wrote_nothing();
+}

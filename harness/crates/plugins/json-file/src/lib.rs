@@ -5,12 +5,13 @@
 //! refused, so each review needs a fresh one. An existing empty directory is fine, and other
 //! files in it stay as they are.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
 use plugin_api::{API_VERSION, BoxFuture, Manifest, Plugin, PluginError, Review, Sink, SinkCtx};
 use serde_json::Value;
+use tempfile::NamedTempFile;
 
 pub const ID: &str = "json-file";
 pub const RESULT_FILE: &str = "result.json";
@@ -79,27 +80,25 @@ pub fn check_fresh(out_dir: &Path) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Creates `path`, which must not exist in any form, and writes `contents` to it. A failed write
-/// removes the file it created.
-fn write_new(path: &Path, contents: &[u8]) -> Result<(), PluginError> {
-    // `create_new` refuses any existing entry, a symlink included, so the write never follows
-    // a link or replaces a file.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => already_there(path),
-            _ => io_error("create", path, e),
-        })?;
-    file.write_all(contents).map_err(|e| {
-        let _ = fs::remove_file(path);
-        io_error("write", path, e)
-    })
+fn stage(dir: &Path, contents: &[u8]) -> Result<NamedTempFile, PluginError> {
+    let mut file =
+        NamedTempFile::new_in(dir).map_err(|e| io_error("create a temporary file in", dir, e))?;
+    file.write_all(contents)
+        .map_err(|e| io_error("write", file.path(), e))?;
+    Ok(file)
 }
 
-/// Writes the body, then the result. Neither replaces an existing file, and a failed run removes
-/// what it wrote, so it never leaves one file of the pair without the other.
+fn publish(file: NamedTempFile, path: &Path) -> Result<(), PluginError> {
+    file.persist_noclobber(path)
+        .map(|_| ())
+        .map_err(|e| match e.error.kind() {
+            io::ErrorKind::AlreadyExists => already_there(path),
+            _ => io_error("publish", path, e.error),
+        })
+}
+
+/// Stage both files before publishing either. Publish the result last so an interrupted
+/// write cannot leave a partial result under the name that the Action reads.
 fn write_files(out_dir: &Path, review: &Review) -> Result<(), PluginError> {
     let document = result_document(review)?;
     let mut json = serde_json::to_string(&document)
@@ -107,8 +106,10 @@ fn write_files(out_dir: &Path, review: &Review) -> Result<(), PluginError> {
     json.push('\n');
     fs::create_dir_all(out_dir).map_err(|e| io_error("create", out_dir, e))?;
     let body = out_dir.join(BODY_FILE);
-    write_new(&body, review.markdown.as_bytes())?;
-    write_new(&out_dir.join(RESULT_FILE), json.as_bytes()).inspect_err(|_| {
+    let body_file = stage(out_dir, review.markdown.as_bytes())?;
+    let result_file = stage(out_dir, json.as_bytes())?;
+    publish(body_file, &body)?;
+    publish(result_file, &out_dir.join(RESULT_FILE)).inspect_err(|_| {
         let _ = fs::remove_file(&body);
     })
 }

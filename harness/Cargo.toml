@@ -26,3 +26,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # No default features: they add an HTTP resolver for remote references, and the shared schema has none.
 jsonschema = { version = "0.66", default-features = false }
+tempfile = { version = "3", default-features = false }
