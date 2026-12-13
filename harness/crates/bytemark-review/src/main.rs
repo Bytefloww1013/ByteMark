@@ -95,11 +95,12 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut fake_script = None;
     let mut fake_events = None;
     let mut fake_observers = None;
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
+    // Parsing precedes credential discovery. Identify an invalid argument by its position.
+    let mut args = args.into_iter().enumerate();
+    while let Some((index, arg)) = args.next() {
         let arg = arg
             .into_string()
-            .map_err(|a| format!("argument {a:?} is not valid UTF-8"))?;
+            .map_err(|_| format!("argument {} is not valid UTF-8", index + 1))?;
         let slot = match arg.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
             "--out-dir" => &mut out_dir,
@@ -111,9 +112,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "--fake-script" if cfg!(feature = "test-provider") => &mut fake_script,
             "--fake-events" if cfg!(feature = "test-provider") => &mut fake_events,
             "--fake-observers" if cfg!(feature = "test-provider") => &mut fake_observers,
-            other => return Err(format!("unknown argument `{other}`")),
+            _ => return Err(format!("unknown argument at position {}", index + 1)),
         };
-        let value = args
+        let (_, value) = args
             .next()
             .ok_or_else(|| format!("`{arg}` needs a value"))?;
         if slot.replace(value).is_some() {
@@ -123,7 +124,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let provider = provider
         .ok_or("`--provider` is required")?
         .into_string()
-        .map_err(|p| format!("provider id {p:?} is not valid UTF-8"))?;
+        .map_err(|_| "provider id is not valid UTF-8")?;
     #[cfg(feature = "test-provider")]
     let fake = {
         if fake_answer.is_some() && fake_script.is_some() {
@@ -132,15 +133,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         let observers = fake_observers
             .map(|mode| {
                 mode.into_string()
-                    .map_err(|m| format!("observer mode {m:?} is not valid UTF-8"))
+                    .map_err(|_| "observer mode is not valid UTF-8")
             })
             .transpose()?;
         if let Some(mode) = &observers
             && !["none", "panic", "error"].contains(&mode.as_str())
         {
-            return Err(format!(
-                "`--fake-observers` takes none, panic or error, not `{mode}`"
-            ));
+            return Err("`--fake-observers` takes none, panic or error".into());
         }
         FakeArgs {
             answer: fake_answer.map(PathBuf::from),
@@ -464,7 +463,7 @@ fn run(
     print_config(log, secrets, &config, &setup.registry);
     let mut registry = review_kernel::active(setup.registry, &config);
     if !observers_on(args) {
-        registry.retain(|e| !matches!(e.plugin, PluginSlot::Observer(_)));
+        registry.retain(|e| e.config_kind() != Some(PluginKind::Observers));
     }
     let wrote = if registry
         .iter()
@@ -535,7 +534,6 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(message) => {
-            // The message can echo an argument, and an argument can hold a secret.
             say(&mut io::stderr(), &early, "bytemark-review: ", &message);
             let _ = writeln!(io::stderr(), "\n{}", usage());
             return ExitCode::from(EXIT_INVALID_INPUT);

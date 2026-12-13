@@ -85,7 +85,8 @@ impl PluginSlot {
 /// One registry entry: a plugin, its form and its manifest.
 pub struct Registered {
     pub form: Form,
-    pub plugin: PluginSlot,
+    // Replacing a plugin would separate it from its checked manifest.
+    plugin: PluginSlot,
     // Read once here, so the config, `active` and the host never call the plugin again.
     manifest: Option<Manifest>,
 }

@@ -775,6 +775,26 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
         run.stderr()
     );
 
+    // A later syntax or type error must not discard the bindings already seen.
+    for tail in [
+        "settings: [",
+        "providers: [bad]",
+        "providers: [{credential-env: []}]",
+    ] {
+        let malformed = format!("{inputs}{tail}\n");
+        let run = review_with_config(
+            &[("--operator-config", &op_name, &malformed)],
+            &[("BYTEMARK_TEST_BINDING", secret)],
+        );
+        assert_eq!(run.code(), Some(2), "{}", run.stderr());
+        assert!(lines_with(&run, secret).is_empty(), "{}", run.stderr());
+        assert!(
+            run.stderr().contains("[REDACTED]-op.yaml"),
+            "{}",
+            run.stderr()
+        );
+    }
+
     // So does a file refused for a duplicate key, even when the key is the secret itself.
     let operator = format!(
         "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\nmodels: {{chains: {{{secret}: [a], {secret}: [b]}}}}\n"

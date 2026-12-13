@@ -202,11 +202,18 @@ pub fn read_operator(sources: &Sources) -> Operator {
     .into_iter()
     .flatten()
     .map(|source| {
-        // The bindings come from a lenient read, so a file that fails the strict parse still
-        // gives them, and its own error can be redacted.
         let file = yaml::read_text(&source).and_then(|text| {
-            credential_envs.extend(yaml::credential_envs(&text));
-            yaml::parse_review_file(&text, &source)
+            let parsed = yaml::parse_review_file(&text, &source);
+            match &parsed {
+                Ok(file) => credential_envs.extend(
+                    file.providers
+                        .iter()
+                        .flatten()
+                        .filter_map(|p| p.credential_env.clone()),
+                ),
+                Err(_) => credential_envs.extend(yaml::credential_envs(&text)),
+            }
+            parsed
         });
         (source, file)
     })

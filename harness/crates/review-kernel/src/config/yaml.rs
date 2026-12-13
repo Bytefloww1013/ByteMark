@@ -178,73 +178,67 @@ pub(crate) fn read_text(source: &Source) -> Result<String, ConfigError> {
     String::from_utf8(bytes).map_err(|_| ConfigError::file(source, "the file is not valid UTF-8"))
 }
 
-/// The `providers[].credential-env` names in an operator file's text, read leniently: every
-/// other key, known or not, is skipped, and a repeated key keeps every value. So a file that the
-/// strict parse refuses, even for a duplicate key, still gives its bindings, and its own error
-/// line can be redacted. Text that is not YAML of this shape gives none.
+/// Recover credential names from an operator file that failed strict parsing. Record each
+/// binding as it is read so a later syntax error cannot discard earlier bindings.
 pub(crate) fn credential_envs(text: &str) -> Vec<EnvName> {
     let mut options = options();
     options.duplicate_keys = DuplicateKeyPolicy::PassThrough;
-    serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
-        de.deserialize_map(Collect {
-            key: "providers",
-            inner: true,
-        })
-    })
-    .unwrap_or_default()
-    .into_iter()
-    .filter_map(|name| EnvName::try_from(name).ok())
-    .collect()
+    let mut names = Vec::new();
+    // The strict parse supplies the diagnostic. This pass only protects its text.
+    let _ = serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
+        de.deserialize_map(Bindings::Root(&mut names))
+    });
+    names
 }
 
-/// Gathers the values of `key` in a map. With `inner`, each value is a list of providers, each
-/// gathered for `credential-env`; without it, each value is a string. A repeated key adds to
-/// the list instead of replacing it.
-struct Collect {
-    key: &'static str,
-    inner: bool,
+enum Bindings<'a> {
+    Root(&'a mut Vec<EnvName>),
+    Providers(&'a mut Vec<EnvName>),
+    Provider(&'a mut Vec<EnvName>),
 }
 
-impl<'de> serde::de::Visitor<'de> for Collect {
-    type Value = Vec<String>;
+impl<'de> serde::de::DeserializeSeed<'de> for Bindings<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        match self {
+            Self::Providers(_) => de.deserialize_seq(self),
+            _ => de.deserialize_map(self),
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
+    type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a mapping")
+        f.write_str("the operator's providers list and credential bindings")
     }
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut names = Vec::new();
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if let Self::Providers(names) = self {
+            while seq.next_element_seed(Bindings::Provider(names))?.is_some() {}
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         while let Some(key) = map.next_key::<String>()? {
-            if key != self.key {
-                map.next_value::<serde::de::IgnoredAny>()?;
-            } else if self.inner {
-                names.extend(map.next_value::<Providers>()?.0);
-            } else {
-                names.push(map.next_value::<String>()?);
+            match (&mut self, key.as_str()) {
+                (Self::Root(names), "providers") => {
+                    map.next_value_seed(Bindings::Providers(names))?
+                }
+                (Self::Provider(names), "credential-env") => {
+                    if let Ok(name) = EnvName::try_from(map.next_value::<String>()?) {
+                        names.push(name);
+                    }
+                }
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
             }
         }
-        Ok(names)
-    }
-}
-
-/// The `credential-env` names of a provider list.
-struct Providers(Vec<String>);
-
-impl<'de> Deserialize<'de> for Providers {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Provider(Vec<String>);
-        impl<'de> Deserialize<'de> for Provider {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                deserializer
-                    .deserialize_map(Collect {
-                        key: "credential-env",
-                        inner: false,
-                    })
-                    .map(Provider)
-            }
-        }
-        let providers = Vec::<Provider>::deserialize(deserializer)?;
-        Ok(Providers(providers.into_iter().flat_map(|p| p.0).collect()))
+        Ok(())
     }
 }
 
