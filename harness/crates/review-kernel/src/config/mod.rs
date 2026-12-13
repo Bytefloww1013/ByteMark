@@ -115,12 +115,24 @@ pub struct PullRequest {
     pub same_repo: bool,
 }
 
+/// Repo config content carried in a [`RepoLayer`]. `read_repo` already parses the PR head copy
+/// under `repo-config-source: head`; base-commit reads and test fixtures carry raw text until
+/// [`Operator::merge`] parses them.
+#[derive(Clone, Debug)]
+enum RepoContent {
+    Text(String),
+    Parsed(Box<ReviewFile>),
+}
+
 /// The repo layer as the kernel read it: the file's text, the commit it came from, and the
 /// warnings that the choice of commit raises.
 #[derive(Clone, Debug)]
 pub struct RepoLayer {
     side: RepoConfigSource,
-    file: Option<(Source, String)>,
+    file: Option<(Source, RepoContent)>,
+    /// Under `repo-config-source: head`, the parsed base commit copy to validate in a separate
+    /// merge against the same operator layer and catalog without applying it.
+    base_to_validate: Option<(Source, Box<ReviewFile>)>,
     notes: Vec<String>,
 }
 
@@ -132,7 +144,8 @@ impl RepoLayer {
     pub fn from_text(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
         RepoLayer {
             side: RepoConfigSource::Base,
-            file: Some((Source::Repo(path.into()), text.into())),
+            file: Some((Source::Repo(path.into()), RepoContent::Text(text.into()))),
+            base_to_validate: None,
             notes: Vec::new(),
         }
     }
@@ -281,19 +294,38 @@ impl Operator {
     /// Merges the operator layer and `repo` over the defaults that `catalog` gives. The first
     /// error stops the merge.
     pub fn merge(self, catalog: &Catalog, repo: Option<RepoLayer>) -> Result<Config, ConfigError> {
-        let mut files = Vec::with_capacity(3);
+        let mut operator_files = Vec::with_capacity(self.files.len());
         for (source, file) in self.files {
-            files.push((source, file?));
+            operator_files.push((source, file?));
         }
         let mut notes = Vec::new();
+        let mut base_to_validate = None;
+        let mut selected = None;
         if let Some(repo) = repo {
-            if let Some((source, text)) = repo.file {
-                let file = yaml::parse_review_file(&text, &source)?;
-                files.push((source, file));
-            }
+            selected = match repo.file {
+                Some((source, RepoContent::Text(text))) => {
+                    Some((source.clone(), yaml::parse_review_file(&text, &source)?))
+                }
+                Some((source, RepoContent::Parsed(file))) => Some((source, *file)),
+                None => None,
+            };
+            base_to_validate = repo.base_to_validate;
             notes = repo.notes;
         }
+        let mut files = if base_to_validate.is_some() {
+            operator_files.clone()
+        } else {
+            std::mem::take(&mut operator_files)
+        };
+        if let Some(file) = selected {
+            files.push(file);
+        }
         let mut config = merge::merge(files, catalog, &self.credential_envs)?;
+        if let Some((source, file)) = base_to_validate {
+            operator_files.push((source, *file));
+            let _ = merge::merge(operator_files, catalog, &self.credential_envs)
+                .map_err(annotate_base_copy)?;
+        }
         config.repo_notes = notes;
         Ok(config)
     }
@@ -347,32 +379,31 @@ impl Operator {
             }
             return Ok(RepoLayer {
                 side: RepoConfigSource::Base,
-                file: base.map(|text| (source, text)),
+                file: base.map(|text| (source, RepoContent::Text(text))),
+                base_to_validate: None,
                 notes,
             });
         }
         let head = read_at(repo, path, RepoConfigSource::Head, &source)?;
-        let base_keys = match &base {
-            Some(text) => keys(&yaml::parse_review_file(text, &source).map_err(|mut e| {
-                e.message = format!(
-                    "{} (in the base commit's copy, which `repo-config-source: head` compares with the PR head)",
-                    e.message
-                );
-                e
-            })?),
-            None => BTreeMap::new(),
-        };
-        let head_keys = match &head {
-            Some(text) => keys(&yaml::parse_review_file(text, &source).map_err(|mut e| {
-                e.message = format!(
-                    "{} (in the PR head commit {}'s copy, which `repo-config-source: head` selects)",
-                    e.message,
-                    repo.head().short()
-                );
-                e
-            })?),
-            None => BTreeMap::new(),
-        };
+        let base_file = base
+            .as_deref()
+            .map(|text| yaml::parse_review_file(text, &source).map_err(annotate_base_copy))
+            .transpose()?;
+        let head_file = head
+            .as_deref()
+            .map(|text| {
+                yaml::parse_review_file(text, &source).map_err(|mut e| {
+                    e.message = format!(
+                        "{} (in the PR head commit {}'s copy, which `repo-config-source: head` selects)",
+                        e.message,
+                        repo.head().short()
+                    );
+                    e
+                })
+            })
+            .transpose()?;
+        let base_keys = base_file.as_ref().map(keys).unwrap_or_default();
+        let head_keys = head_file.as_ref().map(keys).unwrap_or_default();
         let mut differ: Vec<&str> = base_keys
             .keys()
             .chain(head_keys.keys())
@@ -396,10 +427,19 @@ impl Operator {
         );
         Ok(RepoLayer {
             side: RepoConfigSource::Head,
-            file: head.map(|text| (source, text)),
+            file: head_file.map(|file| (source.clone(), RepoContent::Parsed(Box::new(file)))),
+            base_to_validate: base_file.map(|file| (source, Box::new(file))),
             notes: vec![note],
         })
     }
+}
+
+fn annotate_base_copy(mut error: ConfigError) -> ConfigError {
+    error.message = format!(
+        "{} (in the base commit's copy, which `repo-config-source: head` compares with the PR head)",
+        error.message
+    );
+    error
 }
 
 /// Reads the repo config file at the base or the head commit, as text.
@@ -440,12 +480,18 @@ fn read_at(
         .transpose()
 }
 
-/// Every key path in `file`, with its value. A map's keys count one by one; a list or a scalar
-/// is one value.
+/// Every key path in `file`, with its value. A populated map's keys count one by one; an empty
+/// map, a list or a scalar is one value.
 fn keys(file: &ReviewFile) -> BTreeMap<String, serde_json::Value> {
     fn walk(prefix: &str, value: serde_json::Value, out: &mut BTreeMap<String, serde_json::Value>) {
         match value {
             serde_json::Value::Object(map) => {
+                if map.is_empty() {
+                    if !prefix.is_empty() {
+                        out.insert(prefix.to_string(), serde_json::Value::Object(map));
+                    }
+                    return;
+                }
                 for (key, value) in map {
                     let path = if prefix.is_empty() {
                         key
