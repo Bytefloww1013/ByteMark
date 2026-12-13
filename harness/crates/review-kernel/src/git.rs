@@ -6,7 +6,7 @@
 //! `core.fsmonitor` runs, whatever the repository's own config says. The command line also turns
 //! the hooks and `core.fsmonitor` off and allows no transport.
 //!
-//! Git gets an environment built from an allowlist: the absolute `PATH` entries of the harness
+//! Git gets an environment built from an allowlist: the absolute `PATH` entries, outside the repository, of the harness
 //! process and fixed values. No provider credential, operator grant or stray `GIT_*` variable
 //! reaches it. Replace refs are ignored, so a `refs/replace/` entry cannot swap an object.
 //!
@@ -326,19 +326,30 @@ impl Repo {
 }
 
 /// Finds the git program once: the first executable `git` in an absolute `PATH` directory
-/// outside `repo`. Returns it with the `PATH` that git gets, which holds only those directories.
-/// An empty or relative entry would resolve against the working directory, and an entry inside
-/// `repo` holds files that the pull request controls, so neither is searched or passed on.
+/// outside `repo`. Returns its resolved path with the `PATH` that git gets, which holds only the
+/// resolved directories. An empty or relative entry would resolve against the working directory,
+/// and an entry inside `repo` holds files that the pull request controls, so neither is searched
+/// or passed on. An entry is inside `repo` when it, or any directory on the way to it, resolves
+/// into `repo`: a symlink that the pull request commits cannot lead the search out of the repo.
 fn find_git(path_env: Option<&OsStr>, repo: &Path) -> Option<(PathBuf, OsString)> {
-    let outside =
-        |path: &Path| std::fs::canonicalize(path).is_ok_and(|real| !real.starts_with(repo));
+    let resolved_outside = |path: &Path| -> Option<PathBuf> {
+        let inside = path
+            .ancestors()
+            .any(|a| std::fs::canonicalize(a).is_ok_and(|real| real.starts_with(repo)));
+        if inside {
+            return None;
+        }
+        std::fs::canonicalize(path).ok()
+    };
     let dirs: Vec<PathBuf> = std::env::split_paths(path_env?)
-        .filter(|dir| dir.is_absolute() && outside(dir))
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| resolved_outside(&dir))
         .collect();
     let program = dirs
         .iter()
         .map(|dir| dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
-        .find(|path| outside(path) && is_executable_file(path))?;
+        .filter_map(|path| resolved_outside(&path))
+        .find(|path| is_executable_file(path))?;
     let path_env = std::env::join_paths(&dirs).ok()?;
     Some((program, path_env))
 }
@@ -506,6 +517,39 @@ mod tests {
         assert!(parse_entry(b"100644 blob 0123abcd 9\tother.yaml\0", &path).is_err());
         let two = b"100644 blob 0123abcd 9\treview.yaml\x00100644 blob 0123abcd 9\treview.yaml\0";
         assert!(parse_entry(two, &path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_entry_through_the_repository_is_dropped_even_when_it_leads_outside() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let program = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            let git = dir.join("git");
+            std::fs::write(&git, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        // A pull request commits `escape -> <outside>`, and the operator's PATH names it.
+        program(&root.join("outside"));
+        symlink(root.join("outside"), repo.join("escape")).unwrap();
+        // An alias of the repository directory itself.
+        symlink(&repo, root.join("alias")).unwrap();
+        // A symlinked directory outside the repository resolves to the real one.
+        program(&root.join("good"));
+        symlink(root.join("good"), root.join("via")).unwrap();
+        let path = std::env::join_paths([
+            repo.join("escape"),
+            root.join("alias").join("escape"),
+            root.join("via"),
+        ])
+        .unwrap();
+        let (found, path_env) = find_git(Some(&path), &repo).unwrap();
+        assert_eq!(found, root.join("good").join("git"));
+        assert_eq!(path_env, root.join("good").into_os_string());
     }
 
     #[cfg(unix)]
