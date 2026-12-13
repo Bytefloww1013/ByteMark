@@ -186,7 +186,7 @@ pub(crate) fn credential_envs(text: &str) -> Vec<EnvName> {
     let mut names = Vec::new();
     // The strict parse supplies the diagnostic. This pass only protects its text.
     let _ = serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
-        de.deserialize_map(Bindings::Root(&mut names))
+        de.deserialize_any(Bindings::Root(&mut names))
     });
     names
 }
@@ -200,12 +200,20 @@ enum Bindings<'a> {
 impl<'de> serde::de::DeserializeSeed<'de> for Bindings<'_> {
     type Value = ();
 
+    // Any shape is read: a value the scan does not expect is skipped, so a bad entry anywhere in
+    // the file cannot stop the scan before a later binding.
     fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
-        match self {
-            Self::Providers(_) => de.deserialize_seq(self),
-            _ => de.deserialize_map(self),
-        }
+        de.deserialize_any(self)
     }
+}
+
+/// Skips every scalar shape that the binding scan does not read.
+macro_rules! skip_scalars {
+    ($($method:ident($ty:ty)),* $(,)?) => {
+        $(fn $method<E: serde::de::Error>(self, _: $ty) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        })*
+    };
 }
 
 impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
@@ -215,21 +223,50 @@ impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
         f.write_str("the operator's providers list and credential bindings")
     }
 
+    skip_scalars!(
+        visit_bool(bool),
+        visit_i64(i64),
+        visit_u64(u64),
+        visit_i128(i128),
+        visit_u128(u128),
+        visit_f64(f64),
+        visit_str(&str),
+        visit_bytes(&[u8])
+    );
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_any(self)
+    }
+
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        if let Self::Providers(names) = self {
-            while seq.next_element_seed(Bindings::Provider(names))?.is_some() {}
+        match self {
+            Self::Providers(names) => {
+                while seq.next_element_seed(Bindings::Provider(names))?.is_some() {}
+            }
+            _ => while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {},
         }
         Ok(())
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
-        while let Some(key) = map.next_key::<String>()? {
-            match (&mut self, key.as_str()) {
-                (Self::Root(names), "providers") => {
+        while let Some(key) = map.next_key_seed(Text)? {
+            match (&mut self, key.as_deref()) {
+                (Self::Root(names), Some("providers")) => {
                     map.next_value_seed(Bindings::Providers(names))?
                 }
-                (Self::Provider(names), "credential-env") => {
-                    if let Ok(name) = EnvName::try_from(map.next_value::<String>()?) {
+                (Self::Provider(names), Some("credential-env")) => {
+                    if let Some(name) = map
+                        .next_value_seed(Text)?
+                        .and_then(|text| EnvName::try_from(text).ok())
+                    {
                         names.push(name);
                     }
                 }
@@ -239,6 +276,64 @@ impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// A string scalar, or `None` for a value of any other shape, which is skipped.
+struct Text;
+
+impl<'de> serde::de::DeserializeSeed<'de> for Text {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Text {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(Some(text.to_owned()))
+    }
+
+    skip_scalars!(
+        visit_bool(bool),
+        visit_i64(i64),
+        visit_u64(u64),
+        visit_i128(i128),
+        visit_u128(u128),
+        visit_f64(f64),
+        visit_bytes(&[u8])
+    );
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(None)
     }
 }
 

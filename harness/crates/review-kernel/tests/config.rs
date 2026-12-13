@@ -1045,6 +1045,29 @@ fn a_grant_key_cannot_be_null_and_an_empty_list_replaces_the_input_list() {
 }
 
 #[test]
+fn a_bad_provider_entry_before_a_binding_does_not_hide_the_binding() {
+    for bad in [
+        "{id: a, origin: https://a.test, credential-env: null}",
+        "{id: a, origin: https://a.test, credential-env: }",
+        "{id: a, origin: https://a.test, credential-env: [X]}",
+        "{id: a, origin: https://a.test, credential-env: {k: v}}",
+        "1",
+        "[nested]",
+    ] {
+        let operator = format!(
+            "version: 1\nproviders:\n  - {bad}\n  - {{id: b, origin: https://b.test, credential-env: LATER_KEY}}\n"
+        );
+        let (_dir, loaded) = Layers {
+            operator: Some(&operator),
+            ..Default::default()
+        }
+        .load();
+        let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+        assert_eq!(names, ["LATER_KEY"], "{bad}");
+    }
+}
+
+#[test]
 fn the_credential_bindings_of_both_operator_sources_are_known_even_when_the_load_fails() {
     let (_dir, loaded) = Layers {
         inputs: Some("version: 1\nproviders:\n  - id: a\n    origin: https://a.test\n    credential-env: INPUT_KEY\n"),
