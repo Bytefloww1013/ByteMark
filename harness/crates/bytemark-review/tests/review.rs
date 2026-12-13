@@ -1,0 +1,212 @@
+//! Runs the real `bytemark-review` binary on the fake provider.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_bytemark-review");
+
+struct Run {
+    out_dir: PathBuf,
+    output: Output,
+}
+
+impl Run {
+    fn code(&self) -> Option<i32> {
+        self.output.status.code()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.output.stderr).into_owned()
+    }
+
+    fn assert_wrote_nothing(&self) {
+        assert!(
+            !self.out_dir.join("result.json").exists(),
+            "result.json exists after a failed run"
+        );
+        assert!(
+            !self.out_dir.join("review-body.md").exists(),
+            "review-body.md exists after a failed run"
+        );
+    }
+}
+
+fn scratch() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "review-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn review(answer: &str) -> Run {
+    let dir = scratch();
+    let answer_file = dir.join("answer.md");
+    fs::write(&answer_file, answer).unwrap();
+    let out_dir = dir.join("out");
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .output()
+        .unwrap();
+    Run { out_dir, output }
+}
+
+fn with_block(block: &str) -> String {
+    format!(
+        "I read the diff first.\n\n## Summary\nThe change renames one helper.\n\n```opencode-review-result\n{block}\n```\n"
+    )
+}
+
+const GOOD_BLOCK: &str = r#"{
+  "merge_risk": 2,
+  "max_severity": "low",
+  "verdict": "MERGE_WITH_NOTES",
+  "blast_radius": {"reach": "local", "safety_fact": "Only one caller.", "proof_step": 4, "proven": true},
+  "risk_breakdown": {"blast_radius": 1, "finding_severity": 2, "reversibility": 1, "verification": 2, "scope_alignment": 1},
+  "findings": [
+    {"id": "F1", "file": "src/lib.rs", "line": 3, "end_line": 5, "severity": "low", "confidence": "high",
+     "title": "Old name stays in a comment", "summary": "A comment names the old helper. Fix: rename it.",
+     "evidence": ["src/lib.rs:4"]}
+  ],
+  "resolved_findings": [],
+  "cleared": ["Callers"],
+  "not_checked": ["Docs"]
+}"#;
+
+#[test]
+fn a_review_writes_the_result_and_the_body() {
+    let run = review(&with_block(GOOD_BLOCK));
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+
+    let body = fs::read_to_string(run.out_dir.join("review-body.md")).unwrap();
+    assert_eq!(body, "## Summary\nThe change renames one helper.\n");
+
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
+            .unwrap();
+    let block: Value = serde_json::from_str(GOOD_BLOCK).unwrap();
+    let mut without_version = result.as_object().unwrap().clone();
+    without_version.remove("schema_version");
+    assert_eq!(
+        Value::Object(without_version),
+        block,
+        "the sink changed the block's keys"
+    );
+}
+
+#[test]
+fn the_sink_output_passes_the_shared_schema_and_carries_schema_version_1() {
+    let run = review(&with_block(GOOD_BLOCK));
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
+            .unwrap();
+
+    // The shared schema describes only the model's block, so `schema_version` is checked alone.
+    assert_eq!(result["schema_version"], Value::from(1));
+    let mut block = result.as_object().unwrap().clone();
+    block.remove("schema_version");
+    assert_eq!(plugin_schema::validate_block(&Value::Object(block)), Ok(()));
+}
+
+#[test]
+fn a_minimal_block_keeps_only_its_own_keys() {
+    let run = review(&with_block(r#"{"merge_risk":1}"#));
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({"merge_risk": 1, "schema_version": 1})
+    );
+}
+
+#[test]
+fn an_answer_without_a_result_block_fails_and_writes_nothing() {
+    let run = review("## Summary\nLooks fine.\n");
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
+    assert!(
+        run.stderr()
+            .contains("no closed opencode-review-result block"),
+        "{}",
+        run.stderr()
+    );
+    run.assert_wrote_nothing();
+}
+
+#[test]
+fn a_block_that_breaks_the_schema_fails_and_writes_nothing() {
+    let run = review(&with_block(r#"{"merge_risk":99,"findings":[]}"#));
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
+    assert!(
+        run.stderr().contains("shared result-block schema"),
+        "{}",
+        run.stderr()
+    );
+    run.assert_wrote_nothing();
+
+    let run = review(&with_block(r#"{"merge_risk":1,"surprise":true}"#));
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
+    run.assert_wrote_nothing();
+}
+
+#[test]
+fn a_block_that_is_not_json_fails_and_writes_nothing() {
+    let run = review(&with_block("{\"merge_risk\": 1,"));
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
+    assert!(run.stderr().contains("not valid JSON"), "{}", run.stderr());
+    run.assert_wrote_nothing();
+}
+
+#[test]
+fn end_line_below_line_fails_the_finding_contract_before_any_sink() {
+    let block = r#"{"merge_risk":2,"findings":[{"id":"F1","file":"a.rs","line":9,"end_line":4,"severity":"low","title":"T","summary":"S."}]}"#;
+    let run = review(&with_block(block));
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
+    assert!(
+        run.stderr().contains("Finding contract")
+            && run.stderr().contains("end_line 4, lower than its line 9"),
+        "{}",
+        run.stderr()
+    );
+    run.assert_wrote_nothing();
+}
+
+#[test]
+fn invalid_arguments_exit_2() {
+    for args in [
+        vec!["--provider", "fake"],
+        vec!["--out-dir", "x"],
+        vec!["--out-dir", "x", "--provider", "fake", "--bogus"],
+        vec!["--out-dir", "x", "--out-dir", "y", "--provider", "fake"],
+    ] {
+        let output = Command::new(BIN).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+    }
+}
+
+#[test]
+fn an_unknown_provider_exits_2_and_writes_nothing() {
+    let dir = scratch();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(dir.join("out"))
+        .args(["--provider", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no provider has the id `nope`"));
+    assert!(!dir.join("out").exists());
+}

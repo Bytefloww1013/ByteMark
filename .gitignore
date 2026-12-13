@@ -4,3 +4,4 @@ node_modules/
 tmp/
 .opencode-local/
 __pycache__/
+/harness/target/

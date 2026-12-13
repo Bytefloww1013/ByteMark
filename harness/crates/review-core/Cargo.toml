@@ -1,0 +1,11 @@
+[package]
+name = "review-core"
+description = "The review loop. It does no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
