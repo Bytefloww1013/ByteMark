@@ -470,16 +470,22 @@ fn a_script_and_an_answer_together_are_invalid_input() {
 }
 
 #[test]
-fn an_argument_that_holds_the_key_is_echoed_redacted() {
-    let output = Command::new(BIN)
-        .env(KEY_ENV, KEY)
-        .args(["--out-dir", "x", "--provider", "fake", KEY])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("unknown argument `[REDACTED]`"), "{stderr}");
-    assert!(!stderr.contains(KEY), "{stderr}");
+fn invalid_arguments_never_echo_values_before_credentials_are_known() {
+    for args in [vec![KEY], vec!["--fake-observers", KEY]] {
+        let output = Command::new(BIN)
+            .env_remove(KEY_ENV)
+            .args(["--out-dir", "x", "--provider", "fake"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("argument") || stderr.contains("takes none"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(KEY), "{stderr}");
+    }
 }
 
 #[test]

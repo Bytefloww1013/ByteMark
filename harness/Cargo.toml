@@ -11,7 +11,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# serde-saphyr 3 needs Rust 1.89.
+rust-version = "1.89"
 license = "MIT"
 publish = false
 
@@ -28,3 +29,8 @@ serde_json = "1"
 # No default features: they add an HTTP resolver for remote references, and the shared schema has none.
 jsonschema = { version = "0.66", default-features = false }
 tempfile = { version = "3", default-features = false }
+# The config loader is the only crate that names serde-saphyr. Only `deserialize` is on: the
+# `include` and `properties` features stay off (#44).
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+serde_path_to_error = "0.1"
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }

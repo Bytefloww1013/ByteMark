@@ -139,6 +139,26 @@ jobs:
         if: steps.selector.outputs.run == 'true'
         run: cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locked
 
+      # The two named runs below repeat tests that the step above already ran, so each check has a
+      # step of its own. Each fails if its test is renamed away and nothing runs.
+      - name: Turn off each registered plugin in turn (FF-0003-7)
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --bin bytemark-review -- --exact registry_matrix::ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review \
+            | tee "$RUNNER_TEMP/ff-0003-7.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-7.txt") == *"test result: ok. 1 passed"* ]]
+
+      - name: Compare the generated review.yaml schema with the committed file (FF-0003-8)
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p review-kernel --locked \
+            --test review_schema -- --exact ff_0003_8_the_committed_schema_matches_the_config_types \
+            | tee "$RUNNER_TEMP/ff-0003-8.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-8.txt") == *"test result: ok. 1 passed"* ]]
+
       - name: Check that a default build links no fake provider
         if: steps.selector.outputs.run == 'true'
         run: |

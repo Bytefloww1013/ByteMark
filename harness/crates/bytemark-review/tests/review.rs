@@ -497,3 +497,688 @@ fn closed_log_streams_preserve_the_exit_status_and_outputs() {
         }
     }
 }
+
+/// Runs a review with config files. Each `(flag, name, text)` writes `name` beside the output.
+fn review_with_config(files: &[(&str, &str, &str)], env: &[(&str, &str)]) -> Run {
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer = dir.join("answer.md");
+    fs::write(&answer, with_block(GOOD_BLOCK)).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer);
+    for (flag, name, text) in files {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        cmd.arg(flag).arg(path);
+    }
+    cmd.envs(env.iter().copied());
+    Run {
+        out_dir: out,
+        output: cmd.output().unwrap(),
+    }
+}
+
+#[test]
+fn a_run_prints_the_merged_config_with_the_source_of_each_value() {
+    let secret = "sentinel-credential-value";
+    let run = review_with_config(
+        &[
+            (
+                "--action-inputs",
+                "inputs.yaml",
+                "version: 1\nplugins:\n  tools:\n    disable: [shell]\n",
+            ),
+            (
+                "--operator-config",
+                "operator.yaml",
+                "version: 1\nplugins:\n  tools:\n    disable: [jq]\nproviders:\n  - id: opencode\n    origin: https://opencode.ai/inference\n    credential-env: BYTEMARK_TEST_CREDENTIAL\n",
+            ),
+            (
+                "--repo-config",
+                "repo.yaml",
+                &format!(
+                    "version: 1\nplugins:\n  load:\n    - rules: \"rules/{secret}.yml\"\nsettings:\n  budget:\n    run-time: 10m\n"
+                ),
+            ),
+        ],
+        &[("BYTEMARK_TEST_CREDENTIAL", secret)],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("bytemark-review: merged config, secrets removed."),
+        "{stderr}"
+    );
+    for (line, file) in [
+        (
+            "plugins.tools.disable: shell  # ",
+            "inputs.yaml (operator layer, Action inputs)",
+        ),
+        (
+            "plugins.tools.disable: jq  # ",
+            "operator.yaml (operator layer, operator file)",
+        ),
+        (
+            "settings.budget.run-time: 10m  # ",
+            "repo.yaml (repo layer)",
+        ),
+        (
+            "plugins.load.rules: rules/[REDACTED].yml  # ",
+            "repo.yaml (repo layer)",
+        ),
+        (
+            "providers.opencode: https://opencode.ai/inference, credential from $BYTEMARK_TEST_CREDENTIAL  # ",
+            "operator.yaml (operator layer, operator file)",
+        ),
+    ] {
+        let found = stderr
+            .lines()
+            .any(|l| l.starts_with(&format!("  {line}")) && l.ends_with(file));
+        assert!(found, "no line `{line}...{file}` in:\n{stderr}");
+    }
+    assert!(
+        stderr.contains("  models.retry.resends-per-run: 6  # built-in defaults"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(secret), "{stderr}");
+}
+
+#[test]
+fn a_config_error_exits_2_writes_nothing_and_names_the_key_file_and_layer() {
+    let run = review_with_config(
+        &[(
+            "--repo-config",
+            "repo.yaml",
+            "version: 1\nplugins:\n  tools:\n    enabel: [shell]\n",
+        )],
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("repo.yaml:4:5 (repo layer): plugins.tools.enabel: unknown field `enabel`"),
+        "{stderr}"
+    );
+    assert!(
+        !run.out_dir.exists(),
+        "the run created the output directory"
+    );
+
+    let run = review_with_config(
+        &[(
+            "--operator-config",
+            "operator.yaml",
+            "version: 1\nmodels:\n  retry:\n    resends-per-run: not-a-number-sk-123\n",
+        )],
+        &[],
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    assert!(!run.stderr().contains("sk-123"), "{}", run.stderr());
+}
+
+#[test]
+fn a_disabled_sink_leaves_a_review_that_writes_nothing() {
+    let run = review_with_config(
+        &[(
+            "--operator-config",
+            "operator.yaml",
+            "version: 1\nplugins:\n  sinks:\n    disable: [json-file]\n",
+        )],
+        &[],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    assert!(
+        stdout.contains("no sink is on, so it wrote no file"),
+        "{stdout}"
+    );
+    run.assert_wrote_nothing();
+}
+
+#[test]
+fn config_flags_need_a_value_and_take_it_once() {
+    for args in [
+        vec!["--out-dir", "x", "--provider", "fake", "--repo-config"],
+        vec![
+            "--out-dir",
+            "x",
+            "--provider",
+            "fake",
+            "--operator-config",
+            "a",
+            "--operator-config",
+            "b",
+        ],
+    ] {
+        let output = Command::new(BIN).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_log_streams_preserve_the_exit_status_of_config_runs() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    for (config, code) in [
+        ("version: 1\nplugins:\n  tools:\n    disable: [shell]\n", 0),
+        (
+            "version: 1\nplugins:\n  guards:\n    disable: [budget]\n",
+            2,
+        ),
+    ] {
+        let dir = scratch();
+        let source = dir.join("answer.md");
+        let operator = dir.join("operator.yaml");
+        let out = dir.join("out");
+        fs::write(&source, with_block(GOOD_BLOCK)).unwrap();
+        fs::write(&operator, config).unwrap();
+        let (writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let status = Command::new(BIN)
+            .stdout(OwnedFd::from(writer.try_clone().unwrap()))
+            .stderr(OwnedFd::from(writer))
+            .arg("--out-dir")
+            .arg(&out)
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(source)
+            .arg("--operator-config")
+            .arg(operator)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{config}");
+        assert_eq!(out.join("result.json").is_file(), code == 0);
+    }
+}
+
+/// The lines of both streams that hold `text`.
+fn lines_with(run: &Run, text: &str) -> Vec<String> {
+    let stdout = String::from_utf8_lossy(&run.output.stdout).to_string();
+    stdout
+        .lines()
+        .chain(run.stderr().lines())
+        .filter(|l| l.contains(text))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
+    // The Action inputs bind the credential, and the operator file replaces their providers:
+    // the value is still a secret. File names, a tool id and a load path carry it.
+    let secret = "dummy-token-59";
+    let inputs = "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\n";
+    let operator = "version: 1\nproviders: []\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n";
+    let op_name = format!("{secret}-op.yaml");
+    let repo_name = format!("{secret}-repo.yaml");
+    for (repo, code) in [
+        ("version: 1\n".to_string(), 0),
+        (
+            "version: 1\nplugins:\n  load:\n    - profile: dummy-token-59.md\n".to_string(),
+            0,
+        ),
+        (
+            "version: 1\nplugins:\n  tools:\n    disable: [schema]\n".to_string(),
+            2,
+        ),
+        (
+            format!("version: 1\nplugins:\n  tools:\n    {secret}: []\n"),
+            2,
+        ),
+    ] {
+        let run = review_with_config(
+            &[
+                ("--action-inputs", "inputs.yaml", inputs),
+                ("--operator-config", &op_name, operator),
+                ("--repo-config", &repo_name, &repo),
+            ],
+            &[("BYTEMARK_TEST_BINDING", secret)],
+        );
+        assert_eq!(run.code(), Some(code), "{}", run.stderr());
+        assert_eq!(lines_with(&run, secret), Vec::<String>::new(), "{repo}");
+        assert!(
+            !lines_with(&run, "[REDACTED]").is_empty(),
+            "{}",
+            run.stderr()
+        );
+        if code == 0 {
+            let warnings = lines_with(&run, "bytemark-review: warning: ");
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(
+                warnings[0].contains("grants.env-allowlist[0] passes `RUST_LOG`"),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings[1].contains("[REDACTED]-op.yaml (operator layer, operator file)"),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    // An operator file that the strict parse refuses still gives its own binding.
+    let operator = "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\nplugins:\n  tools:\n    enabel: []\n";
+    let run = review_with_config(
+        &[("--operator-config", &op_name, operator)],
+        &[("BYTEMARK_TEST_BINDING", secret)],
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    assert_eq!(lines_with(&run, secret), Vec::<String>::new());
+    assert!(
+        run.stderr().contains(
+            "[REDACTED]-op.yaml:8:5 (operator layer, operator file): plugins.tools.enabel"
+        ),
+        "{}",
+        run.stderr()
+    );
+
+    // A later syntax or type error must not discard the bindings already seen.
+    for tail in [
+        "settings: [",
+        "providers: [bad]",
+        "providers: [{credential-env: []}]",
+    ] {
+        let malformed = format!("{inputs}{tail}\n");
+        let run = review_with_config(
+            &[("--operator-config", &op_name, &malformed)],
+            &[("BYTEMARK_TEST_BINDING", secret)],
+        );
+        assert_eq!(run.code(), Some(2), "{}", run.stderr());
+        assert!(lines_with(&run, secret).is_empty(), "{}", run.stderr());
+        assert!(
+            run.stderr().contains("[REDACTED]-op.yaml"),
+            "{}",
+            run.stderr()
+        );
+    }
+
+    // So does a file refused for a duplicate key, even when the key is the secret itself.
+    let operator = format!(
+        "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\nmodels: {{chains: {{{secret}: [a], {secret}: [b]}}}}\n"
+    );
+    let run = review_with_config(
+        &[("--operator-config", &op_name, &operator)],
+        &[("BYTEMARK_TEST_BINDING", secret)],
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    assert_eq!(lines_with(&run, secret), Vec::<String>::new());
+    assert!(
+        run.stderr()
+            .contains("models.chains.[REDACTED]: duplicate mapping key: [REDACTED]"),
+        "{}",
+        run.stderr()
+    );
+}
+
+#[test]
+fn a_grant_of_a_secret_or_token_name_fails_with_its_index() {
+    for (grant, reason) in [
+        ("[RUST_LOG, GITHUB_TOKEN]", "is a GitHub or runner token"),
+        (
+            "[RUST_LOG, AWS_SECRET_ACCESS_KEY]",
+            "matches the secret-name rule",
+        ),
+        (
+            "[RUST_LOG, OWN_BINDING]",
+            "is the `credential-env` of a provider",
+        ),
+    ] {
+        let operator = format!(
+            "version: 1\nproviders:\n  - id: x\n    origin: https://example.test\n    credential-env: OWN_BINDING\ngrants:\n  env-allowlist: {grant}\n"
+        );
+        let run = review_with_config(&[("--operator-config", "operator.yaml", &operator)], &[]);
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains(
+                "operator.yaml (operator layer, operator file): grants.env-allowlist[1]: "
+            ),
+            "{stderr}"
+        );
+        assert!(stderr.contains(reason), "{stderr}");
+        run.assert_wrote_nothing();
+    }
+}
+
+#[test]
+fn a_config_error_names_the_exact_key() {
+    for (repo, expect) in [
+        (
+            "plugins:\n  tools:\n    disable: [shel]\n",
+            "repo.yaml (repo layer): plugins.tools.disable[0]: `shel` is not a known tool",
+        ),
+        (
+            "plugins:\n  tools:\n    disable: [schema]\n",
+            "repo.yaml (repo layer): plugins.tools.disable[0]: `schema` is a filter, not a tool",
+        ),
+        (
+            "providers: null\n",
+            "repo.yaml:2:12 (repo layer): providers: this key has no value; leave the key out",
+        ),
+        (
+            "plugins:\n  sinks:\n    require:\n",
+            "(repo layer): plugins.sinks.require: this key has no value",
+        ),
+        (
+            "models:\n  chains:\n    light: [a]\n    light: [b]\n",
+            "repo.yaml:5:5 (repo layer): models.chains.light: duplicate mapping key: light",
+        ),
+        (
+            "plugins:\n  load:\n    - rules: r.yml\n      command: x\n",
+            "(repo layer): plugins.load[0].command: `command` registers or runs a command",
+        ),
+        (
+            "plugins:\n  filters:\n    order: [schema]\n",
+            "repo.yaml (repo layer): plugins.filters.order: the enabled filter `in-diff` is missing",
+        ),
+    ] {
+        let repo = format!("version: 1\n{repo}");
+        let run = review_with_config(&[("--repo-config", "repo.yaml", &repo)], &[]);
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(expect), "`{expect}` not in:\n{stderr}");
+        run.assert_wrote_nothing();
+    }
+}
+
+#[test]
+fn a_later_load_list_and_filter_order_replace_the_earlier_ones() {
+    let run = review_with_config(
+        &[
+            (
+                "--action-inputs",
+                "inputs.yaml",
+                "version: 1\nplugins:\n  load:\n    - rules: inputs.yml\n",
+            ),
+            (
+                "--operator-config",
+                "operator.yaml",
+                "version: 1\nplugins:\n  load:\n    - rules: operator.yml\n  filters:\n    order: [schema, in-diff]\n",
+            ),
+            (
+                "--repo-config",
+                "repo.yaml",
+                "version: 1\nplugins:\n  load: []\n  filters:\n    order: [in-diff, schema]\n",
+            ),
+        ],
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("plugins.load"), "{stderr}");
+    let order = lines_with(&run, "plugins.filters.order: in-diff, schema  # ");
+    assert_eq!(order.len(), 1, "{stderr}");
+    assert!(order[0].ends_with("repo.yaml (repo layer)"), "{stderr}");
+}
+
+#[test]
+fn a_reserved_plugin_prints_as_not_built() {
+    let run = review_with_config(
+        &[(
+            "--operator-config",
+            "operator.yaml",
+            "version: 1\nplugins:\n  tools:\n    disable: [shell]\n",
+        )],
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    let line = lines_with(&run, "not built into this binary yet");
+    assert_eq!(line.len(), 1, "{stderr}");
+    let line = &line[0];
+    for id in ["tools.read", "guards.budget", "filters.in-diff"] {
+        assert!(line.contains(id), "{line}");
+    }
+    // `usage-log` is built, so it runs and is not on the line.
+    for id in [
+        "tools.shell",
+        "filters.schema",
+        "sinks.json-file",
+        "observers.usage-log",
+    ] {
+        assert!(!line.contains(id), "{line}");
+    }
+}
+
+/// A config run with the event recorder on, for the given answer. Returns the run and its
+/// events.
+fn review_with_events(
+    answer: &str,
+    files: &[(&str, &str, &str)],
+    env: &[(&str, &str)],
+) -> (Run, Vec<Value>) {
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer_file = dir.join("answer.md");
+    let events = dir.join("events.jsonl");
+    fs::write(&answer_file, answer).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--fake-events")
+        .arg(&events);
+    for (flag, name, text) in files {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        cmd.arg(flag).arg(path);
+    }
+    cmd.envs(env.iter().copied());
+    let run = Run {
+        out_dir: out,
+        output: cmd.output().unwrap(),
+    };
+    let events = fs::read_to_string(&events)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (run, events)
+}
+
+fn loaded_plugins(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|e| e["event"] == "plugin_loaded")
+        .map(|e| e["plugin"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn run_started_names_each_active_grant_and_no_value() {
+    let operator = "version: 1\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n    read: 1024\n";
+    let (run, events) = review_with_events(
+        &with_block(GOOD_BLOCK),
+        &[("--operator-config", "operator.yaml", operator)],
+        &[("RUST_LOG", "grant-value-59")],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert_eq!(events[0]["event"], "run_started");
+    // A bound that only lowers the kernel bound relaxes nothing, so it is not a grant.
+    assert_eq!(
+        events[0]["grants"],
+        serde_json::json!(["grants.env-allowlist.RUST_LOG", "grants.output-bounds.grep"])
+    );
+    let text = serde_json::to_string(&events).unwrap();
+    assert!(!text.contains("grant-value-59"), "{text}");
+    assert_eq!(
+        lines_with(&run, "bytemark-review: warning: grants.").len(),
+        2
+    );
+}
+
+#[test]
+fn turning_off_usage_log_stops_its_lines_and_leaves_the_review_unchanged() {
+    let usage = |run: &Run| lines_with(run, "bytemark-review: usage:");
+    let outputs = |run: &Run| {
+        ["result.json", "review-body.md"].map(|name| fs::read(run.out_dir.join(name)).unwrap())
+    };
+    let (on, on_events) = review_with_events(&with_block(GOOD_BLOCK), &[], &[]);
+    assert_eq!(on.code(), Some(0), "{}", on.stderr());
+    assert_eq!(usage(&on).len(), 1, "{}", on.stderr());
+    assert!(loaded_plugins(&on_events).contains(&"usage-log".to_string()));
+
+    // The operator turns it off, and a repo enable cannot turn it back on.
+    let (off, off_events) = review_with_events(
+        &with_block(GOOD_BLOCK),
+        &[
+            (
+                "--operator-config",
+                "operator.yaml",
+                "version: 1\nplugins:\n  observers:\n    disable: [usage-log]\n",
+            ),
+            (
+                "--repo-config",
+                "repo.yaml",
+                "version: 1\nplugins:\n  observers:\n    enable: [usage-log]\n",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(off.code(), Some(0), "{}", off.stderr());
+    assert_eq!(usage(&off), Vec::<String>::new(), "{}", off.stderr());
+    assert!(!loaded_plugins(&off_events).contains(&"usage-log".to_string()));
+    assert_eq!(outputs(&off), outputs(&on));
+}
+
+#[test]
+fn both_operator_sources_bind_secrets_before_any_test_file_is_read() {
+    let first = "first-binding-59";
+    let second = "second-binding-59";
+    let provider = |env: &str| {
+        format!(
+            "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: {env}\n"
+        )
+    };
+    let files = [
+        ("--action-inputs", "inputs.yaml", provider("FIRST_BINDING")),
+        (
+            "--operator-config",
+            "operator.yaml",
+            provider("SECOND_BINDING"),
+        ),
+    ];
+    let files: Vec<(&str, &str, &str)> = files
+        .iter()
+        .map(|(flag, name, text)| (*flag, *name, text.as_str()))
+        .collect();
+    let env = [("FIRST_BINDING", first), ("SECOND_BINDING", second)];
+
+    // The operator file replaces the inputs' provider, and both values stay secret in the
+    // events, while the review keeps them.
+    let block = format!(
+        r#"{{"merge_risk": 1, "findings": [{{"id": "F1", "file": "src/lib.rs", "severity": "low", "title": "t", "summary": "{first} {second}"}}]}}"#
+    );
+    let (run, events) = review_with_events(&with_block(&block), &files, &env);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let text = serde_json::to_string(&events).unwrap();
+    for value in [first, second] {
+        assert!(!text.contains(value), "{text}");
+        assert_eq!(lines_with(&run, value), Vec::<String>::new());
+    }
+    assert!(text.contains("[REDACTED] [REDACTED]"), "{text}");
+    let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
+    assert!(result.contains(&format!("{first} {second}")), "{result}");
+
+    // A fake answer that cannot be read names its path, and the path holds a bound value.
+    let dir = scratch();
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--out-dir")
+        .arg(dir.join("out"))
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(dir.join(format!("{second}.md")));
+    for (flag, name, text) in &files {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        cmd.arg(flag).arg(path);
+    }
+    let output = cmd.envs(env).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot read the fake answer"), "{stderr}");
+    assert!(stderr.contains("[REDACTED].md"), "{stderr}");
+    assert!(!stderr.contains(second), "{stderr}");
+}
+
+#[test]
+fn overlapping_bound_values_and_a_value_inside_the_marker_never_print() {
+    let provider = |env: &str| {
+        format!(
+            "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: {env}\ngrants:\n  env-allowlist: [RUST_LOG]\n"
+        )
+    };
+    // Two bound values overlap in "token-ab12-tail", and "REDACTED" sits inside the marker.
+    for (env, joined) in [
+        (
+            vec![
+                ("FIRST_BINDING", "token-ab12"),
+                ("SECOND_BINDING", "ab12-tail"),
+            ],
+            "token-ab12-tail",
+        ),
+        (
+            vec![
+                ("FIRST_BINDING", "REDACTED"),
+                ("SECOND_BINDING", "unused-59"),
+            ],
+            "REDACTED",
+        ),
+    ] {
+        let operator_name = format!("{joined}-op.yaml");
+        let inputs = provider("FIRST_BINDING");
+        let operator = provider("SECOND_BINDING");
+        let block = format!(
+            r#"{{"merge_risk": 1, "findings": [{{"id": "F1", "file": "src/lib.rs", "severity": "low", "title": "t", "summary": "{joined}"}}]}}"#
+        );
+        let (run, events) = review_with_events(
+            &with_block(&block),
+            &[
+                ("--action-inputs", "inputs.yaml", &inputs),
+                ("--operator-config", &operator_name, &operator),
+            ],
+            &env,
+        );
+        assert_eq!(run.code(), Some(0), "{}", run.stderr());
+        // The operator file's name is in a grant warning, so the store had a line to clean.
+        assert_eq!(
+            lines_with(&run, "bytemark-review: warning: ").len(),
+            1,
+            "{}",
+            run.stderr()
+        );
+        let text = serde_json::to_string(&events).unwrap();
+        for (_, value) in &env {
+            assert_eq!(lines_with(&run, value), Vec::<String>::new(), "{joined}");
+            assert!(!text.contains(value), "{joined}: {text}");
+        }
+        let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
+        assert!(result.contains(joined), "{result}");
+
+        // A config error that quotes the file name is cleaned the same way.
+        let (failed, _) = review_with_events(
+            &with_block(&block),
+            &[
+                ("--action-inputs", "inputs.yaml", &inputs),
+                (
+                    "--operator-config",
+                    &operator_name,
+                    &format!("{operator}plugins:\n  tools:\n    disable: [shel]\n"),
+                ),
+            ],
+            &env,
+        );
+        assert_eq!(failed.code(), Some(2), "{}", failed.stderr());
+        assert!(
+            failed.stderr().contains("bytemark-review: "),
+            "{}",
+            failed.stderr()
+        );
+        for (_, value) in &env {
+            assert_eq!(lines_with(&failed, value), Vec::<String>::new(), "{joined}");
+        }
+    }
+}

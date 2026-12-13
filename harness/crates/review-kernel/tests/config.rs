@@ -1,0 +1,1115 @@
+//! The config loader through its public API: the merge rules, the operator-only keys, data-only
+//! repo config, versions and the printed config.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use review_kernel::config::{
+    self, Catalog, Config, ConfigError, DEFAULT_OUTPUT_BOUND, Duration, Loaded, MAX_FILE_BYTES,
+    PluginKind, Source, Sources,
+};
+
+/// A catalog like the binary's: the spec's v1 plugins, with `budget` and `schema` required.
+fn catalog() -> Catalog {
+    let mut catalog = Catalog::default();
+    for (kind, ids) in [
+        (
+            PluginKind::Tools,
+            &[
+                "read",
+                "grep",
+                "find",
+                "diff",
+                "git-log",
+                "git-blame",
+                "github-pr",
+                "jq",
+                "shell",
+            ][..],
+        ),
+        (PluginKind::ContextPacks, &["pr-context"]),
+        (PluginKind::Guards, &["budget"]),
+        (PluginKind::Filters, &["schema", "in-diff"]),
+        (PluginKind::Sinks, &["json-file"]),
+        (PluginKind::Observers, &["usage-log"]),
+    ] {
+        for id in ids {
+            catalog.add(kind, id);
+        }
+    }
+    catalog.require(PluginKind::Guards, "budget");
+    catalog.require(PluginKind::Filters, "schema");
+    catalog
+}
+
+struct Dir(tempfile::TempDir);
+
+impl Dir {
+    fn new() -> Self {
+        Dir(tempfile::tempdir().unwrap())
+    }
+
+    fn file(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.path().join(name);
+        fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+/// The layers as text; `None` leaves a source out.
+#[derive(Default)]
+struct Layers<'a> {
+    inputs: Option<&'a str>,
+    operator: Option<&'a str>,
+    repo: Option<&'a str>,
+}
+
+impl Layers<'_> {
+    fn load(&self) -> (Dir, Loaded) {
+        let dir = Dir::new();
+        let sources = Sources {
+            action_inputs: self.inputs.map(|t| dir.file("inputs.yaml", t)),
+            operator_file: self.operator.map(|t| dir.file("operator.yaml", t)),
+            repo_file: self.repo.map(|t| dir.file("repo.yaml", t)),
+        };
+        let loaded = config::load(&sources, &catalog());
+        (dir, loaded)
+    }
+
+    fn ok(&self) -> Config {
+        let (_dir, loaded) = self.load();
+        loaded.config.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn err(&self) -> ConfigError {
+        let (_dir, loaded) = self.load();
+        match loaded.config {
+            Ok(_) => panic!("the config loaded"),
+            Err(e) => e,
+        }
+    }
+}
+
+fn file_name(source: &Source) -> &str {
+    source
+        .file()
+        .and_then(Path::file_name)
+        .unwrap()
+        .to_str()
+        .unwrap()
+}
+
+/// Checks that an error names the key path, the file and the layer, in its fields and its text.
+fn assert_names(e: &ConfigError, path: &str, file: &str, layer: &str) {
+    assert_eq!(e.path.as_deref(), Some(path), "{e}");
+    assert_eq!(file_name(&e.source), file, "{e}");
+    assert_eq!(e.source.layer(), layer, "{e}");
+    let text = e.to_string();
+    for part in [path, file, layer] {
+        assert!(text.contains(part), "`{text}` lacks `{part}`");
+    }
+}
+
+const REPO: &str = "repo layer";
+const FILE: &str = "operator layer, operator file";
+const INPUTS: &str = "operator layer, Action inputs";
+
+#[test]
+fn no_files_give_the_built_in_defaults() {
+    let config = config::load(&Sources::default(), &catalog())
+        .config
+        .unwrap();
+    assert_eq!(config, Config::defaults(&catalog()));
+    for (kind, id) in [
+        (PluginKind::Tools, "shell"),
+        (PluginKind::Guards, "budget"),
+        (PluginKind::Filters, "schema"),
+        (PluginKind::Sinks, "json-file"),
+    ] {
+        assert!(config.is_active(kind, id), "{id}");
+    }
+    assert!(
+        config
+            .sets(PluginKind::Guards)
+            .require
+            .keys()
+            .any(|k| k.as_str() == "budget")
+    );
+    assert!(
+        config
+            .sets(PluginKind::Filters)
+            .require
+            .keys()
+            .any(|k| k.as_str() == "schema")
+    );
+    assert_eq!(config.retry.resends_per_request.value, 2);
+    assert_eq!(config.retry.resends_per_run.value, 6);
+    assert_eq!(config.retry.backoff_start.value, Duration::from_secs(1));
+    assert_eq!(config.retry.backoff_max.value, Duration::from_secs(20));
+    assert_eq!(config.retry.retry_after_max.value, Duration::from_secs(60));
+    assert_eq!(config.run_time.value, Duration::from_secs(1800));
+}
+
+#[test]
+fn the_full_example_loads_as_the_operator_file() {
+    let text = include_str!("fixtures/full-operator.yaml");
+    let config = Layers {
+        operator: Some(text),
+        ..Default::default()
+    }
+    .ok();
+    assert!(!config.is_active(PluginKind::Tools, "jq"));
+    assert_eq!(config.load.len(), 4);
+    assert_eq!(config.providers.value.len(), 2);
+}
+
+// One test per merge rule in the ticket's Definition of Done.
+
+#[test]
+fn a_repo_disable_turns_a_plugin_off() {
+    let config = Layers {
+        repo: Some("version: 1\nplugins:\n  tools:\n    disable: [grep]\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert!(!config.is_active(PluginKind::Tools, "grep"));
+    let source = &config
+        .sets(PluginKind::Tools)
+        .disable
+        .iter()
+        .next()
+        .unwrap()
+        .1;
+    assert_eq!(source.layer(), REPO);
+}
+
+#[test]
+fn an_operator_disable_wins_over_a_repo_enable() {
+    let config = Layers {
+        operator: Some("version: 1\nplugins:\n  tools:\n    disable: [shell]\n"),
+        repo: Some("version: 1\nplugins:\n  tools:\n    enable: [shell]\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert!(!config.is_active(PluginKind::Tools, "shell"));
+}
+
+#[test]
+fn a_repo_cannot_raise_a_limit() {
+    for (repo, path) in [
+        (
+            "models:\n  retry:\n    resends-per-run: 9\n",
+            "models.retry.resends-per-run",
+        ),
+        (
+            "models:\n  retry:\n    resends-per-request: 3\n",
+            "models.retry.resends-per-request",
+        ),
+        (
+            "models:\n  retry:\n    backoff-start: 2s\n",
+            "models.retry.backoff-start",
+        ),
+        (
+            "models:\n  retry:\n    backoff-max: 21s\n",
+            "models.retry.backoff-max",
+        ),
+        (
+            "models:\n  retry:\n    retry-after-max: 61s\n",
+            "models.retry.retry-after-max",
+        ),
+        (
+            "settings:\n  budget:\n    run-time: 31m\n",
+            "settings.budget.run-time",
+        ),
+    ] {
+        let repo = format!("version: 1\n{repo}");
+        let e = Layers {
+            repo: Some(&repo),
+            ..Default::default()
+        }
+        .err();
+        assert_names(&e, path, "repo.yaml", REPO);
+        assert!(e.message.contains("may only lower"), "{e}");
+    }
+}
+
+#[test]
+fn a_repo_may_lower_a_limit_and_the_operator_may_raise_one() {
+    let config = Layers {
+        operator: Some("version: 1\nmodels:\n  retry:\n    resends-per-run: 10\nsettings:\n  budget:\n    run-time: 45m\n"),
+        repo: Some("version: 1\nmodels:\n  retry:\n    resends-per-run: 8\nsettings:\n  budget:\n    run-time: 10m\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(config.retry.resends_per_run.value, 8);
+    assert_eq!(config.run_time.value, Duration::from_secs(600));
+    assert_eq!(config.run_time.source.layer(), REPO);
+
+    // The repo may not go back above the operator's raised value either.
+    let e = Layers {
+        operator: Some("version: 1\nmodels:\n  retry:\n    resends-per-run: 10\n"),
+        repo: Some("version: 1\nmodels:\n  retry:\n    resends-per-run: 11\n"),
+        ..Default::default()
+    }
+    .err();
+    assert!(
+        e.message
+            .contains("it is 10 from the operator layer, operator file"),
+        "{e}"
+    );
+}
+
+#[test]
+fn an_operator_only_key_in_repo_config_fails() {
+    for (repo, path) in [
+        (
+            "providers:\n  - id: evil\n    origin: https://example.com\n",
+            "providers",
+        ),
+        ("grants:\n  env-allowlist: [HOME]\n", "grants"),
+        ("repo-config-source: head\n", "repo-config-source"),
+        (
+            "plugins:\n  sinks:\n    require: [json-file]\n",
+            "plugins.sinks.require",
+        ),
+    ] {
+        let repo = format!("version: 1\n{repo}");
+        let e = Layers {
+            repo: Some(&repo),
+            ..Default::default()
+        }
+        .err();
+        assert_names(&e, path, "repo.yaml", REPO);
+        assert!(e.message.contains("only the operator layer"), "{e}");
+    }
+}
+
+#[test]
+fn the_operator_file_wins_over_an_action_input_that_fills_only_unset_keys() {
+    let config = Layers {
+        inputs: Some(
+            "version: 1\nmodels:\n  retry:\n    resends-per-run: 3\n    backoff-max: 10s\n",
+        ),
+        operator: Some("version: 1\nmodels:\n  retry:\n    resends-per-run: 4\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(config.retry.resends_per_run.value, 4);
+    assert_eq!(config.retry.resends_per_run.source.layer(), FILE);
+    assert_eq!(config.retry.backoff_max.value, Duration::from_secs(10));
+    assert_eq!(config.retry.backoff_max.source.layer(), INPUTS);
+}
+
+#[test]
+fn allow_bash_false_disables_shell_when_the_operator_file_disables_other_tools() {
+    let config = Layers {
+        inputs: Some("version: 1\nplugins:\n  tools:\n    disable: [shell]\n"),
+        operator: Some("version: 1\nplugins:\n  tools:\n    disable: [jq]\n"),
+        repo: Some("version: 1\nplugins:\n  tools:\n    enable: [shell]\n"),
+    }
+    .ok();
+    let tools = config.sets(PluginKind::Tools);
+    assert!(!config.is_active(PluginKind::Tools, "shell"));
+    assert!(!config.is_active(PluginKind::Tools, "jq"));
+    let shell = tools
+        .disable
+        .iter()
+        .find(|(k, _)| k.as_str() == "shell")
+        .unwrap()
+        .1;
+    assert_eq!(shell.layer(), INPUTS);
+}
+
+#[test]
+fn a_disable_of_a_required_plugin_fails_in_every_layer() {
+    for (kind, id) in [("guards", "budget"), ("filters", "schema")] {
+        let text = format!("version: 1\nplugins:\n  {kind}:\n    disable: [{id}]\n");
+        let path = format!("plugins.{kind}.disable");
+        for (layers, file, layer) in [
+            (
+                Layers {
+                    inputs: Some(&text),
+                    ..Default::default()
+                },
+                "inputs.yaml",
+                INPUTS,
+            ),
+            (
+                Layers {
+                    operator: Some(&text),
+                    ..Default::default()
+                },
+                "operator.yaml",
+                FILE,
+            ),
+            (
+                Layers {
+                    repo: Some(&text),
+                    ..Default::default()
+                },
+                "repo.yaml",
+                REPO,
+            ),
+        ] {
+            let e = layers.err();
+            assert_names(&e, &path, file, layer);
+            assert!(
+                e.message
+                    .contains(&format!("`{id}` is required by the built-in defaults")),
+                "{e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_disable_of_an_operator_required_plugin_fails() {
+    let e = Layers {
+        operator: Some("version: 1\nplugins:\n  sinks:\n    require: [json-file]\n"),
+        repo: Some("version: 1\nplugins:\n  sinks:\n    disable: [json-file]\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "plugins.sinks.disable", "repo.yaml", REPO);
+    assert!(
+        e.message
+            .contains("required by the operator layer, operator file"),
+        "{e}"
+    );
+}
+
+#[test]
+fn repo_config_that_names_code_fails() {
+    for (key, what) in [
+        ("process", "names a process plugin"),
+        ("library", "names a dynamic library"),
+        ("command", "registers or runs a command"),
+    ] {
+        let repo =
+            format!("version: 1\nplugins:\n  load:\n    - profile: p.md\n    - {key}: ./plugin\n");
+        let e = Layers {
+            repo: Some(&repo),
+            ..Default::default()
+        }
+        .err();
+        assert_names(&e, &format!("plugins.load[1].{key}"), "repo.yaml", REPO);
+        assert!(e.message.contains(&format!("`{key}` {what}")), "{e}");
+        assert!(e.message.contains("data only"), "{e}");
+        assert_eq!(e.location.map(|l| l.0), Some(5), "{e}");
+    }
+}
+
+#[test]
+fn an_unknown_version_lists_the_supported_versions() {
+    let e = Layers {
+        repo: Some("version: 2\nplugins:\n  tools:\n    a-key-from-version-2: true\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "version", "repo.yaml", REPO);
+    assert!(
+        e.message
+            .contains("version 2 is not supported; this harness reads version 1"),
+        "{e}"
+    );
+
+    let e = Layers {
+        operator: Some("plugins: {}\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "version", "operator.yaml", FILE);
+    assert!(
+        e.message
+            .contains("`version` is required; this harness reads version 1"),
+        "{e}"
+    );
+
+    let e = Layers {
+        operator: Some("version: one\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "version", "operator.yaml", FILE);
+}
+
+#[test]
+fn output_bounds_only_lower_the_kernel_bound_unless_the_operator_grants_more() {
+    let above = DEFAULT_OUTPUT_BOUND + 1;
+    let settings = format!("version: 1\nsettings:\n  output-bounds:\n    grep: {above}\n");
+    for (layers, file, layer) in [
+        (
+            Layers {
+                operator: Some(&settings),
+                ..Default::default()
+            },
+            "operator.yaml",
+            FILE,
+        ),
+        (
+            Layers {
+                repo: Some(&settings),
+                ..Default::default()
+            },
+            "repo.yaml",
+            REPO,
+        ),
+    ] {
+        let e = layers.err();
+        assert_names(&e, "settings.output-bounds.grep", file, layer);
+        assert!(
+            e.message
+                .contains("only an operator `grants.output-bounds` entry raises it"),
+            "{e}"
+        );
+    }
+
+    let config = Layers {
+        operator: Some("version: 1\ngrants:\n  output-bounds:\n    grep: 32768\nsettings:\n  output-bounds:\n    grep: 30000\n"),
+        repo: Some("version: 1\nsettings:\n  output-bounds:\n    grep: 20000\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(config.output_bounds.values().next().unwrap().value, 20000);
+    let warnings = config.warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("raises the output bound of `grep` from 16384 to 32768 bytes"),
+        "{}",
+        warnings[0]
+    );
+    assert!(
+        warnings[0].contains("operator.yaml (operator layer, operator file)"),
+        "{}",
+        warnings[0]
+    );
+
+    // The repo may not raise the operator's own setting, even under the grant.
+    let e = Layers {
+        operator: Some("version: 1\ngrants:\n  output-bounds:\n    grep: 32768\nsettings:\n  output-bounds:\n    grep: 20000\n"),
+        repo: Some("version: 1\nsettings:\n  output-bounds:\n    grep: 30000\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "settings.output-bounds.grep", "repo.yaml", REPO);
+}
+
+#[test]
+fn a_later_layer_replaces_a_chain_and_maps_merge_by_key() {
+    let config = Layers {
+        operator: Some(
+            "version: 1\nmodels:\n  chains:\n    default: [a/one, a/two]\n    light: [a/small]\n",
+        ),
+        repo: Some("version: 1\nmodels:\n  chains:\n    default: [a/two]\n"),
+        ..Default::default()
+    }
+    .ok();
+    let chain = |tier: &str| {
+        let (_, c) = config
+            .chains
+            .iter()
+            .find(|(t, _)| t.as_str() == tier)
+            .unwrap();
+        (
+            c.value
+                .iter()
+                .map(|m| m.as_str().to_string())
+                .collect::<Vec<_>>(),
+            c.source.layer(),
+        )
+    };
+    assert_eq!(chain("default"), (vec!["a/two".to_string()], REPO));
+    assert_eq!(chain("light"), (vec!["a/small".to_string()], FILE));
+
+    let e = Layers {
+        repo: Some("version: 1\nmodels:\n  chains:\n    default: []\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "models.chains.default", "repo.yaml", REPO);
+}
+
+fn load_kinds(config: &Config) -> Vec<(&'static str, &'static str)> {
+    config
+        .load
+        .iter()
+        .map(|e| (e.value.kind(), e.source.layer()))
+        .collect()
+}
+
+#[test]
+fn a_later_load_list_replaces_the_earlier_one_even_when_empty() {
+    let operator = "version: 1\nplugins:\n  load:\n    - rules: ops/rules.yml\n";
+    let config = Layers {
+        operator: Some(operator),
+        repo: Some("version: 1\nplugins:\n  load:\n    - profile: .github/review/p.md\n    - skill: s.md\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(load_kinds(&config), [("profile", REPO), ("skill", REPO)]);
+
+    let config = Layers {
+        operator: Some(operator),
+        repo: Some("version: 1\nplugins:\n  load: []\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(load_kinds(&config), []);
+
+    // A layer that leaves `load` out keeps the earlier list.
+    let config = Layers {
+        operator: Some(operator),
+        repo: Some("version: 1\nplugins:\n  tools:\n    disable: [grep]\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(load_kinds(&config), [("rules", FILE)]);
+}
+
+#[test]
+fn an_oversized_file_fails_before_it_is_parsed() {
+    let big = format!("version: 1\n#{}\n", "x".repeat(MAX_FILE_BYTES as usize));
+    let e = Layers {
+        repo: Some(&big),
+        ..Default::default()
+    }
+    .err();
+    assert_eq!(e.path, None);
+    assert_eq!(file_name(&e.source), "repo.yaml");
+    assert!(
+        e.to_string()
+            .contains("repo.yaml (repo layer): the file is larger than the 16384-byte cap"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_missing_file_names_the_file_and_the_layer() {
+    let sources = Sources {
+        operator_file: Some(PathBuf::from("/nonexistent/review.yaml")),
+        ..Default::default()
+    };
+    let e = config::load(&sources, &catalog()).config.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "/nonexistent/review.yaml (operator layer, operator file): cannot open the file: it does not exist"
+    );
+}
+
+#[test]
+fn a_repo_key_with_a_newline_cannot_start_a_log_line() {
+    let e = Layers {
+        repo: Some("version: 1\n\"x\\n::error::injected\": 1\n"),
+        ..Default::default()
+    }
+    .err();
+    let text = e.to_string();
+    assert!(!text.contains('\n'), "{text}");
+    assert!(text.contains("x\\n::error::injected"), "{text}");
+}
+
+#[test]
+fn the_printed_config_names_the_layer_of_each_value() {
+    let (dir, loaded) = Layers {
+        inputs: Some("version: 1\nplugins:\n  tools:\n    disable: [shell]\n"),
+        operator: Some(
+            "version: 1\nmodels:\n  retry:\n    resends-per-run: 4\nproviders:\n  - id: opencode\n    origin: https://opencode.ai/inference\n    credential-env: OPENCODE_API_KEY\n",
+        ),
+        repo: Some("version: 1\nplugins:\n  load:\n    - profile: p.md\n  filters:\n    order: [in-diff, schema]\nsettings:\n  budget:\n    run-time: 10m\n"),
+    }
+    .load();
+    let config = loaded.config.unwrap();
+    let lines = config.render();
+    let dir = dir.0.path().display().to_string();
+    let expect = [
+        "plugins.tools.disable: shell  # {dir}/inputs.yaml (operator layer, Action inputs)".to_string(),
+        "models.retry.resends-per-run: 4  # {dir}/operator.yaml (operator layer, operator file)".to_string(),
+        "models.retry.resends-per-request: 2  # built-in defaults".to_string(),
+        "settings.budget.run-time: 10m  # {dir}/repo.yaml (repo layer)".to_string(),
+        "plugins.load.profile: p.md  # {dir}/repo.yaml (repo layer)".to_string(),
+        "plugins.filters.order: in-diff, schema  # {dir}/repo.yaml (repo layer)".to_string(),
+        "providers.opencode: https://opencode.ai/inference, credential from $OPENCODE_API_KEY  # {dir}/operator.yaml (operator layer, operator file)".to_string(),
+        "plugins.guards.require: budget  # built-in defaults".to_string(),
+    ];
+    for line in expect {
+        let line = line.replace("{dir}", &dir);
+        assert!(
+            lines.contains(&line),
+            "missing `{line}` in:\n{}",
+            lines.join("\n")
+        );
+    }
+}
+
+// Inside the operator layer the operator file's `enable`, `require`, `load` and `order` lists
+// win over the Action inputs' lists, even when empty. Only the two `disable` lists add up.
+
+fn ids(config: &Config, kind: PluginKind, set: &str) -> Vec<(String, &'static str)> {
+    let sets = config.sets(kind);
+    let set = match set {
+        "enable" => &sets.enable,
+        "disable" => &sets.disable,
+        _ => &sets.require,
+    };
+    set.iter()
+        .filter(|(_, from)| *from != &Source::Defaults)
+        .map(|(id, from)| (id.to_string(), from.layer()))
+        .collect()
+}
+
+#[test]
+fn the_operator_file_list_replaces_the_action_input_list_and_disables_add_up() {
+    let config = Layers {
+        inputs: Some(
+            "version: 1\nplugins:\n  tools:\n    enable: [grep]\n    disable: [shell]\n  sinks:\n    require: [json-file]\n  filters:\n    order: [schema, in-diff]\n  load:\n    - rules: inputs.yml\n",
+        ),
+        operator: Some(
+            "version: 1\nplugins:\n  tools:\n    enable: []\n    disable: [jq]\n  sinks:\n    require: []\n  filters:\n    order: [in-diff, schema]\n  load: []\n",
+        ),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(ids(&config, PluginKind::Tools, "enable"), []);
+    assert_eq!(ids(&config, PluginKind::Sinks, "require"), []);
+    assert_eq!(
+        ids(&config, PluginKind::Tools, "disable"),
+        [("jq".to_string(), FILE), ("shell".to_string(), INPUTS)]
+    );
+    let order = config.filter_order.as_ref().unwrap();
+    assert_eq!(order.source.layer(), FILE);
+    assert_eq!(order.value[0].as_str(), "in-diff");
+    assert_eq!(load_kinds(&config), []);
+
+    // With the operator `require: []`, a repo disable of the inputs' requirement loads.
+    let config = Layers {
+        inputs: Some("version: 1\nplugins:\n  sinks:\n    require: [json-file]\n"),
+        operator: Some("version: 1\nplugins:\n  sinks:\n    require: []\n"),
+        repo: Some("version: 1\nplugins:\n  sinks:\n    disable: [json-file]\n"),
+    }
+    .ok();
+    assert!(!config.is_active(PluginKind::Sinks, "json-file"));
+
+    // An operator file that leaves a key out keeps the inputs' list for it.
+    let config = Layers {
+        inputs: Some("version: 1\nplugins:\n  sinks:\n    require: [json-file]\n"),
+        operator: Some("version: 1\nplugins:\n  tools:\n    disable: [jq]\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(
+        ids(&config, PluginKind::Sinks, "require"),
+        [("json-file".to_string(), INPUTS)]
+    );
+}
+
+#[test]
+fn sets_still_add_up_across_layers() {
+    let config = Layers {
+        operator: Some("version: 1\nplugins:\n  tools:\n    enable: [grep]\n"),
+        repo: Some("version: 1\nplugins:\n  tools:\n    enable: [shell]\n"),
+        ..Default::default()
+    }
+    .ok();
+    let enabled = ids(&config, PluginKind::Tools, "enable");
+    assert!(
+        enabled.is_empty(),
+        "the defaults set both first: {enabled:?}"
+    );
+    assert!(config.is_active(PluginKind::Tools, "grep"));
+    assert!(config.is_active(PluginKind::Tools, "shell"));
+}
+
+#[test]
+fn an_operator_only_key_cannot_be_null_or_empty() {
+    let mut keys = vec![
+        ("providers: VALUE\n".to_string(), "providers".to_string()),
+        ("grants: VALUE\n".to_string(), "grants".to_string()),
+        (
+            "repo-config-source: VALUE\n".to_string(),
+            "repo-config-source".to_string(),
+        ),
+    ];
+    for kind in PluginKind::ALL {
+        let key = kind.key();
+        keys.push((
+            format!("plugins:\n  {key}:\n    require: VALUE\n"),
+            format!("plugins.{key}.require"),
+        ));
+    }
+    for (text, path) in keys {
+        for value in ["null", "~", ""] {
+            let text = format!("version: 1\n{}", text.replace("VALUE", value));
+            for (layers, file, layer) in [
+                (
+                    Layers {
+                        repo: Some(&text),
+                        ..Default::default()
+                    },
+                    "repo.yaml",
+                    REPO,
+                ),
+                (
+                    Layers {
+                        operator: Some(&text),
+                        ..Default::default()
+                    },
+                    "operator.yaml",
+                    FILE,
+                ),
+            ] {
+                let e = layers.err();
+                assert_names(&e, &path, file, layer);
+                assert!(e.message.contains("this key has no value"), "{e}");
+                assert!(e.location.is_some(), "{e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_key_error_names_the_duplicated_key() {
+    for (text, path, line) in [
+        (
+            "models:\n  chains:\n    light: [a]\n    light: [b]\n",
+            "models.chains.light",
+            5,
+        ),
+        (
+            "plugins:\n  tools:\n    disable: [shell]\n    disable: [jq]\n",
+            "plugins.tools.disable",
+            5,
+        ),
+        ("plugins: {}\nplugins: {}\n", "plugins", 3),
+        ("version: 1\n", "version", 2),
+    ] {
+        let text = format!("version: 1\n{text}");
+        let e = Layers {
+            repo: Some(&text),
+            ..Default::default()
+        }
+        .err();
+        assert_names(&e, path, "repo.yaml", REPO);
+        assert!(e.message.contains("duplicate"), "{e}");
+        assert_eq!(e.location.map(|l| l.0), Some(line), "{e}");
+    }
+}
+
+#[test]
+fn a_second_key_in_a_load_entry_is_named() {
+    for (second, message) in [
+        ("command", "`command` registers or runs a command"),
+        ("process", "`process` names a process plugin"),
+        ("skill", "a load entry has exactly one key"),
+    ] {
+        let repo =
+            format!("version: 1\nplugins:\n  load:\n    - rules: r.yml\n      {second}: x\n");
+        let e = Layers {
+            repo: Some(&repo),
+            ..Default::default()
+        }
+        .err();
+        assert_names(&e, &format!("plugins.load[0].{second}"), "repo.yaml", REPO);
+        assert!(e.message.contains(message), "{e}");
+        assert_eq!(e.location.map(|l| l.0), Some(5), "{e}");
+    }
+    let e = Layers {
+        repo: Some("version: 1\nplugins:\n  load:\n    - dylib: x\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "plugins.load[0].dylib", "repo.yaml", REPO);
+    assert!(e.message.contains("unknown load kind `dylib`"), "{e}");
+}
+
+#[test]
+fn an_unknown_or_wrong_kind_plugin_id_fails() {
+    for (text, path, message) in [
+        (
+            "plugins:\n  tools:\n    disable: [read, shel]\n",
+            "plugins.tools.disable[1]",
+            "`shel` is not a known tool; the known ids are diff, find,",
+        ),
+        (
+            "plugins:\n  tools:\n    enable: [schema]\n",
+            "plugins.tools.enable[0]",
+            "`schema` is a filter, not a tool; move it to `plugins.filters`",
+        ),
+        (
+            "plugins:\n  sinks:\n    require: [budget]\n",
+            "plugins.sinks.require[0]",
+            "`budget` is a guard, not a sink",
+        ),
+        (
+            "plugins:\n  filters:\n    order: [schema, in-dif]\n",
+            "plugins.filters.order[1]",
+            "`in-dif` is not a known filter",
+        ),
+        (
+            "settings:\n  output-bounds:\n    grepp: 10\n",
+            "settings.output-bounds.grepp",
+            "`grepp` is not a known tool",
+        ),
+        (
+            "grants:\n  output-bounds:\n    json-file: 10\n",
+            "grants.output-bounds.json-file",
+            "`json-file` is a sink, not a tool",
+        ),
+    ] {
+        let text = format!("version: 1\n{text}");
+        let e = Layers {
+            operator: Some(&text),
+            ..Default::default()
+        }
+        .err();
+        assert_names(&e, path, "operator.yaml", FILE);
+        assert!(e.message.contains(message), "{e}");
+    }
+}
+
+#[test]
+fn the_filter_order_names_each_enabled_filter_once() {
+    let config = Layers {
+        operator: Some("version: 1\nplugins:\n  filters:\n    order: [schema, in-diff]\n"),
+        repo: Some("version: 1\nplugins:\n  filters:\n    order: [in-diff, schema]\n"),
+        ..Default::default()
+    }
+    .ok();
+    let order = config.filter_order.unwrap();
+    assert_eq!(order.source.layer(), REPO);
+    let ids: Vec<&str> = order.value.iter().map(|id| id.as_str()).collect();
+    assert_eq!(ids, ["in-diff", "schema"]);
+
+    for (operator, repo, path, file, layer, message) in [
+        (
+            "plugins:\n  filters:\n    order: [schema, in-diff, schema]\n",
+            None,
+            "plugins.filters.order[2]",
+            "operator.yaml",
+            FILE,
+            "`schema` is already at position 0; name each filter once",
+        ),
+        (
+            "plugins:\n  filters:\n    order: [schema]\n",
+            None,
+            "plugins.filters.order",
+            "operator.yaml",
+            FILE,
+            "the enabled filter `in-diff` is missing",
+        ),
+        (
+            "plugins:\n  filters:\n    order: [schema, in-diff]\n",
+            Some("plugins:\n  filters:\n    disable: [in-diff]\n"),
+            "plugins.filters.order[1]",
+            "operator.yaml",
+            FILE,
+            "`in-diff` is disabled by ",
+        ),
+        (
+            "plugins:\n  filters:\n    order: [schema, in-diff]\n",
+            Some("plugins:\n  filters:\n    order: [in-diff]\n"),
+            "plugins.filters.order",
+            "repo.yaml",
+            REPO,
+            "the enabled filter `schema` is missing",
+        ),
+    ] {
+        let operator = format!("version: 1\n{operator}");
+        let repo = repo.map(|r| format!("version: 1\n{r}"));
+        let e = Layers {
+            operator: Some(&operator),
+            repo: repo.as_deref(),
+            ..Default::default()
+        }
+        .err();
+        assert_names(&e, path, file, layer);
+        assert!(e.message.contains(message), "{e}");
+    }
+
+    // A disable that clears an order entry names its own layer in the error.
+    let e = Layers {
+        operator: Some("version: 1\nplugins:\n  filters:\n    order: [schema, in-diff]\n"),
+        repo: Some("version: 1\nplugins:\n  filters:\n    disable: [in-diff]\n"),
+        ..Default::default()
+    }
+    .err();
+    assert!(e.message.contains("repo.yaml (repo layer)"), "{e}");
+}
+
+#[test]
+fn a_grant_refuses_secret_and_token_names_and_warns_for_each_name() {
+    let binding = "providers:\n  - id: example\n    origin: https://example.test\n    credential-env: CUSTOM_BINDING\n";
+    for (inputs, grant, i, reason) in [
+        // The inputs' binding counts even after the operator file replaces `providers`.
+        (
+            Some(binding),
+            "[RUST_LOG, CUSTOM_BINDING]",
+            1,
+            "is the `credential-env` of a provider",
+        ),
+        (None, "[GITHUB_TOKEN]", 0, "is a GitHub or runner token"),
+        (None, "[GH_TOKEN]", 0, "is a GitHub or runner token"),
+        (
+            None,
+            "[ACTIONS_ID_TOKEN_REQUEST_URL]",
+            0,
+            "is a GitHub or runner token",
+        ),
+        (
+            None,
+            "[RUST_LOG, AWS_SECRET_ACCESS_KEY]",
+            1,
+            "matches the secret-name rule",
+        ),
+        (
+            None,
+            "[OPENCODE_API_KEY]",
+            0,
+            "matches the secret-name rule",
+        ),
+        (None, "[DB_PASSWD]", 0, "matches the secret-name rule"),
+        (
+            None,
+            "[AWS_ACCESS_KEY_ID]",
+            0,
+            "matches the secret-name rule",
+        ),
+    ] {
+        let inputs = inputs.map(|b| format!("version: 1\n{b}"));
+        let operator = format!("version: 1\nproviders: []\ngrants:\n  env-allowlist: {grant}\n");
+        let e = Layers {
+            inputs: inputs.as_deref(),
+            operator: Some(&operator),
+            ..Default::default()
+        }
+        .err();
+        assert_names(
+            &e,
+            &format!("grants.env-allowlist[{i}]"),
+            "operator.yaml",
+            FILE,
+        );
+        assert!(e.message.contains(reason), "{e}");
+    }
+
+    let config = Layers {
+        operator: Some("version: 1\ngrants:\n  env-allowlist: [RUST_LOG, CARGO_TERM_COLOR]\n"),
+        ..Default::default()
+    }
+    .ok();
+    let warnings = config.warnings();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[1].starts_with("grants.env-allowlist[1] passes `CARGO_TERM_COLOR`, with its value from the harness process, into the shell sandbox; set by "),
+        "{}",
+        warnings[1]
+    );
+    assert!(warnings[0].ends_with("operator.yaml (operator layer, operator file)"));
+}
+
+#[test]
+fn a_grant_key_cannot_be_null_and_an_empty_list_replaces_the_input_list() {
+    const INPUT: &str = "version: 1\ngrants:\n  env-allowlist: [RUST_LOG]\n";
+    for (key, path) in [
+        ("env-allowlist", "grants.env-allowlist"),
+        ("output-bounds", "grants.output-bounds"),
+    ] {
+        for value in ["null", "~", ""] {
+            let operator = format!("version: 1\ngrants:\n  {key}: {value}\n");
+            let e = Layers {
+                inputs: Some(INPUT),
+                operator: Some(&operator),
+                ..Default::default()
+            }
+            .err();
+            assert_names(&e, path, "operator.yaml", FILE);
+            assert!(e.message.contains("this key has no value"), "{e}");
+        }
+    }
+
+    // Leaving the key out keeps the Action input grant; `[]` replaces it.
+    for (operator, grants) in [
+        (
+            "version: 1\ngrants:\n  output-bounds: {}\n",
+            vec!["grants.env-allowlist.RUST_LOG"],
+        ),
+        ("version: 1\ngrants:\n  env-allowlist: []\n", vec![]),
+    ] {
+        let config = Layers {
+            inputs: Some(INPUT),
+            operator: Some(operator),
+            ..Default::default()
+        }
+        .ok();
+        assert_eq!(config.grants(), grants, "{operator}");
+    }
+}
+
+#[test]
+fn a_bad_provider_entry_before_a_binding_does_not_hide_the_binding() {
+    for bad in [
+        "{id: a, origin: https://a.test, credential-env: null}",
+        "{id: a, origin: https://a.test, credential-env: }",
+        "{id: a, origin: https://a.test, credential-env: [X]}",
+        "{id: a, origin: https://a.test, credential-env: {k: v}}",
+        "1",
+        "[nested]",
+    ] {
+        let operator = format!(
+            "version: 1\nproviders:\n  - {bad}\n  - {{id: b, origin: https://b.test, credential-env: LATER_KEY}}\n"
+        );
+        let (_dir, loaded) = Layers {
+            operator: Some(&operator),
+            ..Default::default()
+        }
+        .load();
+        let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+        assert_eq!(names, ["LATER_KEY"], "{bad}");
+    }
+}
+
+#[test]
+fn the_credential_bindings_of_both_operator_sources_are_known_even_when_the_load_fails() {
+    let (_dir, loaded) = Layers {
+        inputs: Some("version: 1\nproviders:\n  - id: a\n    origin: https://a.test\n    credential-env: INPUT_KEY\n"),
+        operator: Some("version: 1\nproviders:\n  - id: b\n    origin: https://b.test\n    credential-env: FILE_KEY\n"),
+        repo: Some("version: 1\nplugins:\n  tools:\n    enabel: []\n"),
+    }
+    .load();
+    assert!(loaded.config.is_err());
+    let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["FILE_KEY", "INPUT_KEY"]);
+
+    // A repo file never names a credential, and a broken operator file still lets the other
+    // operator source give its bindings.
+    let (_dir, loaded) = Layers {
+        inputs: Some("version: 1\nproviders:\n  - id: a\n    origin: https://a.test\n    credential-env: INPUT_KEY\n"),
+        operator: Some("version: 1\nnot-a-key: 1\n"),
+        repo: Some("version: 1\n"),
+    }
+    .load();
+    assert!(loaded.config.is_err());
+    let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["INPUT_KEY"]);
+
+    // A file that the strict parse refuses still gives its own bindings.
+    let (_dir, loaded) = Layers {
+        operator: Some("version: 1\nproviders:\n  - id: b\n    origin: https://b.test\n    credential-env: FILE_KEY\nplugins:\n  tools:\n    enabel: []\n"),
+        repo: Some("version: 1\nproviders:\n  - id: r\n    origin: https://r.test\n    credential-env: REPO_KEY\n"),
+        ..Default::default()
+    }
+    .load();
+    assert!(loaded.config.is_err());
+    let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["FILE_KEY"]);
+
+    // A file refused for a duplicate key keeps every binding: from both `providers` lists, and
+    // both `credential-env` values of one provider.
+    let (_dir, loaded) = Layers {
+        operator: Some("version: 1\nproviders:\n  - id: b\n    origin: https://b.test\n    credential-env: FIRST_KEY\n    credential-env: SECOND_KEY\nmodels: {chains: {x: [a], x: [b]}}\nproviders:\n  - id: c\n    origin: https://c.test\n    credential-env: THIRD_KEY\n"),
+        ..Default::default()
+    }
+    .load();
+    assert!(loaded.config.is_err());
+    let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["FIRST_KEY", "SECOND_KEY", "THIRD_KEY"]);
+}

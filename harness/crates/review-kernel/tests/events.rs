@@ -426,3 +426,98 @@ fn a_token_total_past_u64_max_is_left_off_and_the_review_goes_on() {
     assert!(finished.get("cost").is_none(), "{finished}");
     assert_eq!(finished["output_tokens"], 11);
 }
+
+/// An observer that counts how often its manifest is read.
+struct Counting {
+    manifest: Manifest,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for Counting {
+    fn manifest(&self) -> &Manifest {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        &self.manifest
+    }
+}
+
+impl Observer for Counting {
+    fn level(&self) -> Level {
+        Level::Summary
+    }
+
+    fn on_event(&self, _event: &RunEvent) -> Result<(), PluginError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_run_reads_an_observer_manifest_once_through_config_active_and_load() {
+    use review_kernel::config::{Catalog, Config, PluginKind};
+
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Observer(Box::new(Counting {
+            manifest: Manifest::new("counting", API_VERSION, []),
+            reads: Arc::clone(&reads),
+        })),
+    );
+    let (recorder, seen) = observer("after", Level::Full, Mode::Record);
+    // An observer whose manifest panics has no id. `active` keeps it, and the host skips it.
+    let (broken, broken_seen) = observer("broken", Level::Full, Mode::PanicOnManifest);
+    assert_eq!(broken.id(), None);
+    let mut catalog = Catalog::default();
+    for entry in [&counting, &recorder] {
+        let (kind, id) = entry.config_kind().zip(entry.id()).unwrap();
+        assert_eq!(kind, PluginKind::Observers);
+        catalog.add(kind, id);
+    }
+    let config = Config::defaults(&catalog);
+    let registry = review_kernel::active(vec![counting, broken, recorder], &config);
+    assert_eq!(registry.len(), 3);
+    let baseline = run(turns("Short."), vec![]);
+    let run = run(turns("Short."), registry);
+    assert_eq!(run.result, baseline.result);
+    assert_eq!(run.reviews, baseline.reviews);
+    assert!(broken_seen.lock().unwrap().is_empty());
+    let loaded: Vec<serde_json::Value> = json(&seen)
+        .into_iter()
+        .filter(|e| e["event"] == "plugin_loaded")
+        .map(|e| e["plugin"].clone())
+        .collect();
+    assert_eq!(loaded, ["scripted", "keep", "counting", "after"]);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn run_started_lists_the_grants_that_the_host_was_given() {
+    let (registered, seen) = observer("full", Level::Full, Mode::Record);
+    let reviews = Arc::new(Mutex::new(Vec::new()));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(Scripted {
+                manifest: Manifest::new("scripted", API_VERSION, []),
+                turns: Mutex::new(turns("Short.").into()),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Sink(Box::new(Keep(
+                Arc::clone(&reviews),
+                Manifest::new("keep", API_VERSION, []),
+            ))),
+        ),
+        registered,
+    ])
+    .unwrap()
+    .with_grants(vec!["grants.env-allowlist.RUST_LOG".to_string()]);
+    host.review("scripted", &Request::new("review"), Path::new("unused"))
+        .unwrap();
+    let first = json(&seen).into_iter().next().unwrap();
+    assert_eq!(first["event"], "run_started");
+    assert_eq!(
+        first["grants"],
+        serde_json::json!(["grants.env-allowlist.RUST_LOG"])
+    );
+}

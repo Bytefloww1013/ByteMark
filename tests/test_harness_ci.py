@@ -168,6 +168,7 @@ class SelectorTests(unittest.TestCase):
                 "workflows/default.json",
                 "bytemark/post_review.py",
                 "bytemark/run_opencode.py",
+                "bytemark/common.py",
                 "schemas/review-result.schema.json",
             )
         ):

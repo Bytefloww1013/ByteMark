@@ -4,8 +4,13 @@
 //! config. A failed run writes no result and runs no sink. An output directory that already holds
 //! `result.json` or `review-body.md` is invalid input, and the run leaves it as it was.
 //!
-//! Every line the binary writes to the job log passes the kernel's secret store first: the run
-//! error, the observer warnings, the `usage-log` lines and any panic message.
+//! Each run prints the merged config to stderr, with the source of each value. The binary reads
+//! the operator layer's credential bindings before it builds a plugin or reads a test file, and
+//! every line it writes to the job log passes the kernel's secret store first: the config, the
+//! warnings, the run error, the observer warnings, the `usage-log` lines and any panic message.
+
+#[cfg(all(test, feature = "test-provider"))]
+mod registry_matrix;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -14,6 +19,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Form, PluginError, Request};
+use review_kernel::config::{self, Catalog, Config, EnvName, PluginKind, Sources, escape};
 use review_kernel::{Host, PluginSlot, Registered, RunError, Secrets, clean_text};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
@@ -21,7 +27,7 @@ const EXIT_INVALID_INPUT: u8 = 2;
 
 fn usage() -> String {
     let fake = if cfg!(feature = "test-provider") {
-        " [--fake-answer <file> | --fake-script <file>] [--fake-events <file>] [--fake-observers <mode>]"
+        "\n\x20                      [--fake-answer <file> | --fake-script <file>] [--fake-events <file>]\n\x20                      [--fake-observers <mode>]"
     } else {
         ""
     };
@@ -39,12 +45,18 @@ fn usage() -> String {
         ""
     };
     format!(
-        "Usage: bytemark-review --out-dir <dir> --provider <id>{fake}\n\n\
+        "Usage: bytemark-review --out-dir <dir> --provider <id> [--operator-config <file>]\n\
+         \x20                      [--action-inputs <file>] [--repo-config <file>]{fake}\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
          \x20 --out-dir <dir>       Where to write the result and the review body.\n\
          \x20 --provider <id>       The provider plugin to send the review to.\n\
+         \x20 --operator-config <file>\n\
+         \x20                       The operator's review.yaml. It wins over the Action inputs.\n\
+         \x20 --action-inputs <file>\n\
+         \x20                       The review.yaml that the ByteMark Action writes from its inputs.\n\
+         \x20 --repo-config <file>  The repo's review.yaml.\n\
          {fake_option}\
          \x20 -h, --help            Print this help.\n\n\
          Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or config."
@@ -54,6 +66,7 @@ fn usage() -> String {
 struct Args {
     out_dir: PathBuf,
     provider: String,
+    config: Sources,
     #[cfg(feature = "test-provider")]
     fake: FakeArgs,
 }
@@ -68,33 +81,40 @@ struct FakeArgs {
 }
 
 enum Parsed {
-    Run(Args),
+    Run(Box<Args>),
     Help,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
     let mut out_dir = None;
     let mut provider = None;
+    let mut operator_config = None;
+    let mut action_inputs = None;
+    let mut repo_config = None;
     let mut fake_answer = None;
     let mut fake_script = None;
     let mut fake_events = None;
     let mut fake_observers = None;
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
+    // Parsing precedes credential discovery. Identify an invalid argument by its position.
+    let mut args = args.into_iter().enumerate();
+    while let Some((index, arg)) = args.next() {
         let arg = arg
             .into_string()
-            .map_err(|a| format!("argument {a:?} is not valid UTF-8"))?;
+            .map_err(|_| format!("argument {} is not valid UTF-8", index + 1))?;
         let slot = match arg.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
             "--out-dir" => &mut out_dir,
             "--provider" => &mut provider,
+            "--operator-config" => &mut operator_config,
+            "--action-inputs" => &mut action_inputs,
+            "--repo-config" => &mut repo_config,
             "--fake-answer" if cfg!(feature = "test-provider") => &mut fake_answer,
             "--fake-script" if cfg!(feature = "test-provider") => &mut fake_script,
             "--fake-events" if cfg!(feature = "test-provider") => &mut fake_events,
             "--fake-observers" if cfg!(feature = "test-provider") => &mut fake_observers,
-            other => return Err(format!("unknown argument `{other}`")),
+            _ => return Err(format!("unknown argument at position {}", index + 1)),
         };
-        let value = args
+        let (_, value) = args
             .next()
             .ok_or_else(|| format!("`{arg}` needs a value"))?;
         if slot.replace(value).is_some() {
@@ -104,7 +124,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let provider = provider
         .ok_or("`--provider` is required")?
         .into_string()
-        .map_err(|p| format!("provider id {p:?} is not valid UTF-8"))?;
+        .map_err(|_| "provider id is not valid UTF-8")?;
     #[cfg(feature = "test-provider")]
     let fake = {
         if fake_answer.is_some() && fake_script.is_some() {
@@ -113,15 +133,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         let observers = fake_observers
             .map(|mode| {
                 mode.into_string()
-                    .map_err(|m| format!("observer mode {m:?} is not valid UTF-8"))
+                    .map_err(|_| "observer mode is not valid UTF-8")
             })
             .transpose()?;
-        if let Some(mode) = &observers {
-            if !["none", "panic", "error"].contains(&mode.as_str()) {
-                return Err(format!(
-                    "`--fake-observers` takes none, panic or error, not `{mode}`"
-                ));
-            }
+        if let Some(mode) = &observers
+            && !["none", "panic", "error"].contains(&mode.as_str())
+        {
+            return Err("`--fake-observers` takes none, panic or error".into());
         }
         FakeArgs {
             answer: fake_answer.map(PathBuf::from),
@@ -132,12 +150,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     };
     #[cfg(not(feature = "test-provider"))]
     let _ = (fake_answer, fake_script, fake_events, fake_observers);
-    Ok(Parsed::Run(Args {
+    Ok(Parsed::Run(Box::new(Args {
         out_dir: out_dir.ok_or("`--out-dir` is required")?.into(),
         provider,
+        config: Sources {
+            operator_file: operator_config.map(PathBuf::from),
+            action_inputs: action_inputs.map(PathBuf::from),
+            repo_file: repo_config.map(PathBuf::from),
+        },
         #[cfg(feature = "test-provider")]
         fake,
-    }))
+    })))
 }
 
 /// What the registry builds for one run: the plugins and the request.
@@ -161,14 +184,14 @@ fn setup(args: &Args, secrets: &Secrets) -> Result<Setup, String> {
         ],
         request: Request::default(),
     };
-    if observers_on(args) {
-        setup.registry.push(Registered::new(
-            Form::BuiltIn,
-            PluginSlot::Observer(Box::new(plugin_usage_log::UsageLog::new(Box::new(
-                io::stderr(),
-            )))),
-        ));
-    }
+    // Registered in every mode, so config can always name it. `run` drops it when a test asks
+    // for no observer.
+    setup.registry.push(Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Observer(Box::new(plugin_usage_log::UsageLog::new(Box::new(
+            io::stderr(),
+        )))),
+    ));
     add_test_plugins(args, secrets, &mut setup)?;
     Ok(setup)
 }
@@ -187,16 +210,30 @@ fn observers_on(_args: &Args) -> bool {
 #[cfg(feature = "test-provider")]
 const FAKE_KEY_ENV: &str = "BYTEMARK_FAKE_PROVIDER_KEY";
 
-/// The secret values that the kernel holds. No real provider exists yet, so only the fake
-/// provider's planted key can be one.
+/// The secret values that the kernel holds: the value of each credential variable that the
+/// operator layer binds, from both of its sources, and in a `test-provider` build the fake
+/// provider's planted key. Only those trusted names are read: repo config never names a
+/// variable to read. Each value is held as is and with its control characters escaped, because a
+/// log line escapes them before it is printed.
+fn secrets(credential_envs: &[EnvName]) -> Secrets {
+    let bound = credential_envs
+        .iter()
+        .filter_map(|name| std::env::var(name.as_str()).ok());
+    Secrets::new(
+        bound
+            .chain(planted_key())
+            .flat_map(|value| [escape(&value), value]),
+    )
+}
+
 #[cfg(feature = "test-provider")]
-fn secrets() -> Secrets {
-    Secrets::new(std::env::var(FAKE_KEY_ENV).ok())
+fn planted_key() -> Option<String> {
+    std::env::var(FAKE_KEY_ENV).ok()
 }
 
 #[cfg(not(feature = "test-provider"))]
-fn secrets() -> Secrets {
-    Secrets::default()
+fn planted_key() -> Option<String> {
+    None
 }
 
 /// The fake provider, scripted with the answer or script file, and the test observers. Only a
@@ -304,18 +341,144 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
     Ok(())
 }
 
-fn run(args: &Args, secrets: &Secrets) -> Result<(), (u8, String)> {
+/// The v1 plugins that this binary does not build yet, from the spec's "Every v1 plugin" table.
+/// Config may name them, and they do nothing. When one joins the registry, remove it here.
+const RESERVED: &[(PluginKind, &[&str])] = &[
+    (
+        PluginKind::Tools,
+        &[
+            "read",
+            "grep",
+            "find",
+            "diff",
+            "git-log",
+            "git-blame",
+            "github-pr",
+            "jq",
+            "shell",
+        ],
+    ),
+    (PluginKind::ContextPacks, &["pr-context"]),
+    (PluginKind::Guards, &["budget"]),
+    (PluginKind::Filters, &["in-diff"]),
+];
+
+/// The plugins that the built-in defaults require. Nothing can disable them.
+const REQUIRED: &[(PluginKind, &str)] = &[
+    (PluginKind::Guards, "budget"),
+    (PluginKind::Filters, "schema"),
+];
+
+/// The plugin ids that config may name: each registered plugin with a `plugins` block, and the
+/// reserved v1 ids. The defaults, the id checks, `active` and FF-0003-7 all read it.
+fn catalog(registry: &[Registered]) -> Catalog {
+    let mut catalog = Catalog::default();
+    for entry in registry {
+        if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
+            catalog.add(kind, id);
+        }
+    }
+    for (kind, ids) in RESERVED {
+        for id in *ids {
+            catalog.add(*kind, id);
+        }
+    }
+    for (kind, id) in REQUIRED {
+        catalog.require(*kind, id);
+    }
+    catalog
+}
+
+/// Writes `prefix` and then `text`, with control characters escaped and every secret value
+/// removed. A closed stream is ignored, so it cannot change the status of the review.
+fn say(out: &mut dyn Write, secrets: &Secrets, prefix: &str, text: &str) {
+    // Escaped first, so the store also sees a value with control characters in the escaped
+    // form that it holds. The prefix stays when the store clears the whole text.
+    let _ = writeln!(out, "{prefix}{}", secrets.redact(&escape(text)));
+}
+
+/// Prints the merged config, the reserved plugins that the config leaves on, then each grant
+/// warning.
+fn print_config(log: &mut dyn Write, secrets: &Secrets, config: &Config, registry: &[Registered]) {
+    say(
+        log,
+        secrets,
+        "bytemark-review: ",
+        "merged config, secrets removed. After each `#` is the source of the value:",
+    );
+    for line in config.render() {
+        say(log, secrets, "  ", &line);
+    }
+    let unbuilt: Vec<String> = RESERVED
+        .iter()
+        .flat_map(|(kind, ids)| ids.iter().map(move |id| (*kind, *id)))
+        .filter(|(kind, id)| {
+            config.is_active(*kind, id)
+                && !registry
+                    .iter()
+                    .any(|e| e.config_kind() == Some(*kind) && e.id() == Some(*id))
+        })
+        .map(|(kind, id)| format!("{}.{id}", kind.key()))
+        .collect();
+    if !unbuilt.is_empty() {
+        say(
+            log,
+            secrets,
+            "bytemark-review: ",
+            &format!(
+                "not built into this binary yet, so they do not run: {}",
+                unbuilt.join(", ")
+            ),
+        );
+    }
+    for warning in config.warnings() {
+        say(log, secrets, "bytemark-review: warning: ", &warning);
+    }
+}
+
+/// What a finished review wrote.
+enum Wrote {
+    Files,
+    /// No sink is on, so the review wrote nothing.
+    Nothing,
+}
+
+/// Runs one review with the operator layer already read and `secrets` already known, so every
+/// line from here on is redacted.
+fn run(
+    args: &Args,
+    operator: config::Operator,
+    log: &mut dyn Write,
+    secrets: &Secrets,
+) -> Result<Wrote, (u8, String)> {
     let invalid = |message: String| (EXIT_INVALID_INPUT, message);
     // Refuse a reused output directory before the review starts, so a failed run cannot leave
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
     let setup = setup(args, secrets).map_err(invalid)?;
-    let host = Host::load(setup.registry)
+    let config = operator
+        .merge(&catalog(&setup.registry))
+        .map_err(|e| invalid(format!("invalid config: {e}")))?;
+    print_config(log, secrets, &config, &setup.registry);
+    let mut registry = review_kernel::active(setup.registry, &config);
+    if !observers_on(args) {
+        registry.retain(|e| e.config_kind() != Some(PluginKind::Observers));
+    }
+    let wrote = if registry
+        .iter()
+        .any(|e| e.id() == Some(plugin_json_file::ID))
+    {
+        Wrote::Files
+    } else {
+        Wrote::Nothing
+    };
+    let host = Host::load(registry)
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
-        .with_secrets(secrets.clone());
+        .with_secrets(secrets.clone())
+        .with_grants(config.grants());
     match host.review(&args.provider, &setup.request, &args.out_dir) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(wrote),
         Err(e @ RunError::UnknownProvider(_))
         | Err(
             e @ RunError::Plugin {
@@ -336,7 +499,7 @@ fn install_panic_hook(secrets: Arc<Secrets>) {
             .location()
             .map(|l| format!(" at {}:{}", l.file(), l.line()))
             .unwrap_or_default();
-        let (message, _) = clean_text(&secrets, message, EVENT_TEXT_LIMIT_BYTES);
+        let (message, _) = clean_text(&secrets, &escape(message), EVENT_TEXT_LIMIT_BYTES);
         let _ = writeln!(
             io::stderr(),
             "bytemark-review: internal error{place}: {message}"
@@ -360,8 +523,9 @@ fn handle_file_size_limit() {
 fn main() -> ExitCode {
     #[cfg(unix)]
     handle_file_size_limit();
-    let secrets = Arc::new(secrets());
-    install_panic_hook(Arc::clone(&secrets));
+    // Until the arguments name the operator layer, only the planted test key is known.
+    let early = Arc::new(secrets(&[]));
+    install_panic_hook(Arc::clone(&early));
     // A closed log stream must not change the status of the review.
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(Parsed::Run(args)) => args,
@@ -370,26 +534,38 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(message) => {
-            // The message can echo an argument, and an argument can hold a secret.
-            let message = secrets.redact(&message);
-            let _ = writeln!(io::stderr(), "bytemark-review: {message}\n\n{}", usage());
+            say(&mut io::stderr(), &early, "bytemark-review: ", &message);
+            let _ = writeln!(io::stderr(), "\n{}", usage());
             return ExitCode::from(EXIT_INVALID_INPUT);
         }
     };
-    match run(&args, &secrets) {
-        Ok(()) => {
-            let line = format!(
-                "bytemark-review: wrote {} and {}",
+    // The bindings come before any plugin, test file or repo config is read, so every later
+    // line, panic and event can be redacted.
+    let operator = config::read_operator(&args.config);
+    let secrets = Arc::new(secrets(&operator.credential_envs));
+    install_panic_hook(Arc::clone(&secrets));
+    match run(&args, operator, &mut io::stderr(), &secrets) {
+        Ok(Wrote::Files) => {
+            let text = format!(
+                "wrote {} and {}",
                 args.out_dir.join(plugin_json_file::RESULT_FILE).display(),
                 args.out_dir.join(plugin_json_file::BODY_FILE).display()
             );
-            let _ = writeln!(io::stdout(), "{}", secrets.redact(&line));
+            say(&mut io::stdout(), &secrets, "bytemark-review: ", &text);
+            ExitCode::SUCCESS
+        }
+        Ok(Wrote::Nothing) => {
+            say(
+                &mut io::stdout(),
+                &secrets,
+                "bytemark-review: ",
+                "the review finished, but no sink is on, so it wrote no file",
+            );
             ExitCode::SUCCESS
         }
         Err((code, message)) => {
             // Plugin messages can quote a secret, so the error passes the secret store too.
-            let message = secrets.redact(&message);
-            let _ = writeln!(io::stderr(), "bytemark-review: {message}");
+            say(&mut io::stderr(), &secrets, "bytemark-review: ", &message);
             ExitCode::from(code)
         }
     }

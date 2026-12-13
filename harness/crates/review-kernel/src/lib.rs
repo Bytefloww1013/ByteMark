@@ -10,6 +10,7 @@
 //! text, and nothing an observer does changes the run.
 
 mod bus;
+pub mod config;
 mod secrets;
 mod totals;
 
@@ -24,6 +25,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
+use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Effect, Event, EventError, FilterCtx, FindingFilter, Form, Manifest,
     Observer, PluginError, Point, Provider, ProviderCtx, Request, Response, Review, ReviewResult,
@@ -66,18 +68,97 @@ impl PluginSlot {
             PluginSlot::Observer(_) => Point::Observer,
         }
     }
+
+    /// The `plugins` block that turns this plugin on and off, or `None` for a provider, which the
+    /// run picks by id. The match is exhaustive, so a new slot cannot skip the config or the
+    /// FF-0003-7 matrix.
+    pub fn config_kind(&self) -> Option<PluginKind> {
+        match self {
+            PluginSlot::Provider(_) => None,
+            PluginSlot::FindingFilter(_) => Some(PluginKind::Filters),
+            PluginSlot::Sink(_) => Some(PluginKind::Sinks),
+            PluginSlot::Observer(_) => Some(PluginKind::Observers),
+        }
+    }
 }
 
-/// One registry entry: a plugin and its form.
+/// One registry entry: a plugin, its form and its manifest.
 pub struct Registered {
     pub form: Form,
-    pub plugin: PluginSlot,
+    // Replacing a plugin would separate it from its checked manifest.
+    plugin: PluginSlot,
+    // Read once here, so the config, `active` and the host never call the plugin again.
+    manifest: Option<Manifest>,
 }
 
 impl Registered {
+    /// Reads the plugin's manifest once. An observer whose manifest panics gets `None`, and the
+    /// host skips it with a warning at load.
     pub fn new(form: Form, plugin: PluginSlot) -> Self {
-        Registered { form, plugin }
+        let manifest = plugin.manifest();
+        Registered {
+            form,
+            plugin,
+            manifest,
+        }
     }
+
+    /// The plugin's id, from its manifest, or `None` for an observer whose manifest panicked.
+    pub fn id(&self) -> Option<&str> {
+        self.manifest.as_ref().map(|m| m.id.as_str())
+    }
+
+    pub fn config_kind(&self) -> Option<PluginKind> {
+        self.plugin.config_kind()
+    }
+}
+
+/// The registry entries that the config leaves on: every provider, each other plugin whose
+/// kind's sets make it active, and each observer whose manifest panicked, which the host skips
+/// with a warning. With `plugins.filters.order` set, the filters come in that order, which is
+/// the order they run in; the loader has checked that it names each active filter once. The
+/// filters trade places among their own registry slots, so every other plugin keeps its place
+/// and `plugin_loaded` still follows the registry.
+pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
+    let entries: Vec<Registered> = registry
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .config_kind()
+                .zip(entry.id())
+                .is_none_or(|(kind, id)| config.is_active(kind, id))
+        })
+        .collect();
+    let Some(order) = &config.filter_order else {
+        return entries;
+    };
+    let is_filter = |entry: &Registered| entry.config_kind() == Some(PluginKind::Filters);
+    let mut filters: Vec<Registered> = Vec::new();
+    let mut slots: Vec<Option<Registered>> = entries
+        .into_iter()
+        .map(|entry| {
+            if is_filter(&entry) {
+                filters.push(entry);
+                None
+            } else {
+                Some(entry)
+            }
+        })
+        .collect();
+    // The loader has checked that the order names every active filter.
+    filters.sort_by_key(|entry| {
+        order
+            .value
+            .iter()
+            .position(|id| Some(id.as_str()) == entry.id())
+    });
+    let mut filters = filters.into_iter();
+    for slot in &mut slots {
+        if slot.is_none() {
+            *slot = filters.next();
+        }
+    }
+    slots.into_iter().flatten().collect()
 }
 
 /// What `plugin_loaded` reports for one plugin.
@@ -180,6 +261,7 @@ pub struct Host {
     observers: Vec<LoadedObserver>,
     loaded: Vec<Loaded>,
     secrets: Secrets,
+    grants: Vec<String>,
 }
 
 impl Host {
@@ -190,9 +272,9 @@ impl Host {
     pub fn load(registry: Vec<Registered>) -> Result<Host, LoadError> {
         let mut ids = HashSet::new();
         let mut checked = Vec::new();
-        for (position, entry) in registry.into_iter().enumerate() {
+        for (position, mut entry) in registry.into_iter().enumerate() {
             let is_observer = matches!(entry.plugin, PluginSlot::Observer(_));
-            let manifest = entry.plugin.manifest();
+            let manifest = entry.manifest.take();
             if is_observer && entry.form != Form::BuiltIn {
                 return Err(LoadError::ObserverMustBeBuiltIn {
                     plugin: manifest.map_or_else(|| "unknown".to_string(), |m| m.id),
@@ -225,6 +307,7 @@ impl Host {
             observers: Vec::new(),
             loaded: Vec::new(),
             secrets: Secrets::default(),
+            grants: Vec::new(),
         };
         for (manifest, entry) in checked {
             host.loaded.push(Loaded {
@@ -254,6 +337,12 @@ impl Host {
         self
     }
 
+    /// Gives the kernel the names of the active operator grants, which `run_started` reports.
+    pub fn with_grants(mut self, grants: Vec<String>) -> Self {
+        self.grants = grants;
+        self
+    }
+
     /// Runs one review on the provider with id `provider` and writes it through every sink.
     ///
     /// On any failure the run stops before the sinks, so a failed run writes no result. Every
@@ -265,8 +354,7 @@ impl Host {
         out_dir: &Path,
     ) -> Result<ReviewResult, RunError> {
         let mut bus = Bus::new(&self.observers, &self.secrets);
-        // No v1 grant exists yet, so the list is empty.
-        bus.emit(|_| Event::run_started(Vec::new()));
+        bus.emit(|_| Event::run_started(self.grants.clone()));
         for plugin in &self.loaded {
             bus.emit(|_| {
                 Event::plugin_loaded(

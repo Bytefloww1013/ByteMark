@@ -1,0 +1,524 @@
+{
+  "$defs": {
+    "BudgetFile": {
+      "additionalProperties": false,
+      "description": "The run budget, which the `budget` Guard enforces.",
+      "properties": {
+        "run-time": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The time for the whole run, over every model, attempt and wait. Default `30m`."
+        }
+      },
+      "type": "object"
+    },
+    "Chain": {
+      "description": "One model chain: the models to try in order.",
+      "items": {
+        "$ref": "#/$defs/ModelId"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "Duration": {
+      "description": "A whole number and a unit, `ms`, `s`, `m` or `h`, such as `30m`.",
+      "pattern": "^(0|[1-9][0-9]*)(ms|s|m|h)$",
+      "type": "string"
+    },
+    "EnvName": {
+      "description": "Expected an environment variable name: uppercase letters, digits and `_`, not starting with a digit.",
+      "pattern": "^[A-Z_][A-Z0-9_]*$",
+      "type": "string"
+    },
+    "FilterSets": {
+      "additionalProperties": false,
+      "description": "The filter sets, and the order in which the filters run.",
+      "properties": {
+        "disable": {
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "enable": {
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "order": {
+          "description": "The execution order of the filters, first filter first. It names every enabled filter once\nand no other filter. A later layer's list replaces it, and inside the operator layer the\noperator file's list replaces the Action inputs' list. With no list, the filters run in\nthe binary's registry order.",
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "require": {
+          "description": "Operator layer only. Nothing can disable a required plugin. The key needs a value: `null`\nor no value at all is an error, and `[]` is a value.",
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "GrantsFile": {
+      "additionalProperties": false,
+      "description": "The grants from the #13 amendment: environment allowlist extensions and output bounds.",
+      "properties": {
+        "env-allowlist": {
+          "description": "Environment variables added to the allowlist. The key needs a value: `null` or no value\nat all is an error. `[]` replaces an earlier list.",
+          "items": {
+            "$ref": "#/$defs/EnvName"
+          },
+          "type": "array"
+        },
+        "output-bounds": {
+          "additionalProperties": false,
+          "description": "The kernel output bound of each tool, in bytes. A bound above the default logs a warning.\nThe key needs a value: `null` or no value at all is an error.",
+          "patternProperties": {
+            "^[a-z][a-z0-9-]*$": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "LoadEntry": {
+      "description": "A declarative plugin, named by a path.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A review profile.",
+          "properties": {
+            "profile": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "profile"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A skill.",
+          "properties": {
+            "skill": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "skill"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A rules file.",
+          "properties": {
+            "rules": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "rules"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Catalog rows.",
+          "properties": {
+            "catalog": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "catalog"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ModelId": {
+      "description": "Expected a model id: letters, digits and `.`, `_`, `:`, `/` or `-`, starting with a letter or digit.",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+      "type": "string"
+    },
+    "ModelsFile": {
+      "additionalProperties": false,
+      "description": "The model chains and the retry limits.",
+      "properties": {
+        "chains": {
+          "additionalProperties": false,
+          "description": "One model chain per tier, first model first. A later layer replaces a tier's whole chain.",
+          "patternProperties": {
+            "^[a-z][a-z0-9-]*$": {
+              "$ref": "#/$defs/Chain"
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The resend limits. The repo layer may only lower them."
+        }
+      },
+      "type": "object"
+    },
+    "Origin": {
+      "description": "Expected an `https://` origin with no user name, password, query or fragment.",
+      "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$",
+      "type": "string"
+    },
+    "PluginId": {
+      "description": "Expected a plugin id: lowercase letters, digits and `-`, starting with a letter.",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "type": "string"
+    },
+    "PluginSets": {
+      "additionalProperties": false,
+      "description": "The `enable`, `disable` and `require` sets of one plugin kind. Every layer adds to them, and a\ndisable from any layer wins over an enable. Inside the operator layer, the operator file's\n`enable` or `require` list replaces the Action inputs' list, and the two `disable` lists add\nup.",
+      "properties": {
+        "disable": {
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "enable": {
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "require": {
+          "description": "Operator layer only. Nothing can disable a required plugin. The key needs a value: `null`\nor no value at all is an error, and `[]` is a value.",
+          "items": {
+            "$ref": "#/$defs/PluginId"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PluginsFile": {
+      "additionalProperties": false,
+      "description": "The plugin sets for each plugin kind, and the declarative plugins to load.",
+      "properties": {
+        "context-packs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSets"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "filters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilterSets"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "guards": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSets"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "load": {
+          "description": "Declarative plugins, each named by a path. Config is data only, so no entry may name a\nprocess plugin, a dynamic library or a command. An ordered list: a later layer's list,\neven an empty one, replaces it, and inside the operator layer the operator file's list\nreplaces the Action inputs' list.",
+          "items": {
+            "$ref": "#/$defs/LoadEntry"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "observers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSets"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sinks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSets"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tools": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSets"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ProviderEntry": {
+      "additionalProperties": false,
+      "description": "One provider origin and its credential binding.",
+      "properties": {
+        "credential-env": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The environment variable that holds the credential. Config never holds the value."
+        },
+        "id": {
+          "$ref": "#/$defs/PluginId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin",
+          "description": "An `https://` origin with no user name, password, query or fragment."
+        }
+      },
+      "required": [
+        "id",
+        "origin"
+      ],
+      "type": "object"
+    },
+    "RepoConfigSource": {
+      "description": "Where repo config comes from.",
+      "oneOf": [
+        {
+          "const": "base",
+          "description": "The pull request's base commit.",
+          "type": "string"
+        },
+        {
+          "const": "head",
+          "description": "The pull request head, only for trusted authors on same-repo pull requests.",
+          "type": "string"
+        }
+      ]
+    },
+    "RetryFile": {
+      "additionalProperties": false,
+      "description": "The resend limits from the #45 decision.",
+      "properties": {
+        "backoff-max": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The largest backoff ceiling. Default `20s`."
+        },
+        "backoff-start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The first backoff ceiling. Default `1s`."
+        },
+        "resends-per-request": {
+          "description": "Resends of one request after a `transient` failure. Default 2.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "resends-per-run": {
+          "description": "Resends in the whole run, over every model. Default 6.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry-after-max": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The longest `retry-after` the run waits for. Default `60s`."
+        }
+      },
+      "type": "object"
+    },
+    "SettingsFile": {
+      "additionalProperties": false,
+      "description": "Limits for the run and for each tool.",
+      "properties": {
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The run budget. The repo layer may only lower it."
+        },
+        "output-bounds": {
+          "additionalProperties": false,
+          "description": "The output bound of each tool, in bytes, keyed by plugin id. It may only lower the\nkernel's bound, and the repo layer may only lower it further.",
+          "patternProperties": {
+            "^[a-z][a-z0-9-]*$": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The ByteMark harness config for one layer.",
+  "properties": {
+    "grants": {
+      "$ref": "#/$defs/GrantsFile",
+      "description": "Operator layer only: the grants that relax a kernel safety rule. The key needs a value:\n`null` or no value at all is an error."
+    },
+    "models": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ModelsFile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The model chains and the retry limits."
+    },
+    "plugins": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PluginsFile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Which plugins are on, and the declarative plugins to load."
+    },
+    "providers": {
+      "description": "Operator layer only: the provider origins and their credential bindings. The key needs a\nvalue: `null` or no value at all is an error, so a repo file cannot hide the key.",
+      "items": {
+        "$ref": "#/$defs/ProviderEntry"
+      },
+      "type": "array"
+    },
+    "repo-config-source": {
+      "$ref": "#/$defs/RepoConfigSource",
+      "description": "Operator layer only: where repo config comes from, `base` (the default) or `head`. The key\nneeds a value: `null` or no value at all is an error."
+    },
+    "settings": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SettingsFile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Limits for the run and for each tool."
+    },
+    "version": {
+      "description": "The config version. This harness reads version 1.",
+      "format": "uint32",
+      "maximum": 1,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "title": "review.yaml",
+  "type": "object"
+}
