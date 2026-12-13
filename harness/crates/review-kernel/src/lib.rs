@@ -29,9 +29,9 @@ use std::time::Instant;
 use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, ConfigSource, Effect, Event, EventError, FilterCtx, FindingFilter, Form,
-    Manifest, Observer, PluginError, Point, Provider, ProviderCtx, Request, Response, Review,
-    ReviewResult, RunStatus, SendError, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx,
-    ToolOutcome, ToolOutput, ToolStatus,
+    Manifest, Observer, PluginError, Point, Provider, ProviderCtx, RepoFiles, Request, Response,
+    Review, ReviewResult, RunStatus, SendError, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx,
+    ToolOutcome, ToolOutput,
 };
 
 use bus::Bus;
@@ -290,7 +290,7 @@ pub struct Host {
     grants: Vec<String>,
     output_bounds: BTreeMap<String, u64>,
     commits: Option<Commits>,
-    repo: Option<Arc<Repo>>,
+    repo: Option<Arc<dyn RepoFiles>>,
 }
 
 /// The commits that `run_started` names.
@@ -414,7 +414,7 @@ impl Host {
                 config::RepoConfigSource::Head => ConfigSource::Head,
             },
         });
-        self.repo = Some(Arc::new(repo.clone()));
+        self.repo = Some(repo.head_files());
         self
     }
 
@@ -580,7 +580,7 @@ struct KernelTurns<'a, 'h> {
     provider: &'a str,
     tools: &'h [LoadedTool],
     output_bounds: &'h BTreeMap<String, u64>,
-    repo: Option<&'h Arc<Repo>>,
+    repo: Option<&'h Arc<dyn RepoFiles>>,
     requests: u64,
     started: Option<Instant>,
 }
@@ -621,40 +621,33 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
         });
         let started = active.then(Instant::now);
-        let Some(loaded) = self.tools.iter().find(|t| t.id == call.tool) else {
-            let outcome = ToolOutcome::new(
-                &call.id,
-                ToolStatus::Error,
-                format!("no tool named `{}` is available in this review", call.tool),
-            );
-            self.bus.emit(|full| {
-                Event::tool_result(
-                    &call.id,
-                    outcome.status,
-                    elapsed_ms(started),
-                    outcome.output.len() as u64,
-                    0,
-                    None,
-                    full.then(|| outcome.output.clone()),
-                )
-            });
-            return outcome;
-        };
-
         let effective_bound = self
             .output_bounds
-            .get(&loaded.id)
+            .get(&call.tool)
             .copied()
             .unwrap_or(config::DEFAULT_OUTPUT_BOUND);
-        let mut ctx = ToolCtx::new(effective_bound);
-        if let Some(repo) = self.repo {
-            let handle: Arc<Repo> = Arc::clone(repo);
-            ctx = ctx.with_repo(handle);
-        }
 
-        let output = match block_on(loaded.tool.call(&ctx, call)) {
-            Ok(output) => output,
-            Err(error) => ToolOutput::error(error.to_string()),
+        let (output, trusted_tool_name) = match self.tools.iter().find(|t| t.id == call.tool) {
+            Some(loaded) => {
+                let mut ctx = ToolCtx::new(effective_bound);
+                if let Some(repo) = self.repo {
+                    ctx = ctx.with_repo(Arc::clone(repo));
+                }
+                let output = match block_on(loaded.tool.call(&ctx, call)) {
+                    Ok(output) => output,
+                    Err(error) => ToolOutput::error(error.to_string()),
+                };
+                (output, Some(loaded.id.as_str()))
+            }
+            None => (
+                ToolOutput::error(format!(
+                    "no tool named `{}` is available in this review",
+                    call.tool
+                )),
+                self.output_bounds
+                    .contains_key(&call.tool)
+                    .then_some(call.tool.as_str()),
+            ),
         };
 
         let limit = effective_bound.min(output.max_bytes.unwrap_or(effective_bound));
@@ -666,10 +659,14 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str(&format!(
-                "[output truncated for `{}` at the {limit}-byte bound; {bytes_cut} bytes omitted]",
-                loaded.id
-            ));
+            match trusted_tool_name {
+                Some(name) => text.push_str(&format!(
+                    "[output truncated for `{name}` at the {limit}-byte bound; {bytes_cut} bytes omitted]"
+                )),
+                None => text.push_str(&format!(
+                    "[output truncated at the {limit}-byte bound; {bytes_cut} bytes omitted]"
+                )),
+            }
         }
 
         let outcome = ToolOutcome::new(&call.id, output.status, text);

@@ -389,3 +389,97 @@ fn file_tools_run_no_repository_code_on_armed_repo() {
         "a repository hook, filter driver, or fsmonitor trap ran during file tool execution"
     );
 }
+
+#[test]
+fn end_to_end_bounds_unknown_tool_and_jq_limits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let sha = commit(
+        &repo_dir,
+        &[("data/config.json", Some(r#"{"name":"demo"}"#))],
+        "seed",
+    );
+
+    let huge_tool = "q".repeat(20_000);
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "unknown", "tool": huge_tool, "arguments": "{}"},
+                    {"id": "cap", "tool": "jq", "arguments": r#"{"path":"data/config.json","filter":"1, error(\"second\")","max_outputs":1}"#},
+                    {"id": "long", "tool": "jq", "arguments": r#"{"path":"data/config.json","filter":"\"a\" * 1100000","max_outputs":1}"#},
+                    {"id": "runaway-arr", "tool": "jq", "arguments": r#"{"path":"data/config.json","filter":"[range(10000000)] | length"}"#},
+                    {"id": "runaway-reduce", "tool": "jq", "arguments": r#"{"path":"data/config.json","filter":"reduce range(10000000) as $i (0; . + $i)"}"#}
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run = run_script(
+        &root,
+        "limits-regression",
+        RepoRef {
+            dir: &repo_dir,
+            base: &sha,
+            head: &sha,
+        },
+        &script,
+        Some("version: 1\ngrants:\n  output-bounds:\n    jq: 2000000\n"),
+        None,
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let results = run.tool_results();
+    assert_eq!(results.len(), 5, "{results:?}");
+
+    let by_call = |id: &str| -> &Value {
+        results
+            .iter()
+            .copied()
+            .find(|e| e["call"] == id)
+            .unwrap_or_else(|| panic!("missing call {id}"))
+    };
+
+    let r_unknown = by_call("unknown");
+    assert_eq!(r_unknown["status"], "error");
+    assert!(r_unknown["bytes_cut"].as_u64().unwrap() > 0, "{r_unknown}");
+
+    let r_cap = by_call("cap");
+    assert_eq!(r_cap["status"], "ok", "{r_cap}");
+    assert_eq!(r_cap["bytes_cut"], 0);
+    assert_eq!(
+        r_cap["result"].as_str().unwrap(),
+        "1\n[max_outputs limit of 1 reached]"
+    );
+
+    let r_long = by_call("long");
+    assert_eq!(r_long["status"], "error", "{r_long}");
+    assert!(
+        r_long["result"]
+            .as_str()
+            .unwrap()
+            .contains("plugin collection cap"),
+        "{r_long}"
+    );
+
+    let r_runaway_arr = by_call("runaway-arr");
+    assert_eq!(r_runaway_arr["status"], "error", "{r_runaway_arr}");
+    assert!(
+        r_runaway_arr["result"]
+            .as_str()
+            .unwrap()
+            .contains("collection limit"),
+        "{r_runaway_arr}"
+    );
+
+    let r_runaway_reduce = by_call("runaway-reduce");
+    assert_eq!(r_runaway_reduce["status"], "error", "{r_runaway_reduce}");
+    assert!(
+        r_runaway_reduce["result"]
+            .as_str()
+            .unwrap()
+            .contains("evaluation limit"),
+        "{r_runaway_reduce}"
+    );
+}

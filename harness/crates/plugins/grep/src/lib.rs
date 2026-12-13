@@ -7,12 +7,13 @@ use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::Lossy;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use plugin_api::{
-    API_VERSION, BoxFuture, Manifest, Plugin, PluginError, RepoEntryKind, RepoPath, Tool, ToolCall,
-    ToolCtx, ToolOutput,
+    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoEntryKind, RepoPath,
+    RepoReadError, Tool, ToolCall, ToolCtx, ToolOutput,
 };
 use serde::Deserialize;
 
 pub const ID: &str = "grep";
+pub const EFFECTS: &[Effect] = &[];
 
 const MAX_BLOB_BYTES: u64 = 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
@@ -40,7 +41,7 @@ pub struct GrepTool {
 impl GrepTool {
     pub fn new() -> Self {
         GrepTool {
-            manifest: Manifest::new(ID, API_VERSION, []),
+            manifest: Manifest::new(ID, API_VERSION, EFFECTS.iter().copied()),
         }
     }
 }
@@ -122,6 +123,15 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
     let mut scan_capped_reason: Option<&'static str> = None;
     let mut files_scanned: usize = 0;
     let mut bytes_scanned: u64 = 0;
+    let mut failed_files: usize = 0;
+    let mut first_failure: Option<String> = None;
+
+    let mut record_failure = |path: &str, reason: String| {
+        failed_files += 1;
+        if first_failure.is_none() {
+            first_failure = Some(format!("`{path}`: {reason}"));
+        }
+    };
 
     for entry in &listing.entries {
         if entry.kind != RepoEntryKind::File || entry.size > MAX_BLOB_BYTES {
@@ -139,10 +149,28 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
             scan_capped_reason = Some("time limit");
             break;
         }
-        let Ok(bytes) = repo.read_blob(&entry.oid, MAX_BLOB_BYTES) else {
-            continue;
-        };
+        // Count every attempted file read against the scan file cap.
         files_scanned += 1;
+
+        let entry_path = match RepoPath::new(&entry.path) {
+            Ok(path) => path,
+            Err(reason) => {
+                record_failure(&entry.path, reason);
+                continue;
+            }
+        };
+        let bytes = match repo.read_file(&entry_path, MAX_BLOB_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                record_failure(&entry.path, "missing from the PR head tree".to_string());
+                continue;
+            }
+            Err(RepoReadError::TooLarge { .. }) => continue,
+            Err(err) => {
+                record_failure(&entry.path, err.to_string());
+                continue;
+            }
+        };
         bytes_scanned = bytes_scanned.saturating_add(bytes.len() as u64);
 
         let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
@@ -151,7 +179,7 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         }
 
         let path = &entry.path;
-        let _ = searcher.search_slice(
+        let search_result = searcher.search_slice(
             &matcher,
             &bytes,
             Lossy(|line_no, line| {
@@ -164,9 +192,24 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
                 Ok(true)
             }),
         );
+        if let Err(err) = search_result {
+            record_failure(path, format!("search error: {err}"));
+        }
         if matches_capped {
             break;
         }
+    }
+
+    if matches.is_empty() && failed_files > 0 && failed_files == files_scanned {
+        let detail = first_failure.unwrap_or_default();
+        if failed_files == 1 {
+            return ToolOutput::error(format!(
+                "search failed on the only candidate file: {detail}"
+            ));
+        }
+        return ToolOutput::error(format!(
+            "search failed on all {failed_files} candidate files; first error: {detail}"
+        ));
     }
 
     let mut notes = Vec::new();
@@ -176,6 +219,13 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
     if let Some(reason) = scan_capped_reason {
         notes.push(format!(
             "search stopped at the {reason} after {files_scanned} files"
+        ));
+    }
+    if failed_files > 0 {
+        let noun = if failed_files == 1 { "file" } else { "files" };
+        let detail = first_failure.unwrap_or_default();
+        notes.push(format!(
+            "search failed on {failed_files} {noun} (first error: {detail})"
         ));
     }
     if listing.truncated {
@@ -208,7 +258,7 @@ mod tests {
 
     struct MockRepo {
         entries: Vec<RepoEntry>,
-        blobs: BTreeMap<String, Vec<u8>>,
+        files: BTreeMap<String, Result<Vec<u8>, RepoReadError>>,
     }
 
     impl RepoFiles for MockRepo {
@@ -238,15 +288,13 @@ mod tests {
             Ok(RepoListing::new(entries, false))
         }
 
-        fn read_file(&self, _path: &RepoPath, _cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
-            Ok(None)
-        }
-
-        fn read_blob(&self, oid: &str, _cap: u64) -> Result<Vec<u8>, RepoReadError> {
-            self.blobs
-                .get(oid)
-                .cloned()
-                .ok_or_else(|| RepoReadError::Git("missing blob".into()))
+        fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+            match self.files.get(path.as_str()) {
+                Some(Ok(bytes)) if bytes.len() as u64 > cap => Err(RepoReadError::TooLarge { cap }),
+                Some(Ok(bytes)) => Ok(Some(bytes.clone())),
+                Some(Err(err)) => Err(err.clone()),
+                None => Ok(None),
+            }
         }
     }
 
@@ -258,13 +306,22 @@ mod tests {
             RepoEntry::new("submod", RepoEntryKind::Submodule, "oid-sub", 0),
             RepoEntry::new("docs/b.md", RepoEntryKind::File, "oid-b", 25),
         ];
-        let blobs = BTreeMap::from([
-            ("oid-a".into(), b"fn alpha() {}\nfn beta() {}\n".to_vec()),
-            ("oid-bin".into(), b"\0alpha\0beta".to_vec()),
-            ("oid-link".into(), b"alpha".to_vec()),
-            ("oid-b".into(), b"alpha in docs\nalpha again\n".to_vec()),
+        let files = BTreeMap::from([
+            (
+                "src/a.rs".into(),
+                Ok(b"fn alpha() {}\nfn beta() {}\n".to_vec()),
+            ),
+            ("src/bin.dat".into(), Ok(b"\0alpha\0beta".to_vec())),
+            (
+                "src/link".into(),
+                Err(RepoReadError::NotAFile("a symbolic link".into())),
+            ),
+            (
+                "docs/b.md".into(),
+                Ok(b"alpha in docs\nalpha again\n".to_vec()),
+            ),
         ]);
-        ToolCtx::new(16_384).with_repo(Arc::new(MockRepo { entries, blobs }))
+        ToolCtx::new(16_384).with_repo(Arc::new(MockRepo { entries, files }))
     }
 
     #[test]
@@ -312,5 +369,73 @@ mod tests {
         }
         let no_repo = run(&ToolCtx::new(16_384), r#"{"pattern":"alpha"}"#);
         assert_eq!(no_repo.status, ToolStatus::Error);
+    }
+
+    #[test]
+    fn reports_failing_and_missing_file_reads_and_counts_them_against_file_cap() {
+        // 1. Failing read on the only candidate returns an error instead of silent "no matches".
+        let only_failing = ToolCtx::new(16_384).with_repo(Arc::new(MockRepo {
+            entries: vec![RepoEntry::new(
+                "src/broken.rs",
+                RepoEntryKind::File,
+                "oid",
+                10,
+            )],
+            files: BTreeMap::from([(
+                "src/broken.rs".into(),
+                Err(RepoReadError::Git("git cannot read the file".into())),
+            )]),
+        }));
+        let out = run(&only_failing, r#"{"pattern":"alpha"}"#);
+        assert_eq!(out.status, ToolStatus::Error, "{}", out.text);
+        assert!(out.text.contains("src/broken.rs"), "{}", out.text);
+        assert!(
+            out.text.contains("git cannot read the file"),
+            "{}",
+            out.text
+        );
+
+        // 2. Partial search failure (one readable match + one missing file) reports an explicit note.
+        let partial = ToolCtx::new(16_384).with_repo(Arc::new(MockRepo {
+            entries: vec![
+                RepoEntry::new("src/ok.rs", RepoEntryKind::File, "oid-1", 12),
+                RepoEntry::new("src/missing.rs", RepoEntryKind::File, "oid-2", 12),
+            ],
+            files: BTreeMap::from([("src/ok.rs".into(), Ok(b"fn alpha() {}\n".to_vec()))]),
+        }));
+        let out = run(&partial, r#"{"pattern":"alpha"}"#);
+        assert_eq!(out.status, ToolStatus::Ok, "{}", out.text);
+        assert!(
+            out.text.contains("src/ok.rs:1: fn alpha() {}"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("search failed on 1 file"), "{}", out.text);
+        assert!(out.text.contains("src/missing.rs"), "{}", out.text);
+
+        // 3. Failing reads count against MAX_FILES_SCANNED so a repo with >500 failing files caps at 500.
+        let mut entries = Vec::new();
+        for i in 0..(MAX_FILES_SCANNED + 5) {
+            entries.push(RepoEntry::new(
+                format!("src/f{i:04}.rs"),
+                RepoEntryKind::File,
+                format!("oid-{i}"),
+                10,
+            ));
+        }
+        let mut files = BTreeMap::new();
+        // Put one readable file AFTER MAX_FILES_SCANNED failing entries; it must never be reached.
+        let last_path = format!("src/f{:04}.rs", MAX_FILES_SCANNED + 4);
+        files.insert(last_path, Ok(b"fn alpha() {}\n".to_vec()));
+        let capped_fail = ToolCtx::new(16_384).with_repo(Arc::new(MockRepo { entries, files }));
+        let out = run(&capped_fail, r#"{"pattern":"alpha"}"#);
+        assert_eq!(out.status, ToolStatus::Error, "{}", out.text);
+        assert!(
+            out.text.contains(&format!(
+                "search failed on all {MAX_FILES_SCANNED} candidate files"
+            )),
+            "{}",
+            out.text
+        );
     }
 }

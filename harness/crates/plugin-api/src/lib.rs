@@ -592,7 +592,7 @@ pub enum RepoEntryKind {
 pub struct RepoEntry {
     pub path: String,
     pub kind: RepoEntryKind,
-    /// Git object id, used to read regular file blobs without a second listing.
+    /// Git object id of the tree entry.
     pub oid: String,
     /// Size in bytes, or 0 for entries whose git listing reports `-`.
     pub size: u64,
@@ -678,8 +678,6 @@ pub trait RepoFiles: Send + Sync {
     /// Reads a regular file at `path` in the PR head tree, up to `cap` bytes.
     /// Returns `Ok(None)` when the head tree has no entry at `path`.
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError>;
-    /// Reads a regular blob from the repository by its object id, up to `cap` bytes.
-    fn read_blob(&self, oid: &str, cap: u64) -> Result<Vec<u8>, RepoReadError>;
 }
 
 /// What a [`Tool`] call returns to the kernel before the kernel applies its output bound.

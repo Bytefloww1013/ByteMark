@@ -1,12 +1,13 @@
 //! The `read` Tool: reads regular files from the PR head tree, paged by line.
 
 use plugin_api::{
-    API_VERSION, BoxFuture, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool, ToolCall,
-    ToolCtx, ToolOutput,
+    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
+    ToolCall, ToolCtx, ToolOutput,
 };
 use serde::Deserialize;
 
 pub const ID: &str = "read";
+pub const EFFECTS: &[Effect] = &[];
 
 /// The largest blob that `read` loads from the repository object database (1 MiB).
 pub const MAX_BLOB_BYTES: u64 = 1024 * 1024;
@@ -34,7 +35,7 @@ pub struct ReadTool {
 impl ReadTool {
     pub fn new() -> Self {
         ReadTool {
-            manifest: Manifest::new(ID, API_VERSION, []),
+            manifest: Manifest::new(ID, API_VERSION, EFFECTS.iter().copied()),
         }
     }
 }
@@ -172,10 +173,6 @@ mod tests {
                 Some(Err(err)) => Err(err.clone()),
                 None => Ok(None),
             }
-        }
-
-        fn read_blob(&self, _oid: &str, _cap: u64) -> Result<Vec<u8>, RepoReadError> {
-            Err(RepoReadError::Git("unused".into()))
         }
     }
 

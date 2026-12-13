@@ -27,6 +27,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 pub use plugin_api::RepoPath;
 use plugin_api::{RepoEntry, RepoEntryKind, RepoFiles, RepoListing, RepoReadError};
@@ -313,13 +314,18 @@ impl Repo {
     }
 
     /// Reads a file at the PR head. Only the config loader (for `repo-config-source: head`) and
-    /// [`Repo`]'s [`RepoFiles`] implementation for code-inspection file tools call it.
+    /// [`HeadTreeHandle`]'s [`RepoFiles`] implementation for code-inspection file tools call it.
     pub(crate) fn read_head_file(
         &self,
         path: &RepoPath,
         cap: u64,
     ) -> Result<Option<Vec<u8>>, ReadError> {
         self.git.read_file(&self.head, path, cap)
+    }
+
+    /// Returns a private read-only handle restricted to regular files in the pinned PR head tree.
+    pub fn head_files(&self) -> Arc<dyn RepoFiles> {
+        Arc::new(HeadTreeHandle { repo: self.clone() })
     }
 }
 
@@ -331,27 +337,29 @@ fn map_read_error(error: ReadError) -> RepoReadError {
     }
 }
 
-impl RepoFiles for Repo {
+/// Private head-tree-only handle issued by the kernel to code-inspection tools.
+struct HeadTreeHandle {
+    repo: Repo,
+}
+
+impl RepoFiles for HeadTreeHandle {
     fn base_sha(&self) -> &str {
-        self.base.as_str()
+        self.repo.base.as_str()
     }
 
     fn head_sha(&self) -> &str {
-        self.head.as_str()
+        self.repo.head.as_str()
     }
 
     fn list_tree(&self, prefix: Option<&RepoPath>) -> Result<RepoListing, RepoReadError> {
-        self.git
-            .list_tree(&self.head, prefix)
+        self.repo
+            .git
+            .list_tree(&self.repo.head, prefix)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
-        self.read_head_file(path, cap).map_err(map_read_error)
-    }
-
-    fn read_blob(&self, oid: &str, cap: u64) -> Result<Vec<u8>, RepoReadError> {
-        self.git.read_blob(oid, cap).map_err(map_read_error)
+        self.repo.read_head_file(path, cap).map_err(map_read_error)
     }
 }
 

@@ -1,36 +1,55 @@
-//! The `jq` Tool: queries JSON files in the PR head tree with `jaq`, under strict size, output,
-//! and execution-time limits, with process-environment and stderr filters removed.
+//! The `jq` Tool: queries JSON files in the PR head tree with `jaq`, under strict size, step,
+//! output, and execution-time limits, with process-environment, stderr, debug, and halt filters
+//! removed.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::fmt;
 use std::io::{self, Write};
-use std::sync::mpsc;
-use std::thread;
+use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 use std::time::{Duration, Instant};
 
+use jaq_core::box_iter::{BoxIter, box_once};
+use jaq_core::load::parse::{Def, Pattern, Term};
 use jaq_core::load::{Arena, File, Loader};
-use jaq_core::{Compiler, Ctx, Vars, data, unwrap_valr};
-use jaq_json::{Val, read, write};
+use jaq_core::native::{Fun, bome, run as native_run, unary, v};
+use jaq_core::{Compiler, Ctx, DataT, Error, Exn, ValR, ValT, ValX, Vars, data, path, val};
+use jaq_json::{Num, Val, read, write};
 use plugin_api::{
-    API_VERSION, BoxFuture, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool, ToolCall,
-    ToolCtx, ToolOutput,
+    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
+    ToolCall, ToolCtx, ToolOutput,
 };
 use serde::Deserialize;
 
 pub const ID: &str = "jq";
+pub const EFFECTS: &[Effect] = &[];
 
 const MAX_BLOB_BYTES: u64 = 1024 * 1024;
 const MAX_FILTER_BYTES: usize = 4096;
 const DEFAULT_MAX_OUTPUTS: usize = 20;
 const MAX_OUTPUTS_CAP: usize = 50;
 const MAX_EVAL_TIME: Duration = Duration::from_secs(2);
+const MAX_EVAL_STEPS: u64 = 250_000;
+const MAX_VALUE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COLLECTION_LEN: usize = 100_000;
 const MAX_COLLECT_BYTES_CAP: usize = 1024 * 1024;
 const KERNEL_OVERFLOW_MARGIN: usize = 4096;
+const BUDGET_HALT_CODE: i32 = 99;
 
-/// Native functions removed from `jaq-std` so a filter cannot read process environment variables
-/// or write unredacted text to stderr/logs.
-const BLOCKED_STD_FUNS: &[&str] = &["env", "stderr_empty", "debug_empty"];
+/// Native functions removed from `jaq-std` so a filter cannot read process environment variables,
+/// write unredacted text to stderr/logs, or request process exit.
+const BLOCKED_STD_FUNS: &[&str] = &["env", "stderr_empty", "debug_empty", "halt"];
 
 /// Standard library definitions that call [`BLOCKED_STD_FUNS`].
-const BLOCKED_STD_DEFS: &[&str] = &["stderr", "debug", "halt_error"];
+const BLOCKED_STD_DEFS: &[&str] = &["stderr", "debug", "halt", "halt_error"];
+
+/// Guarded loop definitions that tick the step and time budget on every recursive iteration.
+const GUARDED_CORE_DEFS: &str = r#"
+def repeat(f): def rec: __bytemark_tick | (f, rec); rec;
+def recurse(f): def rec: __bytemark_tick | (., (f | rec)); rec;
+def while(cond; update): def rec: __bytemark_tick | if cond then ., (update | rec) else empty end; rec;
+def until(cond; update): def rec: __bytemark_tick | if cond then . else update | rec end; rec;
+"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +67,7 @@ pub struct JqTool {
 impl JqTool {
     pub fn new() -> Self {
         JqTool {
-            manifest: Manifest::new(ID, API_VERSION, []),
+            manifest: Manifest::new(ID, API_VERSION, EFFECTS.iter().copied()),
         }
     }
 }
@@ -120,56 +139,1093 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         Err(err) => return ToolOutput::error(format!("cannot read `{path}`: {err}")),
     };
 
-    // Allow slightly more than the kernel bound so the kernel records exact `bytes_cut` when the
-    // formatted result exceeds the bound, while still preventing unbounded memory allocation.
-    let collect_cap = usize::try_from(ctx.output_bound())
-        .unwrap_or(MAX_COLLECT_BYTES_CAP)
-        .saturating_add(KERNEL_OVERFLOW_MARGIN)
-        .min(MAX_COLLECT_BYTES_CAP);
-
-    let filter_src = args.filter;
-    let (tx, rx) = mpsc::sync_channel(1);
-    let spawned = thread::Builder::new()
-        .name("plugin-jq-eval".into())
-        .spawn(move || {
-            let result = eval_jq(&bytes, &filter_src, max_outputs, collect_cap);
-            let _ = tx.send(result);
-        });
-    if let Err(err) = spawned {
-        return ToolOutput::error(format!("cannot start jq evaluation: {err}"));
+    match eval_jq(&bytes, &args.filter, max_outputs, ctx.output_bound()) {
+        Ok(text) => ToolOutput::ok(text),
+        Err(message) => ToolOutput::error(message),
     }
+}
 
-    match rx.recv_timeout(MAX_EVAL_TIME) {
-        Ok(Ok(text)) => ToolOutput::ok(text),
-        Ok(Err(message)) => ToolOutput::error(message),
-        Err(mpsc::RecvTimeoutError::Timeout) => ToolOutput::error(format!(
-            "jq filter exceeded the {}-second execution time limit",
-            MAX_EVAL_TIME.as_secs()
-        )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            ToolOutput::error("jq evaluation stopped before producing a result")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetError {
+    Steps,
+    Time,
+    CollectionSize,
+    StringSize,
+}
+
+impl BudgetError {
+    fn message(self) -> String {
+        match self {
+            BudgetError::Steps => {
+                format!("jq filter exceeded the {MAX_EVAL_STEPS}-step evaluation limit")
+            }
+            BudgetError::Time => format!(
+                "jq filter exceeded the {}-second execution time limit",
+                MAX_EVAL_TIME.as_secs()
+            ),
+            BudgetError::CollectionSize => {
+                format!("jq filter exceeded the {MAX_COLLECTION_LEN}-element collection limit")
+            }
+            BudgetError::StringSize => {
+                format!("jq filter exceeded the {MAX_VALUE_BYTES}-byte string size limit")
+            }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct EvalBudget {
+    steps: u64,
+    deadline: Instant,
+    exceeded: Option<BudgetError>,
+}
+
+thread_local! {
+    static BUDGET: Cell<Option<EvalBudget>> = const { Cell::new(None) };
+}
+
+struct BudgetGuard;
+
+impl BudgetGuard {
+    fn install(deadline: Instant) -> Self {
+        BUDGET.set(Some(EvalBudget {
+            steps: 0,
+            deadline,
+            exceeded: None,
+        }));
+        BudgetGuard
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        BUDGET.set(None);
+    }
+}
+
+fn check_step() -> Result<(), BudgetError> {
+    let Some(mut b) = BUDGET.get() else {
+        return Ok(());
+    };
+    if let Some(err) = b.exceeded {
+        return Err(err);
+    }
+    b.steps = b.steps.saturating_add(1);
+    if b.steps > MAX_EVAL_STEPS {
+        b.exceeded = Some(BudgetError::Steps);
+        BUDGET.set(Some(b));
+        return Err(BudgetError::Steps);
+    }
+    if b.steps & 0xff == 0 && Instant::now() > b.deadline {
+        b.exceeded = Some(BudgetError::Time);
+        BUDGET.set(Some(b));
+        return Err(BudgetError::Time);
+    }
+    BUDGET.set(Some(b));
+    Ok(())
+}
+
+fn trip_budget(err: BudgetError) -> BudgetError {
+    if let Some(mut b) = BUDGET.get() {
+        if b.exceeded.is_none() {
+            b.exceeded = Some(err);
+            BUDGET.set(Some(b));
+        }
+        return b.exceeded.unwrap_or(err);
+    }
+    err
+}
+
+fn budget_exceeded() -> Option<BudgetError> {
+    let mut b = BUDGET.get()?;
+    if let Some(err) = b.exceeded {
+        return Some(err);
+    }
+    if Instant::now() > b.deadline {
+        b.exceeded = Some(BudgetError::Time);
+        BUDGET.set(Some(b));
+        return Some(BudgetError::Time);
+    }
+    None
+}
+
+fn budget_err(err: BudgetError) -> Error<BoundedVal> {
+    Error::str(err.message())
+}
+
+fn map_val_err(err: Error<Val>) -> Error<BoundedVal> {
+    Error::str(err.to_string())
+}
+
+/// Wrapper around [`Val`] that enforces the active thread-local step, deadline, and size budgets
+/// synchronously inside filter evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct BoundedVal(Val);
+
+impl fmt::Display for BoundedVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<bool> for BoundedVal {
+    fn from(b: bool) -> Self {
+        BoundedVal(Val::from(b))
+    }
+}
+
+impl From<isize> for BoundedVal {
+    fn from(i: isize) -> Self {
+        BoundedVal(Val::from(i))
+    }
+}
+
+impl From<usize> for BoundedVal {
+    fn from(i: usize) -> Self {
+        BoundedVal(Val::from(i))
+    }
+}
+
+impl From<f64> for BoundedVal {
+    fn from(f: f64) -> Self {
+        BoundedVal(Val::from(f))
+    }
+}
+
+impl From<String> for BoundedVal {
+    fn from(s: String) -> Self {
+        if s.len() > MAX_VALUE_BYTES {
+            trip_budget(BudgetError::StringSize);
+            return BoundedVal(Val::Null);
+        }
+        BoundedVal(Val::from(s))
+    }
+}
+
+impl From<val::Range<BoundedVal>> for BoundedVal {
+    fn from(r: val::Range<BoundedVal>) -> Self {
+        BoundedVal(Val::from(r.start.map(|v| v.0)..r.end.map(|v| v.0)))
+    }
+}
+
+impl FromIterator<BoundedVal> for BoundedVal {
+    fn from_iter<T: IntoIterator<Item = BoundedVal>>(iter: T) -> Self {
+        let mut items = Vec::new();
+        for item in iter {
+            if check_step().is_err() {
+                return BoundedVal(Val::Null);
+            }
+            if items.len() >= MAX_COLLECTION_LEN {
+                trip_budget(BudgetError::CollectionSize);
+                return BoundedVal(Val::Null);
+            }
+            items.push(item.0);
+        }
+        BoundedVal(Val::Arr(items.into()))
+    }
+}
+
+impl Add for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        check_step().map_err(budget_err)?;
+        match (&self.0, &rhs.0) {
+            (Val::TStr(l), Val::TStr(r)) | (Val::BStr(l), Val::BStr(r))
+                if l.len().saturating_add(r.len()) > MAX_VALUE_BYTES =>
+            {
+                return Err(budget_err(trip_budget(BudgetError::StringSize)));
+            }
+            (Val::Arr(l), Val::Arr(r)) if l.len().saturating_add(r.len()) > MAX_COLLECTION_LEN => {
+                return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+            }
+            (Val::Obj(l), Val::Obj(r)) if l.len().saturating_add(r.len()) > MAX_COLLECTION_LEN => {
+                return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+            }
+            _ => {}
+        }
+        (self.0 + rhs.0).map(BoundedVal).map_err(map_val_err)
+    }
+}
+
+impl Sub for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        check_step().map_err(budget_err)?;
+        (self.0 - rhs.0).map(BoundedVal).map_err(map_val_err)
+    }
+}
+
+fn check_string_repeat_bound(bytes_len: usize, num: &Num) -> Result<(), BudgetError> {
+    if bytes_len == 0 {
+        return Ok(());
+    }
+    match num {
+        Num::Int(i) if *i > 0 => {
+            if (bytes_len as u128).saturating_mul(*i as u128) > MAX_VALUE_BYTES as u128 {
+                return Err(trip_budget(BudgetError::StringSize));
+            }
+        }
+        Num::BigInt(bi) => {
+            if let Some(i) = num.as_isize() {
+                if i > 0 && (bytes_len as u128).saturating_mul(i as u128) > MAX_VALUE_BYTES as u128
+                {
+                    return Err(trip_budget(BudgetError::StringSize));
+                }
+            } else if !bi.to_string().starts_with('-') {
+                return Err(trip_budget(BudgetError::StringSize));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl Mul for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn mul(self, rhs: Self) -> Self::Output {
+        check_step().map_err(budget_err)?;
+        match (&self.0, &rhs.0) {
+            (Val::TStr(s) | Val::BStr(s), Val::Num(n))
+            | (Val::Num(n), Val::TStr(s) | Val::BStr(s)) => {
+                check_string_repeat_bound(s.len(), n).map_err(budget_err)?;
+            }
+            (Val::Obj(l), Val::Obj(r)) if l.len().saturating_add(r.len()) > MAX_COLLECTION_LEN => {
+                return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+            }
+            _ => {}
+        }
+        (self.0 * rhs.0).map(BoundedVal).map_err(map_val_err)
+    }
+}
+
+impl Div for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn div(self, rhs: Self) -> Self::Output {
+        check_step().map_err(budget_err)?;
+        let res = (self.0 / rhs.0).map_err(map_val_err)?;
+        if let Val::Arr(a) = &res
+            && a.len() > MAX_COLLECTION_LEN
+        {
+            return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+        }
+        Ok(BoundedVal(res))
+    }
+}
+
+impl Rem for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn rem(self, rhs: Self) -> Self::Output {
+        check_step().map_err(budget_err)?;
+        (self.0 % rhs.0).map(BoundedVal).map_err(map_val_err)
+    }
+}
+
+impl Neg for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn neg(self) -> Self::Output {
+        check_step().map_err(budget_err)?;
+        (-self.0).map(BoundedVal).map_err(map_val_err)
+    }
+}
+
+fn wrap_index(i: isize, len: usize) -> Option<usize> {
+    if i >= 0 {
+        let u = i as usize;
+        (u < len).then_some(u)
+    } else {
+        len.checked_sub(i.unsigned_abs())
+    }
+}
+
+fn clamp_bound(
+    i: Option<&BoundedVal>,
+    len: usize,
+    default: usize,
+) -> Result<usize, Error<BoundedVal>> {
+    match i {
+        None | Some(BoundedVal(Val::Null)) => Ok(default),
+        Some(v) => {
+            let idx = jaq_std::ValT::as_isize(v).ok_or_else(|| Error::typ(v.clone(), "integer"))?;
+            let pos = if idx >= 0 {
+                (idx as usize).min(len)
+            } else {
+                len.saturating_sub(idx.unsigned_abs())
+            };
+            Ok(pos)
+        }
+    }
+}
+
+fn char_slice_range(
+    bytes: &[u8],
+    start: Option<&BoundedVal>,
+    end: Option<&BoundedVal>,
+) -> Result<(usize, usize), Error<BoundedVal>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::str("string is not valid UTF-8"))?;
+    let char_count = text.chars().count();
+    let from_char = clamp_bound(start, char_count, 0)?;
+    let upto_char = clamp_bound(end, char_count, char_count)?;
+    let char_to_byte = |c: usize| {
+        text.char_indices()
+            .nth(c)
+            .map_or(bytes.len(), |(idx, _)| idx)
+    };
+    let from = char_to_byte(from_char);
+    let upto = char_to_byte(upto_char);
+    Ok((from, upto.saturating_sub(from)))
+}
+
+impl ValT for BoundedVal {
+    fn from_num(n: &str) -> ValR<Self> {
+        check_step().map_err(budget_err)?;
+        Val::from_num(n).map(BoundedVal).map_err(map_val_err)
+    }
+
+    fn from_map<I: IntoIterator<Item = (Self, Self)>>(iter: I) -> ValR<Self> {
+        check_step().map_err(budget_err)?;
+        let mut pairs = Vec::new();
+        for (k, v) in iter {
+            check_step().map_err(budget_err)?;
+            if pairs.len() >= MAX_COLLECTION_LEN {
+                return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+            }
+            pairs.push((k.0, v.0));
+        }
+        Val::from_map(pairs).map(BoundedVal).map_err(map_val_err)
+    }
+
+    fn key_values(self) -> BoxIter<'static, ValR<(Self, Self), Self>> {
+        if let Err(err) = check_step() {
+            return box_once(Err(budget_err(err)));
+        }
+        let mut inner = self.0.key_values();
+        Box::new(std::iter::from_fn(move || {
+            if let Err(err) = check_step() {
+                return Some(Err(budget_err(err)));
+            }
+            inner.next().map(|res| match res {
+                Ok((k, v)) => Ok((BoundedVal(k), BoundedVal(v))),
+                Err(e) => Err(map_val_err(e)),
+            })
+        }))
+    }
+
+    fn values(self) -> Box<dyn Iterator<Item = ValR<Self>>> {
+        if let Err(err) = check_step() {
+            return box_once(Err(budget_err(err)));
+        }
+        let mut inner = self.0.values();
+        Box::new(std::iter::from_fn(move || {
+            if let Err(err) = check_step() {
+                return Some(Err(budget_err(err)));
+            }
+            inner
+                .next()
+                .map(|res| res.map(BoundedVal).map_err(map_val_err))
+        }))
+    }
+
+    fn index(self, index: &Self) -> ValR<Self> {
+        check_step().map_err(budget_err)?;
+        self.0.index(&index.0).map(BoundedVal).map_err(map_val_err)
+    }
+
+    fn range(self, range: val::Range<&Self>) -> ValR<Self> {
+        check_step().map_err(budget_err)?;
+        let r = range.start.map(|v| &v.0)..range.end.map(|v| &v.0);
+        self.0.range(r).map(BoundedVal).map_err(map_val_err)
+    }
+
+    fn map_values<'a, I: Iterator<Item = ValX<'a, Self>>>(
+        self,
+        opt: path::Opt,
+        f: impl Fn(Self) -> I,
+    ) -> ValX<'a, Self> {
+        if check_step().is_err() {
+            return Err(Exn::halt(BUDGET_HALT_CODE));
+        }
+        match self.0 {
+            Val::Arr(a) => {
+                let mut out = Vec::new();
+                for elem in a.iter() {
+                    if check_step().is_err() {
+                        return Err(Exn::halt(BUDGET_HALT_CODE));
+                    }
+                    for item in f(BoundedVal(elem.clone())) {
+                        let y = item?;
+                        if out.len() >= MAX_COLLECTION_LEN {
+                            trip_budget(BudgetError::CollectionSize);
+                            return Err(Exn::halt(BUDGET_HALT_CODE));
+                        }
+                        out.push(y.0);
+                    }
+                }
+                Ok(BoundedVal(Val::Arr(out.into())))
+            }
+            Val::Obj(o) => {
+                let mut pairs = Vec::with_capacity(o.len());
+                for (k, v) in o.iter() {
+                    if check_step().is_err() {
+                        return Err(Exn::halt(BUDGET_HALT_CODE));
+                    }
+                    if let Some(item) = f(BoundedVal(v.clone())).next() {
+                        pairs.push((k.clone(), item?.0));
+                    }
+                }
+                Val::from_map(pairs)
+                    .map(BoundedVal)
+                    .map_err(|e| Exn::from(map_val_err(e)))
+            }
+            v => opt.fail(BoundedVal(v), |v| {
+                Exn::from(Error::typ(v, "iterable (array or object)"))
+            }),
+        }
+    }
+
+    fn map_index<'a, I: Iterator<Item = ValX<'a, Self>>>(
+        self,
+        index: &Self,
+        opt: path::Opt,
+        f: impl Fn(Self) -> I,
+    ) -> ValX<'a, Self> {
+        if check_step().is_err() {
+            return Err(Exn::halt(BUDGET_HALT_CODE));
+        }
+        if let (Val::BStr(_) | Val::TStr(_) | Val::Arr(_), Val::Obj(o)) = (&self.0, &index.0) {
+            let start = o.get(&Val::utf8_str("start")).cloned().map(BoundedVal);
+            let end = o.get(&Val::utf8_str("end")).cloned().map(BoundedVal);
+            return self.map_range(start.as_ref()..end.as_ref(), opt, f);
+        }
+        match self.0 {
+            Val::Obj(o) => {
+                let mut pairs = Vec::with_capacity(o.len() + 1);
+                let mut found = false;
+                for (k, v) in o.iter() {
+                    if k == &index.0 {
+                        found = true;
+                        if let Some(y) = f(BoundedVal(v.clone())).next().transpose()? {
+                            pairs.push((k.clone(), y.0));
+                        }
+                    } else {
+                        pairs.push((k.clone(), v.clone()));
+                    }
+                }
+                if !found && let Some(y) = f(BoundedVal(Val::Null)).next().transpose()? {
+                    if pairs.len() >= MAX_COLLECTION_LEN {
+                        trip_budget(BudgetError::CollectionSize);
+                        return Err(Exn::halt(BUDGET_HALT_CODE));
+                    }
+                    pairs.push((index.0.clone(), y.0));
+                }
+                Val::from_map(pairs)
+                    .map(BoundedVal)
+                    .map_err(|e| Exn::from(map_val_err(e)))
+            }
+            Val::Arr(a) => {
+                let Some(idx) = jaq_std::ValT::as_isize(index).and_then(|i| wrap_index(i, a.len()))
+                else {
+                    return opt.fail(BoundedVal(Val::Arr(a)), |_| {
+                        Exn::from(Error::str(format!("index {index} out of bounds")))
+                    });
+                };
+                let mut items = (*a).clone();
+                let current = std::mem::take(&mut items[idx]);
+                if let Some(y) = f(BoundedVal(current)).next().transpose()? {
+                    items[idx] = y.0;
+                } else {
+                    items.remove(idx);
+                }
+                Ok(BoundedVal(Val::Arr(items.into())))
+            }
+            v => opt.fail(BoundedVal(v), |v| {
+                Exn::from(Error::typ(v, "iterable (array or object)"))
+            }),
+        }
+    }
+
+    fn map_range<'a, I: Iterator<Item = ValX<'a, Self>>>(
+        self,
+        range: val::Range<&Self>,
+        opt: path::Opt,
+        f: impl Fn(Self) -> I,
+    ) -> ValX<'a, Self> {
+        if check_step().is_err() {
+            return Err(Exn::halt(BUDGET_HALT_CODE));
+        }
+        match self.0 {
+            Val::Arr(a) => {
+                let from = match clamp_bound(range.start, a.len(), 0) {
+                    Ok(v) => v,
+                    Err(e) => return opt.fail(BoundedVal(Val::Arr(a)), |_| Exn::from(e)),
+                };
+                let upto = match clamp_bound(range.end, a.len(), a.len()) {
+                    Ok(v) => v,
+                    Err(e) => return opt.fail(BoundedVal(Val::Arr(a)), |_| Exn::from(e)),
+                };
+                let take = upto.saturating_sub(from);
+                let slice = BoundedVal(Val::Arr(a[from..from + take].to_vec().into()));
+                let replacement = match f(slice).next().transpose()? {
+                    Some(BoundedVal(Val::Arr(rep))) => (*rep).clone(),
+                    Some(other) => return Err(Exn::from(Error::typ(other, "array"))),
+                    None => Vec::new(),
+                };
+                let new_len = a.len() - take + replacement.len();
+                if new_len > MAX_COLLECTION_LEN {
+                    trip_budget(BudgetError::CollectionSize);
+                    return Err(Exn::halt(BUDGET_HALT_CODE));
+                }
+                let mut items = (*a).clone();
+                items.splice(from..from + take, replacement);
+                Ok(BoundedVal(Val::Arr(items.into())))
+            }
+            Val::TStr(b) => {
+                let (skip, take) = match char_slice_range(&b, range.start, range.end) {
+                    Ok(pair) => pair,
+                    Err(e) => return opt.fail(BoundedVal(Val::TStr(b)), |_| Exn::from(e)),
+                };
+                let sub = BoundedVal(Val::utf8_str(b[skip..skip + take].to_vec()));
+                let rep = match f(sub).next().transpose()? {
+                    Some(BoundedVal(Val::TStr(r))) => r.to_vec(),
+                    Some(other) => return Err(Exn::from(Error::typ(other, "string"))),
+                    None => Vec::new(),
+                };
+                if b.len() - take + rep.len() > MAX_VALUE_BYTES {
+                    trip_budget(BudgetError::StringSize);
+                    return Err(Exn::halt(BUDGET_HALT_CODE));
+                }
+                let mut out = Vec::with_capacity(b.len() - take + rep.len());
+                out.extend_from_slice(&b[..skip]);
+                out.extend_from_slice(&rep);
+                out.extend_from_slice(&b[skip + take..]);
+                Ok(BoundedVal(Val::utf8_str(out)))
+            }
+            Val::BStr(b) => {
+                let from = match clamp_bound(range.start, b.len(), 0) {
+                    Ok(v) => v,
+                    Err(e) => return opt.fail(BoundedVal(Val::BStr(b)), |_| Exn::from(e)),
+                };
+                let upto = match clamp_bound(range.end, b.len(), b.len()) {
+                    Ok(v) => v,
+                    Err(e) => return opt.fail(BoundedVal(Val::BStr(b)), |_| Exn::from(e)),
+                };
+                let take = upto.saturating_sub(from);
+                let sub = BoundedVal(Val::byte_str(b[from..from + take].to_vec()));
+                let rep = match f(sub).next().transpose()? {
+                    Some(BoundedVal(Val::BStr(r))) => r.to_vec(),
+                    Some(other) => return Err(Exn::from(Error::typ(other, "string"))),
+                    None => Vec::new(),
+                };
+                if b.len() - take + rep.len() > MAX_VALUE_BYTES {
+                    trip_budget(BudgetError::StringSize);
+                    return Err(Exn::halt(BUDGET_HALT_CODE));
+                }
+                let mut out = Vec::with_capacity(b.len() - take + rep.len());
+                out.extend_from_slice(&b[..from]);
+                out.extend_from_slice(&rep);
+                out.extend_from_slice(&b[from + take..]);
+                Ok(BoundedVal(Val::byte_str(out)))
+            }
+            v => opt.fail(BoundedVal(v), |v| Exn::from(Error::typ(v, "array"))),
+        }
+    }
+
+    fn as_bool(&self) -> bool {
+        self.0.as_bool()
+    }
+
+    fn into_string(self) -> Self {
+        match self.0 {
+            Val::BStr(_) | Val::TStr(_) => BoundedVal(self.0.into_string()),
+            other => {
+                let mut writer = BoundedWriter::new(MAX_VALUE_BYTES);
+                if write::write(&mut writer, &write::Pp::default(), 0, &other).is_err() {
+                    trip_budget(BudgetError::StringSize);
+                    return BoundedVal(Val::Null);
+                }
+                BoundedVal(Val::utf8_str(writer.buf))
+            }
+        }
+    }
+}
+
+impl jaq_std::ValT for BoundedVal {
+    fn into_seq<S: FromIterator<Self>>(self) -> Result<S, Self> {
+        match self.0 {
+            Val::Arr(a) => Ok(a.iter().cloned().map(BoundedVal).collect()),
+            other => Err(BoundedVal(other)),
+        }
+    }
+
+    fn is_int(&self) -> bool {
+        jaq_std::ValT::is_int(&self.0)
+    }
+
+    fn as_isize(&self) -> Option<isize> {
+        jaq_std::ValT::as_isize(&self.0)
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        jaq_std::ValT::as_f64(&self.0)
+    }
+
+    fn is_utf8_str(&self) -> bool {
+        jaq_std::ValT::is_utf8_str(&self.0)
+    }
+
+    fn as_bytes(&self) -> Option<&[u8]> {
+        jaq_std::ValT::as_bytes(&self.0)
+    }
+
+    fn as_sub_str(&self, sub: &[u8]) -> Self {
+        BoundedVal(jaq_std::ValT::as_sub_str(&self.0, sub))
+    }
+
+    fn from_utf8_bytes(b: impl AsRef<[u8]> + Send + 'static) -> Self {
+        if b.as_ref().len() > MAX_VALUE_BYTES {
+            trip_budget(BudgetError::StringSize);
+            return BoundedVal(Val::Null);
+        }
+        BoundedVal(jaq_std::ValT::from_utf8_bytes(b))
+    }
+}
+
+fn val_length(val: &Val) -> ValR<BoundedVal> {
+    check_step().map_err(budget_err)?;
+    match val {
+        Val::Null => Ok(BoundedVal::from(0usize)),
+        Val::Num(n) => match n {
+            Num::Int(i) => Ok(BoundedVal(Val::Num(Num::Int(i.wrapping_abs())))),
+            Num::Float(f) => Ok(BoundedVal(Val::Num(Num::Float(f.abs())))),
+            Num::Dec(s) => {
+                let f = s.parse::<f64>().unwrap_or(f64::NAN).abs();
+                Ok(BoundedVal(Val::Num(Num::Float(f))))
+            }
+            Num::BigInt(bi) => {
+                let s = bi.to_string();
+                let abs_str = s.strip_prefix('-').unwrap_or(&s);
+                Val::from_num(abs_str).map(BoundedVal).map_err(map_val_err)
+            }
+        },
+        Val::TStr(s) => {
+            let count = String::from_utf8_lossy(s).chars().count();
+            Ok(BoundedVal::from(count))
+        }
+        Val::BStr(b) => Ok(BoundedVal::from(b.len())),
+        Val::Arr(a) => Ok(BoundedVal::from(a.len())),
+        Val::Obj(o) => Ok(BoundedVal::from(o.len())),
+        Val::Bool(_) => Err(Error::str(format!("{val} has no length"))),
+    }
+}
+
+fn val_contains(l: &Val, r: &Val) -> Result<bool, BudgetError> {
+    check_step()?;
+    match (l, r) {
+        (Val::BStr(l), Val::BStr(r)) | (Val::TStr(l), Val::TStr(r)) => {
+            Ok(r.is_empty() || l.windows(r.len()).any(|w| w == r.as_ref()))
+        }
+        (Val::Arr(l), Val::Arr(r)) => {
+            for r_item in r.iter() {
+                let mut matched = false;
+                for l_item in l.iter() {
+                    if val_contains(l_item, r_item)? {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Val::Obj(l), Val::Obj(r)) => {
+            for (k, r_val) in r.iter() {
+                let Some(l_val) = l.get(k) else {
+                    return Ok(false);
+                };
+                if !val_contains(l_val, r_val)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(l == r),
+    }
+}
+
+fn val_has(v: &Val, k: &Val) -> ValR<BoundedVal> {
+    check_step().map_err(budget_err)?;
+    match (v, k) {
+        (Val::Obj(o), key) => Ok(BoundedVal::from(o.contains_key(key))),
+        (Val::Arr(a), Val::Num(n)) => {
+            let has = n
+                .as_isize()
+                .is_some_and(|i| i >= 0 && (i as usize) < a.len());
+            Ok(BoundedVal::from(has))
+        }
+        (Val::Null, _) => Ok(BoundedVal::from(false)),
+        _ => Err(Error::index(BoundedVal(v.clone()), BoundedVal(k.clone()))),
+    }
+}
+
+fn val_indices(x: &Val, y: &Val) -> ValR<BoundedVal> {
+    check_step().map_err(budget_err)?;
+    let mut out = Vec::new();
+    match (x, y) {
+        (Val::TStr(_), Val::TStr(needle)) | (Val::BStr(_), Val::BStr(needle))
+            if needle.is_empty() => {}
+        (Val::TStr(hay), Val::TStr(needle)) => {
+            let hay_str = String::from_utf8_lossy(hay);
+            let needle_bytes = needle.as_ref();
+            for (char_idx, (byte_idx, _)) in hay_str.char_indices().enumerate() {
+                check_step().map_err(budget_err)?;
+                if hay.get(byte_idx..byte_idx + needle_bytes.len()) == Some(needle_bytes) {
+                    if out.len() >= MAX_COLLECTION_LEN {
+                        return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+                    }
+                    out.push(Val::from(char_idx as isize));
+                }
+            }
+        }
+        (Val::BStr(hay), Val::BStr(needle)) => {
+            for (idx, w) in hay.windows(needle.len()).enumerate() {
+                check_step().map_err(budget_err)?;
+                if w == needle.as_ref() {
+                    if out.len() >= MAX_COLLECTION_LEN {
+                        return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+                    }
+                    out.push(Val::from(idx as isize));
+                }
+            }
+        }
+        (Val::Arr(_), Val::Arr(needle)) if needle.is_empty() => {}
+        (Val::Arr(hay), Val::Arr(needle)) => {
+            for (idx, w) in hay.windows(needle.len()).enumerate() {
+                check_step().map_err(budget_err)?;
+                if w == needle.as_slice() {
+                    if out.len() >= MAX_COLLECTION_LEN {
+                        return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+                    }
+                    out.push(Val::from(idx as isize));
+                }
+            }
+        }
+        (Val::Arr(hay), needle) => {
+            for (idx, item) in hay.iter().enumerate() {
+                check_step().map_err(budget_err)?;
+                if item == needle {
+                    if out.len() >= MAX_COLLECTION_LEN {
+                        return Err(budget_err(trip_budget(BudgetError::CollectionSize)));
+                    }
+                    out.push(Val::from(idx as isize));
+                }
+            }
+        }
+        _ => return Err(Error::index(BoundedVal(x.clone()), BoundedVal(y.clone()))),
+    }
+    Ok(BoundedVal(Val::Arr(out.into())))
+}
+
+fn val_to_bytes(val: &Val, out: &mut Vec<u8>) -> Result<(), Error<BoundedVal>> {
+    check_step().map_err(budget_err)?;
+    match val {
+        Val::Num(n) => {
+            let byte = n
+                .as_isize()
+                .and_then(|i| u8::try_from(i).ok())
+                .ok_or_else(|| Error::str(format!("cannot convert {val} to bytes")))?;
+            if out.len() >= MAX_VALUE_BYTES {
+                return Err(budget_err(trip_budget(BudgetError::StringSize)));
+            }
+            out.push(byte);
+            Ok(())
+        }
+        Val::BStr(b) | Val::TStr(b) => {
+            if out.len().saturating_add(b.len()) > MAX_VALUE_BYTES {
+                return Err(budget_err(trip_budget(BudgetError::StringSize)));
+            }
+            out.extend_from_slice(b);
+            Ok(())
+        }
+        Val::Arr(a) => {
+            for item in a.iter() {
+                val_to_bytes(item, out)?;
+            }
+            Ok(())
+        }
+        _ => Err(Error::str(format!("cannot convert {val} to bytes"))),
+    }
+}
+
+trait BoundedValExt: jaq_std::ValT {
+    fn as_val(&self) -> &Val;
+    fn from_val(v: Val) -> Self;
+}
+
+impl BoundedValExt for BoundedVal {
+    fn as_val(&self) -> &Val {
+        &self.0
+    }
+
+    fn from_val(v: Val) -> Self {
+        BoundedVal(v)
+    }
+}
+
+fn bounded_json_funs<D: DataT>() -> impl Iterator<Item = Fun<D>>
+where
+    for<'a> D::V<'a>: BoundedValExt,
+{
+    bounded_json_funs_raw::<D>()
+        .into_vec()
+        .into_iter()
+        .map(native_run)
+}
+
+fn bounded_json_funs_raw<D: DataT>() -> Box<[jaq_core::native::Filter<jaq_core::RunPtr<D>>]>
+where
+    for<'a> D::V<'a>: BoundedValExt,
+{
+    fn map_err_for<V: BoundedValExt>(err: Error<BoundedVal>) -> Error<V> {
+        Error::str(err.to_string())
+    }
+    fn map_res_for<V: BoundedValExt>(res: ValR<BoundedVal>) -> ValR<V> {
+        res.map(|b| V::from_val(b.0)).map_err(map_err_for)
+    }
+    Box::new([
+        ("__bytemark_tick", v(0), |cv| {
+            if check_step().is_err() {
+                box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
+            } else {
+                box_once(Ok(cv.1))
+            }
+        }),
+        ("fromjson", v(0), |cv| {
+            if let Err(err) = check_step() {
+                return box_once(Err(Exn::from(Error::str(err.message()))));
+            }
+            let bytes = match cv.1.as_val().try_as_utf8_bytes_owned() {
+                Ok(b) => b,
+                Err(e) => return box_once(Err(Exn::from(Error::str(e.to_string())))),
+            };
+            let mut results = Vec::new();
+            for parsed in read::parse_many(&bytes) {
+                if let Err(err) = check_step() {
+                    return box_once(Err(Exn::from(Error::str(err.message()))));
+                }
+                match parsed {
+                    Ok(v) => results.push(Ok(BoundedValExt::from_val(v))),
+                    Err(e) => {
+                        return box_once(Err(Exn::from(Error::str(format!(
+                            "cannot parse {} as JSON: {e}",
+                            cv.1
+                        )))));
+                    }
+                }
+            }
+            Box::new(results.into_iter())
+        }),
+        ("tojson", v(0), |cv| {
+            if let Err(err) = check_step() {
+                return box_once(Err(Exn::from(Error::str(err.message()))));
+            }
+            let mut writer = BoundedWriter::new(MAX_VALUE_BYTES);
+            if write::write(&mut writer, &write::Pp::default(), 0, cv.1.as_val()).is_err() {
+                return box_once(Err(Exn::from(Error::str(
+                    trip_budget(BudgetError::StringSize).message(),
+                ))));
+            }
+            bome(Ok(BoundedValExt::from_val(Val::utf8_str(writer.buf))))
+        }),
+        ("tobytes", v(0), |cv| {
+            let mut buf = Vec::new();
+            bome(
+                val_to_bytes(cv.1.as_val(), &mut buf)
+                    .map(|()| BoundedValExt::from_val(Val::byte_str(buf)))
+                    .map_err(map_err_for),
+            )
+        }),
+        ("length", v(0), |cv| {
+            bome(map_res_for(val_length(cv.1.as_val())))
+        }),
+        ("contains", v(1), |cv| {
+            unary(cv, |x, y| {
+                val_contains(x.as_val(), y.as_val())
+                    .map(Into::into)
+                    .map_err(|e| Error::str(e.message()))
+            })
+        }),
+        ("has", v(1), |cv| {
+            unary(cv, |val, k| map_res_for(val_has(val.as_val(), k.as_val())))
+        }),
+        ("indices", v(1), |cv| {
+            unary(cv, |x, y| map_res_for(val_indices(x.as_val(), y.as_val())))
+        }),
+        ("bsearch", v(1), |cv| {
+            unary(cv, |a, x| {
+                check_step().map_err(|e| Error::str(e.message()))?;
+                match a.as_val() {
+                    Val::Arr(arr) => {
+                        let idx = match arr.binary_search(x.as_val()) {
+                            Ok(i) => i as isize,
+                            Err(i) => -1 - i as isize,
+                        };
+                        Ok(idx.into())
+                    }
+                    _ => Err(Error::typ(a, "array")),
+                }
+            })
+        }),
+    ])
+}
+
+fn check_no_recursive_user_defs(filter_src: &str) -> Result<(), String> {
+    let Some(term) = jaq_core::load::parse(filter_src, |p| p.term()) else {
+        // Syntax errors are reported by the loader with its normal message.
+        return Ok(());
+    };
+    let mut forbidden = HashSet::new();
+    if term_has_recursive_def(&term, &mut forbidden) {
+        return Err("recursive jq definitions are not allowed".to_string());
+    }
+    Ok(())
+}
+
+fn term_has_recursive_def<'a>(
+    term: &Term<&'a str>,
+    forbidden: &mut HashSet<(&'a str, usize)>,
+) -> bool {
+    match term {
+        Term::Id | Term::Recurse | Term::Num(_) | Term::Break(_) | Term::Var(_) => false,
+        Term::Str(_, parts) => parts.iter().any(|part| match part {
+            jaq_core::load::lex::StrPart::Term(t) => term_has_recursive_def(t, forbidden),
+            _ => false,
+        }),
+        Term::Arr(inner) => inner
+            .as_deref()
+            .is_some_and(|t| term_has_recursive_def(t, forbidden)),
+        Term::Obj(entries) => entries.iter().any(|(k, v)| {
+            term_has_recursive_def(k, forbidden)
+                || v.as_ref()
+                    .is_some_and(|v| term_has_recursive_def(v, forbidden))
+        }),
+        Term::Neg(t) | Term::Label(_, t) => term_has_recursive_def(t, forbidden),
+        Term::BinOp(l, _, r) => {
+            term_has_recursive_def(l, forbidden) || term_has_recursive_def(r, forbidden)
+        }
+        Term::Fold(_, xs, pat, args) => {
+            term_has_recursive_def(xs, forbidden)
+                || pattern_has_recursive_def(pat, forbidden)
+                || args.iter().any(|t| term_has_recursive_def(t, forbidden))
+        }
+        Term::TryCatch(t, c) => {
+            term_has_recursive_def(t, forbidden)
+                || c.as_deref()
+                    .is_some_and(|c| term_has_recursive_def(c, forbidden))
+        }
+        Term::IfThenElse(branches, els) => {
+            branches.iter().any(|(c, t)| {
+                term_has_recursive_def(c, forbidden) || term_has_recursive_def(t, forbidden)
+            }) || els
+                .as_deref()
+                .is_some_and(|e| term_has_recursive_def(e, forbidden))
+        }
+        Term::Call(name, args) => {
+            forbidden.contains(&(*name, args.len()))
+                || args.iter().any(|a| term_has_recursive_def(a, forbidden))
+        }
+        Term::Path(base, path) => {
+            term_has_recursive_def(base, forbidden)
+                || path.0.iter().any(|(part, _)| match part {
+                    jaq_core::path::Part::Index(t) => term_has_recursive_def(t, forbidden),
+                    jaq_core::path::Part::Range(s, e) => {
+                        s.as_ref()
+                            .is_some_and(|t| term_has_recursive_def(t, forbidden))
+                            || e.as_ref()
+                                .is_some_and(|t| term_has_recursive_def(t, forbidden))
+                    }
+                })
+        }
+        Term::Def(defs, body) => {
+            // Only allow strictly acyclic calls to earlier definitions in the same block; block
+            // self-calls, mutual recursion, and calls to any enclosing definition.
+            for (idx, def) in defs.iter().enumerate() {
+                let mut added = Vec::new();
+                for later in &defs[idx..] {
+                    let key = (later.name, later.args.len());
+                    if forbidden.insert(key) {
+                        added.push(key);
+                    }
+                }
+                let cyclic = term_has_recursive_def(&def.body, forbidden);
+                for key in added {
+                    forbidden.remove(&key);
+                }
+                if cyclic {
+                    return true;
+                }
+            }
+            term_has_recursive_def(body, forbidden)
+        }
+    }
+}
+
+fn pattern_has_recursive_def<'a>(
+    pat: &Pattern<&'a str>,
+    forbidden: &mut HashSet<(&'a str, usize)>,
+) -> bool {
+    match pat {
+        Pattern::Var(_) => false,
+        Pattern::Arr(items) => items
+            .iter()
+            .any(|p| pattern_has_recursive_def(p, forbidden)),
+        Pattern::Obj(entries) => entries.iter().any(|(k, p)| {
+            term_has_recursive_def(k, forbidden) || pattern_has_recursive_def(p, forbidden)
+        }),
+    }
+}
+
+fn guarded_core_defs() -> Vec<Def<&'static str>> {
+    jaq_core::load::parse(GUARDED_CORE_DEFS, |p| p.defs())
+        .expect("bundled guarded jq definitions must parse")
 }
 
 fn eval_jq(
     bytes: &[u8],
     filter_src: &str,
     max_outputs: usize,
-    collect_cap: usize,
+    output_bound: u64,
 ) -> Result<String, String> {
+    check_no_recursive_user_defs(filter_src)?;
+
     let input =
         read::parse_single(bytes).map_err(|err| format!("file is not valid JSON: {err}"))?;
 
+    let mut replacements: std::collections::HashMap<(&'static str, usize), Def<&'static str>> =
+        guarded_core_defs()
+            .into_iter()
+            .map(|d| ((d.name, d.args.len()), d))
+            .collect();
     let defs = jaq_core::defs()
+        .map(move |def| {
+            replacements
+                .remove(&(def.name, def.args.len()))
+                .unwrap_or(def)
+        })
         .chain(jaq_std::defs().filter(|def| !BLOCKED_STD_DEFS.contains(&def.name)))
         .chain(jaq_json::defs());
-    let funs = jaq_core::funs()
+    let funs = jaq_core::funs::<data::JustLut<BoundedVal>>()
         .chain(
-            jaq_std::funs::<data::JustLut<Val>>()
+            jaq_std::funs::<data::JustLut<BoundedVal>>()
                 .filter(|(name, _, _)| !BLOCKED_STD_FUNS.contains(name)),
         )
-        .chain(jaq_json::funs());
+        .chain(bounded_json_funs());
 
     let loader = Loader::new(defs);
     let arena = Arena::default();
@@ -181,7 +1237,7 @@ fn eval_jq(
         let noun = if errs.len() == 1 { "error" } else { "errors" };
         format!("invalid jq filter ({} parse {noun})", errs.len())
     })?;
-    let filter = Compiler::<_, data::JustLut<Val>>::default()
+    let filter = Compiler::<_, data::JustLut<BoundedVal>>::default()
         .with_funs(funs)
         .compile(modules)
         .map_err(|errs| {
@@ -189,38 +1245,72 @@ fn eval_jq(
             format!("cannot compile jq filter ({} {noun})", errs.len())
         })?;
 
-    let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
-    let deadline = Instant::now() + MAX_EVAL_TIME;
+    // Allow slightly more than the kernel bound so the kernel records exact `bytes_cut` when the
+    // formatted result exceeds the bound, while still preventing unbounded memory allocation.
+    let collect_cap = usize::try_from(output_bound)
+        .unwrap_or(MAX_COLLECT_BYTES_CAP)
+        .saturating_add(KERNEL_OVERFLOW_MARGIN)
+        .min(MAX_COLLECT_BYTES_CAP);
+    let plugin_cap_below_bound = (collect_cap as u64) <= output_bound;
+
+    let _guard = BudgetGuard::install(Instant::now() + MAX_EVAL_TIME);
+    let ctx = Ctx::<data::JustLut<BoundedVal>>::new(&filter.lut, Vars::new([]));
     let pp = write::Pp::default();
     let mut writer = BoundedWriter::new(collect_cap);
-    let mut capped_outputs = false;
+    let mut iter = filter.id.run((ctx, BoundedVal(input)));
+    let mut count = 0usize;
+    let mut reached_limit = false;
 
-    for (count, item) in filter.id.run((ctx, input)).map(unwrap_valr).enumerate() {
-        if Instant::now() > deadline {
-            return Err(format!(
-                "jq filter exceeded the {}-second execution time limit",
-                MAX_EVAL_TIME.as_secs()
-            ));
-        }
-        let val = item.map_err(|err| format!("jq runtime error: {err}"))?;
-        if count >= max_outputs {
-            capped_outputs = true;
+    while count < max_outputs {
+        let Some(item) = iter.next() else {
             break;
+        };
+        if let Some(err) = budget_exceeded() {
+            return Err(err.message());
         }
+        let val = match item {
+            Ok(val) => val,
+            Err(exn) => {
+                if let Some(err) = budget_exceeded() {
+                    return Err(err.message());
+                }
+                return match exn.get_err() {
+                    Ok(err) => Err(format!("jq runtime error: {err}")),
+                    Err(exn) => match exn.get_halt() {
+                        Ok(_) => Err("jq filter halted".to_string()),
+                        Err(_) => Err("jq runtime error".to_string()),
+                    },
+                };
+            }
+        };
         if count > 0 && writer.push_byte(b'\n').is_err() {
             break;
         }
-        if write::write(&mut writer, &pp, 0, &val).is_err() {
+        if write::write(&mut writer, &pp, 0, &val.0).is_err() {
+            break;
+        }
+        count += 1;
+        if count == max_outputs {
+            reached_limit = true;
             break;
         }
     }
 
+    if let Some(err) = budget_exceeded() {
+        return Err(err.message());
+    }
+    if writer.hit_cap && plugin_cap_below_bound {
+        return Err(format!(
+            "jq output exceeded the {MAX_COLLECT_BYTES_CAP}-byte plugin collection cap"
+        ));
+    }
+
     let mut out = String::from_utf8_lossy(&writer.buf).into_owned();
-    if capped_outputs && !writer.hit_cap {
+    if reached_limit && !writer.hit_cap {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&format!("[outputs capped at {max_outputs} values]"));
+        out.push_str(&format!("[max_outputs limit of {max_outputs} reached]"));
     }
     Ok(out)
 }
@@ -301,13 +1391,9 @@ mod tests {
                 None => Ok(None),
             }
         }
-
-        fn read_blob(&self, _oid: &str, _cap: u64) -> Result<Vec<u8>, RepoReadError> {
-            Err(RepoReadError::Git("unused".into()))
-        }
     }
 
-    fn mock_ctx() -> ToolCtx {
+    fn mock_ctx_with_bound(bound: u64) -> ToolCtx {
         let files = BTreeMap::from([
             (
                 "workflows/default.json".into(),
@@ -315,7 +1401,11 @@ mod tests {
             ),
             ("bad.json".into(), b"{not json".to_vec()),
         ]);
-        ToolCtx::new(16_384).with_repo(Arc::new(MockRepo { files }))
+        ToolCtx::new(bound).with_repo(Arc::new(MockRepo { files }))
+    }
+
+    fn mock_ctx() -> ToolCtx {
+        mock_ctx_with_bound(16_384)
     }
 
     #[test]
@@ -328,18 +1418,25 @@ mod tests {
         assert_eq!(name.status, ToolStatus::Ok, "{}", name.text);
         assert_eq!(name.text, "\"default\"");
 
+        let len = run(
+            &ctx,
+            r#"{"path":"workflows/default.json","filter":".items | length"}"#,
+        );
+        assert_eq!(len.status, ToolStatus::Ok, "{}", len.text);
+        assert_eq!(len.text, "5");
+
         let capped = run(
             &ctx,
             r#"{"path":"workflows/default.json","filter":".items[]","max_outputs":2}"#,
         );
         assert_eq!(capped.status, ToolStatus::Ok, "{}", capped.text);
-        assert_eq!(capped.text, "1\n2\n[outputs capped at 2 values]");
+        assert_eq!(capped.text, "1\n2\n[max_outputs limit of 2 reached]");
     }
 
     #[test]
-    fn blocks_env_stderr_debug_and_handles_runaway_stream() {
+    fn blocks_env_stderr_debug_halt_and_handles_runaway_stream() {
         let ctx = mock_ctx();
-        for blocked in ["env", "stderr", "debug"] {
+        for blocked in ["env", "stderr", "debug", "halt", "halt(0)", "halt_error"] {
             let attempt = run(
                 &ctx,
                 &format!(r#"{{"path":"workflows/default.json","filter":"{blocked}"}}"#),
@@ -357,7 +1454,62 @@ mod tests {
             r#"{"path":"workflows/default.json","filter":"range(1000000)","max_outputs":3}"#,
         );
         assert_eq!(huge_stream.status, ToolStatus::Ok, "{}", huge_stream.text);
-        assert_eq!(huge_stream.text, "0\n1\n2\n[outputs capped at 3 values]");
+        assert_eq!(
+            huge_stream.text,
+            "0\n1\n2\n[max_outputs limit of 3 reached]"
+        );
+    }
+
+    #[test]
+    fn stops_slow_aggregations_and_infinite_loops_synchronously() {
+        let ctx = mock_ctx();
+        for runaway in [
+            "[range(10000000)] | length",
+            "reduce range(10000000) as $i (0; . + $i)",
+            "until(false; .)",
+            "def spin: spin; spin",
+            "try ([range(10000000)]) catch \"escaped\"",
+            "\"a\" * 1000000000",
+        ] {
+            let started = Instant::now();
+            let out = run(
+                &ctx,
+                &serde_json::json!({
+                    "path": "workflows/default.json",
+                    "filter": runaway,
+                })
+                .to_string(),
+            );
+            let elapsed = started.elapsed();
+            assert_eq!(out.status, ToolStatus::Error, "{runaway}: {}", out.text);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "{runaway} took {elapsed:?}: {}",
+                out.text
+            );
+        }
+    }
+
+    #[test]
+    fn stops_pulling_after_max_outputs_without_evaluating_next_value() {
+        let ctx = mock_ctx();
+        let out = run(
+            &ctx,
+            r#"{"path":"workflows/default.json","filter":"1, error(\"second\")","max_outputs":1}"#,
+        );
+        assert_eq!(out.status, ToolStatus::Ok, "{}", out.text);
+        assert_eq!(out.text, "1\n[max_outputs limit of 1 reached]");
+    }
+
+    #[test]
+    fn returns_explicit_error_when_output_exceeds_plugin_collection_cap_under_large_grant() {
+        let ctx = mock_ctx_with_bound(2_000_000);
+        let out = run(
+            &ctx,
+            r#"{"path":"workflows/default.json","filter":"\"a\" * 1100000","max_outputs":1}"#,
+        );
+        assert_eq!(out.status, ToolStatus::Error, "{}", out.text);
+        assert!(out.text.contains("plugin collection cap"), "{}", out.text);
     }
 
     #[test]

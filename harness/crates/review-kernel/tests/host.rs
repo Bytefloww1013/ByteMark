@@ -767,3 +767,108 @@ fn tool_plugin_error_maps_to_tool_error_without_stopping_review() {
     assert_eq!(outcomes[0].status, ToolStatus::Error);
     assert!(outcomes[0].output.contains("tool exploded"));
 }
+
+#[test]
+fn unavailable_tool_errors_obey_kernel_output_bounds() {
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let huge_name = "q".repeat(20_000);
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![
+                ToolCall::new("c-unknown", huge_name, "{}"),
+                ToolCall::new("c-disabled", "read", "{}"),
+            ]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&seen_outcomes),
+    };
+    let registry = vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(EventCollector {
+                manifest: Manifest::new("collector", API_VERSION, []),
+                events: Arc::clone(&events),
+            })),
+        ),
+    ];
+    let host = Host::load(registry)
+        .unwrap()
+        .with_output_bounds(BTreeMap::from([("read".into(), 20)]));
+    host.review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+
+    let outcomes = &seen_outcomes.lock().unwrap()[1];
+    assert_eq!(outcomes.len(), 2);
+
+    // 20,000-byte unknown tool name is cut at DEFAULT_OUTPUT_BOUND and omits the untrusted name
+    // from the truncation note.
+    let unknown = &outcomes[0];
+    assert_eq!(unknown.call, "c-unknown");
+    assert_eq!(unknown.status, ToolStatus::Error);
+    let default_bound = config::DEFAULT_OUTPUT_BOUND as usize;
+    assert!(
+        unknown.output.len() < default_bound + 128,
+        "unknown tool output was not bounded: {} bytes",
+        unknown.output.len()
+    );
+    assert!(
+        unknown.output.contains(&format!(
+            "[output truncated at the {default_bound}-byte bound;"
+        )),
+        "{}",
+        &unknown.output[unknown.output.len().saturating_sub(120)..]
+    );
+
+    // Disabled known tool uses its configured 20-byte bound.
+    let disabled = &outcomes[1];
+    assert_eq!(disabled.call, "c-disabled");
+    assert_eq!(disabled.status, ToolStatus::Error);
+    assert!(
+        disabled
+            .output
+            .contains("[output truncated for `read` at the 20-byte bound;"),
+        "{}",
+        disabled.output
+    );
+
+    let events = events.lock().unwrap();
+    let unknown_event = events
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::ToolResult {
+                call,
+                bytes,
+                bytes_cut,
+                status,
+                ..
+            } if call == "c-unknown" => Some((*bytes, *bytes_cut, *status)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(unknown_event.0 > config::DEFAULT_OUTPUT_BOUND);
+    assert_eq!(
+        unknown_event.1,
+        unknown_event.0 - config::DEFAULT_OUTPUT_BOUND
+    );
+    assert_eq!(unknown_event.2, ToolStatus::Error);
+
+    let disabled_event = events
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::ToolResult {
+                call,
+                bytes,
+                bytes_cut,
+                status,
+                ..
+            } if call == "c-disabled" => Some((*bytes, *bytes_cut, *status)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(disabled_event.0 > 20);
+    assert_eq!(disabled_event.1, disabled_event.0 - 20);
+    assert_eq!(disabled_event.2, ToolStatus::Error);
+}

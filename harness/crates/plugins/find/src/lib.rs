@@ -3,12 +3,13 @@
 
 use globset::GlobBuilder;
 use plugin_api::{
-    API_VERSION, BoxFuture, Manifest, Plugin, PluginError, RepoEntryKind, RepoPath, Tool, ToolCall,
-    ToolCtx, ToolOutput,
+    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoEntryKind, RepoPath, Tool,
+    ToolCall, ToolCtx, ToolOutput,
 };
 use serde::Deserialize;
 
 pub const ID: &str = "find";
+pub const EFFECTS: &[Effect] = &[];
 
 const MAX_PATTERN_BYTES: usize = 1024;
 const DEFAULT_MAX_RESULTS: usize = 200;
@@ -30,7 +31,7 @@ pub struct FindTool {
 impl FindTool {
     pub fn new() -> Self {
         FindTool {
-            manifest: Manifest::new(ID, API_VERSION, []),
+            manifest: Manifest::new(ID, API_VERSION, EFFECTS.iter().copied()),
         }
     }
 }
@@ -189,10 +190,6 @@ mod tests {
 
         fn read_file(&self, _path: &RepoPath, _cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
             Ok(None)
-        }
-
-        fn read_blob(&self, _oid: &str, _cap: u64) -> Result<Vec<u8>, RepoReadError> {
-            Err(RepoReadError::Git("unused".into()))
         }
     }
 
