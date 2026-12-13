@@ -922,3 +922,164 @@ fn a_reserved_plugin_prints_as_not_built() {
         assert!(!line.contains(id), "{line}");
     }
 }
+
+/// A config run with the event recorder on, for the given answer. Returns the run and its
+/// events.
+fn review_with_events(
+    answer: &str,
+    files: &[(&str, &str, &str)],
+    env: &[(&str, &str)],
+) -> (Run, Vec<Value>) {
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer_file = dir.join("answer.md");
+    let events = dir.join("events.jsonl");
+    fs::write(&answer_file, answer).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--fake-events")
+        .arg(&events);
+    for (flag, name, text) in files {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        cmd.arg(flag).arg(path);
+    }
+    cmd.envs(env.iter().copied());
+    let run = Run {
+        out_dir: out,
+        output: cmd.output().unwrap(),
+    };
+    let events = fs::read_to_string(&events)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (run, events)
+}
+
+fn loaded_plugins(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|e| e["event"] == "plugin_loaded")
+        .map(|e| e["plugin"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn run_started_names_each_active_grant_and_no_value() {
+    let operator = "version: 1\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n    read: 1024\n";
+    let (run, events) = review_with_events(
+        &with_block(GOOD_BLOCK),
+        &[("--operator-config", "operator.yaml", operator)],
+        &[("RUST_LOG", "grant-value-59")],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert_eq!(events[0]["event"], "run_started");
+    // A bound that only lowers the kernel bound relaxes nothing, so it is not a grant.
+    assert_eq!(
+        events[0]["grants"],
+        serde_json::json!(["grants.env-allowlist.RUST_LOG", "grants.output-bounds.grep"])
+    );
+    let text = serde_json::to_string(&events).unwrap();
+    assert!(!text.contains("grant-value-59"), "{text}");
+    assert_eq!(
+        lines_with(&run, "bytemark-review: warning: grants.").len(),
+        2
+    );
+}
+
+#[test]
+fn turning_off_usage_log_stops_its_lines_and_leaves_the_review_unchanged() {
+    let usage = |run: &Run| lines_with(run, "bytemark-review: usage:");
+    let outputs = |run: &Run| {
+        ["result.json", "review-body.md"].map(|name| fs::read(run.out_dir.join(name)).unwrap())
+    };
+    let (on, on_events) = review_with_events(&with_block(GOOD_BLOCK), &[], &[]);
+    assert_eq!(on.code(), Some(0), "{}", on.stderr());
+    assert_eq!(usage(&on).len(), 1, "{}", on.stderr());
+    assert!(loaded_plugins(&on_events).contains(&"usage-log".to_string()));
+
+    // The operator turns it off, and a repo enable cannot turn it back on.
+    let (off, off_events) = review_with_events(
+        &with_block(GOOD_BLOCK),
+        &[
+            (
+                "--operator-config",
+                "operator.yaml",
+                "version: 1\nplugins:\n  observers:\n    disable: [usage-log]\n",
+            ),
+            (
+                "--repo-config",
+                "repo.yaml",
+                "version: 1\nplugins:\n  observers:\n    enable: [usage-log]\n",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(off.code(), Some(0), "{}", off.stderr());
+    assert_eq!(usage(&off), Vec::<String>::new(), "{}", off.stderr());
+    assert!(!loaded_plugins(&off_events).contains(&"usage-log".to_string()));
+    assert_eq!(outputs(&off), outputs(&on));
+}
+
+#[test]
+fn both_operator_sources_bind_secrets_before_any_test_file_is_read() {
+    let first = "first-binding-59";
+    let second = "second-binding-59";
+    let provider = |env: &str| {
+        format!(
+            "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: {env}\n"
+        )
+    };
+    let files = [
+        ("--action-inputs", "inputs.yaml", provider("FIRST_BINDING")),
+        (
+            "--operator-config",
+            "operator.yaml",
+            provider("SECOND_BINDING"),
+        ),
+    ];
+    let files: Vec<(&str, &str, &str)> = files
+        .iter()
+        .map(|(flag, name, text)| (*flag, *name, text.as_str()))
+        .collect();
+    let env = [("FIRST_BINDING", first), ("SECOND_BINDING", second)];
+
+    // The operator file replaces the inputs' provider, and both values stay secret in the
+    // events, while the review keeps them.
+    let block = format!(
+        r#"{{"merge_risk": 1, "findings": [{{"id": "F1", "file": "src/lib.rs", "severity": "low", "title": "t", "summary": "{first} {second}"}}]}}"#
+    );
+    let (run, events) = review_with_events(&with_block(&block), &files, &env);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let text = serde_json::to_string(&events).unwrap();
+    for value in [first, second] {
+        assert!(!text.contains(value), "{text}");
+        assert_eq!(lines_with(&run, value), Vec::<String>::new());
+    }
+    assert!(text.contains("[REDACTED] [REDACTED]"), "{text}");
+    let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
+    assert!(result.contains(&format!("{first} {second}")), "{result}");
+
+    // A fake answer that cannot be read names its path, and the path holds a bound value.
+    let dir = scratch();
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--out-dir")
+        .arg(dir.join("out"))
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(dir.join(format!("{second}.md")));
+    for (flag, name, text) in &files {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        cmd.arg(flag).arg(path);
+    }
+    let output = cmd.envs(env).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot read the fake answer"), "{stderr}");
+    assert!(stderr.contains("[REDACTED].md"), "{stderr}");
+    assert!(!stderr.contains(second), "{stderr}");
+}

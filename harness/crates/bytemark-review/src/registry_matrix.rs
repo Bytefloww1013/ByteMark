@@ -1,4 +1,5 @@
-//! FF-0003-7: turning off any one plugin leaves a working review.
+//! FF-0003-7: turning off any one plugin leaves a working review, and the host never loads it.
+//! The event recorder's `plugin_loaded` events show what the host loaded.
 //!
 //! The matrix reads the same `registry()` and `catalog()` that a run uses, so each plugin joins it
 //! when it joins the registry. `PluginSlot::config_kind` matches every slot, so a new kind of
@@ -138,20 +139,20 @@ fn ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review() {
             kind.key()
         );
     }
-    for (kind, id) in rows {
-        if is_required(kind, &id) {
-            check_required_row(kind, &id);
+    for (kind, id) in &rows {
+        if is_required(*kind, id) {
+            check_required_row(*kind, id);
         } else {
-            check_row(kind, &id);
+            check_row(*kind, id, &rows);
         }
     }
 }
 
-/// With the plugin off, the review still runs and exits 0.
-fn check_row(kind: PluginKind, id: &str) {
+/// With the plugin off, the review still runs and exits 0, and the host never loads it.
+fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) {
     let case = Case::new();
     let operator = case.file("operator.yaml", &disable(kind, id));
-    let args = case.args(Sources {
+    let mut args = case.args(Sources {
         operator_file: Some(operator),
         ..Sources::default()
     });
@@ -166,6 +167,9 @@ fn check_row(kind: PluginKind, id: &str) {
             .any(|e| e.config_kind() == Some(kind) && e.id() == Some(id)),
         "`{id}` is still active"
     );
+    // For the run, the recorder sees `plugin_loaded` for each plugin that the host loaded.
+    let events = case.dir.path().join("events.jsonl");
+    args.fake.events = Some(events.clone());
     let mut log = Vec::new();
     let result = run(
         &args,
@@ -183,6 +187,24 @@ fn check_row(kind: PluginKind, id: &str) {
         log.contains(&disabled),
         "the printed config lacks `{disabled}`:\n{log}"
     );
+    let loaded: BTreeSet<String> = fs::read_to_string(&events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["event"] == "plugin_loaded")
+        .map(|event| event["plugin"].as_str().unwrap().to_string())
+        .collect();
+    for (_, other) in rows {
+        // A required row is a reserved id until its plugin is built, so it cannot load.
+        let registered = !RESERVED
+            .iter()
+            .any(|(_, ids)| ids.contains(&other.as_str()));
+        assert_eq!(
+            loaded.contains(other),
+            other != id && registered,
+            "`{id}` off: `{other}` in {loaded:?}"
+        );
+    }
     let sink_left = id != plugin_json_file::ID;
     assert_eq!(matches!(wrote, Wrote::Files), sink_left, "`{id}` off");
     for name in [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE] {
