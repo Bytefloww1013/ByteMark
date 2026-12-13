@@ -152,11 +152,6 @@ fn safe_message(message: &str) -> String {
     out.trim().to_string()
 }
 
-/// Reads one layer's file: caps its size, checks `version`, then parses it strictly.
-pub(crate) fn read_file(source: &Source) -> Result<ReviewFile, ConfigError> {
-    parse_review_file(&read_text(source)?, source)
-}
-
 /// Reads one layer's file as text, after the size cap.
 pub(crate) fn read_text(source: &Source) -> Result<String, ConfigError> {
     let path = source.file().expect("a file source has a path");

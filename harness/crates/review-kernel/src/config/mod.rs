@@ -14,8 +14,11 @@ mod render;
 mod types;
 mod yaml;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+use crate::git::{ReadError, Repo, RepoPath};
 
 pub use catalog::Catalog;
 pub use merge::{Config, KindSets, Retry, Sourced};
@@ -93,12 +96,58 @@ impl fmt::Display for Source {
     }
 }
 
-/// The files to read. Each is optional; with none, the run uses the built-in defaults.
+/// The operator layer's files. Each is optional; with none, the run uses the built-in defaults.
+/// Repo config never comes from a local file: the kernel reads it from git, at the commit that
+/// [`Operator::read_repo`] selects.
 #[derive(Clone, Debug, Default)]
 pub struct Sources {
     pub operator_file: Option<PathBuf>,
     pub action_inputs: Option<PathBuf>,
-    pub repo_file: Option<PathBuf>,
+}
+
+/// What the harness knows about the pull request. Only operator-side input sets it, never repo
+/// config. The default is the safe one: an untrusted author on a fork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PullRequest {
+    /// The author is trusted on the base repository.
+    pub trusted_author: bool,
+    /// The PR head branch is in the base repository, not in a fork.
+    pub same_repo: bool,
+}
+
+/// The repo layer as the kernel read it: the file's text, the commit it came from, and the
+/// warnings that the choice of commit raises.
+#[derive(Clone, Debug)]
+pub struct RepoLayer {
+    side: RepoConfigSource,
+    file: Option<(Source, String)>,
+    notes: Vec<String>,
+}
+
+impl RepoLayer {
+    /// Repo config text that the caller already holds, as if read from the base commit.
+    pub fn from_text(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
+        RepoLayer {
+            side: RepoConfigSource::Base,
+            file: Some((Source::Repo(path.into()), text.into())),
+            notes: Vec::new(),
+        }
+    }
+
+    /// The commit that repo config came from, base or head.
+    pub fn side(&self) -> RepoConfigSource {
+        self.side
+    }
+
+    /// Whether the selected commit holds the repo config file.
+    pub fn has_file(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// The warnings that the choice of commit raises, such as the keys that the PR head changes.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
 }
 
 /// A config error. It names the file and the layer, and the key path when one applies.
@@ -169,15 +218,15 @@ pub struct Loaded {
 /// Reads each given file and merges the layers over the defaults that `catalog` gives. The
 /// first error stops the load. A caller that must know the credential bindings before it builds
 /// the catalog calls [`read_operator`] and [`Operator::merge`] instead.
-pub fn load(sources: &Sources, catalog: &Catalog) -> Loaded {
+pub fn load(sources: &Sources, repo: Option<RepoLayer>, catalog: &Catalog) -> Loaded {
     let operator = read_operator(sources);
     Loaded {
         credential_envs: operator.credential_envs.clone(),
-        config: operator.merge(catalog),
+        config: operator.merge(catalog, repo),
     }
 }
 
-/// The operator layer, read before anything else, and the repo file still to read.
+/// The operator layer, read before anything else. Repo config is not read yet.
 #[derive(Debug)]
 pub struct Operator {
     /// The credential variables that the operator file and the Action inputs bind, from each of
@@ -187,7 +236,6 @@ pub struct Operator {
     /// values from every line it prints.
     pub credential_envs: Vec<EnvName>,
     files: Vec<(Source, Result<ReviewFile, ConfigError>)>,
-    repo_file: Option<PathBuf>,
 }
 
 /// Reads the operator layer's two files, each once, and learns their credential bindings. Repo
@@ -223,25 +271,187 @@ pub fn read_operator(sources: &Sources) -> Operator {
     Operator {
         credential_envs,
         files,
-        repo_file: sources.repo_file.clone(),
     }
 }
 
 impl Operator {
-    /// Reads repo config and merges the layers over the defaults that `catalog` gives. The first
+    /// Merges the operator layer and `repo` over the defaults that `catalog` gives. The first
     /// error stops the merge.
-    pub fn merge(self, catalog: &Catalog) -> Result<Config, ConfigError> {
+    pub fn merge(self, catalog: &Catalog, repo: Option<RepoLayer>) -> Result<Config, ConfigError> {
         let mut files = Vec::with_capacity(3);
         for (source, file) in self.files {
             files.push((source, file?));
         }
-        if let Some(path) = self.repo_file {
-            let source = Source::Repo(path);
-            let file = yaml::read_file(&source)?;
-            files.push((source, file));
+        let mut notes = Vec::new();
+        if let Some(repo) = repo {
+            if let Some((source, text)) = repo.file {
+                let file = yaml::parse_review_file(&text, &source)?;
+                files.push((source, file));
+            }
+            notes = repo.notes;
         }
-        merge::merge(files, catalog, &self.credential_envs)
+        let mut config = merge::merge(files, catalog, &self.credential_envs)?;
+        config.repo_notes = notes;
+        Ok(config)
     }
+
+    /// The operator's `repo-config-source`: the operator file's value, else the Action inputs'
+    /// value, else `base`.
+    fn repo_config_source(&self) -> RepoConfigSource {
+        self.files
+            .iter()
+            .rev()
+            .find_map(|(_, file)| file.as_ref().ok()?.repo_config_source)
+            .unwrap_or(RepoConfigSource::Base)
+    }
+
+    /// Reads the repo config file at `path` from the commit that the operator layer selects.
+    ///
+    /// By default the file comes from the base commit. Under `repo-config-source: head`, it comes
+    /// from the PR head, but only for a trusted author on a same-repo pull request, and the layer
+    /// carries a warning that lists the keys that differ from the base commit. Otherwise the base
+    /// copy applies, with a warning that says why. A file that a commit does not hold is no repo
+    /// config. An operator file that failed to read stops the read before git runs.
+    pub fn read_repo(
+        &self,
+        repo: &Repo,
+        path: &RepoPath,
+        pull_request: PullRequest,
+    ) -> Result<RepoLayer, ConfigError> {
+        if let Some((_, Err(e))) = self.files.iter().find(|(_, file)| file.is_err()) {
+            return Err(e.clone());
+        }
+        let source = Source::Repo(PathBuf::from(path.as_str()));
+        let base = read_at(repo, path, RepoConfigSource::Base, &source)?;
+        let chosen = self.repo_config_source();
+        let head_applies = chosen == RepoConfigSource::Head
+            && pull_request.trusted_author
+            && pull_request.same_repo;
+        if !head_applies {
+            let mut notes = Vec::new();
+            if chosen == RepoConfigSource::Head {
+                let reason = match (pull_request.trusted_author, pull_request.same_repo) {
+                    (false, false) => {
+                        "the author is not trusted and the pull request is from a fork"
+                    }
+                    (false, true) => "the author is not trusted",
+                    _ => "the pull request is from a fork",
+                };
+                notes.push(format!(
+                    "`repo-config-source` is `head`, but {reason}, so repo config comes from the base commit {}",
+                    repo.base().short()
+                ));
+            }
+            return Ok(RepoLayer {
+                side: RepoConfigSource::Base,
+                file: base.map(|text| (source, text)),
+                notes,
+            });
+        }
+        let head = read_at(repo, path, RepoConfigSource::Head, &source)?;
+        let base_keys = match &base {
+            Some(text) => keys(&yaml::parse_review_file(text, &source).map_err(|mut e| {
+                e.message = format!(
+                    "{} (in the base commit's copy, which the PR head's copy is compared with)",
+                    e.message
+                );
+                e
+            })?),
+            None => BTreeMap::new(),
+        };
+        let head_keys = match &head {
+            Some(text) => keys(&yaml::parse_review_file(text, &source)?),
+            None => BTreeMap::new(),
+        };
+        let mut differ: Vec<&str> = base_keys
+            .keys()
+            .chain(head_keys.keys())
+            .filter(|key| base_keys.get(*key) != head_keys.get(*key))
+            .map(String::as_str)
+            .collect();
+        differ.sort_unstable();
+        differ.dedup();
+        let differ = if differ.is_empty() {
+            "no key differs from the base commit".to_string()
+        } else {
+            format!(
+                "the keys that differ from the base commit {}: {}",
+                repo.base().short(),
+                differ.join(", ")
+            )
+        };
+        let note = format!(
+            "repo config comes from the PR head commit {} because the operator set `repo-config-source: head`; {differ}",
+            repo.head().short()
+        );
+        Ok(RepoLayer {
+            side: RepoConfigSource::Head,
+            file: head.map(|text| (source, text)),
+            notes: vec![note],
+        })
+    }
+}
+
+/// Reads the repo config file at the base or the head commit, as text.
+fn read_at(
+    repo: &Repo,
+    path: &RepoPath,
+    side: RepoConfigSource,
+    source: &Source,
+) -> Result<Option<String>, ConfigError> {
+    let (bytes, commit) = match side {
+        RepoConfigSource::Base => (repo.read_base_file(path, MAX_FILE_BYTES), repo.base()),
+        RepoConfigSource::Head => (repo.read_head_file(path, MAX_FILE_BYTES), repo.head()),
+    };
+    let where_ = match side {
+        RepoConfigSource::Base => "base",
+        RepoConfigSource::Head => "PR head",
+    };
+    let bytes = bytes.map_err(|e| match e {
+        ReadError::TooLarge { .. } => ConfigError::file(source, e.to_string()),
+        e => ConfigError::file(
+            source,
+            format!(
+                "cannot read the file from the {where_} commit {}: {e}",
+                commit.short()
+            ),
+        ),
+    })?;
+    bytes
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| ConfigError::file(source, "the file is not valid UTF-8"))
+        })
+        .transpose()
+}
+
+/// Every key path in `file`, with its value. A map's keys count one by one; a list or a scalar
+/// is one value.
+fn keys(file: &ReviewFile) -> BTreeMap<String, serde_json::Value> {
+    fn walk(prefix: &str, value: serde_json::Value, out: &mut BTreeMap<String, serde_json::Value>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    let path = if prefix.is_empty() {
+                        key
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    walk(&path, value, out);
+                }
+            }
+            value => {
+                out.insert(prefix.to_string(), value);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(
+        "",
+        serde_json::to_value(file).expect("a parsed review file serializes"),
+        &mut out,
+    );
+    out
 }
 
 /// Parses one `review.yaml` text. `source` only labels the errors.

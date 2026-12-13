@@ -1,0 +1,473 @@
+//! The kernel's git service: it reads files at a commit and runs no repository code.
+//!
+//! ADR-0003 invariant 7 and FF-0003-6. The service runs only object-database plumbing
+//! (`rev-parse`, `ls-tree` and `cat-file blob`), never a command that reads the index or the
+//! work tree, and never `--filters` or `--textconv`. So no hook, no filter driver and no
+//! `core.fsmonitor` runs, whatever the repository's own config says. The command line also turns
+//! the hooks and `core.fsmonitor` off and allows no transport.
+//!
+//! Git gets an environment built from an allowlist: `PATH` from the harness process and fixed
+//! values. No provider credential, operator grant or stray `GIT_*` variable reaches it.
+//! Replace refs are ignored, so a `refs/replace/` entry cannot swap an object.
+//!
+//! The kernel resolves the base and head commits once, in [`Repo::resolve`]. Every other part of
+//! the harness gets that one [`Repo`] value and reads repo files at its base commit. Only the
+//! config loader reads the PR head, and only the repo config file, under the operator's
+//! `repo-config-source: head`.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The one environment variable that git inherits from the harness process. Nothing else passes.
+const INHERITED_ENV: &str = "PATH";
+
+/// The fixed environment of every git command.
+const FIXED_ENV: &[(&str, &str)] = &[
+    ("LC_ALL", "C"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_ATTR_NOSYSTEM", "1"),
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_LITERAL_PATHSPECS", "1"),
+];
+
+/// Config that the command line sets over the repository's own config.
+const FIXED_CONFIG: &[&str] = &[
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.untrackedCache=false",
+    "protocol.allow=never",
+];
+
+/// The most output the service reads from a `rev-parse` or an `ls-tree` command.
+const SMALL_OUTPUT: usize = 8 * 1024;
+
+/// A failure of the git service. The message is the service's own, never git's output, so it
+/// cannot quote repository text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitError(String);
+
+impl GitError {
+    fn new(message: impl Into<String>) -> Self {
+        GitError(message.into())
+    }
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GitError {}
+
+/// A full commit id that [`Repo::resolve`] produced. Nothing else makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitId(String);
+
+impl CommitId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The first 12 characters, for log lines.
+    pub fn short(&self) -> &str {
+        &self.0[..12]
+    }
+}
+
+impl fmt::Display for CommitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A path inside the repository: relative, with `/` between plain names. It names one exact
+/// tree entry, with no pattern, no `.` or `..` and no `.git`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoPath(String);
+
+impl RepoPath {
+    pub fn new(path: &str) -> Result<RepoPath, String> {
+        if path.is_empty() {
+            return Err("the repo path is empty".into());
+        }
+        if path.len() > 4096 {
+            return Err("the repo path is longer than 4096 bytes".into());
+        }
+        if path.chars().any(|c| c.is_control() || c == '\\') {
+            return Err("the repo path holds a control character or a backslash".into());
+        }
+        if path.starts_with('/') {
+            return Err("the repo path must be relative to the repository root".into());
+        }
+        for part in path.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(
+                    "the repo path must name plain names joined by `/`, with no empty, `.` or `..` part"
+                        .into(),
+                );
+            }
+            if part.eq_ignore_ascii_case(".git") {
+                return Err("the repo path must not name `.git`".into());
+            }
+        }
+        Ok(RepoPath(path.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RepoPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a file read found no content to use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// The file is larger than the cap. The service checked the size before it read the file.
+    TooLarge {
+        cap: u64,
+    },
+    /// The entry exists, but it is not a regular file.
+    NotAFile(&'static str),
+    Git(GitError),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::TooLarge { cap } => write!(f, "the file is larger than the {cap}-byte cap"),
+            ReadError::NotAFile(what) => write!(f, "it is {what}, not a regular file"),
+            ReadError::Git(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<GitError> for ReadError {
+    fn from(error: GitError) -> Self {
+        ReadError::Git(error)
+    }
+}
+
+/// A repository opened for reading.
+#[derive(Clone, Debug)]
+pub struct Git {
+    git_dir: PathBuf,
+    path_env: Option<OsString>,
+}
+
+impl Git {
+    /// Opens the repository whose work tree or bare directory is `dir`. Git does not look in
+    /// the directories above `dir`, so a directory inside some other repository is refused.
+    pub fn open(dir: &Path) -> Result<Git, GitError> {
+        let dir = std::fs::canonicalize(dir)
+            .map_err(|_| GitError::new("the repository directory cannot be resolved"))?;
+        let path_env = std::env::var_os(INHERITED_ENV);
+        let mut command = base_command(path_env.as_ref(), &dir);
+        if let Some(parent) = dir.parent() {
+            command.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+        command.args(["rev-parse", "--absolute-git-dir"]);
+        let out = run(command, SMALL_OUTPUT)
+            .map_err(|_| GitError::new("git cannot open the directory as a repository"))?;
+        let git_dir = path_from_line(&out)
+            .ok_or_else(|| GitError::new("git cannot open the directory as a repository"))?;
+        Ok(Git { git_dir, path_env })
+    }
+
+    /// A git command on this repository, with the allowlisted environment and fixed config.
+    fn command(&self) -> Command {
+        let mut command = base_command(self.path_env.as_ref(), &self.git_dir);
+        let mut dir = OsString::from("--git-dir=");
+        dir.push(&self.git_dir);
+        command.arg(dir);
+        command
+    }
+
+    /// Resolves `rev` to the full id of a commit. Only [`Repo::resolve`] calls it.
+    fn resolve(&self, what: &str, rev: &str) -> Result<CommitId, GitError> {
+        if rev.is_empty() || rev.chars().any(char::is_control) {
+            return Err(GitError::new(format!(
+                "the {what} revision is empty or holds a control character"
+            )));
+        }
+        let mut command = self.command();
+        command
+            .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+            .arg(format!("{rev}^{{commit}}"));
+        let not_found = || GitError::new(format!("the {what} revision does not name a commit"));
+        let out = run(command, SMALL_OUTPUT).map_err(|_| not_found())?;
+        let id = std::str::from_utf8(&out)
+            .map(str::trim_end)
+            .map_err(|_| not_found())?;
+        let hex = id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        if !hex || !(id.len() == 40 || id.len() == 64) {
+            return Err(not_found());
+        }
+        Ok(CommitId(id.to_string()))
+    }
+
+    /// Reads the regular file at `path` in `commit`. `Ok(None)` when the commit has no entry at
+    /// that exact path. The size is checked against `cap` before any content is read.
+    fn read_file(
+        &self,
+        commit: &CommitId,
+        path: &RepoPath,
+        cap: u64,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let mut command = self.command();
+        command
+            .args(["ls-tree", "-l", "-z", "--full-tree"])
+            .arg(commit.as_str())
+            .arg("--")
+            .arg(path.as_str());
+        let listing = run(command, SMALL_OUTPUT)
+            .map_err(|_| GitError::new("git cannot list the file in the commit"))?;
+        let Some(entry) = parse_entry(&listing, path)? else {
+            return Ok(None);
+        };
+        match (entry.mode.as_str(), entry.kind.as_str()) {
+            ("100644" | "100755", "blob") => {}
+            ("120000", _) => return Err(ReadError::NotAFile("a symbolic link")),
+            (_, "tree") => return Err(ReadError::NotAFile("a directory")),
+            (_, "commit") => return Err(ReadError::NotAFile("a submodule")),
+            _ => return Err(ReadError::NotAFile("an unknown kind of entry")),
+        }
+        if entry.size > cap {
+            return Err(ReadError::TooLarge { cap });
+        }
+        let mut command = self.command();
+        command.args(["cat-file", "blob"]).arg(&entry.oid);
+        let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
+        let content = run(command, cap_bytes).map_err(|e| match e {
+            RunError::TooLarge => ReadError::TooLarge { cap },
+            RunError::Failed => ReadError::Git(GitError::new("git cannot read the file")),
+        })?;
+        Ok(Some(content))
+    }
+}
+
+/// The repository under review, bound to the base and head commits that the kernel resolved
+/// once. The config loader, the git service and, later, the diff tool all take this one value.
+#[derive(Clone, Debug)]
+pub struct Repo {
+    git: Git,
+    base: CommitId,
+    head: CommitId,
+}
+
+impl Repo {
+    /// Resolves the base and head revisions to commit ids, once for the whole run.
+    pub fn resolve(git: Git, base: &str, head: &str) -> Result<Repo, GitError> {
+        let base = git.resolve("base", base)?;
+        let head = git.resolve("head", head)?;
+        Ok(Repo { git, base, head })
+    }
+
+    /// The base commit. Repo config, profiles, prompts and repo plugins load from it.
+    pub fn base(&self) -> &CommitId {
+        &self.base
+    }
+
+    /// The PR head commit.
+    pub fn head(&self) -> &CommitId {
+        &self.head
+    }
+
+    /// Reads a repo file at the base commit. Profiles, prompts and repo plugins load through
+    /// this method, so they always come from the base commit.
+    pub fn read_base_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, ReadError> {
+        self.git.read_file(&self.base, path, cap)
+    }
+
+    /// Reads a file at the PR head. Only the config loader calls it, for the repo config file
+    /// under `repo-config-source: head`.
+    pub(crate) fn read_head_file(
+        &self,
+        path: &RepoPath,
+        cap: u64,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        self.git.read_file(&self.head, path, cap)
+    }
+}
+
+/// A git command with the allowlisted environment and the fixed config, run in `dir`.
+fn base_command(path_env: Option<&OsString>, dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.env_clear();
+    if let Some(path) = path_env {
+        command.env(INHERITED_ENV, path);
+    }
+    command.envs(FIXED_ENV.iter().copied());
+    command.current_dir(dir);
+    command.arg("--no-pager");
+    for setting in FIXED_CONFIG {
+        command.args(["-c", setting]);
+    }
+    command
+}
+
+enum RunError {
+    TooLarge,
+    Failed,
+}
+
+/// Runs `command` and returns its standard output, read up to `cap` bytes. Longer output kills
+/// the command. Its standard error is discarded, so no git message reaches a log.
+fn run(mut command: Command, cap: usize) -> Result<Vec<u8>, RunError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|_| RunError::Failed)?;
+    let mut out = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let read = child
+        .stdout
+        .take()
+        .map(|stdout| stdout.take(limit).read_to_end(&mut out));
+    if out.len() > cap {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(RunError::TooLarge);
+    }
+    let status = child.wait().map_err(|_| RunError::Failed)?;
+    match read {
+        Some(Ok(_)) if status.success() => Ok(out),
+        _ => Err(RunError::Failed),
+    }
+}
+
+fn path_from_line(out: &[u8]) -> Option<PathBuf> {
+    let line = out.strip_suffix(b"\n")?;
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(line))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(std::str::from_utf8(line).ok()?);
+    path.is_absolute().then_some(path)
+}
+
+struct Entry {
+    mode: String,
+    kind: String,
+    oid: String,
+    size: u64,
+}
+
+/// Reads the one `ls-tree -l -z` entry for `path`. An entry under any other name is an error,
+/// so a pattern can never match a different file.
+fn parse_entry(listing: &[u8], path: &RepoPath) -> Result<Option<Entry>, GitError> {
+    let bad = || GitError::new("git listed the file in an unexpected form");
+    let mut records = listing.split(|&b| b == 0).filter(|r| !r.is_empty());
+    let Some(record) = records.next() else {
+        return Ok(None);
+    };
+    if records.next().is_some() {
+        return Err(bad());
+    }
+    let record = std::str::from_utf8(record).map_err(|_| bad())?;
+    let (meta, name) = record.split_once('\t').ok_or_else(bad)?;
+    if name != path.as_str() {
+        return Err(bad());
+    }
+    let mut fields = meta.split_whitespace();
+    let (Some(mode), Some(kind), Some(oid), Some(size), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(bad());
+    };
+    if !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    // A tree or a submodule lists `-` as its size.
+    let size = if size == "-" {
+        0
+    } else {
+        size.parse().map_err(|_| bad())?
+    };
+    Ok(Some(Entry {
+        mode: mode.to_string(),
+        kind: kind.to_string(),
+        oid: oid.to_string(),
+        size,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repo_path_names_one_exact_entry() {
+        for good in [
+            "review.yaml",
+            ".github/bytemark/review.yaml",
+            "a b/c.md",
+            "-x.yaml",
+        ] {
+            assert!(RepoPath::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../review.yaml",
+            "a/../b",
+            "./review.yaml",
+            "a//b",
+            "a/",
+            ".git/config",
+            "x/.GIT/config",
+            "a\\b",
+            "a\nb",
+        ] {
+            assert!(RepoPath::new(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_under_another_name_is_refused() {
+        let path = RepoPath::new("review.yaml").unwrap();
+        let one = b"100644 blob 0123abcd      90\treview.yaml\0";
+        let entry = parse_entry(one, &path).unwrap().unwrap();
+        assert_eq!((entry.mode.as_str(), entry.size), ("100644", 90));
+        assert!(parse_entry(b"", &path).unwrap().is_none());
+        assert!(parse_entry(b"100644 blob 0123abcd 9\tother.yaml\0", &path).is_err());
+        let two = b"100644 blob 0123abcd 9\treview.yaml\x00100644 blob 0123abcd 9\treview.yaml\0";
+        assert!(parse_entry(two, &path).is_err());
+    }
+
+    #[test]
+    fn git_gets_only_the_allowlisted_environment() {
+        let command = base_command(Some(&OsString::from("/usr/bin")), Path::new("/"));
+        let names: Vec<String> = command
+            .get_envs()
+            .filter(|(_, v)| v.is_some())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        let mut allowed = vec![INHERITED_ENV];
+        allowed.extend(FIXED_ENV.iter().map(|(k, _)| *k));
+        for name in &names {
+            assert!(allowed.contains(&name.as_str()), "{name}");
+        }
+    }
+}

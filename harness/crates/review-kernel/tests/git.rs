@@ -1,0 +1,332 @@
+//! The git service and the choice of the repo config commit, through the kernel's public API.
+//! FF-0003-5 starts here: repo files load from the base commit, and under
+//! `repo-config-source: head` only the config file comes from the PR head, and only for a
+//! trusted author on a same-repo pull request.
+
+#![cfg(unix)]
+
+#[path = "support/git_fixture.rs"]
+mod git_fixture;
+
+use std::fs;
+use std::path::Path;
+
+use git_fixture::{Fixture, commit, git, init};
+use review_kernel::config::{
+    self, Catalog, Config, ConfigError, MAX_FILE_BYTES, PluginKind, PullRequest, RepoConfigSource,
+    RepoLayer, Sources,
+};
+use review_kernel::git::{ReadError, RepoPath};
+use review_kernel::{Git, Repo};
+
+fn catalog() -> Catalog {
+    let mut catalog = Catalog::default();
+    catalog.add(PluginKind::Tools, "shell");
+    catalog.add(PluginKind::Filters, "schema");
+    catalog.require(PluginKind::Filters, "schema");
+    catalog
+}
+
+fn repo(dir: &Path, base: &str, head: &str) -> Repo {
+    Repo::resolve(Git::open(dir).unwrap(), base, head).unwrap()
+}
+
+fn path(text: &str) -> RepoPath {
+    RepoPath::new(text).unwrap()
+}
+
+fn operator(dir: &Path, text: Option<&str>) -> config::Operator {
+    let file = text.map(|text| {
+        let file = dir.join("operator.yaml");
+        fs::write(&file, text).unwrap();
+        file
+    });
+    config::read_operator(&Sources {
+        operator_file: file,
+        ..Sources::default()
+    })
+}
+
+const HEAD_MODE: &str = "version: 1\nrepo-config-source: head\n";
+const TRUSTED_SAME_REPO: PullRequest = PullRequest {
+    trusted_author: true,
+    same_repo: true,
+};
+
+/// Reads the repo layer and merges it. The layer's side, its warnings and the merged config.
+fn select(
+    fixture: &Fixture,
+    head: &str,
+    operator_text: Option<&str>,
+    pull_request: PullRequest,
+) -> Result<(RepoLayer, Config), ConfigError> {
+    let repo = repo(&fixture.repo, &fixture.base, head);
+    let operator = operator(&fixture.root, operator_text);
+    let layer = operator.read_repo(&repo, &path("review.yaml"), pull_request)?;
+    let config = operator.merge(&catalog(), Some(layer.clone()))?;
+    Ok((layer, config))
+}
+
+#[test]
+fn ff_0003_5_repo_files_and_config_come_from_the_base_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path());
+    let resends = |config: &Config| config.retry.resends_per_request.value;
+    let shell_off = |config: &Config| !config.is_active(PluginKind::Tools, "shell");
+
+    // Profiles, prompts and plugins: the one reader that other services get reads the base.
+    let pinned = repo(&fixture.repo, "main", "topic");
+    assert_eq!(pinned.base().as_str(), fixture.base);
+    assert_eq!(pinned.head().as_str(), fixture.invalid);
+    for file in git_fixture::OTHER_FILES {
+        let text = pinned.read_base_file(&path(file), MAX_FILE_BYTES).unwrap();
+        assert_eq!(text.as_deref(), Some(&b"base\n"[..]), "{file}");
+    }
+
+    // By default, the base copy applies, whoever the author is.
+    for pr in [PullRequest::default(), TRUSTED_SAME_REPO] {
+        let (layer, config) = select(&fixture, &fixture.head, None, pr).unwrap();
+        assert_eq!(layer.side(), RepoConfigSource::Base);
+        assert_eq!(resends(&config), 1);
+        assert!(!shell_off(&config));
+        assert!(layer.notes().is_empty(), "{:?}", layer.notes());
+    }
+
+    // Under `head`, a trusted same-repo author gets the head copy, and a warning lists the keys
+    // that differ: one changed and one added, never a value.
+    let (layer, config) =
+        select(&fixture, &fixture.head, Some(HEAD_MODE), TRUSTED_SAME_REPO).unwrap();
+    assert_eq!(layer.side(), RepoConfigSource::Head);
+    assert_eq!(resends(&config), 0);
+    assert!(shell_off(&config));
+    let [note] = layer.notes() else {
+        panic!("{:?}", layer.notes())
+    };
+    let short = |sha: &str| sha[..12].to_string();
+    for part in [
+        format!("PR head commit {}", short(&fixture.head)),
+        format!(
+            "the keys that differ from the base commit {}: models.retry.resends-per-request, plugins.tools.disable",
+            short(&fixture.base)
+        ),
+    ] {
+        assert!(note.contains(&part), "`{note}` lacks `{part}`");
+    }
+    assert!(config.warnings().contains(note));
+
+    // For a fork or an untrusted author, the base config applies, with a warning that says why.
+    for (pr, reason) in [
+        (
+            PullRequest {
+                trusted_author: true,
+                same_repo: false,
+            },
+            "the pull request is from a fork",
+        ),
+        (
+            PullRequest {
+                trusted_author: false,
+                same_repo: true,
+            },
+            "the author is not trusted",
+        ),
+        (
+            PullRequest::default(),
+            "the author is not trusted and the pull request is from a fork",
+        ),
+    ] {
+        let (layer, config) = select(&fixture, &fixture.head, Some(HEAD_MODE), pr).unwrap();
+        assert_eq!(layer.side(), RepoConfigSource::Base, "{reason}");
+        assert_eq!(resends(&config), 1, "{reason}");
+        assert!(!shell_off(&config), "{reason}");
+        let [note] = layer.notes() else {
+            panic!("{:?}", layer.notes())
+        };
+        assert!(note.contains(reason), "`{note}` lacks `{reason}`");
+    }
+
+    // Under `head`, a PR head config that names a process plugin fails with the key and the file.
+    let e = select(
+        &fixture,
+        &fixture.invalid,
+        Some(HEAD_MODE),
+        TRUSTED_SAME_REPO,
+    )
+    .unwrap_err();
+    assert_eq!(e.path.as_deref(), Some("plugins.load[0].process"), "{e}");
+    assert_eq!(e.source.file(), Some(Path::new("review.yaml")), "{e}");
+    assert!(e.message.contains("names a process plugin"), "{e}");
+    // The same file in the base commit fails the same way under the default.
+    let invalid_base = repo(&fixture.repo, &fixture.invalid, &fixture.invalid);
+    let e = operator(&fixture.root, None)
+        .read_repo(&invalid_base, &path("review.yaml"), PullRequest::default())
+        .and_then(|layer| operator(&fixture.root, None).merge(&catalog(), Some(layer)))
+        .unwrap_err();
+    assert_eq!(e.path.as_deref(), Some("plugins.load[0].process"), "{e}");
+}
+
+#[test]
+fn a_head_config_that_adds_or_removes_the_file_lists_every_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let empty = commit(&repo_dir, &[], "empty");
+    let added = commit(
+        &repo_dir,
+        &[("review.yaml", Some(git_fixture::BASE_CONFIG))],
+        "add",
+    );
+    let removed = commit(&repo_dir, &[("review.yaml", None)], "remove");
+    let read = |base: &str, head: &str| {
+        let repo = repo(&repo_dir, base, head);
+        operator(&root, Some(HEAD_MODE))
+            .read_repo(&repo, &path("review.yaml"), TRUSTED_SAME_REPO)
+            .unwrap()
+    };
+    let keys = "models.retry.resends-per-request, version";
+    let layer = read(&empty, &added);
+    assert!(layer.has_file());
+    assert!(layer.notes()[0].ends_with(keys), "{:?}", layer.notes());
+    let layer = read(&added, &removed);
+    assert!(!layer.has_file());
+    assert!(layer.notes()[0].ends_with(keys), "{:?}", layer.notes());
+    let layer = read(&added, &added);
+    assert!(
+        layer.notes()[0].ends_with("no key differs from the base commit"),
+        "{:?}",
+        layer.notes()
+    );
+    // With no file at the base commit, the default run has no repo config.
+    let pinned = repo(&repo_dir, &empty, &added);
+    let layer = operator(&root, None)
+        .read_repo(&pinned, &path("review.yaml"), TRUSTED_SAME_REPO)
+        .unwrap();
+    assert!(!layer.has_file());
+}
+
+#[test]
+fn an_invalid_base_copy_fails_under_head_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let base = commit(
+        &repo_dir,
+        &[("review.yaml", Some(git_fixture::INVALID_CONFIG))],
+        "base",
+    );
+    let head = commit(
+        &repo_dir,
+        &[("review.yaml", Some(git_fixture::BASE_CONFIG))],
+        "head",
+    );
+    let e = operator(&root, Some(HEAD_MODE))
+        .read_repo(
+            &repo(&repo_dir, &base, &head),
+            &path("review.yaml"),
+            TRUSTED_SAME_REPO,
+        )
+        .unwrap_err();
+    assert_eq!(e.path.as_deref(), Some("plugins.load[0].process"), "{e}");
+    assert!(e.message.contains("in the base commit's copy"), "{e}");
+}
+
+#[test]
+fn the_service_reads_one_exact_regular_file_under_the_size_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let big = "#".repeat(MAX_FILE_BYTES as usize + 1);
+    let sha = commit(
+        &repo_dir,
+        &[
+            ("dir/file.md", Some("text\n")),
+            ("big.yaml", Some(&big)),
+            ("-dash.md", Some("dash\n")),
+        ],
+        "files",
+    );
+    std::os::unix::fs::symlink("dir/file.md", repo_dir.join("link.md")).unwrap();
+    let sha_link = commit(&repo_dir, &[], "link");
+    let pinned = repo(&repo_dir, &sha, &sha_link);
+    let read = |p: &str| pinned.read_base_file(&path(p), MAX_FILE_BYTES);
+    assert_eq!(
+        read("dir/file.md").unwrap().as_deref(),
+        Some(&b"text\n"[..])
+    );
+    assert_eq!(read("-dash.md").unwrap().as_deref(), Some(&b"dash\n"[..]));
+    assert_eq!(read("missing.md").unwrap(), None);
+    // A pattern matches nothing: the path is literal.
+    assert_eq!(read("dir/*.md").unwrap(), None);
+    assert_eq!(read("dir").unwrap_err(), ReadError::NotAFile("a directory"));
+    assert_eq!(
+        read("big.yaml").unwrap_err(),
+        ReadError::TooLarge {
+            cap: MAX_FILE_BYTES
+        }
+    );
+    let linked = Repo::resolve(Git::open(&repo_dir).unwrap(), &sha_link, &sha_link).unwrap();
+    assert_eq!(
+        linked
+            .read_base_file(&path("link.md"), MAX_FILE_BYTES)
+            .unwrap_err(),
+        ReadError::NotAFile("a symbolic link")
+    );
+}
+
+#[test]
+fn replace_refs_cannot_swap_the_base_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let base = commit(&repo_dir, &[("review.yaml", Some("base\n"))], "base");
+    let original = git(&repo_dir, &["rev-parse", "HEAD:review.yaml"]);
+    fs::write(root.join("swap"), "swapped\n").unwrap();
+    let swap = git(&repo_dir, &["hash-object", "-w", "../swap"]);
+    git(&repo_dir, &["replace", &original, &swap]);
+    // Plain git follows the replace ref.
+    assert_eq!(git(&repo_dir, &["cat-file", "blob", &original]), "swapped");
+    let pinned = repo(&repo_dir, &base, &base);
+    assert_eq!(
+        pinned
+            .read_base_file(&path("review.yaml"), MAX_FILE_BYTES)
+            .unwrap()
+            .as_deref(),
+        Some(&b"base\n"[..])
+    );
+}
+
+#[test]
+fn open_and_resolve_refuse_what_they_cannot_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let sha = commit(&repo_dir, &[("a.md", Some("a\n"))], "a");
+    // A directory inside the work tree is not the repository.
+    fs::create_dir_all(repo_dir.join("sub")).unwrap();
+    assert!(Git::open(&repo_dir.join("sub")).is_err());
+    assert!(Git::open(&root.join("missing")).is_err());
+    let git = Git::open(&repo_dir).unwrap();
+    for bad in [
+        "",
+        "nope",
+        "--all",
+        "a.md",
+        &format!("{sha}:a.md"),
+        "main\n",
+    ] {
+        let e = Repo::resolve(git.clone(), bad, "main").unwrap_err();
+        assert!(
+            e.to_string().starts_with("the base revision"),
+            "{bad:?}: {e}"
+        );
+    }
+    let tree = git_fixture::git(&repo_dir, &["rev-parse", "HEAD^{tree}"]);
+    assert!(Repo::resolve(git.clone(), "main", &tree).is_err());
+    let repo = Repo::resolve(git, "main", "HEAD").unwrap();
+    assert_eq!((repo.base().as_str(), repo.head().as_str()), (&*sha, &*sha));
+}

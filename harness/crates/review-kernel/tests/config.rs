@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use review_kernel::config::{
     self, Catalog, Config, ConfigError, DEFAULT_OUTPUT_BOUND, Duration, Loaded, MAX_FILE_BYTES,
-    PluginKind, Source, Sources,
+    PluginKind, RepoLayer, Source, Sources,
 };
 
 /// A catalog like the binary's: the spec's v1 plugins, with `budget` and `schema` required.
@@ -70,9 +70,9 @@ impl Layers<'_> {
         let sources = Sources {
             action_inputs: self.inputs.map(|t| dir.file("inputs.yaml", t)),
             operator_file: self.operator.map(|t| dir.file("operator.yaml", t)),
-            repo_file: self.repo.map(|t| dir.file("repo.yaml", t)),
         };
-        let loaded = config::load(&sources, &catalog());
+        let repo = self.repo.map(|t| RepoLayer::from_text("repo.yaml", t));
+        let loaded = config::load(&sources, repo, &catalog());
         (dir, loaded)
     }
 
@@ -116,7 +116,7 @@ const INPUTS: &str = "operator layer, Action inputs";
 
 #[test]
 fn no_files_give_the_built_in_defaults() {
-    let config = config::load(&Sources::default(), &catalog())
+    let config = config::load(&Sources::default(), None, &catalog())
         .config
         .unwrap();
     assert_eq!(config, Config::defaults(&catalog()));
@@ -589,7 +589,7 @@ fn a_missing_file_names_the_file_and_the_layer() {
         operator_file: Some(PathBuf::from("/nonexistent/review.yaml")),
         ..Default::default()
     };
-    let e = config::load(&sources, &catalog()).config.unwrap_err();
+    let e = config::load(&sources, None, &catalog()).config.unwrap_err();
     assert_eq!(
         e.to_string(),
         "/nonexistent/review.yaml (operator layer, operator file): cannot open the file: it does not exist"
@@ -625,9 +625,9 @@ fn the_printed_config_names_the_layer_of_each_value() {
         "plugins.tools.disable: shell  # {dir}/inputs.yaml (operator layer, Action inputs)".to_string(),
         "models.retry.resends-per-run: 4  # {dir}/operator.yaml (operator layer, operator file)".to_string(),
         "models.retry.resends-per-request: 2  # built-in defaults".to_string(),
-        "settings.budget.run-time: 10m  # {dir}/repo.yaml (repo layer)".to_string(),
-        "plugins.load.profile: p.md  # {dir}/repo.yaml (repo layer)".to_string(),
-        "plugins.filters.order: in-diff, schema  # {dir}/repo.yaml (repo layer)".to_string(),
+        "settings.budget.run-time: 10m  # repo.yaml (repo layer)".to_string(),
+        "plugins.load.profile: p.md  # repo.yaml (repo layer)".to_string(),
+        "plugins.filters.order: in-diff, schema  # repo.yaml (repo layer)".to_string(),
         "providers.opencode: https://opencode.ai/inference, credential from $OPENCODE_API_KEY  # {dir}/operator.yaml (operator layer, operator file)".to_string(),
         "plugins.guards.require: budget  # built-in defaults".to_string(),
     ];
