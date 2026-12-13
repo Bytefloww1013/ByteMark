@@ -114,7 +114,7 @@ fn load_error(form: Form, id: &str, api: u32, effects: &[Effect]) -> String {
 #[test]
 fn a_matching_manifest_loads() {
     assert!(load_one(Form::BuiltIn, "ok", API_VERSION, &[]).is_ok());
-    assert!(load_one(Form::Declarative, "reads", API_VERSION, &[Effect::Read]).is_ok());
+    assert!(load_one(Form::Declarative, "data", API_VERSION, &[]).is_ok());
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn a_mismatched_api_names_the_plugin_and_both_numbers() {
 fn write_exec_and_net_fail_to_load_in_every_form() {
     for form in [Form::BuiltIn, Form::Declarative] {
         for effect in [Effect::Write, Effect::Exec, Effect::Net] {
-            let message = load_error(form, "greedy", API_VERSION, &[Effect::Read, effect]);
+            let message = load_error(form, "greedy", API_VERSION, &[effect]);
             assert_eq!(
                 message,
                 format!(

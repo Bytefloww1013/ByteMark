@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use plugin_api::{Form, Request};
+use plugin_api::{Form, PluginError, Request};
 use review_kernel::{Host, PluginSlot, Registered, RunError};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
@@ -126,7 +126,13 @@ fn run(args: &Args) -> Result<(), (u8, String)> {
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?;
     match host.review(&args.provider, &Request::default(), &args.out_dir) {
         Ok(_) => Ok(()),
-        Err(e @ RunError::UnknownProvider(_)) => Err(invalid(e.to_string())),
+        Err(e @ RunError::UnknownProvider(_))
+        | Err(
+            e @ RunError::Plugin {
+                error: PluginError::Config(_),
+                ..
+            },
+        ) => Err(invalid(format!("the review failed: {e}"))),
         Err(e) => Err((EXIT_REVIEW_FAILED, format!("the review failed: {e}"))),
     }
 }

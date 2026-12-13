@@ -107,16 +107,12 @@ pub fn check_manifest(manifest: &Manifest, _form: Form) -> Result<(), LoadError>
             supported: API_VERSION,
         });
     }
-    for &effect in &manifest.effects {
-        match effect {
-            Effect::Read => {}
-            _ => {
-                return Err(LoadError::ForbiddenEffect {
-                    plugin: manifest.id.clone(),
-                    effect,
-                });
-            }
-        }
+    if let Some(&effect) = manifest.effects.first() {
+        // No v1 grant allows write, exec or net, and sandboxed-exec waits for the sandbox service.
+        return Err(LoadError::ForbiddenEffect {
+            plugin: manifest.id.clone(),
+            effect,
+        });
     }
     Ok(())
 }

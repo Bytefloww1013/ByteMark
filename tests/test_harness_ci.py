@@ -28,6 +28,8 @@ SELECTOR = ROOT / ".github" / "scripts" / "harness_select.py"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 RUN_IF = "steps.selector.outputs.run == 'true'"
 PR_TYPES = ["opened", "synchronize", "reopened", "edited"]
+SELECTOR_RUN = "python3 .github/scripts/harness_select.py"
+SELECTOR_ENV = {"PR_BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
 GIT_ENV = {
     **os.environ,
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -308,6 +310,8 @@ def workflow_problems(workflow: dict[Any, Any]) -> list[str]:
         problems.append("the checkout step has an if")
     if selector.get("id") != "selector" or ".github/scripts/harness_select.py" not in str(selector.get("run", "")):
         problems.append("the second step must be the selector, with id selector")
+    if selector.get("run") != SELECTOR_RUN or selector.get("env") != SELECTOR_ENV:
+        problems.append("the selector step must run the selector script with only PR_BASE_SHA from the event")
     if "if" in selector:
         problems.append("the selector step has an if")
     for i, step in enumerate(steps):
@@ -385,6 +389,12 @@ class WorkflowValueTests(unittest.TestCase):
 
     def test_step_conditions_fail_unless_exact(self) -> None:
         cases = {
+            "selector base from the head": lambda w: w["jobs"]["harness"]["steps"][1]["env"].update(
+                PR_BASE_SHA="${{ github.event.pull_request.head.sha }}"
+            ),
+            "selector output forced": lambda w: w["jobs"]["harness"]["steps"][1].update(
+                run='echo "run=false" >> "$GITHUB_OUTPUT"'
+            ),
             "selector if": lambda w: w["jobs"]["harness"]["steps"][1].update({"if": "github.event_name == 'push'"}),
             "continue-on-error": lambda w: w["jobs"]["harness"]["steps"][2].update({"continue-on-error": True}),
             "missing if": lambda w: w["jobs"]["harness"]["steps"][3].pop("if"),

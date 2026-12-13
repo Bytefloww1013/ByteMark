@@ -218,7 +218,7 @@ Callers on the moving `@v2` tag get these changes without editing their workflow
 
 ## Local verification
 
-Run the compile check and full Python test suite (PyYAML is required only for `tests/test_action_wiring.py`, and jsonschema only for `tests/test_result_schema.py`):
+Run the compile check and full Python test suite (PyYAML is required only for `tests/test_action_wiring.py` and `tests/test_harness_ci.py`, and jsonschema only for `tests/test_result_schema.py`):
 
 ```bash
 python3 -m compileall -q bytemark scripts skills tests .github/scripts harness/scripts

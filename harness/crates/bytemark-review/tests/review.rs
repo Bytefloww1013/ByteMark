@@ -210,3 +210,26 @@ fn an_unknown_provider_exits_2_and_writes_nothing() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no provider has the id `nope`"));
     assert!(!dir.join("out").exists());
 }
+
+#[test]
+fn an_output_directory_that_cannot_be_created_exits_2_and_writes_nothing() {
+    let dir = scratch();
+    let answer_file = dir.join("answer.md");
+    fs::write(&answer_file, with_block(GOOD_BLOCK)).unwrap();
+    let blocker = dir.join("not-a-dir");
+    fs::write(&blocker, "file").unwrap();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(blocker.join("out"))
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("plugin `json-file`: config error: cannot create"),
+        "{stderr}"
+    );
+    assert!(!blocker.join("out").exists());
+}

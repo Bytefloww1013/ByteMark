@@ -22,7 +22,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Effect {
-    Read,
     Write,
     Exec,
     Net,
@@ -33,7 +32,6 @@ impl Effect {
     /// The effect's name as a manifest spells it.
     pub fn as_str(self) -> &'static str {
         match self {
-            Effect::Read => "read",
             Effect::Write => "write",
             Effect::Exec => "exec",
             Effect::Net => "net",
