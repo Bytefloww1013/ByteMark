@@ -2,14 +2,14 @@
 //! Built for tests only: the binary links this crate only under its `test-provider` feature.
 
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
 use plugin_api::{
     API_VERSION, BoxFuture, Level, Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx,
-    Request, Response, RunEvent, Skill, Source, ToolCall, Usage,
+    Request, Response, RunEvent, SendError, Skill, Source, ToolCall, Usage,
 };
 use serde::Deserialize;
 
@@ -19,17 +19,21 @@ pub const ID: &str = "fake";
 /// error, so a test never gets an answer it did not script.
 pub struct FakeProvider {
     manifest: Manifest,
-    answers: Mutex<VecDeque<Result<Response, PluginError>>>,
+    answers: Mutex<VecDeque<Result<Response, SendError>>>,
 }
 
 impl FakeProvider {
     /// A provider that answers each request with the next text.
     pub fn new(answers: impl IntoIterator<Item = Result<String, PluginError>>) -> Self {
-        Self::with_responses(answers.into_iter().map(|answer| answer.map(Response::new)))
+        Self::with_responses(
+            answers
+                .into_iter()
+                .map(|answer| answer.map(Response::new).map_err(SendError::from)),
+        )
     }
 
     pub fn with_responses(
-        responses: impl IntoIterator<Item = Result<Response, PluginError>>,
+        responses: impl IntoIterator<Item = Result<Response, SendError>>,
     ) -> Self {
         FakeProvider {
             manifest: Manifest::new(ID, API_VERSION, []),
@@ -49,7 +53,7 @@ impl Provider for FakeProvider {
         &'a self,
         _ctx: &'a ProviderCtx,
         _req: &'a Request,
-    ) -> BoxFuture<'a, Result<Response, PluginError>> {
+    ) -> BoxFuture<'a, Result<Response, SendError>> {
         let next = self
             .answers
             .lock()
@@ -59,7 +63,8 @@ impl Provider for FakeProvider {
             next.unwrap_or_else(|| {
                 Err(PluginError::Request(
                     "the fake provider has no scripted answer left".to_string(),
-                ))
+                )
+                .into())
             })
         })
     }
@@ -118,8 +123,8 @@ struct ScriptError {
 
 /// Reads a script: the skills for the request, and the provider that plays its turns.
 ///
-/// A turn with `error` fails with that class and message. Any other turn answers with its text,
-/// its tool calls and its usage.
+/// A turn with `error` fails with that class and message, and with its usage when it has one.
+/// Any other turn answers with its text, its tool calls and its usage.
 pub fn from_script(text: &str) -> Result<(Vec<Skill>, FakeProvider), String> {
     let script: Script =
         serde_json::from_str(text).map_err(|e| format!("the fake script is invalid: {e}"))?;
@@ -130,8 +135,17 @@ pub fn from_script(text: &str) -> Result<(Vec<Skill>, FakeProvider), String> {
         .collect();
     let mut turns = Vec::new();
     for turn in script.turns {
+        let usage = turn
+            .usage
+            .map(|u| Usage::new(u.input_tokens, u.output_tokens, u.cost));
         turns.push(match turn.error {
-            Some(error) => Err(plugin_error(&error.class, error.message)?),
+            Some(error) => {
+                let mut failure = SendError::new(plugin_error(&error.class, error.message)?);
+                if let Some(usage) = usage {
+                    failure = failure.with_usage(usage);
+                }
+                Err(failure)
+            }
             None => {
                 let calls = turn
                     .tool_calls
@@ -139,9 +153,8 @@ pub fn from_script(text: &str) -> Result<(Vec<Skill>, FakeProvider), String> {
                     .map(|c| ToolCall::new(c.id, c.tool, c.arguments))
                     .collect();
                 let mut response = Response::new(turn.text).with_tool_calls(calls);
-                if let Some(u) = turn.usage {
-                    response =
-                        response.with_usage(Usage::new(u.input_tokens, u.output_tokens, u.cost));
+                if let Some(usage) = usage {
+                    response = response.with_usage(usage);
                 }
                 Ok(response)
             }
@@ -173,8 +186,13 @@ pub struct EventRecorder {
 }
 
 impl EventRecorder {
+    /// Creates the event file. A path that already exists, in any form, is refused, so the
+    /// recorder never replaces a file.
     pub fn create(path: &Path) -> Result<Self, String> {
-        let file = File::create(path)
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
             .map_err(|e| format!("cannot create the event file {}: {e}", path.display()))?;
         Ok(EventRecorder {
             manifest: Manifest::new("fake-event-recorder", API_VERSION, []),

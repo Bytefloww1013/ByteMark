@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use plugin_api::{
     API_VERSION, BoxFuture, EVENT_TEXT_LIMIT_BYTES, Form, Level, Manifest, Observer, Plugin,
-    PluginError, Provider, ProviderCtx, Request, Response, Review, RunEvent, Sink, SinkCtx, Skill,
-    Source, ToolCall, Usage,
+    PluginError, Provider, ProviderCtx, Request, Response, Review, RunEvent, SendError, Sink,
+    SinkCtx, Skill, Source, ToolCall, Usage,
 };
 use review_kernel::{Host, PluginSlot, REDACTED, Registered, Secrets};
 
@@ -16,7 +16,7 @@ const KEY: &str = "dummy-key-for-tests-58";
 
 struct Scripted {
     manifest: Manifest,
-    turns: Mutex<VecDeque<Result<Response, PluginError>>>,
+    turns: Mutex<VecDeque<Result<Response, SendError>>>,
 }
 
 impl Plugin for Scripted {
@@ -30,9 +30,11 @@ impl Provider for Scripted {
         &'a self,
         _ctx: &'a ProviderCtx,
         _req: &'a Request,
-    ) -> BoxFuture<'a, Result<Response, PluginError>> {
+    ) -> BoxFuture<'a, Result<Response, SendError>> {
         let next = self.turns.lock().unwrap().pop_front();
-        Box::pin(async move { next.unwrap_or_else(|| Err(PluginError::Request("none".into()))) })
+        Box::pin(
+            async move { next.unwrap_or_else(|| Err(PluginError::Request("none".into()).into())) },
+        )
     }
 }
 
@@ -42,6 +44,7 @@ enum Mode {
     Error,
     Panic,
     PanicOnLevel,
+    PanicOnManifest,
 }
 
 struct Recorder {
@@ -53,6 +56,9 @@ struct Recorder {
 
 impl Plugin for Recorder {
     fn manifest(&self) -> &Manifest {
+        if let Mode::PanicOnManifest = self.mode {
+            panic!("no manifest for {KEY}");
+        }
         &self.manifest
     }
 }
@@ -68,7 +74,7 @@ impl Observer for Recorder {
     fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
         self.seen.lock().unwrap().push(event.clone());
         match self.mode {
-            Mode::Record => Ok(()),
+            Mode::Record | Mode::PanicOnManifest => Ok(()),
             Mode::Error => Err(PluginError::Transient(format!("broke holding {KEY}"))),
             Mode::Panic | Mode::PanicOnLevel => panic!("broke holding {KEY}"),
         }
@@ -121,7 +127,7 @@ fn answer(summary: &str) -> String {
 }
 
 /// Two turns: one tool call, then the final answer.
-fn turns(summary: &str) -> Vec<Result<Response, PluginError>> {
+fn turns(summary: &str) -> Vec<Result<Response, SendError>> {
     vec![
         Ok(Response::new("")
             .with_tool_calls(vec![ToolCall::new(
@@ -139,7 +145,7 @@ struct Run {
     reviews: Vec<Review>,
 }
 
-fn run(turns: Vec<Result<Response, PluginError>>, observers: Vec<Registered>) -> Run {
+fn run(turns: Vec<Result<Response, SendError>>, observers: Vec<Registered>) -> Run {
     let reviews = Arc::new(Mutex::new(Vec::new()));
     let mut registry = vec![
         Registered::new(
@@ -237,7 +243,7 @@ fn no_observer_sees_a_secret_and_summary_observers_get_no_text() {
     let (full, full_seen) = observer("full", Level::Full, Mode::Record);
     let (summary, summary_seen) = observer("terse", Level::Summary, Mode::Record);
     let mut turns = turns("Leaks the key: dummy-key-for-tests-58.");
-    turns.push(Err(PluginError::Auth(format!("bad key {KEY}"))));
+    turns.push(Err(PluginError::Auth(format!("bad key {KEY}")).into()));
     run(turns, vec![full, summary]);
     let full_text = serde_json::to_string(&json(&full_seen)).unwrap();
     let summary_text = serde_json::to_string(&json(&summary_seen)).unwrap();
@@ -262,7 +268,7 @@ fn no_observer_sees_a_secret_and_summary_observers_get_no_text() {
 fn a_failed_attempt_is_published_and_the_run_finishes_failed() {
     let (registered, seen) = observer("full", Level::Full, Mode::Record);
     let run = run(
-        vec![Err(PluginError::Quota(format!("spend cap {KEY}")))],
+        vec![Err(PluginError::Quota(format!("spend cap {KEY}")).into())],
         vec![registered],
     );
     assert!(run.result.is_err());
@@ -331,4 +337,92 @@ fn only_built_in_observers_can_subscribe() {
         message.contains("external") && message.contains("built-in"),
         "{message}"
     );
+}
+
+#[test]
+fn an_observer_whose_manifest_panics_is_skipped_and_the_review_goes_on() {
+    let baseline = run(turns("Short."), vec![]);
+    let (panicking, panicking_seen) = observer("broken", Level::Full, Mode::PanicOnManifest);
+    let (after, after_seen) = observer("after", Level::Full, Mode::Record);
+    let run = run(turns("Short."), vec![panicking, after]);
+    assert_eq!(run.result, baseline.result);
+    assert_eq!(run.reviews, baseline.reviews);
+    assert!(panicking_seen.lock().unwrap().is_empty());
+    let loaded: Vec<serde_json::Value> = json(&after_seen)
+        .into_iter()
+        .filter(|e| e["event"] == "plugin_loaded")
+        .map(|e| e["plugin"].clone())
+        .collect();
+    assert_eq!(loaded, ["scripted", "keep", "after"]);
+    assert_eq!(names(&after_seen).last().unwrap(), "run_finished");
+}
+
+#[test]
+fn a_declarative_observer_is_refused_even_when_its_manifest_panics() {
+    let (mut entry, _) = observer("external", Level::Full, Mode::PanicOnManifest);
+    entry.form = Form::Declarative;
+    let Err(error) = Host::load(vec![entry]) else {
+        panic!("a declarative observer loaded");
+    };
+    assert!(error.to_string().contains("built-in"), "{error}");
+}
+
+#[test]
+fn a_failed_attempt_keeps_the_usage_it_reported() {
+    let (registered, seen) = observer("full", Level::Full, Mode::Record);
+    let mut turns = turns("Short.");
+    turns.truncate(1);
+    turns.push(Err(SendError::new(PluginError::Quota("spend cap".into()))
+        .with_usage(Usage::new(Some(12), None, Some(0.25)))));
+    let run = run(turns, vec![registered]);
+    assert!(run.result.is_err());
+    let events = json(&seen);
+    let failed = events
+        .iter()
+        .filter(|e| e["event"] == "response_received")
+        .nth(1)
+        .unwrap();
+    assert_eq!(failed["error"]["class"], "quota");
+    assert_eq!(failed["input_tokens"], 12);
+    assert_eq!(failed["cost"], 0.25);
+    assert!(failed.get("output_tokens").is_none(), "{failed}");
+    let finished = events.last().unwrap();
+    assert_eq!(finished["status"], "failed");
+    assert_eq!(finished["input_tokens"], 112);
+    assert_eq!(finished["output_tokens"], 10);
+    assert_eq!(finished["cost"], 0.75);
+}
+
+#[test]
+fn a_token_total_past_u64_max_is_left_off_and_the_review_goes_on() {
+    let baseline = run(turns("Short."), vec![]);
+    let (registered, seen) = observer("full", Level::Full, Mode::Record);
+    let mut turns = turns("Short.");
+    let call = |usage| {
+        Ok(Response::new("")
+            .with_tool_calls(vec![ToolCall::new("c", "read", "{}")])
+            .with_usage(usage))
+    };
+    turns.insert(0, call(Usage::new(Some(u64::MAX), None, Some(f64::NAN))));
+    turns.insert(1, call(Usage::new(Some(1), Some(1), None)));
+    let run = run(turns, vec![registered]);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!(run.reviews.len(), 1);
+    assert_eq!(run.reviews[0].result, baseline.reviews[0].result);
+    let events = json(&seen);
+    let attempts: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["event"] == "response_received")
+        .collect();
+    // Each attempt keeps its own count; a cost that is not finite is left off.
+    assert_eq!(attempts[0]["input_tokens"], u64::MAX);
+    assert!(attempts[0].get("cost").is_none(), "{}", attempts[0]);
+    assert_eq!(attempts[1]["input_tokens"], 1);
+    assert_eq!(attempts[3]["input_tokens"], 200);
+    let finished = events.last().unwrap();
+    assert_eq!(finished["status"], "ok");
+    // The later valid counts do not bring back the lost totals.
+    assert!(finished.get("input_tokens").is_none(), "{finished}");
+    assert!(finished.get("cost").is_none(), "{finished}");
+    assert_eq!(finished["output_tokens"], 11);
 }

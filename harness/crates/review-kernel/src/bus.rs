@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Event, Level, Observer, RunEvent};
 
+use crate::LoadedObserver;
 use crate::secrets::{Secrets, clean_text};
 
 struct Slot<'h> {
@@ -27,14 +28,14 @@ pub(crate) struct Bus<'h> {
 }
 
 impl<'h> Bus<'h> {
-    pub(crate) fn new(observers: &'h [Box<dyn Observer>], secrets: &'h Secrets) -> Self {
+    pub(crate) fn new(observers: &'h [LoadedObserver], secrets: &'h Secrets) -> Self {
         let slots = observers
             .iter()
-            .map(|observer| {
-                let observer = observer.as_ref();
-                // Every call into an observer is guarded, these two included.
-                let id = panic::catch_unwind(AssertUnwindSafe(|| observer.manifest().id.clone()))
-                    .unwrap_or_else(|_| "unknown".to_string());
+            .map(|loaded| {
+                let observer = loaded.observer.as_ref();
+                // The host read the id at load. Every call into an observer is guarded, this one
+                // included.
+                let id = loaded.id.clone();
                 let level = panic::catch_unwind(AssertUnwindSafe(|| observer.level()));
                 if let Err(payload) = &level {
                     log_failure(secrets, &id, &panicked(payload.as_ref()));
@@ -154,7 +155,7 @@ fn log_failure(secrets: &Secrets, id: &str, failure: &str) {
 
 /// Writes one warning to the run log, with secrets removed and the text bounded. A log that
 /// cannot be written is ignored, so it never changes the run.
-pub(crate) fn log_warning(secrets: &Secrets, message: &str) {
+pub fn log_warning(secrets: &Secrets, message: &str) {
     let (message, _) = clean_text(secrets, message, EVENT_TEXT_LIMIT_BYTES);
     let _ = writeln!(io::stderr(), "bytemark-review: warning: {message}");
 }

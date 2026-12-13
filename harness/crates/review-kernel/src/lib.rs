@@ -11,10 +11,12 @@
 
 mod bus;
 mod secrets;
+mod totals;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
@@ -25,12 +27,13 @@ use std::time::Instant;
 use plugin_api::{
     API_VERSION, Answer, Effect, Event, EventError, FilterCtx, FindingFilter, Form, Manifest,
     Observer, PluginError, Point, Provider, ProviderCtx, Request, Response, Review, ReviewResult,
-    RunStatus, Sink, SinkCtx, Source, ToolCall, ToolOutcome, ToolStatus, Usage,
+    RunStatus, SendError, Sink, SinkCtx, Source, ToolCall, ToolOutcome, ToolStatus,
 };
 
 use bus::Bus;
-pub use bus::panic_message;
+pub use bus::{log_warning, panic_message};
 pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
+use totals::{UsageTotals, attempt_usage};
 
 /// A plugin as the binary's registry hands it to the kernel.
 pub enum PluginSlot {
@@ -41,12 +44,17 @@ pub enum PluginSlot {
 }
 
 impl PluginSlot {
-    fn manifest(&self) -> &Manifest {
+    /// The plugin's manifest, read once. An observer's call is guarded: `None` means it
+    /// panicked. A panic in any other plugin's manifest is not caught, as a panic in its work
+    /// is not.
+    fn manifest(&self) -> Option<Manifest> {
         match self {
-            PluginSlot::Provider(p) => p.manifest(),
-            PluginSlot::FindingFilter(f) => f.manifest(),
-            PluginSlot::Sink(s) => s.manifest(),
-            PluginSlot::Observer(o) => o.manifest(),
+            PluginSlot::Provider(p) => Some(p.manifest().clone()),
+            PluginSlot::FindingFilter(f) => Some(f.manifest().clone()),
+            PluginSlot::Sink(s) => Some(s.manifest().clone()),
+            PluginSlot::Observer(o) => {
+                panic::catch_unwind(AssertUnwindSafe(|| o.manifest().clone())).ok()
+            }
         }
     }
 
@@ -79,6 +87,13 @@ struct Loaded {
     api: u32,
     effects: Vec<Effect>,
     form: Form,
+}
+
+/// A loaded observer and the id from its manifest, read once at load so the bus never calls
+/// the manifest again.
+pub(crate) struct LoadedObserver {
+    pub(crate) id: String,
+    pub(crate) observer: Box<dyn Observer>,
 }
 
 /// Why the host refused a plugin.
@@ -162,28 +177,46 @@ pub struct Host {
     providers: Vec<Box<dyn Provider>>,
     filters: Vec<Box<dyn FindingFilter>>,
     sinks: Vec<Box<dyn Sink>>,
-    observers: Vec<Box<dyn Observer>>,
+    observers: Vec<LoadedObserver>,
     loaded: Vec<Loaded>,
     secrets: Secrets,
 }
 
 impl Host {
     /// Checks every manifest and loads the plugins. One refused plugin refuses the whole load.
+    ///
+    /// The host skips an observer whose manifest panics and logs a warning. The review goes on
+    /// without that observer, as it does when an observer fails during the run.
     pub fn load(registry: Vec<Registered>) -> Result<Host, LoadError> {
         let mut ids = HashSet::new();
-        for entry in &registry {
+        let mut checked = Vec::new();
+        for (position, entry) in registry.into_iter().enumerate() {
+            let is_observer = matches!(entry.plugin, PluginSlot::Observer(_));
             let manifest = entry.plugin.manifest();
-            check_manifest(manifest, entry.form)?;
-            if matches!(entry.plugin, PluginSlot::Observer(_)) && entry.form != Form::BuiltIn {
+            if is_observer && entry.form != Form::BuiltIn {
                 return Err(LoadError::ObserverMustBeBuiltIn {
-                    plugin: manifest.id.clone(),
+                    plugin: manifest.map_or_else(|| "unknown".to_string(), |m| m.id),
                 });
             }
+            let Some(manifest) = manifest else {
+                // The secret store is not set yet, so the warning quotes no plugin text. The
+                // binary's panic hook logs the panic itself, with the secrets removed.
+                log_warning(
+                    &Secrets::default(),
+                    &format!(
+                        "the observer at registry position {} panicked while it reported its manifest. The host skips it, and the review goes on",
+                        position + 1
+                    ),
+                );
+                continue;
+            };
+            check_manifest(&manifest, entry.form)?;
             if !ids.insert(manifest.id.clone()) {
                 return Err(LoadError::DuplicateId {
-                    plugin: manifest.id.clone(),
+                    plugin: manifest.id,
                 });
             }
+            checked.push((manifest, entry));
         }
         let mut host = Host {
             providers: Vec::new(),
@@ -193,20 +226,22 @@ impl Host {
             loaded: Vec::new(),
             secrets: Secrets::default(),
         };
-        for entry in registry {
-            let manifest = entry.plugin.manifest();
+        for (manifest, entry) in checked {
             host.loaded.push(Loaded {
                 point: entry.plugin.point(),
                 id: manifest.id.clone(),
                 api: manifest.api,
-                effects: manifest.effects.clone(),
+                effects: manifest.effects,
                 form: entry.form,
             });
             match entry.plugin {
                 PluginSlot::Provider(p) => host.providers.push(p),
                 PluginSlot::FindingFilter(f) => host.filters.push(f),
                 PluginSlot::Sink(s) => host.sinks.push(s),
-                PluginSlot::Observer(o) => host.observers.push(o),
+                PluginSlot::Observer(observer) => host.observers.push(LoadedObserver {
+                    id: manifest.id,
+                    observer,
+                }),
             }
         }
         Ok(host)
@@ -255,7 +290,8 @@ impl Host {
             Ok(result) => result.findings().len() as u64,
             Err(_) => 0,
         };
-        bus.emit(|_| Event::run_finished(status, error, &tally.usage, kept, tally.dropped));
+        let usage = tally.usage.usage();
+        bus.emit(|_| Event::run_finished(status, error, &usage, kept, tally.dropped));
         outcome
     }
 
@@ -347,7 +383,7 @@ impl Host {
 /// What a run counts for `run_finished`.
 #[derive(Default)]
 struct Tally {
-    usage: Usage,
+    usage: UsageTotals,
     dropped: BTreeMap<String, u64>,
 }
 
@@ -359,7 +395,7 @@ fn finding_count(answer: &Answer) -> u64 {
 /// it is the gate that every planned tool call passes.
 struct KernelTurns<'a, 'h> {
     bus: &'a mut Bus<'h>,
-    usage: &'a mut Usage,
+    usage: &'a mut UsageTotals,
     provider: &'a str,
     requests: u64,
     started: Option<Instant>,
@@ -374,18 +410,26 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         self.started = Some(Instant::now());
     }
 
-    fn response_received(&mut self, result: &Result<Response, PluginError>) {
+    fn response_received(&mut self, result: &Result<Response, SendError>) {
         let duration_ms = elapsed_ms(self.started.take());
+        // A failed request keeps the usage it reported: the provider can bill a request that
+        // fails.
         let (usage, error) = match result {
             Ok(response) => (response.usage.as_ref(), None),
-            Err(error) => (None, Some(EventError::from(error))),
+            Err(failure) => (
+                failure.usage.as_ref(),
+                Some(EventError::from(&failure.error)),
+            ),
         };
+        // The total sees the cost as reported, so a cost that is not finite leaves the total
+        // unavailable; the attempt's event leaves that cost off.
         if let Some(usage) = usage {
             self.usage.add(usage);
         }
+        let usage = usage.map(attempt_usage);
         let request = self.requests;
         self.bus
-            .emit(|_| Event::response_received(request, usage, duration_ms, error));
+            .emit(|_| Event::response_received(request, usage.as_ref(), duration_ms, error));
     }
 
     fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {

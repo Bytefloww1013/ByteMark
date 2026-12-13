@@ -5,7 +5,9 @@
 //! and sends the results back on the next turn. The retry decision and the repair turn arrive
 //! with the model chain.
 
-use plugin_api::{PluginError, Provider, ProviderCtx, Request, Response, ToolCall, ToolOutcome};
+use plugin_api::{
+    PluginError, Provider, ProviderCtx, Request, Response, SendError, ToolCall, ToolOutcome,
+};
 
 /// The most turns one review pass may take. The `budget` Guard replaces this fixed cap.
 pub const MAX_TURNS: u32 = 16;
@@ -15,8 +17,8 @@ pub const MAX_TURNS: u32 = 16;
 pub trait Turns {
     /// The loop is about to send `request` on `turn`, counted from 1.
     fn request_sent(&mut self, turn: u32, request: &Request);
-    /// The request sent last has ended.
-    fn response_received(&mut self, result: &Result<Response, PluginError>);
+    /// The request sent last has ended. A failure can still carry the usage it was billed.
+    fn response_received(&mut self, result: &Result<Response, SendError>);
     /// Runs one planned tool call through the gate and returns how it ended.
     fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome;
 }
@@ -33,7 +35,7 @@ pub async fn run(
         turns.request_sent(turn, &next);
         let result = provider.send(ctx, &next).await;
         turns.response_received(&result);
-        let response = result?;
+        let response = result.map_err(|failure| failure.error)?;
         if response.tool_calls.is_empty() {
             return Ok(response.text);
         }
@@ -71,7 +73,7 @@ mod tests {
             &'a self,
             _ctx: &'a ProviderCtx,
             req: &'a Request,
-        ) -> BoxFuture<'a, Result<Response, PluginError>> {
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
             let seen = req.tool_results.len();
             Box::pin(async move {
                 Ok(Response::new(format!("saw {seen}"))
@@ -93,7 +95,7 @@ mod tests {
             assert_eq!(turn, self.sent);
             self.results_seen.push(request.tool_results.len());
         }
-        fn response_received(&mut self, _result: &Result<Response, PluginError>) {}
+        fn response_received(&mut self, _result: &Result<Response, SendError>) {}
         fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
             self.calls += 1;
             ToolOutcome::new(&call.id, ToolStatus::Error, "no such tool")

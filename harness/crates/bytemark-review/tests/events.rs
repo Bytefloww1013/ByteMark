@@ -45,8 +45,14 @@ enum Input {
 #[derive(Default)]
 struct Opts<'a> {
     events: bool,
+    /// The event file's path inside the scratch directory, in place of `events.jsonl`.
+    events_at: Option<&'a str>,
+    /// Runs on the scratch directory before the review.
+    prepare: Option<fn(&Path)>,
     observers: Option<&'a str>,
     key: bool,
+    /// The planted key's value, in place of `KEY`.
+    key_text: Option<&'a str>,
 }
 
 struct Run {
@@ -100,7 +106,10 @@ impl Run {
 fn review(input: &Input, opts: Opts) -> Run {
     let dir = scratch();
     let out_dir = dir.join("out");
-    let events_file = dir.join("events.jsonl");
+    let events_file = dir.join(opts.events_at.unwrap_or("events.jsonl"));
+    if let Some(prepare) = opts.prepare {
+        prepare(&dir);
+    }
     let mut cmd = Command::new(BIN);
     cmd.arg("--out-dir")
         .arg(&out_dir)
@@ -121,7 +130,9 @@ fn review(input: &Input, opts: Opts) -> Run {
     if let Some(mode) = opts.observers {
         cmd.args(["--fake-observers", mode]);
     }
-    if opts.key {
+    if let Some(key) = opts.key_text {
+        cmd.env(KEY_ENV, key);
+    } else if opts.key {
         cmd.env(KEY_ENV, KEY);
     } else {
         cmd.env_remove(KEY_ENV);
@@ -357,6 +368,7 @@ fn a_failing_observer_changes_neither_the_review_nor_the_status() {
                     events: true,
                     observers: Some(mode),
                     key: true,
+                    ..Opts::default()
                 },
             );
             assert_eq!(run.code(), baseline.code(), "{mode}: {}", run.stderr());
@@ -497,4 +509,178 @@ fn cut_totals_include_the_final_error() {
     assert_eq!(cuts.len(), 2);
     assert_eq!(finished["text_fields_cut"], cuts.len());
     assert_eq!(finished["text_bytes_cut"], cuts.iter().sum::<u64>());
+}
+
+#[test]
+fn a_recorder_that_cannot_start_leaves_the_review_as_with_no_observer() {
+    let input = script(&plain_answer());
+    let off = review(
+        &input,
+        Opts {
+            observers: Some("none"),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(off.code(), Some(0), "stderr: {}", off.stderr());
+    fn existing(dir: &Path) {
+        fs::write(dir.join("existing.jsonl"), "unrelated\n").unwrap();
+    }
+    fn linked(dir: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("out"), dir.join("link")).unwrap();
+        #[cfg(not(unix))]
+        let _ = dir;
+    }
+    // Each case: the event path, and what to set up before the run.
+    type Case = (&'static str, Option<fn(&Path)>);
+    let mut cases: Vec<Case> = vec![
+        ("missing/events.jsonl", None),
+        ("out/result.json", None),
+        ("out/review-body.md", None),
+        ("out/../out/result.json", None),
+        ("out/RESULT.JSON", None),
+        ("out", None),
+        ("existing.jsonl", Some(existing)),
+    ];
+    if cfg!(unix) {
+        cases.push(("link/result.json", Some(linked)));
+    }
+    for (events_at, prepare) in cases {
+        let on = review(
+            &input,
+            Opts {
+                events: true,
+                events_at: Some(events_at),
+                prepare,
+                ..Opts::default()
+            },
+        );
+        assert_eq!(on.code(), off.code(), "{events_at}: {}", on.stderr());
+        assert_eq!(on.outputs(), off.outputs(), "{events_at}");
+        assert!(
+            on.stderr().contains(
+                "warning: the event recorder is off for this run, and the review goes on"
+            ),
+            "{events_at}: {}",
+            on.stderr()
+        );
+        // The other observers still run.
+        assert_eq!(on.usage_lines().len(), 2, "{events_at}: {}", on.stderr());
+    }
+    let run = review(
+        &input,
+        Opts {
+            events: true,
+            events_at: Some("existing.jsonl"),
+            prepare: Some(existing),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(fs::read_to_string(&run.events_file).unwrap(), "unrelated\n");
+}
+
+#[test]
+fn a_failed_request_logs_and_publishes_the_usage_it_reported() {
+    let input = Input::Script(
+        json!({
+            "turns": [
+                {"tool_calls": [{"id": "c1", "tool": "grep", "arguments": "{}"}],
+                 "usage": {"input_tokens": 900, "cost": 0.5}},
+                {"error": {"class": "quota", "message": "spend cap"},
+                 "usage": {"input_tokens": 12, "cost": 0.25}}
+            ]
+        })
+        .to_string(),
+    );
+    let run = review(
+        &input,
+        Opts {
+            events: true,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
+    let lines = run.usage_lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[1].starts_with(
+            "bytemark-review: usage: request=2 input_tokens=12 cost_usd=0.25 duration_ms="
+        ),
+        "{lines:?}"
+    );
+    assert!(lines[1].ends_with(" error=quota"), "{lines:?}");
+    assert!(!lines[1].contains("spend cap"), "{lines:?}");
+    let events = run.events();
+    let failed = &events[events.len() - 2];
+    assert_eq!(failed["event"], "response_received");
+    assert_eq!(failed["input_tokens"], 12);
+    assert_eq!(failed["cost"], 0.25);
+    let finished = events.last().unwrap();
+    assert_eq!(finished["input_tokens"], 912);
+    assert_eq!(finished["cost"], 0.75);
+}
+
+#[test]
+fn a_token_total_past_u64_max_does_not_stop_the_review() {
+    let turn = |tokens: u64| {
+        json!({"tool_calls": [{"id": "c", "tool": "read", "arguments": "{}"}],
+               "usage": {"input_tokens": tokens}})
+    };
+    let input = Input::Script(
+        json!({"turns": [turn(u64::MAX), turn(1),
+                         {"text": plain_answer(), "usage": {"input_tokens": 5}}]})
+        .to_string(),
+    );
+    let off = review(
+        &input,
+        Opts {
+            observers: Some("none"),
+            ..Opts::default()
+        },
+    );
+    let on = review(
+        &input,
+        Opts {
+            events: true,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(off.code(), Some(0), "stderr: {}", off.stderr());
+    assert_eq!(on.code(), Some(0), "stderr: {}", on.stderr());
+    assert_eq!(on.outputs(), off.outputs());
+    let lines = on.usage_lines();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[0].contains(&format!(" input_tokens={} ", u64::MAX)),
+        "{lines:?}"
+    );
+    assert!(lines[2].contains(" input_tokens=5 "), "{lines:?}");
+    let finished = on.events().pop().unwrap();
+    assert_eq!(finished["status"], "ok");
+    assert!(finished.get("input_tokens").is_none(), "{finished}");
+}
+
+#[test]
+fn a_key_inside_the_redaction_marker_never_reaches_an_event_or_the_log() {
+    let key = "REDACTED";
+    let input = Input::Script(
+        json!({"turns": [{"error": {"class": "quota", "message": format!("cap for {key}")}}]})
+            .to_string(),
+    );
+    for observers in ["panic", "error"] {
+        let run = review(
+            &input,
+            Opts {
+                events: true,
+                observers: Some(observers),
+                key_text: Some(key),
+                ..Opts::default()
+            },
+        );
+        assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
+        let events = fs::read_to_string(&run.events_file).unwrap();
+        assert!(!events.contains(key), "{events}");
+        assert!(!run.stderr().contains(key), "{}", run.stderr());
+        assert_eq!(run.names().last().map(String::as_str), Some("run_finished"));
+    }
 }

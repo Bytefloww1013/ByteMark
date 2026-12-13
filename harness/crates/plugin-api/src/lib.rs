@@ -128,6 +128,40 @@ impl fmt::Display for PluginError {
 
 impl std::error::Error for PluginError {}
 
+/// A failed provider request: the error class and any usage the provider reported for it. A
+/// request can fail after the provider has billed its tokens, so a failure carries usage too.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendError {
+    pub error: PluginError,
+    pub usage: Option<Usage>,
+}
+
+impl SendError {
+    pub fn new(error: PluginError) -> Self {
+        SendError { error, usage: None }
+    }
+
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+}
+
+impl From<PluginError> for SendError {
+    fn from(error: PluginError) -> Self {
+        SendError::new(error)
+    }
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for SendError {}
+
 /// Finding severity.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,20 +396,6 @@ impl Usage {
             cost,
         }
     }
-
-    /// Adds `other` to the totals. A total stays `None` until some request reports that count.
-    pub fn add(&mut self, other: &Usage) {
-        fn sum<T: Copy + std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
-            match (a, b) {
-                (Some(a), Some(b)) => Some(a + b),
-                (a, None) => a,
-                (None, b) => b,
-            }
-        }
-        self.input_tokens = sum(self.input_tokens, other.input_tokens);
-        self.output_tokens = sum(self.output_tokens, other.output_tokens);
-        self.cost = sum(self.cost, other.cost);
-    }
 }
 
 /// A tool call that the model plans.
@@ -531,13 +551,14 @@ pub trait Plugin: Send + Sync {
     fn manifest(&self) -> &Manifest;
 }
 
-/// Sends a request to a model and returns its answer.
+/// Sends a request to a model and returns its answer. A failed request returns its error class
+/// and any usage the provider reported for it.
 pub trait Provider: Plugin {
     fn send<'a>(
         &'a self,
         ctx: &'a ProviderCtx,
         req: &'a Request,
-    ) -> BoxFuture<'a, Result<Response, PluginError>>;
+    ) -> BoxFuture<'a, Result<Response, SendError>>;
 }
 
 /// Checks or changes the final answer before any sink sees it.

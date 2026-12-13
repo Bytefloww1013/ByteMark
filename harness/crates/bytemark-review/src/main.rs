@@ -29,6 +29,8 @@ fn usage() -> String {
         "  --fake-answer <file>  The answer for the fake provider.\n\
          \x20 --fake-script <file>  A JSON script of skills and provider turns for the fake provider.\n\
          \x20 --fake-events <file>  Write every run event, at the full level, to <file> as JSON lines.\n\
+         \x20                       If <file> exists or is a review output file, the review\n\
+         \x20                       runs without recording events.\n\
          \x20 --fake-observers <mode>\n\
          \x20                       none: register no observer. panic or error: add an observer\n\
          \x20                       that fails that way on its first event.\n\
@@ -145,7 +147,7 @@ struct Setup {
 }
 
 /// Every built-in plugin and its form.
-fn setup(args: &Args) -> Result<Setup, String> {
+fn setup(args: &Args, secrets: &Secrets) -> Result<Setup, String> {
     let mut setup = Setup {
         registry: vec![
             Registered::new(
@@ -167,7 +169,7 @@ fn setup(args: &Args) -> Result<Setup, String> {
             )))),
         ));
     }
-    add_test_plugins(args, &mut setup)?;
+    add_test_plugins(args, secrets, &mut setup)?;
     Ok(setup)
 }
 
@@ -200,8 +202,8 @@ fn secrets() -> Secrets {
 /// The fake provider, scripted with the answer or script file, and the test observers. Only a
 /// `test-provider` build links them.
 #[cfg(feature = "test-provider")]
-fn add_test_plugins(args: &Args, setup: &mut Setup) -> Result<(), String> {
-    use plugin_fake_provider::{EventRecorder, FailingObserver, Failure, FakeProvider};
+fn add_test_plugins(args: &Args, secrets: &Secrets, setup: &mut Setup) -> Result<(), String> {
+    use plugin_fake_provider::{FailingObserver, Failure, FakeProvider};
 
     let read = |what: &str, path: &PathBuf| {
         std::fs::read_to_string(path)
@@ -241,17 +243,64 @@ fn add_test_plugins(args: &Args, setup: &mut Setup) -> Result<(), String> {
         );
     }
     if let Some(path) = &args.fake.events {
-        let recorder = EventRecorder::create(path)?;
-        setup.registry.push(Registered::new(
-            Form::BuiltIn,
-            PluginSlot::Observer(Box::new(recorder)),
-        ));
+        // The recorder only watches the run, so a recorder that cannot start leaves the review
+        // as it would be with no observer.
+        match open_recorder(path, &args.out_dir) {
+            Ok(recorder) => setup.registry.push(Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Observer(Box::new(recorder)),
+            )),
+            Err(reason) => review_kernel::log_warning(
+                secrets,
+                &format!(
+                    "the event recorder is off for this run, and the review goes on: {reason}"
+                ),
+            ),
+        }
     }
     Ok(())
 }
 
+/// Opens the event file, unless it would replace a file or take a path the review writes.
+#[cfg(feature = "test-provider")]
+fn open_recorder(
+    path: &std::path::Path,
+    out_dir: &std::path::Path,
+) -> Result<plugin_fake_provider::EventRecorder, String> {
+    // The sink creates the output directory anyway. Creating it now lets both paths resolve,
+    // so an alias through `..` or a symlink cannot hide a review file.
+    std::fs::create_dir_all(out_dir).map_err(|e| {
+        format!(
+            "cannot create the output directory {}: {e}",
+            out_dir.display()
+        )
+    })?;
+    let resolve = |dir: &std::path::Path| {
+        std::fs::canonicalize(dir).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))
+    };
+    let out_dir = resolve(out_dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("the event path {} names no file", path.display()))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    // Compared without case, so the guard also holds on a file system that ignores case.
+    let reserved = [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE]
+        .iter()
+        .any(|file| name.eq_ignore_ascii_case(file));
+    if reserved && resolve(parent)? == out_dir {
+        return Err(format!(
+            "the event path {} is a file that the review writes",
+            path.display()
+        ));
+    }
+    plugin_fake_provider::EventRecorder::create(path)
+}
+
 #[cfg(not(feature = "test-provider"))]
-fn add_test_plugins(_args: &Args, _setup: &mut Setup) -> Result<(), String> {
+fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Result<(), String> {
     Ok(())
 }
 
@@ -261,7 +310,7 @@ fn run(args: &Args, secrets: &Secrets) -> Result<(), (u8, String)> {
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
-    let setup = setup(args).map_err(invalid)?;
+    let setup = setup(args, secrets).map_err(invalid)?;
     let host = Host::load(setup.registry)
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
         .with_secrets(secrets.clone());
