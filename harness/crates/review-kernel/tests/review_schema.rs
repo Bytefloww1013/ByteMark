@@ -61,8 +61,8 @@ fn the_schema_refuses_what_the_loader_refuses() {
         json!({"version": 1, "settings": {"budget": {"run-time": "30 minutes"}}}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://u:p@host"}]}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:65536"}]}),
+        json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:065536"}]}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:99999"}]}),
-        json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:01"}]}),
         json!({"version": 1, "repo-config-source": "tip"}),
         json!({"version": 1, "models": {"retry": {"resends-per-run": -1}}}),
         json!({"version": 1, "models": {"chains": {"default": []}}}),
@@ -86,6 +86,14 @@ fn the_schema_refuses_what_the_loader_refuses() {
     ));
     assert!(validator.is_valid(
         &json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:65535/v1"}]})
+    ));
+    assert!(
+        validator.is_valid(
+            &json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:01"}]})
+        )
+    );
+    assert!(validator.is_valid(
+        &json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:08443"}]})
     ));
     assert!(
         validator.is_valid(

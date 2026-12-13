@@ -562,7 +562,7 @@ checked_string!(
 checked_string!(
     /// A provider origin: `https://` and a host, with an optional port and path.
     Origin,
-    "^https://[A-Za-z0-9.-]+(:(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[A-Za-z0-9._~/-]*)?$",
+    "^https://[A-Za-z0-9.-]+(:0*(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[A-Za-z0-9._~/-]*)?$",
     "an `https://` origin with no user name, password, query or fragment",
     |v| {
         let Some(rest) = v.strip_prefix("https://") else {
@@ -578,10 +578,7 @@ checked_string!(
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
             && port.is_none_or(|p| {
-                !p.is_empty()
-                    && p.chars().all(|c| c.is_ascii_digit())
-                    && !(p.len() > 1 && p.starts_with('0'))
-                    && p.parse::<u16>().is_ok()
+                !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok()
             })
             && path
                 .chars()
@@ -705,8 +702,11 @@ mod tests {
             "https://opencode.ai",
             "https://opencode.ai/inference",
             "https://host:0",
+            "https://host:01",
+            "https://host:08443",
             "https://host:8443/v1",
             "https://host:65535",
+            "https://host:00065535",
             "https://host:65535/v1",
         ] {
             assert!(Origin::try_from(good.to_string()).is_ok(), "{good}");
@@ -719,9 +719,8 @@ mod tests {
             "https://",
             "https://host:",
             "https://host:65536",
+            "https://host:065536",
             "https://host:99999",
-            "https://host:01",
-            "https://host:08443",
             "https://host:+80",
         ] {
             assert!(Origin::try_from(bad.to_string()).is_err(), "{bad}");

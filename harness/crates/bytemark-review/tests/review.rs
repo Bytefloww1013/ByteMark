@@ -799,11 +799,12 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
         run.stderr()
     );
 
-    // A later syntax or type error must not discard the bindings already seen.
-    for tail in [
-        "settings: [",
-        "providers: [bad]",
-        "providers: [{credential-env: []}]",
+    // A later type error keeps full credential discovery and prints the redacted path; a syntax
+    // error stops the scan early and hides the path so no later unread binding can leak.
+    for (tail, expected_path) in [
+        ("settings: [", "<operator-config>"),
+        ("providers: [bad]", "[REDACTED]-op.yaml"),
+        ("providers: [{credential-env: []}]", "[REDACTED]-op.yaml"),
     ] {
         let malformed = format!("{inputs}{tail}\n");
         let run = review_with_config(
@@ -813,8 +814,8 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
         assert_eq!(run.code(), Some(2), "{}", run.stderr());
         assert!(lines_with(&run, secret).is_empty(), "{}", run.stderr());
         assert!(
-            run.stderr().contains("[REDACTED]-op.yaml"),
-            "{}",
+            run.stderr().contains(expected_path),
+            "tail={tail}: {}",
             run.stderr()
         );
     }
@@ -1299,6 +1300,53 @@ fn boolean_credential_names_and_initial_read_errors_never_leak_secrets() {
             !stderr.contains("cannot read the fake answer"),
             "{label} ran plugin setup after operator read failed: {stderr}"
         );
+    }
+
+    // Interrupted YAML credential scans (parse budget or malformed tag before a binding)
+    // mark discovery incomplete and sanitize untrusted paths and diagnostics in both sources.
+    let budget_prefix = format!(
+        "version: 1\nmodels: {{chains: {{a: [{}]}}}}\n",
+        "x,".repeat(1800)
+    );
+    for (flag, expected_tag) in [
+        (
+            "--operator-config",
+            "<operator-config> (operator layer, operator file):",
+        ),
+        (
+            "--action-inputs",
+            "<action-inputs> (operator layer, Action inputs):",
+        ),
+    ] {
+        for name in ["TRUE", "FALSE", "TEST_BINDING"] {
+            let binding_line = format!(
+                "providers: [{{id: x, origin: https://example.test, credential-env: {name}}}]\n"
+            );
+            let budget_case = format!("{budget_prefix}{binding_line}");
+            let bad_tag_case = format!(
+                "version: 1\nproviders: [{{credential-env: !!binary ???}}, {{id: x, origin: https://example.test, credential-env: {name}}}]\n"
+            );
+            for (kind, text) in [("budget", budget_case), ("bad_tag", bad_tag_case)] {
+                let run = review_with_config(&[(flag, &file_name, &text)], &[(name, secret)]);
+                assert_eq!(
+                    run.code(),
+                    Some(2),
+                    "{flag} {kind} {name}: {}",
+                    run.stderr()
+                );
+                assert_eq!(
+                    lines_with(&run, secret),
+                    Vec::<String>::new(),
+                    "{flag} {kind} {name} leaked secret: {}",
+                    run.stderr()
+                );
+                assert!(
+                    run.stderr().contains(expected_tag),
+                    "{flag} {kind} {name}: {}",
+                    run.stderr()
+                );
+            }
+        }
     }
 
     // Invalid operator output bound fails even when repo config tightens it below the default.

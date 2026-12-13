@@ -286,7 +286,13 @@ pub fn read_operator(sources: &Sources) -> Operator {
                         .flatten()
                         .filter_map(|p| p.credential_env.clone()),
                 ),
-                Err(_) => credential_envs.extend(yaml::credential_envs(&text)),
+                Err(_) => {
+                    let (found, complete) = yaml::credential_envs(&text);
+                    credential_envs.extend(found);
+                    if !complete {
+                        discovery_incomplete = true;
+                    }
+                }
             }
             (source, parsed, false)
         }
@@ -296,7 +302,8 @@ pub fn read_operator(sources: &Sources) -> Operator {
             error,
         } => {
             if !prefix.is_empty() {
-                credential_envs.extend(yaml::credential_envs(&prefix));
+                let (found, _) = yaml::credential_envs(&prefix);
+                credential_envs.extend(found);
             }
             if incomplete {
                 discovery_incomplete = true;
@@ -310,7 +317,7 @@ pub fn read_operator(sources: &Sources) -> Operator {
             if !*already_safe && let Err(error) = file {
                 *error = ConfigError::file(
                     &error.source.redacted_path(),
-                    "cannot load the file; details hidden because another operator file could not be fully read",
+                    safe_incomplete_reason(&error.message),
                 );
             }
         }
@@ -323,6 +330,16 @@ pub fn read_operator(sources: &Sources) -> Operator {
             .into_iter()
             .map(|(source, file, _)| (source, file))
             .collect(),
+    }
+}
+
+fn safe_incomplete_reason(message: &str) -> &'static str {
+    if message.contains("more than one YAML document") {
+        "the file holds more than one YAML document; keep one"
+    } else if message.contains("parse budget") {
+        "the file is over the loader's parse budget"
+    } else {
+        "cannot load the file; details hidden because an operator file could not be fully scanned for credentials"
     }
 }
 

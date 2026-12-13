@@ -255,19 +255,21 @@ fn complete_utf8_prefix(bytes: &[u8]) -> String {
 }
 
 /// Recover credential names from an operator file that failed strict parsing. Record each
-/// binding as it is read so a later syntax error cannot discard earlier bindings.
-pub(crate) fn credential_envs(text: &str) -> Vec<EnvName> {
+/// binding as it is read so a later syntax error cannot discard earlier bindings. Returns the
+/// bindings found and whether the scan reached the end of the file without a YAML error.
+pub(crate) fn credential_envs(text: &str) -> (Vec<EnvName>, bool) {
     let mut options = options();
     options.duplicate_keys = DuplicateKeyPolicy::PassThrough;
     let mut names = Vec::new();
     // The strict parse supplies the diagnostic. This pass only protects its text.
-    let _ = serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
+    let complete = serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
         de.deserialize_any(Bindings::Root {
             text,
             names: &mut names,
         })
-    });
-    names
+    })
+    .is_ok();
+    (names, complete)
 }
 
 enum Bindings<'a> {
@@ -762,10 +764,9 @@ mod tests {
             "  - {id: i, origin: https://i.test, credential-env: !!binary VEVTVF9CSU5ESU5H}\n",
             "typo: 1\n",
         );
-        let names: Vec<String> = credential_envs(text)
-            .into_iter()
-            .map(|n| n.as_str().to_owned())
-            .collect();
+        let (found, complete) = credential_envs(text);
+        assert!(complete);
+        let names: Vec<String> = found.into_iter().map(|n| n.as_str().to_owned()).collect();
         assert_eq!(names, ["TRUE", "FALSE", "NULL", "TRUE", "TEST_BINDING"]);
     }
 
