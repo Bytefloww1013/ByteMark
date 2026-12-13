@@ -421,7 +421,9 @@ fn resolve_outside(path: &Path, repo: &Path) -> Option<PathBuf> {
     if resolved.as_os_str().is_empty() || resolved.starts_with(repo) {
         return None;
     }
-    std::fs::symlink_metadata(&resolved).ok()?;
+    if std::fs::canonicalize(path).ok()? != resolved {
+        return None;
+    }
     Some(resolved)
 }
 
@@ -700,6 +702,39 @@ mod tests {
         assert_eq!(found, good_git);
         let passed: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
         assert_eq!(passed, [ext_bin, rel_bin, loop_bin, good_bin]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_trailing_slash_symlink_is_skipped_for_valid_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let bin = root.join("bin");
+        let next = root.join("next");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&next).unwrap();
+        let target_file = root.join("file");
+        let fallback = next.join("git");
+        for path in [&target_file, &fallback] {
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let candidate = bin.join("git");
+        let path_env = std::env::join_paths([&bin, &next]).unwrap();
+
+        for broken in ["../file/", "../file/."] {
+            std::os::unix::fs::symlink(broken, &candidate).unwrap();
+            let (found, _) = find_git(Some(&path_env), &repo).unwrap();
+            assert_eq!(found, fallback, "broken target {broken} must fall back");
+            std::fs::remove_file(&candidate).unwrap();
+        }
+
+        std::os::unix::fs::symlink("../file", &candidate).unwrap();
+        let (found, _) = find_git(Some(&path_env), &repo).unwrap();
+        assert_eq!(found, target_file, "valid external symlink must succeed");
     }
 
     #[cfg(unix)]
