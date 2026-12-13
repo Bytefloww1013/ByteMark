@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # edited covers a base-branch change, so harness CI runs again against the new base.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -26,7 +28,10 @@ jobs:
         run: python -m pip install --quiet pyyaml jsonschema
 
       - name: Compile Python package, scans, and tests
-        run: python -m compileall -q bytemark scripts skills tests
+        run: python -m compileall -q bytemark scripts skills tests .github/scripts harness/scripts
+
+      - name: Check the repo layout (FF-0002-1, FF-0002-2)
+        run: python .github/scripts/check_layout.py
 
       - name: Validate workflow JSON definitions and action YAML
         run: |
@@ -107,3 +112,48 @@ jobs:
           # A sandbox that cannot start fails the sandbox tests here instead of skipping them.
           BYTEMARK_REQUIRE_SANDBOX: "1"
         run: python -m unittest tests.test_hardening.TestLiveOpenCodeHardening tests.test_shell_sandbox -v
+
+  harness:
+    # A required check. ADR-0002 invariant 6: harness CI must pass against the pull request's
+    # current base before a change to the harness or a shared file merges. The job always runs;
+    # the selector skips the later steps only for a current merge commit with no shared path.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Select the harness checks
+        id: selector
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 .github/scripts/harness_select.py
+
+      - name: Lint the harness
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          cargo fmt --manifest-path harness/Cargo.toml --all --check
+          cargo clippy --manifest-path harness/Cargo.toml --workspace --all-features --all-targets --locked -- -D warnings
+
+      - name: Test the harness on the fake provider
+        if: steps.selector.outputs.run == 'true'
+        run: cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locked
+
+      - name: Check that a default build links no fake provider
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          cargo tree --manifest-path harness/Cargo.toml -p bytemark-review -e normal --locked > "$RUNNER_TEMP/tree.txt"
+          if grep -q plugin-fake-provider "$RUNNER_TEMP/tree.txt"; then
+            echo "::error::A default build of bytemark-review links plugin-fake-provider."
+            exit 1
+          fi
+
+      - name: Check the crate graph (FF-0003-2, FF-0003-3)
+        if: steps.selector.outputs.run == 'true'
+        run: python3 harness/scripts/check_crate_graph.py
+
+      - name: Plant forbidden crate edges (FF-0003-2, FF-0003-3)
+        if: steps.selector.outputs.run == 'true'
+        env:
+          BYTEMARK_HARNESS_CARGO_TESTS: "1"
+        run: python3 -m unittest tests.test_harness_crate_graph -v
