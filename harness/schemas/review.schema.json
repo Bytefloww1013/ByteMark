@@ -495,7 +495,8 @@
     "version": {
       "description": "The config version. This harness reads version 1.",
       "format": "uint32",
-      "minimum": 0,
+      "maximum": 1,
+      "minimum": 1,
       "type": "integer"
     }
   },

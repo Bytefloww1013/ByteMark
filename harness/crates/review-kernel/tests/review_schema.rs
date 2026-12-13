@@ -52,6 +52,8 @@ fn the_schema_refuses_what_the_loader_refuses() {
     let validator = validator();
     for bad in [
         json!({}),
+        json!({"version": 2}),
+        json!({"version": 0}),
         json!({"version": 1, "plugins": {"tools": {"enabel": ["shell"]}}}),
         json!({"version": 1, "surprise": true}),
         json!({"version": 1, "plugins": {"load": [{"process": "./x"}]}}),

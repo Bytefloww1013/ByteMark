@@ -70,7 +70,11 @@ pub(crate) fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
         T::deserialize(serde_path_to_error::Deserializer::new(de, &mut track))
     });
     result.map_err(|error| ParseError {
-        path: track.path().to_string(),
+        // `.` is the root and `?` an unknown place; both print as the top level.
+        path: match track.path().to_string() {
+            p if p == "." || p == "?" => String::new(),
+            p => p,
+        },
         location: error
             .location()
             .filter(|l| l.line() > 0)
@@ -87,6 +91,15 @@ fn safe_message(message: &str) -> String {
         Some(at) if message[at..].contains(", column ") => &message[..at],
         _ => message,
     };
+    if message.contains("budget breached: Documents") {
+        return "the file holds more than one YAML document; keep one".into();
+    }
+    if let Some(breach) = message.strip_prefix("budget breached: ") {
+        return format!("the file is over the loader's parse budget ({breach})");
+    }
+    let message = message
+        .strip_suffix(", set DuplicateKeyPolicy in Options if acceptable")
+        .unwrap_or(message);
     // serde quotes an unknown enum value in backticks, as it does a key; hide the value only.
     let unknown_value;
     let message = match message.find("unknown variant `") {
@@ -189,7 +202,7 @@ pub(crate) fn parse_review_file(text: &str, source: &Source) -> Result<ReviewFil
 }
 
 /// Reads only `version` and skips every other key.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct VersionProbe {
     #[serde(default, deserialize_with = "version_number")]
     version: Option<u64>,
@@ -333,6 +346,19 @@ mod tests {
         );
         assert!(e.message.contains("budget"), "{}", e.message);
         assert!(e.location.is_some(), "the error names a place");
+    }
+
+    #[test]
+    fn root_level_errors_read_as_the_top_level() {
+        let e = parse_err::<ReviewFile>("version: 1\n---\nversion: 1\n");
+        assert_eq!(e.path, "");
+        assert_eq!(
+            e.message,
+            "the file holds more than one YAML document; keep one"
+        );
+        let e = parse_err::<VersionProbe>("version: 1\nversion: 1\n");
+        assert_eq!(e.path, "");
+        assert_eq!(e.message, "duplicate mapping key: version");
     }
 
     #[test]

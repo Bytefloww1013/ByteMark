@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 )]
 pub struct ReviewFile {
     /// The config version. This harness reads version 1.
+    // Keep the range in step with `SUPPORTED_VERSIONS`.
+    #[schemars(range(min = 1, max = 1))]
     pub version: u32,
     /// Which plugins are on, and the declarative plugins to load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
