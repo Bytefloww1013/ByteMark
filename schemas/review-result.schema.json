@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "opencode-review-result block",
+  "description": "The JSON block that ends a review, as the model writes it. The review prompt shows the first entry of examples. The block carries no schema_version and no shell state: the harness json-file sink adds those keys beside it.",
+  "type": "object",
+  "required": ["merge_risk"],
+  "additionalProperties": false,
+  "properties": {
+    "merge_risk": {
+      "description": "The model's Merge Risk claim. The Action recomputes the final value.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5
+    },
+    "max_severity": {
+      "description": "The highest finding severity, or none for a clean review.",
+      "enum": ["none", "low", "medium", "high", "critical"]
+    },
+    "verdict": {
+      "description": "The model's verdict claim: CLEAN, MERGE_WITH_NOTES, MERGE_WITH_CAUTION, FIX_BEFORE_MERGE or BLOCK. The Action recomputes it.",
+      "type": "string"
+    },
+    "blast_radius": {
+      "type": "object",
+      "properties": {
+        "reach": {
+          "description": "local, cross-module, contract-or-data or system-wide.",
+          "type": "string"
+        },
+        "safety_fact": {"type": "string"},
+        "proof_step": {
+          "description": "1 to 5. The Action caps other values.",
+          "type": "integer"
+        },
+        "proven": {"type": "boolean"}
+      }
+    },
+    "risk_breakdown": {
+      "type": "object",
+      "properties": {
+        "blast_radius": {"$ref": "#/$defs/factor"},
+        "finding_severity": {"$ref": "#/$defs/factor"},
+        "reversibility": {"$ref": "#/$defs/factor"},
+        "verification": {"$ref": "#/$defs/factor"},
+        "scope_alignment": {"$ref": "#/$defs/factor"}
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/Finding"}
+    },
+    "resolved_findings": {
+      "description": "Prior findings that this review confirms as fixed.",
+      "type": "array"
+    },
+    "cleared": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "not_checked": {
+      "type": "array",
+      "items": {"type": "string"}
+    }
+  },
+  "$defs": {
+    "factor": {"description": "A Merge Risk factor score, 1 to 5.", "type": "integer", "minimum": 1, "maximum": 5},
+    "Finding": {
+      "description": "One confirmed finding. id is unique in the run, and end_line is line or more.",
+      "type": "object",
+      "required": ["id", "file", "severity", "title", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "file": {"description": "Path from the repo root.", "type": "string"},
+        "line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "severity": {"enum": ["low", "medium", "high", "critical"]},
+        "confidence": {"enum": ["low", "medium", "high"]},
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "evidence": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "merge_risk": 2,
+      "max_severity": "low",
+      "verdict": "MERGE_WITH_NOTES",
+      "blast_radius": {
+        "reach": "local | cross-module | contract-or-data | system-wide",
+        "safety_fact": "One-sentence plain statement of the key safety fact",
+        "proof_step": 4,
+        "proven": true
+      },
+      "risk_breakdown": {
+        "blast_radius": 2,
+        "finding_severity": 1,
+        "reversibility": 1,
+        "verification": 2,
+        "scope_alignment": 1
+      },
+      "findings": [
+        {
+          "id": "F1",
+          "severity": "medium",
+          "confidence": "high",
+          "file": "path/to/file.ext",
+          "line": 42,
+          "title": "Short finding title",
+          "summary": "Plain impact statement. Fix: Direct imperative action."
+        }
+      ],
+      "resolved_findings": [],
+      "cleared": ["Short cleared area"],
+      "not_checked": ["Skipped check and reason"]
+    }
+  ]
+}

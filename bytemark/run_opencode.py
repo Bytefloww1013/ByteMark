@@ -53,6 +53,8 @@ STRIPPED_ENV_VARS: tuple[str, ...] = (
 # A path that can never exist (/dev/null is not a directory), so OpenCode cannot start its opencode-pty daemon and
 # runs each shell command itself through the create.before hook (shell.ts:947-955, UnavailableError fallback).
 OPENCODE_PTY_BIN_DISABLED = "/dev/null/opencode-pty"
+# The one result-block schema that the prompt here and the harness both read. Never resolve it from the PR checkout.
+RESULT_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "review-result.schema.json"
 
 
 def _scrub_plugin_confirmed(err_path: str | Path) -> bool:
@@ -329,6 +331,12 @@ def validate_and_normalize_result(
     return normalized
 
 
+def result_block_example() -> str:
+    """Return the result-block example that the prompt shows, read from the shared schema file."""
+    schema = json.loads(RESULT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    return json.dumps(schema["examples"][0], indent=2, ensure_ascii=False)
+
+
 def load_custom_prompt(
     custom_prompt: str = "",
     custom_prompt_file: str = "",
@@ -569,38 +577,7 @@ def build_prompt(
         "One short comma-separated line of areas verified clean. Add a single `**Not checked:**` line only if something important was skipped.\n\n"
         "Then END your response with EXACTLY one fenced JSON block tagged `opencode-review-result` matching this schema:\n\n"
         "```opencode-review-result\n"
-        "{\n"
-        '  "merge_risk": 2,\n'
-        '  "max_severity": "low",\n'
-        '  "verdict": "MERGE_WITH_NOTES",\n'
-        '  "blast_radius": {\n'
-        '    "reach": "local | cross-module | contract-or-data | system-wide",\n'
-        '    "safety_fact": "One-sentence plain statement of the key safety fact",\n'
-        '    "proof_step": 4,\n'
-        '    "proven": true\n'
-        "  },\n"
-        '  "risk_breakdown": {\n'
-        '    "blast_radius": 2,\n'
-        '    "finding_severity": 1,\n'
-        '    "reversibility": 1,\n'
-        '    "verification": 2,\n'
-        '    "scope_alignment": 1\n'
-        "  },\n"
-        '  "findings": [\n'
-        "    {\n"
-        '      "id": "F1",\n'
-        '      "severity": "medium",\n'
-        '      "confidence": "high",\n'
-        '      "file": "path/to/file.ext",\n'
-        '      "line": 42,\n'
-        '      "title": "Short finding title",\n'
-        '      "summary": "Plain impact statement. Fix: Direct imperative action."\n'
-        "    }\n"
-        "  ],\n"
-        '  "resolved_findings": [],\n'
-        '  "cleared": ["Short cleared area"],\n'
-        '  "not_checked": ["Skipped check and reason"]\n'
-        "}\n"
+        f"{result_block_example()}\n"
         "```\n"
     )
 
