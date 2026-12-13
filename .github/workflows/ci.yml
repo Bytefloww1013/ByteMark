@@ -159,12 +159,43 @@ jobs:
             | tee "$RUNNER_TEMP/ff-0003-8.txt"
           [[ $(<"$RUNNER_TEMP/ff-0003-8.txt") == *"test result: ok. 1 passed"* ]]
 
+      - name: Load repo config, profiles and plugins from the base commit (FF-0003-5)
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p review-kernel --locked \
+            --test git -- --exact ff_0003_5_repo_files_and_config_come_from_the_base_commit \
+            | tee "$RUNNER_TEMP/ff-0003-5-kernel.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-5-kernel.txt") == *"test result: ok. 1 passed"* ]] || exit 1
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --test repo -- --exact ff_0003_5_the_binary_reviews_under_the_base_config \
+            | tee "$RUNNER_TEMP/ff-0003-5-binary.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-5-binary.txt") == *"test result: ok. 1 passed"* ]]
+
+      - name: Run no repository code in the git service (FF-0003-6)
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --test repo -- --exact ff_0003_6_the_git_service_runs_no_repository_code \
+            | tee "$RUNNER_TEMP/ff-0003-6.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-6.txt") == *"test result: ok. 1 passed"* ]]
+
       - name: Check that a default build links no fake provider
         if: steps.selector.outputs.run == 'true'
         run: |
           cargo tree --manifest-path harness/Cargo.toml -p bytemark-review -e normal --locked > "$RUNNER_TEMP/tree.txt"
           if [[ $(<"$RUNNER_TEMP/tree.txt") == *plugin-fake-provider* ]]; then
             echo "::error::A default build of bytemark-review links plugin-fake-provider."
+            exit 1
+          fi
+
+      - name: Check that a default build has no test-only kernel API
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          cargo tree --manifest-path harness/Cargo.toml -p bytemark-review -e normal,features --locked > "$RUNNER_TEMP/tree-features.txt"
+          if [[ $(<"$RUNNER_TEMP/tree-features.txt") == *test-support* ]]; then
+            echo "::error::A default build of bytemark-review turns on the review-kernel test-support feature."
             exit 1
           fi
 

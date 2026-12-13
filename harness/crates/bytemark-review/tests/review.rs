@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 
+#[path = "../../review-kernel/tests/support/git_fixture.rs"]
+mod git_fixture;
+
 const BIN: &str = env!("CARGO_BIN_EXE_bytemark-review");
 
 struct Run {
@@ -498,6 +501,31 @@ fn closed_log_streams_preserve_the_exit_status_and_outputs() {
     }
 }
 
+/// Writes each `(flag, name, text)` config file into `dir` and passes it with `flag`. Repo
+/// config comes only from a commit, so `--repo-config` commits `name` to a repository in `dir`
+/// and passes that repository with its one commit as base and head.
+fn add_config(cmd: &mut Command, dir: &Path, files: &[(&str, &str, &str)]) {
+    for (flag, name, text) in files {
+        if *flag == "--repo-config" {
+            let repo = dir.join("repo");
+            git_fixture::init(&repo);
+            git_fixture::commit(&repo, &[(name, Some(text))], "repo config");
+            cmd.arg("--repo").arg(&repo).args([
+                "--base",
+                "HEAD",
+                "--head",
+                "HEAD",
+                "--repo-config",
+                name,
+            ]);
+            continue;
+        }
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        cmd.arg(flag).arg(path);
+    }
+}
+
 /// Runs a review with config files. Each `(flag, name, text)` writes `name` beside the output.
 fn review_with_config(files: &[(&str, &str, &str)], env: &[(&str, &str)]) -> Run {
     let dir = scratch();
@@ -509,11 +537,7 @@ fn review_with_config(files: &[(&str, &str, &str)], env: &[(&str, &str)]) -> Run
         .arg(&out)
         .args(["--provider", "fake", "--fake-answer"])
         .arg(&answer);
-    for (flag, name, text) in files {
-        let path = dir.join(name);
-        fs::write(&path, text).unwrap();
-        cmd.arg(flag).arg(path);
-    }
+    add_config(&mut cmd, &dir, files);
     cmd.envs(env.iter().copied());
     Run {
         out_dir: out,
@@ -962,11 +986,7 @@ fn review_with_events(
         .arg(&answer_file)
         .arg("--fake-events")
         .arg(&events);
-    for (flag, name, text) in files {
-        let path = dir.join(name);
-        fs::write(&path, text).unwrap();
-        cmd.arg(flag).arg(path);
-    }
+    add_config(&mut cmd, &dir, files);
     cmd.envs(env.iter().copied());
     let run = Run {
         out_dir: out,

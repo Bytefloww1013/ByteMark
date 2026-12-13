@@ -11,6 +11,7 @@
 
 mod bus;
 pub mod config;
+pub mod git;
 mod secrets;
 mod totals;
 
@@ -27,13 +28,14 @@ use std::time::Instant;
 
 use config::{Config, PluginKind};
 use plugin_api::{
-    API_VERSION, Answer, Effect, Event, EventError, FilterCtx, FindingFilter, Form, Manifest,
-    Observer, PluginError, Point, Provider, ProviderCtx, Request, Response, Review, ReviewResult,
-    RunStatus, SendError, Sink, SinkCtx, Source, ToolCall, ToolOutcome, ToolStatus,
+    API_VERSION, Answer, ConfigSource, Effect, Event, EventError, FilterCtx, FindingFilter, Form,
+    Manifest, Observer, PluginError, Point, Provider, ProviderCtx, Request, Response, Review,
+    ReviewResult, RunStatus, SendError, Sink, SinkCtx, Source, ToolCall, ToolOutcome, ToolStatus,
 };
 
 use bus::Bus;
 pub use bus::{log_warning, panic_message};
+pub use git::{CommitId, Git, GitError, Repo};
 pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
 use totals::{UsageTotals, attempt_usage};
 
@@ -262,6 +264,14 @@ pub struct Host {
     loaded: Vec<Loaded>,
     secrets: Secrets,
     grants: Vec<String>,
+    commits: Option<Commits>,
+}
+
+/// The commits that `run_started` names.
+struct Commits {
+    base: String,
+    head: String,
+    config_source: ConfigSource,
 }
 
 impl Host {
@@ -308,6 +318,7 @@ impl Host {
             loaded: Vec::new(),
             secrets: Secrets::default(),
             grants: Vec::new(),
+            commits: None,
         };
         for (manifest, entry) in checked {
             host.loaded.push(Loaded {
@@ -343,6 +354,20 @@ impl Host {
         self
     }
 
+    /// Gives the kernel the repository's resolved commits and the commit that repo config came
+    /// from, which `run_started` reports.
+    pub fn with_repo(mut self, repo: &Repo, config_source: config::RepoConfigSource) -> Self {
+        self.commits = Some(Commits {
+            base: repo.base().to_string(),
+            head: repo.head().to_string(),
+            config_source: match config_source {
+                config::RepoConfigSource::Base => ConfigSource::Base,
+                config::RepoConfigSource::Head => ConfigSource::Head,
+            },
+        });
+        self
+    }
+
     /// Runs one review on the provider with id `provider` and writes it through every sink.
     ///
     /// On any failure the run stops before the sinks, so a failed run writes no result. Every
@@ -354,7 +379,24 @@ impl Host {
         out_dir: &Path,
     ) -> Result<ReviewResult, RunError> {
         let mut bus = Bus::new(&self.observers, &self.secrets);
-        bus.emit(|_| Event::run_started(self.grants.clone()));
+        bus.emit(|_| {
+            let mut event = Event::run_started(self.grants.clone());
+            if let (
+                Some(commits),
+                Event::RunStarted {
+                    base_sha,
+                    head_sha,
+                    config_source,
+                    ..
+                },
+            ) = (&self.commits, &mut event)
+            {
+                *base_sha = Some(commits.base.clone());
+                *head_sha = Some(commits.head.clone());
+                *config_source = Some(commits.config_source);
+            }
+            event
+        });
         for plugin in &self.loaded {
             bus.emit(|_| {
                 Event::plugin_loaded(

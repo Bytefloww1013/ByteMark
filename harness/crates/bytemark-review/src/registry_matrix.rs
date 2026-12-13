@@ -43,6 +43,7 @@ impl Case {
             out_dir: self.out(),
             provider: plugin_fake_provider::ID.to_string(),
             config,
+            repo: None,
             fake: FakeArgs {
                 answer: Some(self.answer.clone()),
                 script: None,
@@ -158,7 +159,7 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
     });
     // The plugin leaves the active registry, not only the printed config.
     let registry = setup(&args, &Secrets::default()).unwrap().registry;
-    let config = config::load(&args.config, &catalog(&registry))
+    let config = config::load(&args.config, None, &catalog(&registry))
         .config
         .unwrap();
     assert!(
@@ -222,6 +223,7 @@ fn check_required_row(kind: PluginKind, id: &str) {
     ] {
         let case = Case::new();
         let file = case.file(name, &disable(kind, id));
+        let mut repo = None;
         let config = match name {
             "inputs.yaml" => Sources {
                 action_inputs: Some(file),
@@ -231,12 +233,23 @@ fn check_required_row(kind: PluginKind, id: &str) {
                 operator_file: Some(file),
                 ..Sources::default()
             },
-            _ => Sources {
-                repo_file: Some(file),
-                ..Sources::default()
-            },
+            _ => {
+                // Repo config comes only from a commit.
+                let dir = case.dir.path().join("repo");
+                super::git_fixture::init(&dir);
+                super::git_fixture::commit(&dir, &[(name, Some(&disable(kind, id)))], "repo");
+                repo = Some(RepoArgs {
+                    dir,
+                    base: "HEAD".into(),
+                    head: "HEAD".into(),
+                    config_path: Some(RepoPath::new(name).unwrap()),
+                    pull_request: PullRequest::default(),
+                });
+                Sources::default()
+            }
         };
-        let args = case.args(config);
+        let mut args = case.args(config);
+        args.repo = repo;
         let operator = review_kernel::config::read_operator(&args.config);
         let Err((code, message)) = run(&args, operator, &mut Vec::new(), &Secrets::default())
         else {

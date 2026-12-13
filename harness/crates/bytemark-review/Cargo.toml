@@ -34,3 +34,7 @@ required-features = ["test-provider"]
 [[test]]
 name = "events"
 required-features = ["test-provider"]
+
+[[test]]
+name = "repo"
+required-features = ["test-provider"]

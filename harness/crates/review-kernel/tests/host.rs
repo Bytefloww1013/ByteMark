@@ -473,7 +473,7 @@ fn filter_run_order(operator: &str) -> Vec<String> {
         operator_file: Some(file),
         ..Sources::default()
     };
-    let config = config::load(&sources, &catalog)
+    let config = config::load(&sources, None, &catalog)
         .config
         .unwrap_or_else(|e| panic!("{e}"));
     let host = Host::load(review_kernel::active(registry, &config)).unwrap();
@@ -543,7 +543,7 @@ fn a_filter_order_moves_only_the_filters() {
         operator_file: Some(file),
         ..Sources::default()
     };
-    let config = config::load(&sources, &catalog)
+    let config = config::load(&sources, None, &catalog)
         .config
         .unwrap_or_else(|e| panic!("{e}"));
     let ids: Vec<String> = review_kernel::active(registry, &config)

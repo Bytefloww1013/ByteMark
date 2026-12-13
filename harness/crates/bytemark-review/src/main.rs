@@ -12,6 +12,10 @@
 #[cfg(all(test, feature = "test-provider"))]
 mod registry_matrix;
 
+#[cfg(all(test, feature = "test-provider"))]
+#[path = "../../review-kernel/tests/support/git_fixture.rs"]
+mod git_fixture;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -19,8 +23,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Form, PluginError, Request};
-use review_kernel::config::{self, Catalog, Config, EnvName, PluginKind, Sources, escape};
-use review_kernel::{Host, PluginSlot, Registered, RunError, Secrets, clean_text};
+use review_kernel::config::{
+    self, Catalog, Config, EnvName, PluginKind, PullRequest, RepoConfigSource, RepoLayer, Sources,
+    escape,
+};
+use review_kernel::git::RepoPath;
+use review_kernel::{Git, Host, PluginSlot, Registered, Repo, RunError, Secrets, clean_text};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
 const EXIT_INVALID_INPUT: u8 = 2;
@@ -46,7 +54,9 @@ fn usage() -> String {
     };
     format!(
         "Usage: bytemark-review --out-dir <dir> --provider <id> [--operator-config <file>]\n\
-         \x20                      [--action-inputs <file>] [--repo-config <file>]{fake}\n\n\
+         \x20                      [--action-inputs <file>]\n\
+         \x20                      [--repo <dir> --base <rev> --head <rev> [--repo-config <path>]\n\
+         \x20                       [--pr-author <trust>] [--pr-from <origin>]]{fake}\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
@@ -56,7 +66,15 @@ fn usage() -> String {
          \x20                       The operator's review.yaml. It wins over the Action inputs.\n\
          \x20 --action-inputs <file>\n\
          \x20                       The review.yaml that the ByteMark Action writes from its inputs.\n\
-         \x20 --repo-config <file>  The repo's review.yaml.\n\
+         \x20 --repo <dir>          The repository under review. Git reads it and runs none of its code.\n\
+         \x20 --base <rev>          The base commit. Repo config loads from it.\n\
+         \x20 --head <rev>          The PR head commit.\n\
+         \x20 --repo-config <path>  The path of the repo's review.yaml inside the repository. It\n\
+         \x20                       loads from the base commit, or from the PR head when the\n\
+         \x20                       operator sets `repo-config-source: head` and the PR is from a\n\
+         \x20                       trusted author in the same repository.\n\
+         \x20 --pr-author <trust>   trusted or untrusted. The default is untrusted.\n\
+         \x20 --pr-from <origin>    same-repo or fork. The default is fork.\n\
          {fake_option}\
          \x20 -h, --help            Print this help.\n\n\
          Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or config."
@@ -67,8 +85,18 @@ struct Args {
     out_dir: PathBuf,
     provider: String,
     config: Sources,
+    repo: Option<RepoArgs>,
     #[cfg(feature = "test-provider")]
     fake: FakeArgs,
+}
+
+/// The repository under review and how to read it.
+struct RepoArgs {
+    dir: PathBuf,
+    base: String,
+    head: String,
+    config_path: Option<RepoPath>,
+    pull_request: PullRequest,
 }
 
 /// The options that only a `test-provider` build reads.
@@ -91,6 +119,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut operator_config = None;
     let mut action_inputs = None;
     let mut repo_config = None;
+    let mut repo = None;
+    let mut base = None;
+    let mut head = None;
+    let mut pr_author = None;
+    let mut pr_from = None;
     let mut fake_answer = None;
     let mut fake_script = None;
     let mut fake_events = None;
@@ -108,6 +141,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "--operator-config" => &mut operator_config,
             "--action-inputs" => &mut action_inputs,
             "--repo-config" => &mut repo_config,
+            "--repo" => &mut repo,
+            "--base" => &mut base,
+            "--head" => &mut head,
+            "--pr-author" => &mut pr_author,
+            "--pr-from" => &mut pr_from,
             "--fake-answer" if cfg!(feature = "test-provider") => &mut fake_answer,
             "--fake-script" if cfg!(feature = "test-provider") => &mut fake_script,
             "--fake-events" if cfg!(feature = "test-provider") => &mut fake_events,
@@ -125,6 +163,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         .ok_or("`--provider` is required")?
         .into_string()
         .map_err(|_| "provider id is not valid UTF-8")?;
+    let repo = parse_repo(repo, base, head, repo_config, pr_author, pr_from)?;
     #[cfg(feature = "test-provider")]
     let fake = {
         if fake_answer.is_some() && fake_script.is_some() {
@@ -156,11 +195,75 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         config: Sources {
             operator_file: operator_config.map(PathBuf::from),
             action_inputs: action_inputs.map(PathBuf::from),
-            repo_file: repo_config.map(PathBuf::from),
         },
+        repo,
         #[cfg(feature = "test-provider")]
         fake,
     })))
+}
+
+/// Checks the repository options together. `--repo` needs `--base` and `--head`, and every
+/// other repository option needs `--repo`.
+fn parse_repo(
+    repo: Option<OsString>,
+    base: Option<OsString>,
+    head: Option<OsString>,
+    config: Option<OsString>,
+    author: Option<OsString>,
+    from: Option<OsString>,
+) -> Result<Option<RepoArgs>, String> {
+    let Some(dir) = repo else {
+        let given = [
+            ("--base", &base),
+            ("--head", &head),
+            ("--repo-config", &config),
+            ("--pr-author", &author),
+            ("--pr-from", &from),
+        ]
+        .into_iter()
+        .find(|(_, value)| value.is_some());
+        return match given {
+            Some((flag, _)) => Err(format!("`{flag}` needs `--repo`")),
+            None => Ok(None),
+        };
+    };
+    let text = |flag: &str, value: OsString| {
+        value
+            .into_string()
+            .map_err(|_| format!("the value of `{flag}` is not valid UTF-8"))
+    };
+    let base = text("--base", base.ok_or("`--repo` needs `--base`")?)?;
+    let head = text("--head", head.ok_or("`--repo` needs `--head`")?)?;
+    let config_path = config
+        .map(|path| {
+            RepoPath::new(&text("--repo-config", path)?)
+                .map_err(|e| format!("`--repo-config`: {e}"))
+        })
+        .transpose()?;
+    let trusted_author = match author
+        .map(|v| text("--pr-author", v))
+        .transpose()?
+        .as_deref()
+    {
+        None | Some("untrusted") => false,
+        Some("trusted") => true,
+        Some(_) => return Err("`--pr-author` takes trusted or untrusted".into()),
+    };
+    let same_repo = match from.map(|v| text("--pr-from", v)).transpose()?.as_deref() {
+        None | Some("fork") => false,
+        Some("same-repo") => true,
+        Some(_) => return Err("`--pr-from` takes same-repo or fork".into()),
+    };
+    Ok(Some(RepoArgs {
+        dir: dir.into(),
+        base,
+        head,
+        config_path,
+        pull_request: PullRequest {
+            trusted_author,
+            same_repo,
+        },
+    }))
 }
 
 /// What the registry builds for one run: the plugins and the request.
@@ -436,6 +539,42 @@ fn print_config(log: &mut dyn Write, secrets: &Secrets, config: &Config, registr
     }
 }
 
+/// Opens the repository, resolves the base and head commits once, and reads repo config from
+/// the commit that the operator layer selects. `None` when the run has no repository.
+#[allow(clippy::type_complexity)]
+fn read_repo(
+    args: &Args,
+    operator: &config::Operator,
+    log: &mut dyn Write,
+    secrets: &Secrets,
+) -> Result<Option<(Repo, Option<RepoLayer>)>, (u8, String)> {
+    let Some(repo_args) = &args.repo else {
+        return Ok(None);
+    };
+    let invalid = |message: String| (EXIT_INVALID_INPUT, message);
+    let git =
+        Git::open(&repo_args.dir).map_err(|e| invalid(format!("invalid input: `--repo`: {e}")))?;
+    let repo = Repo::resolve(git, &repo_args.base, &repo_args.head)
+        .map_err(|e| invalid(format!("invalid input: {e}")))?;
+    let Some(path) = &repo_args.config_path else {
+        return Ok(Some((repo, None)));
+    };
+    let layer = operator
+        .read_repo(&repo, path, repo_args.pull_request)
+        .map_err(|e| invalid(format!("invalid config: {e}")))?;
+    let (side, commit) = match layer.side() {
+        RepoConfigSource::Base => ("base", repo.base()),
+        RepoConfigSource::Head => ("PR head", repo.head()),
+    };
+    let text = if layer.has_file() {
+        format!("repo config `{path}` comes from the {side} commit {commit}")
+    } else {
+        format!("the {side} commit {commit} has no `{path}`, so the run has no repo config")
+    };
+    say(log, secrets, "bytemark-review: ", &text);
+    Ok(Some((repo, Some(layer))))
+}
+
 /// What a finished review wrote.
 enum Wrote {
     Files,
@@ -457,8 +596,12 @@ fn run(
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
     let setup = setup(args, secrets).map_err(invalid)?;
+    let repo = read_repo(args, &operator, log, secrets)?;
     let config = operator
-        .merge(&catalog(&setup.registry))
+        .merge(
+            &catalog(&setup.registry),
+            repo.as_ref().and_then(|(_, layer)| layer.clone()),
+        )
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
     print_config(log, secrets, &config, &setup.registry);
     let mut registry = review_kernel::active(setup.registry, &config);
@@ -473,10 +616,16 @@ fn run(
     } else {
         Wrote::Nothing
     };
-    let host = Host::load(registry)
+    let mut host = Host::load(registry)
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
         .with_secrets(secrets.clone())
         .with_grants(config.grants());
+    if let Some((repo, layer)) = &repo {
+        let side = layer
+            .as_ref()
+            .map_or(RepoConfigSource::Base, RepoLayer::side);
+        host = host.with_repo(repo, side);
+    }
     match host.review(&args.provider, &setup.request, &args.out_dir) {
         Ok(_) => Ok(wrote),
         Err(e @ RunError::UnknownProvider(_))

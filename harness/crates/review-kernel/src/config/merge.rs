@@ -92,6 +92,8 @@ pub struct Config {
     pub env_allowlist: Sourced<Vec<EnvName>>,
     pub granted_output_bounds: BTreeMap<PluginId, Sourced<u64>>,
     pub repo_config_source: Sourced<RepoConfigSource>,
+    /// The warnings that the choice of the repo config commit raised.
+    pub repo_notes: Vec<String>,
 }
 
 impl Config {
@@ -131,6 +133,7 @@ impl Config {
             env_allowlist: Sourced::default(Vec::new()),
             granted_output_bounds: BTreeMap::new(),
             repo_config_source: Sourced::default(RepoConfigSource::Base),
+            repo_notes: Vec::new(),
         }
     }
 }
@@ -160,9 +163,12 @@ impl Config {
     }
 
     /// One warning for each active grant: each granted environment variable, and each grant that
-    /// raises a kernel bound.
+    /// raises a kernel bound. Then the warnings about the commit that repo config came from.
     pub fn warnings(&self) -> Vec<String> {
-        self.active_grants().map(|(_, warning)| warning).collect()
+        self.active_grants()
+            .map(|(_, warning)| warning)
+            .chain(self.repo_notes.iter().cloned())
+            .collect()
     }
 
     /// The name and the warning of each active grant. A bound that only lowers relaxes nothing,
