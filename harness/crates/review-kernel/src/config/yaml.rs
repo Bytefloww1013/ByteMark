@@ -70,7 +70,7 @@ pub(crate) fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
         T::deserialize(serde_path_to_error::Deserializer::new(de, &mut track))
     });
     result.map_err(|error| ParseError {
-        path: error_path(&track.path().to_string(), &error),
+        path: error_path(&track.path(), &error),
         location: error
             .location()
             .filter(|l| l.line() > 0)
@@ -79,27 +79,41 @@ pub(crate) fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
     })
 }
 
-/// The key path of a parse error. `.` is the root, and `?` a map key that the parser had not
-/// read yet; a trailing `?` is dropped, and an empty path prints as the top level. A duplicate key gets its own name in place of `?`, or
-/// after the path, so the path names the key to remove: `models.chains.light`, not
-/// `models.chains.?`.
-fn error_path(tracked: &str, error: &serde_saphyr::Error) -> String {
-    let parent = match tracked {
-        "." | "?" => "",
-        p => p.strip_suffix(".?").unwrap_or(p),
-    };
+/// The key path of a parse error. An empty path prints as the top level, and a trailing
+/// `Segment::Unknown` stands for a map key the tracker had not captured yet. A duplicate key
+/// replaces that trailing unknown segment (or empty root) with its own name, so repeated
+/// adjacent names such as `models.chains.chains` keep every level.
+fn error_path(tracked: &serde_path_to_error::Path, error: &serde_saphyr::Error) -> String {
+    let mut segments: Vec<&serde_path_to_error::Segment> = tracked.iter().collect();
+    let unknown_key = matches!(segments.last(), Some(serde_path_to_error::Segment::Unknown));
+    if unknown_key {
+        segments.pop();
+    }
+    let parent = format_segments(&segments);
     match error.without_snippet() {
-        serde_saphyr::Error::DuplicateMappingKey { key: Some(key), .. } => {
+        serde_saphyr::Error::DuplicateMappingKey { key: Some(key), .. }
+            if unknown_key || parent.is_empty() =>
+        {
             if parent.is_empty() {
                 key.clone()
-            } else if parent.ends_with(&format!(".{key}")) || parent == key {
-                parent.to_string()
             } else {
                 format!("{parent}.{key}")
             }
         }
-        _ => parent.to_string(),
+        _ => parent,
     }
+}
+
+fn format_segments(segments: &[&serde_path_to_error::Segment]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for segment in segments {
+        if !out.is_empty() && !matches!(segment, serde_path_to_error::Segment::Seq { .. }) {
+            out.push('.');
+        }
+        let _ = write!(out, "{segment}");
+    }
+    out
 }
 
 /// Drops any scalar that a serde message quotes, such as `invalid type: string "..."`, so an
@@ -152,44 +166,125 @@ fn safe_message(message: &str) -> String {
     out.trim().to_string()
 }
 
-/// Reads one layer's file as text, after the size cap.
-pub(crate) fn read_text(source: &Source) -> Result<String, ConfigError> {
+/// The result of reading an operator layer file.
+pub(crate) enum OperatorRead {
+    Ok(String),
+    /// Reading or UTF-8 decoding failed. `prefix` holds the bounded valid UTF-8 prefix with any
+    /// trailing incomplete env-name token trimmed, so complete bindings can still be recovered.
+    /// `incomplete` is true whenever the file may hold further unread bindings.
+    Failed {
+        prefix: String,
+        incomplete: bool,
+        error: ConfigError,
+    },
+}
+
+/// Reads one operator file as text, after the size cap. On an oversized file, invalid UTF-8, or
+/// an unreadable file, returns any bounded valid UTF-8 prefix for credential recovery and marks
+/// discovery incomplete with a safe source identifier.
+pub(crate) fn read_operator_text(source: &Source) -> OperatorRead {
     let path = source.file().expect("a file source has a path");
-    let file = std::fs::File::open(path).map_err(|e| {
-        ConfigError::file(source, format!("cannot open the file: {}", io_reason(&e)))
-    })?;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            let no_file = matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+            );
+            let error_source = if no_file {
+                source.clone()
+            } else {
+                source.redacted_path()
+            };
+            return OperatorRead::Failed {
+                prefix: String::new(),
+                incomplete: !no_file,
+                error: ConfigError::file(
+                    &error_source,
+                    format!("cannot open the file: {}", io_reason(&e)),
+                ),
+            };
+        }
+    };
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| {
-            ConfigError::file(source, format!("cannot read the file: {}", io_reason(&e)))
-        })?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(ConfigError::file(
-            source,
-            format!("the file is larger than the {MAX_FILE_BYTES}-byte cap"),
-        ));
+    if let Err(e) = file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes) {
+        let cap = bytes.len().min(MAX_FILE_BYTES as usize);
+        return OperatorRead::Failed {
+            prefix: complete_utf8_prefix(&bytes[..cap]),
+            incomplete: true,
+            error: ConfigError::file(
+                &source.redacted_path(),
+                format!("cannot read the file: {}", io_reason(&e)),
+            ),
+        };
     }
-    String::from_utf8(bytes).map_err(|_| ConfigError::file(source, "the file is not valid UTF-8"))
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return OperatorRead::Failed {
+            prefix: complete_utf8_prefix(&bytes[..MAX_FILE_BYTES as usize]),
+            incomplete: true,
+            error: ConfigError::file(
+                &source.redacted_path(),
+                format!("the file is larger than the {MAX_FILE_BYTES}-byte cap"),
+            ),
+        };
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => OperatorRead::Ok(text),
+        Err(e) => {
+            let valid_up_to = e.utf8_error().valid_up_to();
+            let bytes = e.into_bytes();
+            OperatorRead::Failed {
+                prefix: complete_utf8_prefix(&bytes[..valid_up_to]),
+                incomplete: true,
+                error: ConfigError::file(&source.redacted_path(), "the file is not valid UTF-8"),
+            }
+        }
+    }
+}
+
+/// Extracts the valid UTF-8 prefix of `bytes` and trims any trailing env-name characters at the
+/// cut point so a truncated identifier (such as `HOME_TOKEN` cut to `HOME`) is not bound.
+fn complete_utf8_prefix(bytes: &[u8]) -> String {
+    let valid = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+    };
+    valid
+        .trim_end_matches(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        .to_owned()
 }
 
 /// Recover credential names from an operator file that failed strict parsing. Record each
-/// binding as it is read so a later syntax error cannot discard earlier bindings.
-pub(crate) fn credential_envs(text: &str) -> Vec<EnvName> {
+/// binding as it is read so a later syntax error cannot discard earlier bindings. Returns the
+/// bindings found and whether the scan reached the end of the file without a YAML error.
+pub(crate) fn credential_envs(text: &str) -> (Vec<EnvName>, bool) {
     let mut options = options();
     options.duplicate_keys = DuplicateKeyPolicy::PassThrough;
     let mut names = Vec::new();
     // The strict parse supplies the diagnostic. This pass only protects its text.
-    let _ = serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
-        de.deserialize_any(Bindings::Root(&mut names))
-    });
-    names
+    let complete = serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
+        de.deserialize_any(Bindings::Root {
+            text,
+            names: &mut names,
+        })
+    })
+    .is_ok();
+    (names, complete)
 }
 
 enum Bindings<'a> {
-    Root(&'a mut Vec<EnvName>),
-    Providers(&'a mut Vec<EnvName>),
-    Provider(&'a mut Vec<EnvName>),
+    Root {
+        text: &'a str,
+        names: &'a mut Vec<EnvName>,
+    },
+    Providers {
+        text: &'a str,
+        names: &'a mut Vec<EnvName>,
+    },
+    Provider {
+        text: &'a str,
+        names: &'a mut Vec<EnvName>,
+    },
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Bindings<'_> {
@@ -243,8 +338,11 @@ impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         match self {
-            Self::Providers(names) => {
-                while seq.next_element_seed(Bindings::Provider(names))?.is_some() {}
+            Self::Providers { text, names } => {
+                while seq
+                    .next_element_seed(Bindings::Provider { text, names })?
+                    .is_some()
+                {}
             }
             _ => while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {},
         }
@@ -254,14 +352,12 @@ impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
     fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         while let Some(key) = map.next_key_seed(Text)? {
             match (&mut self, key.as_deref()) {
-                (Self::Root(names), Some("providers")) => {
-                    map.next_value_seed(Bindings::Providers(names))?
+                (Self::Root { text, names }, Some("providers")) => {
+                    map.next_value_seed(Bindings::Providers { text, names })?
                 }
-                (Self::Provider(names), Some("credential-env")) => {
-                    if let Some(name) = map
-                        .next_value_seed(Text)?
-                        .and_then(|text| EnvName::try_from(text).ok())
-                    {
+                (Self::Provider { text, names }, Some("credential-env")) => {
+                    let spanned = map.next_value::<serde_saphyr::Spanned<CredentialScalar>>()?;
+                    if let Some(name) = resolve_credential_scalar(spanned, text) {
                         names.push(name);
                     }
                 }
@@ -271,6 +367,105 @@ impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Converts a scanned `credential-env` scalar into an [`EnvName`] with the strict parser's
+/// string semantics. Unquoted YAML 1.2 booleans (`TRUE`, `FALSE`) arrive via `visit_bool` under
+/// `deserialize_any`, so their exact source spelling is checked from `defined.span()`.
+fn resolve_credential_scalar(
+    spanned: serde_saphyr::Spanned<CredentialScalar>,
+    text: &str,
+) -> Option<EnvName> {
+    match spanned.value {
+        CredentialScalar::Str(raw) => EnvName::try_from(raw).ok(),
+        CredentialScalar::Bool(value) => {
+            let span = spanned.defined.span();
+            let raw = match (span.byte_offset(), span.byte_len()) {
+                (Some(offset), Some(len)) => {
+                    let start = offset as usize;
+                    let end = start.saturating_add(len as usize);
+                    text.get(start..end).map(str::trim)
+                }
+                _ => Some(if value { "TRUE" } else { "FALSE" }),
+            };
+            raw.and_then(|s| EnvName::try_from(s.to_owned()).ok())
+        }
+        CredentialScalar::Other => None,
+    }
+}
+
+/// A scanned `credential-env` value: a string, a YAML boolean (whose exact spelling may be
+/// `TRUE` or `FALSE`), or any other shape, which is skipped.
+#[derive(Default)]
+enum CredentialScalar {
+    Str(String),
+    Bool(bool),
+    #[default]
+    Other,
+}
+
+impl<'de> Deserialize<'de> for CredentialScalar {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CredentialVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CredentialVisitor {
+            type Value = CredentialScalar;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(CredentialScalar::Str(text.to_owned()))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(CredentialScalar::Bool(value))
+            }
+
+            skip_scalars!(
+                visit_i64(i64),
+                visit_u64(u64),
+                visit_i128(i128),
+                visit_u128(u128),
+                visit_f64(f64),
+                visit_bytes(&[u8])
+            );
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CredentialScalar::Other)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CredentialScalar::Other)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+                de.deserialize_any(self)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(CredentialScalar::Other)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(CredentialScalar::Other)
+            }
+        }
+
+        deserializer.deserialize_any(CredentialVisitor)
     }
 }
 
@@ -342,6 +537,14 @@ fn io_reason(error: &std::io::Error) -> String {
     }
 }
 
+fn supported_versions() -> String {
+    SUPPORTED_VERSIONS
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Checks `version` first, so a file from a newer harness gets a version error, not an unknown
 /// key error. Then parses the whole file.
 pub(crate) fn parse_review_file(text: &str, source: &Source) -> Result<ReviewFile, ConfigError> {
@@ -351,11 +554,7 @@ pub(crate) fn parse_review_file(text: &str, source: &Source) -> Result<ReviewFil
             format!("the file is larger than the {MAX_FILE_BYTES}-byte cap"),
         ));
     }
-    let supported = SUPPORTED_VERSIONS
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let supported = supported_versions();
     let probe: VersionProbe = parse(text).map_err(|e| e.into_config_error(source))?;
     match probe.version {
         None => {
@@ -386,7 +585,10 @@ struct VersionProbe {
 
 fn version_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     Option::<u64>::deserialize(deserializer).map_err(|_: D::Error| {
-        serde::de::Error::custom("`version` must be a whole number, such as `1`")
+        serde::de::Error::custom(format!(
+            "`version` must be a whole number; this harness reads version {}",
+            supported_versions()
+        ))
     })
 }
 
@@ -536,6 +738,36 @@ mod tests {
         let e = parse_err::<VersionProbe>("version: 1\nversion: 1\n");
         assert_eq!(e.path, "version");
         assert_eq!(e.message, "duplicate mapping key: version");
+        // Repeated adjacent key names keep every segment.
+        let e = parse_err::<ReviewFile>(
+            "version: 1\nmodels:\n  chains:\n    chains: [a]\n    chains: [b]\n",
+        );
+        assert_eq!(e.path, "models.chains.chains");
+        assert_eq!(e.location, Some((5, 5)));
+        assert_eq!(e.message, "duplicate mapping key: chains");
+    }
+
+    #[test]
+    fn credential_envs_matches_strict_string_semantics_for_booleans_and_anchors() {
+        let text = concat!(
+            "version: 1\n",
+            "anchor: &bool_env TRUE\n",
+            "providers:\n",
+            "  - {id: a, origin: https://a.test, credential-env: TRUE}\n",
+            "  - {id: b, origin: https://b.test, credential-env: FALSE}\n",
+            "  - {id: c, origin: https://c.test, credential-env: true}\n",
+            "  - {id: d, origin: https://d.test, credential-env: false}\n",
+            "  - {id: e, origin: https://e.test, credential-env: NULL}\n",
+            "  - {id: f, origin: https://f.test, credential-env: \"NULL\"}\n",
+            "  - {id: g, origin: https://g.test, credential-env: *bool_env}\n",
+            "  - {id: h, origin: https://h.test, credential-env: [bad]}\n",
+            "  - {id: i, origin: https://i.test, credential-env: !!binary VEVTVF9CSU5ESU5H}\n",
+            "typo: 1\n",
+        );
+        let (found, complete) = credential_envs(text);
+        assert!(complete);
+        let names: Vec<String> = found.into_iter().map(|n| n.as_str().to_owned()).collect();
+        assert_eq!(names, ["TRUE", "FALSE", "NULL", "TRUE", "TEST_BINDING"]);
     }
 
     #[test]

@@ -591,6 +591,11 @@ fn run(
     secrets: &Secrets,
 ) -> Result<Wrote, (u8, String)> {
     let invalid = |message: String| (EXIT_INVALID_INPUT, message);
+    // Stop on an operator read or parse error before plugin setup or output checks can print
+    // other paths.
+    operator
+        .check()
+        .map_err(|e| invalid(format!("invalid config: {e}")))?;
     // Refuse a reused output directory before the review starts, so a failed run cannot leave
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)

@@ -799,11 +799,12 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
         run.stderr()
     );
 
-    // A later syntax or type error must not discard the bindings already seen.
-    for tail in [
-        "settings: [",
-        "providers: [bad]",
-        "providers: [{credential-env: []}]",
+    // A later type error keeps full credential discovery and prints the redacted path; a syntax
+    // error stops the scan early and hides the path so no later unread binding can leak.
+    for (tail, expected_path) in [
+        ("settings: [", "<operator-config>"),
+        ("providers: [bad]", "[REDACTED]-op.yaml"),
+        ("providers: [{credential-env: []}]", "[REDACTED]-op.yaml"),
     ] {
         let malformed = format!("{inputs}{tail}\n");
         let run = review_with_config(
@@ -813,8 +814,8 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
         assert_eq!(run.code(), Some(2), "{}", run.stderr());
         assert!(lines_with(&run, secret).is_empty(), "{}", run.stderr());
         assert!(
-            run.stderr().contains("[REDACTED]-op.yaml"),
-            "{}",
+            run.stderr().contains(expected_path),
+            "tail={tail}: {}",
             run.stderr()
         );
     }
@@ -932,7 +933,10 @@ fn a_later_load_list_and_filter_order_replace_the_earlier_ones() {
     );
     let stderr = run.stderr();
     assert_eq!(run.code(), Some(0), "{stderr}");
-    assert!(!stderr.contains("plugins.load"), "{stderr}");
+    let load = lines_with(&run, "plugins.load: []  # ");
+    assert_eq!(load.len(), 1, "{stderr}");
+    assert!(load[0].ends_with("repo.yaml (repo layer)"), "{stderr}");
+    assert!(!stderr.contains("plugins.load.rules"), "{stderr}");
     let order = lines_with(&run, "plugins.filters.order: in-diff, schema  # ");
     assert_eq!(order.len(), 1, "{stderr}");
     assert!(order[0].ends_with("repo.yaml (repo layer)"), "{stderr}");
@@ -1028,6 +1032,28 @@ fn run_started_names_each_active_grant_and_no_value() {
     assert_eq!(
         lines_with(&run, "bytemark-review: warning: grants.").len(),
         2
+    );
+
+    // Duplicate env-allowlist entries emit one warning and one `run_started` entry.
+    let (run, events) = review_with_events(
+        &with_block(GOOD_BLOCK),
+        &[(
+            "--operator-config",
+            "operator.yaml",
+            "version: 1\ngrants:\n  env-allowlist: [RUST_LOG, RUST_LOG]\n",
+        )],
+        &[("RUST_LOG", "grant-value-59")],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        events[0]["grants"],
+        serde_json::json!(["grants.env-allowlist.RUST_LOG"])
+    );
+    assert_eq!(
+        lines_with(&run, "bytemark-review: warning: grants.").len(),
+        1,
+        "{}",
+        run.stderr()
     );
 }
 
@@ -1201,4 +1227,171 @@ fn overlapping_bound_values_and_a_value_inside_the_marker_never_print() {
             assert_eq!(lines_with(&failed, value), Vec::<String>::new(), "{joined}");
         }
     }
+}
+
+#[test]
+fn boolean_credential_names_and_initial_read_errors_never_leak_secrets() {
+    let secret = "dummy-value-59";
+    let file_name = format!("{secret}.yaml");
+
+    // Unquoted TRUE and FALSE bind in both operator sources even when strict parsing fails.
+    for flag in ["--operator-config", "--action-inputs"] {
+        for name in ["TRUE", "FALSE"] {
+            let text = format!(
+                "version: 1\nproviders: [{{id: x, origin: https://example.test, credential-env: {name}}}]\n{secret}: x\n"
+            );
+            let run = review_with_config(&[(flag, &file_name, &text)], &[(name, secret)]);
+            assert_eq!(run.code(), Some(2), "{flag} {name}: {}", run.stderr());
+            assert_eq!(
+                lines_with(&run, secret),
+                Vec::<String>::new(),
+                "{flag} {name}: {}",
+                run.stderr()
+            );
+            assert!(
+                run.stderr().contains("[REDACTED].yaml"),
+                "{flag} {name}: {}",
+                run.stderr()
+            );
+            assert!(
+                run.stderr().contains("unknown field `[REDACTED]`"),
+                "{flag} {name}: {}",
+                run.stderr()
+            );
+        }
+    }
+
+    // Oversized and invalid UTF-8 operator files never leak a bound secret in the filename or
+    // in a missing fake-answer path, and fail before plugin setup runs.
+    let binding = "version: 1\nproviders: [{id: x, origin: https://example.test, credential-env: TEST_BINDING}]\n";
+    let mut oversized = String::from(binding);
+    oversized.push('#');
+    oversized.push_str(&"x".repeat(16500));
+    let mut bad_utf8 = binding.as_bytes().to_vec();
+    bad_utf8.extend_from_slice(b"#\xff");
+
+    for (label, bytes) in [
+        ("oversize", oversized.as_bytes()),
+        ("bad utf8", bad_utf8.as_slice()),
+    ] {
+        let dir = scratch();
+        let op = dir.join(&file_name);
+        fs::write(&op, bytes).unwrap();
+        // Missing fake answer whose path holds a secret that could sit past the read failure.
+        let missing_answer = dir.join(format!("{secret}-answer.md"));
+        let output = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(dir.join(format!("{secret}-out")))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&missing_answer)
+            .arg("--operator-config")
+            .arg(&op)
+            .env("TEST_BINDING", secret)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{label}: {stderr}");
+        assert!(!stderr.contains(secret), "{label}: {stderr}");
+        assert!(
+            stderr.contains("<operator-config> (operator layer, operator file):"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("cannot read the fake answer"),
+            "{label} ran plugin setup after operator read failed: {stderr}"
+        );
+    }
+
+    // Interrupted YAML credential scans (parse budget or malformed tag before a binding)
+    // mark discovery incomplete and sanitize untrusted paths and diagnostics in both sources.
+    let budget_prefix = format!(
+        "version: 1\nmodels: {{chains: {{a: [{}]}}}}\n",
+        "x,".repeat(1800)
+    );
+    for (flag, expected_tag) in [
+        (
+            "--operator-config",
+            "<operator-config> (operator layer, operator file):",
+        ),
+        (
+            "--action-inputs",
+            "<action-inputs> (operator layer, Action inputs):",
+        ),
+    ] {
+        for name in ["TRUE", "FALSE", "TEST_BINDING"] {
+            let binding_line = format!(
+                "providers: [{{id: x, origin: https://example.test, credential-env: {name}}}]\n"
+            );
+            let budget_case = format!("{budget_prefix}{binding_line}");
+            let bad_tag_case = format!(
+                "version: 1\nproviders: [{{credential-env: !!binary ???}}, {{id: x, origin: https://example.test, credential-env: {name}}}]\n"
+            );
+            for (kind, text) in [("budget", budget_case), ("bad_tag", bad_tag_case)] {
+                let run = review_with_config(&[(flag, &file_name, &text)], &[(name, secret)]);
+                assert_eq!(
+                    run.code(),
+                    Some(2),
+                    "{flag} {kind} {name}: {}",
+                    run.stderr()
+                );
+                assert_eq!(
+                    lines_with(&run, secret),
+                    Vec::<String>::new(),
+                    "{flag} {kind} {name} leaked secret: {}",
+                    run.stderr()
+                );
+                assert!(
+                    run.stderr().contains(expected_tag),
+                    "{flag} {kind} {name}: {}",
+                    run.stderr()
+                );
+            }
+        }
+    }
+
+    // Unknown keys containing budget/document phrases in one operator source must not trigger
+    // false error categories when the other operator source stops its credential scan early.
+    for key in ["parse budget", "more than one YAML document"] {
+        let action_text = format!("version: 1\n\"{key}\": x\n");
+        let op_text = "version: 1\nproviders: [{credential-env: !!binary ???}]\n";
+        let run = review_with_config(
+            &[
+                ("--action-inputs", "inputs.yaml", &action_text),
+                ("--operator-config", &file_name, op_text),
+            ],
+            &[("TEST_BINDING", secret)],
+        );
+        assert_eq!(run.code(), Some(2), "{key}: {}", run.stderr());
+        assert!(
+            run.stderr().contains(
+                "<action-inputs> (operator layer, Action inputs): cannot load the file; details hidden"
+            ),
+            "{key}: {}",
+            run.stderr()
+        );
+    }
+
+    // Invalid operator output bound fails even when repo config tightens it below the default.
+    let run = review_with_config(
+        &[
+            (
+                "--operator-config",
+                "operator.yaml",
+                "version: 1\nsettings:\n  output-bounds:\n    read: 20000\n",
+            ),
+            (
+                "--repo-config",
+                "repo.yaml",
+                "version: 1\nsettings:\n  output-bounds:\n    read: 10\n",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    assert!(
+        run.stderr()
+            .contains("operator.yaml (operator layer, operator file): settings.output-bounds.read"),
+        "{}",
+        run.stderr()
+    );
 }

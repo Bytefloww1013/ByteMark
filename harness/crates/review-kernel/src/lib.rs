@@ -172,6 +172,13 @@ struct Loaded {
     form: Form,
 }
 
+/// A loaded plugin and the id from its manifest, read once at load so the host never calls
+/// the manifest again.
+struct LoadedPlugin<T> {
+    id: String,
+    plugin: T,
+}
+
 /// A loaded observer and the id from its manifest, read once at load so the bus never calls
 /// the manifest again.
 pub(crate) struct LoadedObserver {
@@ -257,9 +264,9 @@ pub fn check_manifest(manifest: &Manifest, _form: Form) -> Result<(), LoadError>
 
 /// The loaded plugins and the secret values that the kernel holds.
 pub struct Host {
-    providers: Vec<Box<dyn Provider>>,
-    filters: Vec<Box<dyn FindingFilter>>,
-    sinks: Vec<Box<dyn Sink>>,
+    providers: Vec<LoadedPlugin<Box<dyn Provider>>>,
+    filters: Vec<LoadedPlugin<Box<dyn FindingFilter>>>,
+    sinks: Vec<LoadedPlugin<Box<dyn Sink>>>,
     observers: Vec<LoadedObserver>,
     loaded: Vec<Loaded>,
     secrets: Secrets,
@@ -329,9 +336,18 @@ impl Host {
                 form: entry.form,
             });
             match entry.plugin {
-                PluginSlot::Provider(p) => host.providers.push(p),
-                PluginSlot::FindingFilter(f) => host.filters.push(f),
-                PluginSlot::Sink(s) => host.sinks.push(s),
+                PluginSlot::Provider(plugin) => host.providers.push(LoadedPlugin {
+                    id: manifest.id,
+                    plugin,
+                }),
+                PluginSlot::FindingFilter(plugin) => host.filters.push(LoadedPlugin {
+                    id: manifest.id,
+                    plugin,
+                }),
+                PluginSlot::Sink(plugin) => host.sinks.push(LoadedPlugin {
+                    id: manifest.id,
+                    plugin,
+                }),
                 PluginSlot::Observer(observer) => host.observers.push(LoadedObserver {
                     id: manifest.id,
                     observer,
@@ -444,7 +460,7 @@ impl Host {
         let provider = self
             .providers
             .iter()
-            .find(|p| p.manifest().id == provider_id)
+            .find(|p| p.id == provider_id)
             .ok_or_else(|| RunError::UnknownProvider(provider_id.to_string()))?;
 
         let mut turns = KernelTurns {
@@ -455,13 +471,13 @@ impl Host {
             started: None,
         };
         let text = block_on(review_core::run(
-            provider.as_ref(),
+            provider.plugin.as_ref(),
             &ProviderCtx::new(),
             request,
             &mut turns,
         ))
         .map_err(|error| RunError::Plugin {
-            plugin: provider_id.to_string(),
+            plugin: provider.id.clone(),
             error,
         })?;
 
@@ -474,17 +490,16 @@ impl Host {
         let mut answer = Answer::new(text, result);
         for filter in &self.filters {
             let before = bus.active().then(|| finding_count(&answer));
-            answer = block_on(filter.filter(&FilterCtx::new(), answer)).map_err(|error| {
-                RunError::Plugin {
-                    plugin: filter.manifest().id.clone(),
-                    error,
-                }
-            })?;
+            answer =
+                block_on(filter.plugin.filter(&FilterCtx::new(), answer)).map_err(|error| {
+                    RunError::Plugin {
+                        plugin: filter.id.clone(),
+                        error,
+                    }
+                })?;
             if let Some(before) = before {
-                *tally
-                    .dropped
-                    .entry(filter.manifest().id.clone())
-                    .or_insert(0) += before.saturating_sub(finding_count(&answer));
+                *tally.dropped.entry(filter.id.clone()).or_insert(0) +=
+                    before.saturating_sub(finding_count(&answer));
             }
             // A filter may change the findings, so the contract holds again before the next
             // filter or any sink sees them.
@@ -500,8 +515,8 @@ impl Host {
         let review = Review::new(strip_result_block(&answer.text), result);
         let ctx = SinkCtx::new(out_dir);
         for sink in &self.sinks {
-            block_on(sink.write(&ctx, &review)).map_err(|error| RunError::Plugin {
-                plugin: sink.manifest().id.clone(),
+            block_on(sink.plugin.write(&ctx, &review)).map_err(|error| RunError::Plugin {
+                plugin: sink.id.clone(),
                 error,
             })?;
         }
