@@ -318,3 +318,17 @@ fn the_bound_cuts_event_text_and_never_the_review() {
     assert_eq!(finished["text_fields_cut"], 1);
     assert_eq!(finished["text_bytes_cut"], EVENT_TEXT_LIMIT_BYTES);
 }
+
+#[test]
+fn only_built_in_observers_can_subscribe() {
+    let (mut entry, _) = observer("external", Level::Full, Mode::Record);
+    entry.form = Form::Declarative;
+    let Err(error) = Host::load(vec![entry]) else {
+        panic!("a declarative observer loaded");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("external") && message.contains("built-in"),
+        "{message}"
+    );
+}

@@ -93,6 +93,9 @@ pub enum LoadError {
         plugin: String,
         effect: Effect,
     },
+    ObserverMustBeBuiltIn {
+        plugin: String,
+    },
     DuplicateId {
         plugin: String,
     },
@@ -120,6 +123,9 @@ impl fmt::Display for LoadError {
                 f,
                 "plugin `{plugin}` declares the effect `{effect}`, which the harness refuses"
             ),
+            LoadError::ObserverMustBeBuiltIn { plugin } => {
+                write!(f, "observer `{plugin}` must be built-in")
+            }
             LoadError::DuplicateId { plugin } => {
                 write!(f, "two plugins share the id `{plugin}`")
             }
@@ -168,6 +174,11 @@ impl Host {
         for entry in &registry {
             let manifest = entry.plugin.manifest();
             check_manifest(manifest, entry.form)?;
+            if matches!(entry.plugin, PluginSlot::Observer(_)) && entry.form != Form::BuiltIn {
+                return Err(LoadError::ObserverMustBeBuiltIn {
+                    plugin: manifest.id.clone(),
+                });
+            }
             if !ids.insert(manifest.id.clone()) {
                 return Err(LoadError::DuplicateId {
                     plugin: manifest.id.clone(),
@@ -244,18 +255,7 @@ impl Host {
             Ok(result) => result.findings().len() as u64,
             Err(_) => 0,
         };
-        let (fields_cut, bytes_cut) = bus.cut_totals();
-        bus.emit(|_| {
-            Event::run_finished(
-                status,
-                error,
-                &tally.usage,
-                kept,
-                tally.dropped,
-                fields_cut,
-                bytes_cut,
-            )
-        });
+        bus.emit(|_| Event::run_finished(status, error, &tally.usage, kept, tally.dropped));
         outcome
     }
 

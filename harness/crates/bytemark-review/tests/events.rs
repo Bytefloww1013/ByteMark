@@ -469,3 +469,32 @@ fn an_argument_that_holds_the_key_is_echoed_redacted() {
     assert!(stderr.contains("unknown argument `[REDACTED]`"), "{stderr}");
     assert!(!stderr.contains(KEY), "{stderr}");
 }
+
+#[test]
+fn cut_totals_include_the_final_error() {
+    let input = Input::Script(
+        json!({
+            "turns": [{"error": {"class": "transient", "message": "文".repeat(5000)}}]
+        })
+        .to_string(),
+    );
+    let run = review(
+        &input,
+        Opts {
+            events: true,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(run.code(), Some(1));
+    let events = run.events();
+    let finished = events.last().unwrap();
+    let cuts: Vec<_> = events
+        .iter()
+        .filter_map(|event| event["text_cut"].as_object())
+        .flat_map(|fields| fields.values())
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(cuts.len(), 2);
+    assert_eq!(finished["text_fields_cut"], cuts.len());
+    assert_eq!(finished["text_bytes_cut"], cuts.iter().sum::<u64>());
+}

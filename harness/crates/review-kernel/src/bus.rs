@@ -64,11 +64,6 @@ impl<'h> Bus<'h> {
             .any(|s| s.active && s.level >= Level::Full)
     }
 
-    /// How many text fields the bound has cut in this run, and how many bytes.
-    pub(crate) fn cut_totals(&self) -> (u64, u64) {
-        (self.text_fields_cut, self.text_bytes_cut)
-    }
-
     /// Builds and publishes one event. With no active observer this costs one check and builds
     /// nothing. `build` gets whether to fill the `full`-only text fields.
     pub(crate) fn emit(&mut self, build: impl FnOnce(bool) -> Event) {
@@ -118,6 +113,16 @@ impl<'h> Bus<'h> {
             self.text_fields_cut += 1;
             self.text_bytes_cut += cut;
             event.text_cut.insert(name, cut);
+        }
+        // The final error can itself exceed the limit. Count it before reporting totals.
+        if let Event::RunFinished {
+            text_fields_cut,
+            text_bytes_cut,
+            ..
+        } = &mut event.event
+        {
+            *text_fields_cut = self.text_fields_cut;
+            *text_bytes_cut = self.text_bytes_cut;
         }
     }
 }

@@ -414,15 +414,12 @@ impl Event {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn run_finished(
         status: RunStatus,
         error: Option<String>,
         usage: &crate::Usage,
         findings_kept: u64,
         findings_dropped: BTreeMap<String, u64>,
-        text_fields_cut: u64,
-        text_bytes_cut: u64,
     ) -> Self {
         Event::RunFinished {
             status,
@@ -432,8 +429,8 @@ impl Event {
             cost: usage.cost,
             findings_kept,
             findings_dropped,
-            text_fields_cut,
-            text_bytes_cut,
+            text_fields_cut: 0,
+            text_bytes_cut: 0,
         }
     }
 
@@ -659,8 +656,6 @@ mod tests {
                 &Usage::default(),
                 0,
                 BTreeMap::from([(p(), 1)]),
-                0,
-                0,
             ),
         ]
     }
