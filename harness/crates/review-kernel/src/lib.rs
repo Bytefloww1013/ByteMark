@@ -282,16 +282,13 @@ impl Host {
         }
         let mut tally = Tally::default();
         let outcome = self.run(&mut bus, &mut tally, provider, request, out_dir);
-        let (status, error) = match &outcome {
-            Ok(_) => (RunStatus::Ok, None),
-            Err(e) => (RunStatus::Failed, Some(e.to_string())),
-        };
-        let kept = match &outcome {
-            Ok(result) => result.findings().len() as u64,
-            Err(_) => 0,
-        };
-        let usage = tally.usage.usage();
-        bus.emit(|_| Event::run_finished(status, error, &usage, kept, tally.dropped));
+        bus.emit(|_| {
+            let (status, error, kept) = match &outcome {
+                Ok(result) => (RunStatus::Ok, None, result.findings().len() as u64),
+                Err(e) => (RunStatus::Failed, Some(e.to_string()), 0),
+            };
+            Event::run_finished(status, error, &tally.usage.usage(), kept, tally.dropped)
+        });
         outcome
     }
 
@@ -299,7 +296,7 @@ impl Host {
         &self,
         bus: &mut Bus<'_>,
         tally: &mut Tally,
-        provider: &str,
+        provider_id: &str,
         request: &Request,
         out_dir: &Path,
     ) -> Result<ReviewResult, RunError> {
@@ -317,13 +314,13 @@ impl Host {
         let provider = self
             .providers
             .iter()
-            .find(|p| p.manifest().id == provider)
-            .ok_or_else(|| RunError::UnknownProvider(provider.to_string()))?;
+            .find(|p| p.manifest().id == provider_id)
+            .ok_or_else(|| RunError::UnknownProvider(provider_id.to_string()))?;
 
         let mut turns = KernelTurns {
             bus,
             usage: &mut tally.usage,
-            provider: &provider.manifest().id,
+            provider: provider_id,
             requests: 0,
             started: None,
         };
@@ -334,7 +331,7 @@ impl Host {
             &mut turns,
         ))
         .map_err(|error| RunError::Plugin {
-            plugin: provider.manifest().id.clone(),
+            plugin: provider_id.to_string(),
             error,
         })?;
 
@@ -346,17 +343,19 @@ impl Host {
 
         let mut answer = Answer::new(text, result);
         for filter in &self.filters {
-            let before = finding_count(&answer);
+            let before = bus.active().then(|| finding_count(&answer));
             answer = block_on(filter.filter(&FilterCtx::new(), answer)).map_err(|error| {
                 RunError::Plugin {
                     plugin: filter.manifest().id.clone(),
                     error,
                 }
             })?;
-            *tally
-                .dropped
-                .entry(filter.manifest().id.clone())
-                .or_insert(0) += before.saturating_sub(finding_count(&answer));
+            if let Some(before) = before {
+                *tally
+                    .dropped
+                    .entry(filter.manifest().id.clone())
+                    .or_insert(0) += before.saturating_sub(finding_count(&answer));
+            }
             // A filter may change the findings, so the contract holds again before the next
             // filter or any sink sees them.
             if let Some(result) = &answer.result {
@@ -403,52 +402,51 @@ struct KernelTurns<'a, 'h> {
 
 impl review_core::Turns for KernelTurns<'_, '_> {
     fn request_sent(&mut self, turn: u32, _request: &Request) {
-        self.requests += 1;
-        let request = self.requests;
-        self.bus
-            .emit(|_| Event::request_sent(request, self.provider, turn));
-        self.started = Some(Instant::now());
+        let active = self.bus.emit(|_| {
+            self.requests += 1;
+            Event::request_sent(self.requests, self.provider, turn)
+        });
+        self.started = active.then(Instant::now);
     }
 
     fn response_received(&mut self, result: &Result<Response, SendError>) {
-        let duration_ms = elapsed_ms(self.started.take());
-        // A failed request keeps the usage it reported: the provider can bill a request that
-        // fails.
-        let (usage, error) = match result {
-            Ok(response) => (response.usage.as_ref(), None),
-            Err(failure) => (
-                failure.usage.as_ref(),
-                Some(EventError::from(&failure.error)),
-            ),
-        };
-        // The total sees the cost as reported, so a cost that is not finite leaves the total
-        // unavailable; the attempt's event leaves that cost off.
-        if let Some(usage) = usage {
-            self.usage.add(usage);
-        }
-        let usage = usage.map(attempt_usage);
-        let request = self.requests;
-        self.bus
-            .emit(|_| Event::response_received(request, usage.as_ref(), duration_ms, error));
+        self.bus.emit(|_| {
+            let duration_ms = elapsed_ms(self.started.take());
+            // A failed request keeps the usage it reported: the provider can bill a request that
+            // fails.
+            let (usage, error) = match result {
+                Ok(response) => (response.usage.as_ref(), None),
+                Err(failure) => (
+                    failure.usage.as_ref(),
+                    Some(EventError::from(&failure.error)),
+                ),
+            };
+            // The total sees the cost as reported, so a cost that is not finite leaves the total
+            // unavailable; the attempt's event leaves that cost off.
+            if let Some(usage) = usage {
+                self.usage.add(usage);
+            }
+            let usage = usage.map(attempt_usage);
+            Event::response_received(self.requests, usage.as_ref(), duration_ms, error)
+        });
     }
 
     fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
-        self.bus.emit(|full| {
+        let active = self.bus.emit(|full| {
             Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
         });
-        let started = Instant::now();
+        let started = active.then(Instant::now);
         // No Tool plugin exists yet, so every planned call ends as an error that names the tool.
         let outcome = ToolOutcome::new(
             &call.id,
             ToolStatus::Error,
             format!("no tool named `{}` is available in this review", call.tool),
         );
-        let duration_ms = elapsed_ms(Some(started));
         self.bus.emit(|full| {
             Event::tool_result(
                 &call.id,
                 outcome.status,
-                duration_ms,
+                elapsed_ms(started),
                 outcome.output.len() as u64,
                 full.then(|| outcome.output.clone()),
             )

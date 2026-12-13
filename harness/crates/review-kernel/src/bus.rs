@@ -15,7 +15,6 @@ struct Slot<'h> {
     observer: &'h dyn Observer,
     id: String,
     level: Level,
-    active: bool,
 }
 
 pub(crate) struct Bus<'h> {
@@ -29,47 +28,55 @@ pub(crate) struct Bus<'h> {
 
 impl<'h> Bus<'h> {
     pub(crate) fn new(observers: &'h [LoadedObserver], secrets: &'h Secrets) -> Self {
-        let slots = observers
+        let slots: Vec<_> = observers
             .iter()
-            .map(|loaded| {
+            .filter_map(|loaded| {
                 let observer = loaded.observer.as_ref();
                 // The host read the id at load. Every call into an observer is guarded, this one
                 // included.
                 let id = loaded.id.clone();
-                let level = panic::catch_unwind(AssertUnwindSafe(|| observer.level()));
-                if let Err(payload) = &level {
-                    log_failure(secrets, &id, &panicked(payload.as_ref()));
-                }
-                Slot {
-                    observer,
-                    id,
-                    level: *level.as_ref().unwrap_or(&Level::Summary),
-                    active: level.is_ok(),
+                match panic::catch_unwind(AssertUnwindSafe(|| observer.level())) {
+                    Ok(level) => Some(Slot {
+                        observer,
+                        id,
+                        level,
+                    }),
+                    Err(payload) => {
+                        log_failure(secrets, &id, &panicked(payload.as_ref()));
+                        None
+                    }
                 }
             })
             .collect();
         Bus {
+            run_id: if slots.is_empty() {
+                String::new()
+            } else {
+                run_id()
+            },
             slots,
             secrets,
-            run_id: run_id(),
             seq: 0,
             text_fields_cut: 0,
             text_bytes_cut: 0,
         }
     }
 
+    pub(crate) fn active(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
     /// Whether some observer still takes `full` events, so the kernel builds their text.
     pub(crate) fn wants_text(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|s| s.active && s.level >= Level::Full)
+        self.slots.iter().any(|s| s.level >= Level::Full)
     }
 
     /// Builds and publishes one event. With no active observer this costs one check and builds
     /// nothing. `build` gets whether to fill the `full`-only text fields.
-    pub(crate) fn emit(&mut self, build: impl FnOnce(bool) -> Event) {
-        if !self.slots.iter().any(|s| s.active) {
-            return;
+    /// Returns whether any observer remains to receive the next event.
+    pub(crate) fn emit(&mut self, build: impl FnOnce(bool) -> Event) -> bool {
+        if !self.active() {
+            return false;
         }
         let full = self.wants_text();
         self.seq += 1;
@@ -78,25 +85,23 @@ impl<'h> Bus<'h> {
         let summary = self
             .slots
             .iter()
-            .any(|s| s.active && s.level < Level::Full)
+            .any(|s| s.level < Level::Full)
             .then(|| summary_of(&event));
-        for slot in &mut self.slots {
-            if !slot.active {
-                continue;
-            }
+        self.slots.retain(|slot| {
             let seen = match (&summary, slot.level) {
                 (Some(summary), Level::Summary) => summary,
                 _ => &event,
             };
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| slot.observer.on_event(seen)));
             let failure = match outcome {
-                Ok(Ok(())) => continue,
+                Ok(Ok(())) => return true,
                 Ok(Err(error)) => error.to_string(),
                 Err(payload) => panicked(payload.as_ref()),
             };
-            slot.active = false;
             log_failure(self.secrets, &slot.id, &failure);
-        }
+            false
+        });
+        self.active()
     }
 
     /// Removes secrets from every text field, then bounds it, and records each cut.
@@ -212,6 +217,58 @@ fn rfc3339(secs: u64, millis: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_event_work_without_observers_or_after_the_last_one_fails() {
+        use crate::{KernelTurns, UsageTotals};
+        use plugin_api::{API_VERSION, Manifest, Plugin, PluginError, Request, SendError, Usage};
+        use review_core::Turns;
+
+        struct Fails(Manifest);
+        impl Plugin for Fails {
+            fn manifest(&self) -> &Manifest {
+                &self.0
+            }
+        }
+        impl Observer for Fails {
+            fn level(&self) -> Level {
+                Level::Summary
+            }
+            fn on_event(&self, _: &RunEvent) -> Result<(), PluginError> {
+                Err(PluginError::Transient("unavailable".into()))
+            }
+        }
+        let observers = [LoadedObserver {
+            id: "fails".into(),
+            observer: Box::new(Fails(Manifest::new("fails", API_VERSION, []))),
+        }];
+        let secrets = Secrets::default();
+        for subscribers in [&[][..], &observers[..]] {
+            let mut bus = Bus::new(subscribers, &secrets);
+            let mut builds = 0;
+            for _ in 0..2 {
+                bus.emit(|_| {
+                    builds += 1;
+                    Event::run_started(vec![])
+                });
+            }
+            assert_eq!(builds, subscribers.len());
+            let mut usage = UsageTotals::default();
+            let mut turns = KernelTurns {
+                bus: &mut bus,
+                usage: &mut usage,
+                provider: "fake",
+                requests: 0,
+                started: None,
+            };
+            turns.request_sent(1, &Request::new("test"));
+            assert!(turns.started.is_none());
+            assert_eq!(turns.requests, 0);
+            turns.response_received(&Err(SendError::new(PluginError::Quota("busy".into()))
+                .with_usage(Usage::new(Some(10), None, None))));
+            assert_eq!(usage.usage().input_tokens, None);
+        }
+    }
 
     #[test]
     fn rfc3339_formats_known_instants() {
