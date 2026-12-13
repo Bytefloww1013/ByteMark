@@ -784,6 +784,12 @@ def require_shell_state(isolated_home: str) -> tuple[str, str]:
     Raise SandboxError when the record is missing or invalid, or when sandbox or deny mode lacks a usable wrapper:
     the run step then refuses to start OpenCode. Only unsandboxed mode, the operator's explicit opt-in, has none.
     """
+    mode, wrapper, _ = _read_shell_record(isolated_home)
+    return mode, wrapper
+
+
+def _read_shell_record(isolated_home: str) -> tuple[str, str, object]:
+    """Read mode, validated wrapper and the raw denial reason from the same record."""
     paths = SandboxPaths.under(isolated_home)
     if os.path.islink(paths.state) or not os.path.isfile(paths.state):
         raise SandboxError(f"Shell state file '{paths.state}' is missing; refusing to launch OpenCode.")
@@ -798,25 +804,18 @@ def require_shell_state(isolated_home: str) -> tuple[str, str]:
     if mode not in SHELL_MODES or not isinstance(wrapper, str):
         raise SandboxError(f"Shell state file '{paths.state}' has an invalid mode or wrapper.")
     if mode == MODE_UNSANDBOXED:
-        return MODE_UNSANDBOXED, ""
+        return MODE_UNSANDBOXED, "", None
     validated = _validate_wrapper(paths, str(mode), wrapper)
-    return str(mode), validated
+    return str(mode), validated, data.get("denial")
 
 
 def recorded_shell_state(isolated_home: str) -> ShellState:
-    """Return the shell state prepare recorded: on, or denied with its reason.
-
-    Raise SandboxError when require_shell_state does, or when deny mode has no valid reason.
-    """
-    mode, _ = require_shell_state(isolated_home)
+    """Read the review shell state and require a valid reason in deny mode."""
+    mode, _, denial = _read_shell_record(isolated_home)
     if mode != MODE_DENY:
         return SHELL_ON
-    paths = SandboxPaths.under(isolated_home)
     try:
-        data: Any = common.read_json_file(paths.state)
-    except (OSError, ValueError) as exc:
-        raise SandboxError(f"Shell state file '{paths.state}' is unreadable ({exc}).") from exc
-    try:
-        return ShellState(ShellDenial(data.get("denial") if isinstance(data, dict) else None))
+        return ShellState(ShellDenial(denial))
     except ValueError as exc:
-        raise SandboxError(f"Shell state file '{paths.state}' records deny mode without a valid reason.") from exc
+        path = SandboxPaths.under(isolated_home).state
+        raise SandboxError(f"Shell state file '{path}' records deny mode without a valid reason.") from exc

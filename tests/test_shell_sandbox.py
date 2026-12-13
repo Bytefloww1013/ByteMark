@@ -1042,6 +1042,17 @@ class TestShellDeniedFloor(unittest.TestCase):
                     ],
                 )
 
+    def test_denied_proof_note_when_the_score_already_meets_the_floor(self) -> None:
+        for risk in (3, 4, 5):
+            with self.subTest(risk=risk):
+                norm = run_opencode.validate_and_normalize_result(
+                    {**UNPROVEN_ONE_WAY_DOOR, "merge_risk": risk},
+                    "one-way-door",
+                    shell_state=sandbox.ShellState(sandbox.ShellDenial.OPERATOR),
+                )
+                self.assertEqual(norm["merge_risk"], risk)
+                self.assertEqual(norm["guardrail_notes"], ["The proof could not run because the operator turned the shell off."])
+
     def test_severity_floors_are_unchanged_with_the_shell_denied(self) -> None:
         for severity, floor, verdict in (("high", 4, "FIX_BEFORE_MERGE"), ("critical", 5, "BLOCK")):
             for reason in sandbox.ShellDenial:

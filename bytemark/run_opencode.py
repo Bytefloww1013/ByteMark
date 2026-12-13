@@ -279,13 +279,16 @@ def validate_and_normalize_result(
         risk = 4
         notes.append("Raised Merge Risk to 4 because a high-severity finding was confirmed.")
 
-    door_floor = DENIED_ONE_WAY_DOOR_FLOOR if shell_state.denied else ONE_WAY_DOOR_FLOOR
-    if door == "one-way-door" and not br_proven and risk < door_floor:
-        risk = door_floor
-        note = f"Raised Merge Risk to {door_floor} because this one-way-door change has an unproven Blast Radius safety fact."
+    if door == "one-way-door" and not br_proven:
+        door_floor = DENIED_ONE_WAY_DOOR_FLOOR if shell_state.denied else ONE_WAY_DOOR_FLOOR
+        reasons = []
+        if risk < door_floor:
+            risk = door_floor
+            reasons.append(f"Raised Merge Risk to {risk} because this one-way-door change has an unproven Blast Radius safety fact.")
         if shell_state.denial is not None:
-            note += f" The proof could not run because {DENIAL_CAUSES[shell_state.denial]}."
-        notes.append(note)
+            reasons.append(f"The proof could not run because {DENIAL_CAUSES[shell_state.denial]}.")
+        if reasons:
+            notes.append(" ".join(reasons))
 
     if risk >= 5:
         verdict = "BLOCK"
