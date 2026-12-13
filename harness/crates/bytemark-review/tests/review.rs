@@ -48,18 +48,34 @@ fn scratch() -> PathBuf {
 }
 
 fn review(answer: &str) -> Run {
-    let dir = scratch();
-    let answer_file = dir.join("answer.md");
+    review_into(&scratch().join("out"), answer)
+}
+
+/// Runs a review that writes into `out_dir`. The answer file goes beside it.
+fn review_into(out_dir: &Path, answer: &str) -> Run {
+    let answer_file = out_dir.with_extension("answer.md");
     fs::write(&answer_file, answer).unwrap();
-    let out_dir = dir.join("out");
     let output = Command::new(BIN)
         .arg("--out-dir")
-        .arg(&out_dir)
+        .arg(out_dir)
         .args(["--provider", "fake", "--fake-answer"])
         .arg(&answer_file)
         .output()
         .unwrap();
-    Run { out_dir, output }
+    Run {
+        out_dir: out_dir.to_path_buf(),
+        output,
+    }
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 fn with_block(block: &str) -> String {
@@ -232,4 +248,153 @@ fn an_output_directory_that_cannot_be_created_exits_2_and_writes_nothing() {
         "{stderr}"
     );
     assert!(!blocker.join("out").exists());
+}
+
+fn finding_with_file(file: &str) -> String {
+    with_block(&format!(
+        r#"{{"merge_risk":2,"findings":[{{"id":"F1","file":{},"severity":"low","title":"T","summary":"S."}}]}}"#,
+        serde_json::to_string(file).unwrap()
+    ))
+}
+
+#[test]
+fn a_finding_file_outside_the_repo_fails_the_contract_and_writes_nothing() {
+    for (file, problem) in [
+        ("/tmp/file", "which is absolute"),
+        ("../outside", "which has a `..` segment"),
+        ("", "which is empty"),
+        ("src/../../other", "which has a `..` segment"),
+        ("src/a\0.rs", "which holds a NUL byte"),
+    ] {
+        let run = review(&finding_with_file(file));
+        assert_eq!(run.code(), Some(1), "{file:?}: {}", run.stderr());
+        assert!(
+            run.stderr().contains("Finding contract") && run.stderr().contains(problem),
+            "{file:?}: {}",
+            run.stderr()
+        );
+        run.assert_wrote_nothing();
+    }
+    let run = review(&finding_with_file("valid.rs"));
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+}
+
+#[test]
+fn a_reused_output_directory_exits_2_and_keeps_the_earlier_files() {
+    for second_answer in [with_block(r#"{"merge_risk":1}"#), "invalid".to_string()] {
+        let out_dir = scratch().join("out");
+        let first = review_into(&out_dir, &with_block(GOOD_BLOCK));
+        assert_eq!(first.code(), Some(0), "stderr: {}", first.stderr());
+        let result = fs::read(out_dir.join("result.json")).unwrap();
+        let body = fs::read(out_dir.join("review-body.md")).unwrap();
+
+        let second = review_into(&out_dir, &second_answer);
+        assert_eq!(second.code(), Some(2), "stderr: {}", second.stderr());
+        assert!(
+            second
+                .stderr()
+                .contains("already exists. Use a fresh output directory for each review"),
+            "{}",
+            second.stderr()
+        );
+        assert_eq!(fs::read(out_dir.join("result.json")).unwrap(), result);
+        assert_eq!(fs::read(out_dir.join("review-body.md")).unwrap(), body);
+        assert_eq!(names(&out_dir), ["result.json", "review-body.md"]);
+    }
+}
+
+#[test]
+fn either_output_name_in_any_form_makes_the_directory_reused() {
+    for (name, as_dir) in [
+        ("result.json", false),
+        ("review-body.md", false),
+        ("result.json", true),
+        ("review-body.md", true),
+    ] {
+        let out_dir = scratch().join("out");
+        fs::create_dir(&out_dir).unwrap();
+        let taken = out_dir.join(name);
+        if as_dir {
+            fs::create_dir(&taken).unwrap();
+        } else {
+            fs::write(&taken, "earlier").unwrap();
+        }
+        let run = review_into(&out_dir, &with_block(GOOD_BLOCK));
+        assert_eq!(run.code(), Some(2), "{name}: {}", run.stderr());
+        assert!(
+            run.stderr().contains("fresh output directory"),
+            "{}",
+            run.stderr()
+        );
+        assert_eq!(names(&out_dir), [name], "{name}");
+        if !as_dir {
+            assert_eq!(fs::read_to_string(&taken).unwrap(), "earlier");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_at_an_output_name_is_refused_and_never_followed() {
+    let dir = scratch();
+    let out_dir = dir.join("out");
+    fs::create_dir(&out_dir).unwrap();
+    let target = dir.join("elsewhere.json");
+    std::os::unix::fs::symlink(&target, out_dir.join("result.json")).unwrap();
+    let run = review_into(&out_dir, &with_block(GOOD_BLOCK));
+    assert_eq!(run.code(), Some(2), "stderr: {}", run.stderr());
+    assert!(!target.exists(), "the run wrote through the symlink");
+    assert_eq!(names(&out_dir), ["result.json"]);
+}
+
+#[test]
+fn an_existing_empty_directory_takes_the_review() {
+    let out_dir = scratch().join("out");
+    fs::create_dir(&out_dir).unwrap();
+    let run = review_into(&out_dir, &with_block(GOOD_BLOCK));
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    assert_eq!(names(&out_dir), ["result.json", "review-body.md"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_review_keeps_other_files_and_follows_no_scratch_symlink() {
+    let dir = scratch();
+    let out_dir = dir.join("out");
+    fs::create_dir(&out_dir).unwrap();
+    fs::write(out_dir.join("notes.txt"), "keep me").unwrap();
+    // The names an earlier version of the sink wrote its scratch files to.
+    let target = dir.join("victim.txt");
+    fs::write(&target, "untouched").unwrap();
+    for name in [".result.json.tmp", ".review-body.md.tmp"] {
+        std::os::unix::fs::symlink(&target, out_dir.join(name)).unwrap();
+    }
+
+    let run = review_into(&out_dir, &with_block(GOOD_BLOCK));
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    assert_eq!(
+        fs::read_to_string(out_dir.join("notes.txt")).unwrap(),
+        "keep me"
+    );
+    assert_eq!(
+        names(&out_dir),
+        [
+            ".result.json.tmp",
+            ".review-body.md.tmp",
+            "notes.txt",
+            "result.json",
+            "review-body.md"
+        ]
+    );
+}
+
+#[test]
+fn a_failed_review_in_an_existing_directory_leaves_it_as_it_was() {
+    let out_dir = scratch().join("out");
+    fs::create_dir(&out_dir).unwrap();
+    fs::write(out_dir.join("notes.txt"), "keep me").unwrap();
+    let run = review_into(&out_dir, "## Summary\nNo block.\n");
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
+    assert_eq!(names(&out_dir), ["notes.txt"]);
 }

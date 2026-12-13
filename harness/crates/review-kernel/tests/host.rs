@@ -68,8 +68,16 @@ impl Plugin for &'static Fixture {
 /// A filter that records whether it ran and, optionally, adds a finding that breaks the contract.
 struct FixtureFilter {
     manifest: Manifest,
-    plant_bad_finding: bool,
+    plant: Option<Finding>,
     calls: &'static Mutex<usize>,
+}
+
+/// A finding whose `end_line` is lower than its `line`.
+fn backwards_finding() -> Finding {
+    let mut finding = Finding::new("F9", "a.rs", Severity::Low, "T", "S.");
+    finding.line = Some(5);
+    finding.end_line = Some(2);
+    finding
 }
 
 impl Plugin for FixtureFilter {
@@ -85,13 +93,11 @@ impl FindingFilter for FixtureFilter {
         mut answer: Answer,
     ) -> BoxFuture<'a, Result<Answer, PluginError>> {
         *self.calls.lock().unwrap() += 1;
-        if self.plant_bad_finding {
-            if let Some(result) = answer.result.as_mut() {
-                let mut finding = Finding::new("F9", "a.rs", Severity::Low, "T", "S.");
-                finding.line = Some(5);
-                finding.end_line = Some(2);
-                result.findings.get_or_insert_with(Vec::new).push(finding);
-            }
+        if let (Some(finding), Some(result)) = (&self.plant, answer.result.as_mut()) {
+            result
+                .findings
+                .get_or_insert_with(Vec::new)
+                .push(finding.clone());
         }
         Box::pin(async move { Ok(answer) })
     }
@@ -205,30 +211,40 @@ fn answer_with(block: &str) -> String {
     format!("## Summary\nOk.\n\n```opencode-review-result\n{block}\n```\n")
 }
 
+fn filter(id: &str, plant: Option<Finding>, calls: &'static Mutex<usize>) -> Registered {
+    Registered::new(
+        Form::BuiltIn,
+        PluginSlot::FindingFilter(Box::new(FixtureFilter {
+            manifest: Manifest::new(id, API_VERSION, []),
+            plant,
+            calls,
+        })),
+    )
+}
+
+/// A host with the fixture provider, the given filters in order and a recording sink.
+fn host_with_filters(answer: &str, filters: Vec<Registered>) -> (Host, &'static Fixture) {
+    let sink: &'static Fixture =
+        Box::leak(Box::new(Fixture::new("fixture-sink", API_VERSION, &[])));
+    let mut registry = vec![Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Provider(Box::new(Fixture::answering(answer))),
+    )];
+    registry.extend(filters);
+    registry.push(Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Sink(Box::new(sink)),
+    ));
+    (Host::load(registry).unwrap(), sink)
+}
+
 fn host_with(
     answer: &str,
     plant_bad_finding: bool,
     filter_calls: &'static Mutex<usize>,
 ) -> (Host, &'static Fixture) {
-    let sink: &'static Fixture =
-        Box::leak(Box::new(Fixture::new("fixture-sink", API_VERSION, &[])));
-    let host = Host::load(vec![
-        Registered::new(
-            Form::BuiltIn,
-            PluginSlot::Provider(Box::new(Fixture::answering(answer))),
-        ),
-        Registered::new(
-            Form::BuiltIn,
-            PluginSlot::FindingFilter(Box::new(FixtureFilter {
-                manifest: Manifest::new("fixture-filter", API_VERSION, []),
-                plant_bad_finding,
-                calls: filter_calls,
-            })),
-        ),
-        Registered::new(Form::BuiltIn, PluginSlot::Sink(Box::new(sink))),
-    ])
-    .unwrap();
-    (host, sink)
+    let plant = plant_bad_finding.then(backwards_finding);
+    host_with_filters(answer, vec![filter("fixture-filter", plant, filter_calls)])
 }
 
 #[test]
@@ -297,4 +313,98 @@ fn a_good_answer_reaches_the_sink_without_its_block() {
     let calls = sink.sink_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].markdown, "## Summary\nOk.\n");
+}
+
+#[test]
+fn a_finding_file_must_be_a_path_from_the_repo_root() {
+    static CALLS: Mutex<usize> = Mutex::new(0);
+    for (file, problem) in [
+        ("", "which is empty"),
+        ("/tmp/file", "which is absolute"),
+        ("../outside", "which has a `..` segment"),
+        ("src/../../other", "which has a `..` segment"),
+        ("src/..", "which has a `..` segment"),
+        ("src/a\\u0000.rs", "which holds a NUL byte"),
+    ] {
+        let block = format!(
+            r#"{{"merge_risk":1,"findings":[{{"id":"F1","file":"{file}","severity":"low","title":"T","summary":"S."}}]}}"#
+        );
+        let (host, sink) = host_with(&answer_with(&block), false, &CALLS);
+        let err = host
+            .review("fixture-provider", &Request::default(), Path::new("unused"))
+            .unwrap_err();
+        assert!(
+            matches!(&err, RunError::Contract(reason) if reason.contains(problem)),
+            "{file:?}: {err}"
+        );
+        assert!(sink.sink_calls.lock().unwrap().is_empty());
+    }
+    assert_eq!(
+        *CALLS.lock().unwrap(),
+        0,
+        "a filter saw a finding with a bad file"
+    );
+}
+
+#[test]
+fn a_nul_byte_in_the_file_is_escaped_in_the_error() {
+    static CALLS: Mutex<usize> = Mutex::new(0);
+    let block = r#"{"merge_risk":1,"findings":[{"id":"F1","file":"a\u0000b","severity":"low","title":"T","summary":"S."}]}"#;
+    let (host, _) = host_with(&answer_with(block), false, &CALLS);
+    let err = host
+        .review("fixture-provider", &Request::default(), Path::new("unused"))
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains('\0'), "{err:?}");
+    assert!(err.contains(r#""a\0b""#), "{err}");
+}
+
+#[test]
+fn repo_relative_files_pass_the_contract() {
+    static CALLS: Mutex<usize> = Mutex::new(0);
+    for file in [
+        "valid.rs",
+        "src/lib.rs",
+        ".github/workflows/ci.yml",
+        "a/..b/c..",
+        "./x.rs",
+    ] {
+        let block = format!(
+            r#"{{"merge_risk":1,"findings":[{{"id":"F1","file":"{file}","severity":"low","title":"T","summary":"S."}}]}}"#
+        );
+        let (host, sink) = host_with(&answer_with(&block), false, &CALLS);
+        let result = host.review("fixture-provider", &Request::default(), Path::new("unused"));
+        assert!(result.is_ok(), "{file:?}: {result:?}");
+        assert_eq!(sink.sink_calls.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_finding_that_one_filter_breaks_never_reaches_the_next_filter() {
+    static FIRST: Mutex<usize> = Mutex::new(0);
+    static SECOND: Mutex<usize> = Mutex::new(0);
+    for plant in [
+        backwards_finding(),
+        Finding::new("F9", "/etc/passwd", Severity::Low, "T", "S."),
+        Finding::new("F9", "src/../../x", Severity::Low, "T", "S."),
+    ] {
+        let (host, sink) = host_with_filters(
+            &answer_with(r#"{"merge_risk":1}"#),
+            vec![
+                filter("first-filter", Some(plant), &FIRST),
+                filter("second-filter", None, &SECOND),
+            ],
+        );
+        let err = host
+            .review("fixture-provider", &Request::default(), Path::new("unused"))
+            .unwrap_err();
+        assert!(matches!(err, RunError::Contract(_)), "{err}");
+        assert!(sink.sink_calls.lock().unwrap().is_empty());
+    }
+    assert_eq!(*FIRST.lock().unwrap(), 3);
+    assert_eq!(
+        *SECOND.lock().unwrap(),
+        0,
+        "the second filter saw a finding that the first filter broke"
+    );
 }

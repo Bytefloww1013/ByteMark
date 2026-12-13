@@ -2,7 +2,8 @@
 //!
 //! The host checks every manifest at load. A run sends the request through the loop in
 //! `review-core`, checks every finding against the `Finding` contract, passes the answer through
-//! each filter and, only when a result survives, hands the review to each sink.
+//! each filter, checks the findings again after each one and, only when a result survives, hands
+//! the review to each sink.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -191,11 +192,14 @@ impl Host {
                     error,
                 }
             })?;
+            // A filter may change the findings, so the contract holds again before the next
+            // filter or any sink sees them.
+            if let Some(result) = &answer.result {
+                check_findings(result)?;
+            }
         }
 
         let result = answer.result.ok_or(RunError::NoResult)?;
-        // A filter may change the findings, so the contract holds again before any sink.
-        check_findings(&result)?;
         let review = Review::new(strip_result_block(&answer.text), result);
         let ctx = SinkCtx::new(out_dir);
         for sink in &self.sinks {
@@ -232,8 +236,8 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// Checks every finding against the `Finding` contract: a unique id, `line` of 1 or more, and an
-/// `end_line` of `line` or more, which needs a `line`.
+/// Checks every finding against the `Finding` contract: a unique id, a `file` path from the repo
+/// root, `line` of 1 or more, and an `end_line` of `line` or more, which needs a `line`.
 pub fn check_findings(result: &ReviewResult) -> Result<(), RunError> {
     let mut ids = HashSet::new();
     for finding in result.findings() {
@@ -241,6 +245,12 @@ pub fn check_findings(result: &ReviewResult) -> Result<(), RunError> {
         if !ids.insert(id.as_str()) {
             return Err(RunError::Contract(format!(
                 "finding id `{id}` appears twice"
+            )));
+        }
+        if let Some(problem) = repo_path_problem(&finding.file) {
+            return Err(RunError::Contract(format!(
+                "finding `{id}` has file {:?}, {problem}; give a path from the repo root",
+                finding.file
             )));
         }
         match (finding.line, finding.end_line) {
@@ -263,6 +273,22 @@ pub fn check_findings(result: &ReviewResult) -> Result<(), RunError> {
         }
     }
     Ok(())
+}
+
+/// Why `file` is not a path from the repo root, or `None` when it is. The check reads the string
+/// alone, so the answer does not depend on the host's path rules.
+fn repo_path_problem(file: &str) -> Option<&'static str> {
+    if file.is_empty() {
+        Some("which is empty")
+    } else if file.contains('\0') {
+        Some("which holds a NUL byte")
+    } else if file.starts_with('/') {
+        Some("which is absolute")
+    } else if file.split('/').any(|segment| segment == "..") {
+        Some("which has a `..` segment")
+    } else {
+        None
+    }
 }
 
 /// The model's Markdown with every result block cut out and any narration before the first

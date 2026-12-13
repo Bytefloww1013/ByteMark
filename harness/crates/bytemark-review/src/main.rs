@@ -1,7 +1,8 @@
 //! The harness binary and its composition root. Only this crate names concrete plugins.
 //!
 //! Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or
-//! config. A failed run writes no result and runs no sink.
+//! config. A failed run writes no result and runs no sink. An output directory that already holds
+//! `result.json` or `review-body.md` is invalid input, and the run leaves it as it was.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -26,7 +27,8 @@ fn usage() -> String {
     };
     format!(
         "Usage: bytemark-review --out-dir <dir> --provider <id>{fake}\n\n\
-         Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\n\
+         Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
+         <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
          \x20 --out-dir <dir>       Where to write the result and the review body.\n\
          \x20 --provider <id>       The provider plugin to send the review to.\n\
@@ -122,6 +124,10 @@ fn test_providers(_args: &Args) -> Result<Option<Registered>, String> {
 
 fn run(args: &Args) -> Result<(), (u8, String)> {
     let invalid = |message: String| (EXIT_INVALID_INPUT, message);
+    // Refuse a reused output directory before the review starts, so a failed run cannot leave
+    // an earlier review's files looking like its own.
+    plugin_json_file::check_fresh(&args.out_dir)
+        .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
     let host = Host::load(registry(args).map_err(invalid)?)
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?;
     match host.review(&args.provider, &Request::default(), &args.out_dir) {
