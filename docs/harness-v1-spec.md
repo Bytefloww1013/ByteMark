@@ -87,7 +87,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait Plugin: Send + Sync { fn manifest(&self) -> &Manifest; }
 pub trait Provider: Plugin {
-	fn send<'a>(&'a self, ctx: &'a ProviderCtx, req: &'a Request) -> BoxFuture<'a, Result<Response, PluginError>>;
+	fn send<'a>(&'a self, ctx: &'a ProviderCtx, req: &'a Request) -> BoxFuture<'a, Result<Response, SendError>>;
 }
 pub trait Tool: Plugin {
 	fn call<'a>(&'a self, ctx: &'a ToolCtx, call: &'a ToolCall) -> BoxFuture<'a, Result<ToolOutput, PluginError>>;
@@ -100,9 +100,14 @@ pub trait Sink: Plugin {
 }
 pub trait Observer: Plugin {
 	fn level(&self) -> Level;
-	fn on_event(&self, event: &RunEvent);
+	fn on_event(&self, event: &RunEvent) -> Result<(), PluginError>;
 }
 ```
+
+The build ticket for run events ([#58](https://github.com/Bytefloww1013/ByteMark/issues/58)) changed two lines of the sketch:
+
+- `on_event` returns `Result<(), PluginError>`, so an observer can report a failure for the kernel to log.
+- `send` returns `Result<Response, SendError>`. A `SendError` holds the `PluginError` and any `Usage` the provider reported for the failed request, because a provider can bill a request that fails. `PluginError` converts into a `SendError` with no usage.
 
 The contracts for the other four traits:
 
@@ -168,11 +173,20 @@ The decision function lives in `review-core` and does no I/O. The binary exits w
 
 The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) fixes one versioned run-event schema for the event bus and the later trace file. Every event carries `schema_version`, `run_id`, `seq`, `time` and `event`. There are nine events, `run_started` to `run_finished`, including `plugin_loaded` with `form` and `source`. The event types live in `plugin-api` beside the `Observer` trait.
 
-- Observers are read-only and built in. An observer failure changes neither the findings nor the exit status.
-- The kernel removes every secret value it holds from event text before an observer sees the event.
+- Observers are read-only and built in. An observer that returns an error or panics changes neither the findings nor the exit status. The kernel logs one warning and sends that observer no further event in the run. The kernel reads an observer's manifest once, at load. If an observer's manifest panics, the kernel logs a warning and skips that observer. The observer gets no `plugin_loaded` event and no other event, and the review goes on.
+- The kernel removes every secret value it holds from event text before an observer sees the event. It removes them from its own log lines too: the run error, observer warnings and panic messages. The kernel replaces each match with `[REDACTED]`. A secret value can still appear after that: the value can be part of the marker, or the marker and the text beside it can form a value. In that case the kernel replaces the whole field or log message with an empty string.
 - `finding_produced` carries `summary` in place of `body`, from the first schema version ([#47 decision](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomment-7641175670)).
 - Attempt and model-move fields on `response_received` are optional additions that keep `schema_version` ([#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372)).
 - v1 builds the bus, every event and `usage-log`. The `trace` plugin, its levels, its writer redaction and its file cap ship later, after their own event-schema ADR.
+
+The first build of the bus fixes these details:
+
+- **Order.** `run_started` comes first. A `plugin_loaded` event follows for each registered plugin, in registry order, and then `skill_loaded` for each skill of the review pass. Each request is a `request_sent` and `response_received` pair. Each tool call that the model plans is a `tool_called` and `tool_result` pair. A `finding_produced` event follows for each finding that passes every filter, before any sink runs. `run_finished` comes last on every run, failed or not. `seq` counts from 1 with no gap. `time` is RFC 3339 in UTC with milliseconds.
+- **Absent, not empty.** A field that the run cannot fill yet stays absent. Until git and config land, `run_started` has no `base_sha`, `head_sha` or `config_source`. Until the catalog lands, `request_sent` has no `model` or `wire_format` and names the provider plugin in `provider`, an added field. Token counts and `cost` stay absent when the provider does not report them. `cost` is a number in US dollars. A failed request keeps the usage that the provider reported for it, in its `response_received` event and in the run totals. The kernel leaves a `cost` that is not a finite number off the attempt's event. In `run_finished`, a total is absent when no request reported that count, or when the total cannot be represented: a token sum past the largest 64-bit unsigned integer, or a cost that is not finite. Once a total cannot be represented, it stays absent for the rest of the run.
+- **Levels.** An observer subscribes at `summary` or `full`. A `summary` observer never gets tool `arguments`, tool `result`, or a finding's `summary` and `evidence`. The kernel builds those fields only while some observer subscribes at `full`. With no observer, an event costs one check.
+- **Text bound.** After secret removal, the kernel cuts each event text field to 4 KiB (4,096 bytes) at a UTF-8 character boundary. The cut affects the event copy only, never the review or its evidence. An event whose text was cut carries `text_cut`, which maps each cut field to the bytes cut. `run_finished` carries `text_fields_cut` and `text_bytes_cut` for the whole run. The 4 KiB limit is provisional. The maintainer keeps the final value open until representative reviews show how often text is cut and whether useful evidence is lost. The totals count cuts without storing the text. Assessing how much useful evidence is lost still needs representative reviews.
+- **Tool calls before tools exist.** No `Tool` plugin exists yet, so every planned call ends with `status` `error` and a result that names the tool. The model gets that result on the next turn. A review pass takes at most 16 turns until the `budget` Guard sets the limit.
+- **`usage-log`.** It subscribes at `summary` and writes one job log line per request: the request number, tokens, cost, duration and, for a failed request, the error class. A line holds no model or provider text. A count that the provider did not report is left off the line.
 
 #### The YAML crate
 
@@ -419,7 +433,7 @@ The prior art in this repo is the Action's shell sandbox tests, its live OpenCod
 
 These points have no decision yet. The build tickets propose them, and the maintainer confirms:
 
-- **Event and output bounds.** The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks this spec for the bound numbers, the trace cap and the default level. No decision sets them, and none sets the kernel's default per-tool output bound. The trace cap and the levels ship with `trace`, after v1. No v1 observer subscribes at `full`, so a v1 run fills no text fields on the bus.
+- **Event and output bounds.** The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks this spec for the bound numbers, the trace cap and the default level. The [event text limit](#run-events-and-observers) is provisional. The kernel's default per-tool output bound remains open. The trace cap and the levels ship with `trace`, after v1. No v1 observer subscribes at `full`, so a v1 run fills no text fields on the bus.
 - **Names.** The config key names other than those above, the shell-state key in the result, the pin file's path and the FF-0003-9 label are left to the build tickets.
 - **Required plugins and FF-0003-7.** The built-in defaults require `budget` and `schema`, and nothing disables a `require` entry. FF-0003-7 runs a review with each non-kernel plugin disabled. The build ticket for FF-0003-7 says how the matrix treats required plugins.
 - **`allow-bash` and the operator file.** An Action input fills only a key that the operator file leaves unset. If the operator file sets `plugins.tools.disable`, the build ticket must still apply `allow-bash: "false"` as a disable of `shell`. Otherwise the input is ignored with no warning. The maintainer confirms how a disable set from an input merges with one from the file.

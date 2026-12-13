@@ -1,6 +1,6 @@
 [package]
 name = "plugin-fake-provider"
-description = "A Provider that returns scripted answers. For tests only: the release binary never links it."
+description = "A Provider that returns scripted answers, and the test observers. For tests only: the release binary never links it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,5 @@ publish.workspace = true
 
 [dependencies]
 plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true

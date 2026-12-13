@@ -1,0 +1,11 @@
+[package]
+name = "plugin-usage-log"
+description = "The usage-log Observer: one job log line per provider attempt, with tokens, cost and any error class."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
