@@ -800,7 +800,12 @@ fn val_length(val: &Val) -> ValR<BoundedVal> {
     match val {
         Val::Null => Ok(BoundedVal::from(0usize)),
         Val::Num(n) => match n {
-            Num::Int(i) => Ok(BoundedVal(Val::Num(Num::Int(i.wrapping_abs())))),
+            Num::Int(i) => match i.checked_abs() {
+                Some(abs) => Ok(BoundedVal(Val::Num(Num::Int(abs)))),
+                None => Val::from_num(&i.unsigned_abs().to_string())
+                    .map(BoundedVal)
+                    .map_err(map_val_err),
+            },
             Num::Float(f) => Ok(BoundedVal(Val::Num(Num::Float(f.abs())))),
             Num::Dec(s) => {
                 let f = s.parse::<f64>().unwrap_or(f64::NAN).abs();
@@ -1014,22 +1019,17 @@ where
                 Ok(b) => b,
                 Err(e) => return box_once(Err(Exn::from(Error::str(e.to_string())))),
             };
-            let mut results = Vec::new();
-            for parsed in read::parse_many(&bytes) {
-                if let Err(err) = check_step() {
-                    return box_once(Err(Exn::from(Error::str(err.message()))));
-                }
-                match parsed {
-                    Ok(v) => results.push(Ok(BoundedValExt::from_val(v))),
-                    Err(e) => {
-                        return box_once(Err(Exn::from(Error::str(format!(
-                            "cannot parse {} as JSON: {e}",
-                            cv.1
-                        )))));
-                    }
-                }
-            }
-            Box::new(results.into_iter())
+            let display = cv.1.to_string();
+            let iter = jaq_json::bytes_valrs(bytes, move |s| {
+                Box::new(read::parse_many(s).map(move |r| {
+                    r.map_err(|e| Error::str(format!("cannot parse {display} as JSON: {e}")))
+                }))
+            });
+            Box::new(iter.map(|r| {
+                check_step().map_err(|err| Exn::from(Error::str(err.message())))?;
+                r.map(BoundedValExt::from_val)
+                    .map_err(|e| Exn::from(Error::str(e.to_string())))
+            }))
         }),
         ("tojson", v(0), |cv| {
             if let Err(err) = check_step() {
@@ -1499,6 +1499,49 @@ mod tests {
         );
         assert_eq!(out.status, ToolStatus::Ok, "{}", out.text);
         assert_eq!(out.text, "1\n[max_outputs limit of 1 reached]");
+    }
+
+    #[test]
+    fn fromjson_parses_lazily_and_length_handles_isize_min() {
+        let ctx = mock_ctx();
+        let one = run(
+            &ctx,
+            r#"{"path":"workflows/default.json","filter":"\"1 bad\" | fromjson","max_outputs":1}"#,
+        );
+        assert_eq!(one.status, ToolStatus::Ok, "{}", one.text);
+        assert_eq!(one.text, "1\n[max_outputs limit of 1 reached]");
+
+        let two = run(
+            &ctx,
+            r#"{"path":"workflows/default.json","filter":"\"1 bad\" | fromjson","max_outputs":2}"#,
+        );
+        assert_eq!(two.status, ToolStatus::Error, "{}", two.text);
+        assert!(two.text.contains("cannot parse"), "{}", two.text);
+
+        let sum = run(
+            &ctx,
+            r#"{"path":"workflows/default.json","filter":"[\"1 2 3\" | fromjson] | add","max_outputs":1}"#,
+        );
+        assert_eq!(sum.status, ToolStatus::Ok, "{}", sum.text);
+        assert_eq!(sum.text, "6\n[max_outputs limit of 1 reached]");
+
+        let min_len = run(
+            &ctx,
+            &serde_json::json!({
+                "path": "workflows/default.json",
+                "filter": format!("\"{}\" | fromjson | length", isize::MIN),
+                "max_outputs": 1,
+            })
+            .to_string(),
+        );
+        assert_eq!(min_len.status, ToolStatus::Ok, "{}", min_len.text);
+        assert_eq!(
+            min_len.text,
+            format!(
+                "{}\n[max_outputs limit of 1 reached]",
+                isize::MIN.unsigned_abs()
+            )
+        );
     }
 
     #[test]
