@@ -8,7 +8,7 @@ mod git_fixture;
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use git_fixture::{Fixture, plain_git};
@@ -61,6 +61,18 @@ fn review(
     args: &[&str],
     env: &[(&str, &OsString)],
 ) -> Run {
+    review_in(fixture, name, operator, args, env, None)
+}
+
+/// [`review`], with the binary started in `cwd` when one is given.
+fn review_in(
+    fixture: &Fixture,
+    name: &str,
+    operator: Option<&str>,
+    args: &[&str],
+    env: &[(&str, &OsString)],
+    cwd: Option<&Path>,
+) -> Run {
     let dir = fixture.root.join(name);
     fs::create_dir_all(&dir).unwrap();
     let answer = dir.join("answer.md");
@@ -79,6 +91,9 @@ fn review(
         .args(["--repo-config", "review.yaml"])
         .args(args)
         .envs(env.iter().map(|(k, v)| (k, v)));
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
     if let Some(text) = operator {
         let file = dir.join("operator.yaml");
         fs::write(&file, text).unwrap();
@@ -319,6 +334,143 @@ fn git_gets_no_credential_grant_or_stray_git_variable() {
         assert!(
             !seen.contains(value),
             "git saw the value of `{name}`:\n{seen}"
+        );
+    }
+}
+
+/// Writes an executable `sh` script.
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `entries` joined into a `PATH`, followed by the harness's own `PATH`.
+fn path_with(entries: &[&std::ffi::OsStr]) -> OsString {
+    let mut path = OsString::new();
+    for entry in entries {
+        path.push(entry);
+        path.push(":");
+    }
+    path.push(std::env::var_os("PATH").unwrap());
+    path
+}
+
+#[test]
+fn a_git_that_the_pull_request_adds_never_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path());
+    // A pull request adds an executable `git` at the root of the work tree.
+    let planted = fixture.root.join("planted-git-ran");
+    script(
+        &fixture.repo.join("git"),
+        &format!(
+            "echo \"$PWD $*\" >> '{}'\nexec '{}' \"$@\"\n",
+            planted.display(),
+            real_git().display()
+        ),
+    );
+    // Positive control: a plain `PATH` lookup from the work tree finds the planted file.
+    let control = Command::new("git")
+        .arg("--version")
+        .current_dir(&fixture.repo)
+        .env("PATH", path_with(&[".".as_ref()]))
+        .output()
+        .unwrap();
+    assert!(control.status.success());
+    assert!(planted.exists(), "the control did not run the planted git");
+    fs::remove_file(&planted).unwrap();
+
+    // `PATH` entries that a lookup resolves against the work tree, or that name it. The binary
+    // starts in the work tree, as a job step that runs in its checkout does.
+    let repo = fixture.repo.as_os_str();
+    let cases: [(&str, OsString); 4] = [
+        ("empty-first", path_with(&["".as_ref()])),
+        ("dot-first", path_with(&[".".as_ref()])),
+        (
+            "relative-first",
+            path_with(&["./".as_ref(), "x/..".as_ref()]),
+        ),
+        ("repo-first", path_with(&[repo])),
+    ];
+    let args = [
+        &["--base", "main", "--head", fixture.head.as_str()][..],
+        &TRUSTED,
+    ]
+    .concat();
+    for (name, path) in &cases {
+        let env = [("PATH", path)];
+        let run = review_in(
+            &fixture,
+            name,
+            Some(HEAD_MODE),
+            &args,
+            &env,
+            Some(&fixture.repo),
+        );
+        assert_eq!(run.code(), Some(0), "{name}: {}", run.stderr());
+        assert!(
+            !planted.exists(),
+            "{name}: the planted git ran:\n{}",
+            fs::read_to_string(&planted).unwrap_or_default()
+        );
+    }
+
+    // With no absolute entry left, the run stops before any git runs.
+    let only_relative = OsString::from(".::bin");
+    let run = review_in(
+        &fixture,
+        "only-relative",
+        Some(HEAD_MODE),
+        &args,
+        &[("PATH", &only_relative)],
+        Some(&fixture.repo),
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    let want = "invalid input: `--repo`: no executable `git` is in an absolute `PATH` directory outside the repository";
+    assert!(run.stderr().contains(want), "{}", run.stderr());
+    assert!(!planted.exists(), "only-relative: the planted git ran");
+}
+
+#[test]
+fn git_never_starts_in_the_work_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path());
+    // A `git` first on PATH records the directory that each git command starts in.
+    let shim_dir = fixture.root.join("shim");
+    fs::create_dir_all(&shim_dir).unwrap();
+    let log = fixture.root.join("git-cwd.log");
+    script(
+        &shim_dir.join("git"),
+        &format!(
+            "pwd -P >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real_git().display()
+        ),
+    );
+    let path = path_with(&[shim_dir.as_os_str()]);
+    let args = [
+        &["--base", "main", "--head", fixture.head.as_str()][..],
+        &TRUSTED,
+    ]
+    .concat();
+    let run = review_in(
+        &fixture,
+        "cwd",
+        Some(HEAD_MODE),
+        &args,
+        &[("PATH", &path)],
+        Some(&fixture.repo),
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let seen = fs::read_to_string(&log).unwrap();
+    // Open, two resolves, and a list and a read at each commit.
+    assert!(seen.lines().count() >= 7, "{seen}");
+    let work_tree = fixture.repo.display().to_string();
+    for line in seen.lines() {
+        assert_ne!(
+            line, work_tree,
+            "a git command started in the work tree:\n{seen}"
         );
     }
 }

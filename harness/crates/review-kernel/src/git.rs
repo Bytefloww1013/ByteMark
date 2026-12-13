@@ -6,16 +6,22 @@
 //! `core.fsmonitor` runs, whatever the repository's own config says. The command line also turns
 //! the hooks and `core.fsmonitor` off and allows no transport.
 //!
-//! Git gets an environment built from an allowlist: `PATH` from the harness process and fixed
-//! values. No provider credential, operator grant or stray `GIT_*` variable reaches it.
-//! Replace refs are ignored, so a `refs/replace/` entry cannot swap an object.
+//! Git gets an environment built from an allowlist: the absolute `PATH` entries of the harness
+//! process and fixed values. No provider credential, operator grant or stray `GIT_*` variable
+//! reaches it. Replace refs are ignored, so a `refs/replace/` entry cannot swap an object.
+//!
+//! The service starts git by an absolute path that it finds once, in [`Git::open`]: the first
+//! executable `git` in an absolute `PATH` directory outside the repository. An empty or relative
+//! `PATH` entry, or one inside the repository, is never searched, so a `git` file that a pull
+//! request adds never runs. No git command starts in the work tree: [`Git::open`] starts in the
+//! file system root and passes `-C`, and every later command starts in the git directory.
 //!
 //! The kernel resolves the base and head commits once, in [`Repo::resolve`]. Every other part of
 //! the harness gets that one [`Repo`] value and reads repo files at its base commit. Only the
 //! config loader reads the PR head, and only the repo config file, under the operator's
 //! `repo-config-source: head`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -164,7 +170,10 @@ impl From<GitError> for ReadError {
 #[derive(Clone, Debug)]
 pub struct Git {
     git_dir: PathBuf,
-    path_env: Option<OsString>,
+    /// The git program: an absolute path that [`find_git`] chose.
+    program: PathBuf,
+    /// The `PATH` that git gets: the harness's absolute entries outside the repository.
+    path_env: OsString,
 }
 
 impl Git {
@@ -173,22 +182,34 @@ impl Git {
     pub fn open(dir: &Path) -> Result<Git, GitError> {
         let dir = std::fs::canonicalize(dir)
             .map_err(|_| GitError::new("the repository directory cannot be resolved"))?;
-        let path_env = std::env::var_os(INHERITED_ENV);
-        let mut command = base_command(path_env.as_ref(), &dir);
+        let (program, path_env) = find_git(std::env::var_os(INHERITED_ENV).as_deref(), &dir)
+            .ok_or_else(|| {
+                GitError::new(
+                    "no executable `git` is in an absolute `PATH` directory outside the repository",
+                )
+            })?;
+        // Git starts in the file system root and changes into `dir` itself.
+        let root = dir.ancestors().last().unwrap_or(&dir);
+        let mut command = base_command(&program, &path_env, root);
         if let Some(parent) = dir.parent() {
             command.env("GIT_CEILING_DIRECTORIES", parent);
         }
+        command.arg("-C").arg(&dir);
         command.args(["rev-parse", "--absolute-git-dir"]);
         let out = run(command, SMALL_OUTPUT)
             .map_err(|_| GitError::new("git cannot open the directory as a repository"))?;
         let git_dir = path_from_line(&out)
             .ok_or_else(|| GitError::new("git cannot open the directory as a repository"))?;
-        Ok(Git { git_dir, path_env })
+        Ok(Git {
+            git_dir,
+            program,
+            path_env,
+        })
     }
 
     /// A git command on this repository, with the allowlisted environment and fixed config.
     fn command(&self) -> Command {
-        let mut command = base_command(self.path_env.as_ref(), &self.git_dir);
+        let mut command = base_command(&self.program, &self.path_env, &self.git_dir);
         let mut dir = OsString::from("--git-dir=");
         dir.push(&self.git_dir);
         command.arg(dir);
@@ -304,13 +325,44 @@ impl Repo {
     }
 }
 
-/// A git command with the allowlisted environment and the fixed config, run in `dir`.
-fn base_command(path_env: Option<&OsString>, dir: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.env_clear();
-    if let Some(path) = path_env {
-        command.env(INHERITED_ENV, path);
+/// Finds the git program once: the first executable `git` in an absolute `PATH` directory
+/// outside `repo`. Returns it with the `PATH` that git gets, which holds only those directories.
+/// An empty or relative entry would resolve against the working directory, and an entry inside
+/// `repo` holds files that the pull request controls, so neither is searched or passed on.
+fn find_git(path_env: Option<&OsStr>, repo: &Path) -> Option<(PathBuf, OsString)> {
+    let outside =
+        |path: &Path| std::fs::canonicalize(path).is_ok_and(|real| !real.starts_with(repo));
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_env?)
+        .filter(|dir| dir.is_absolute() && outside(dir))
+        .collect();
+    let program = dirs
+        .iter()
+        .map(|dir| dir.join("git"))
+        .find(|path| outside(path) && is_executable_file(path))?;
+    let path_env = std::env::join_paths(&dirs).ok()?;
+    Some((program, path_env))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// A git command with the allowlisted environment and the fixed config, run in `dir`.
+fn base_command(program: &Path, path_env: &OsStr, dir: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    command.env(INHERITED_ENV, path_env);
     command.envs(FIXED_ENV.iter().copied());
     command.current_dir(dir);
     command.arg("--no-pager");
@@ -456,9 +508,55 @@ mod tests {
         assert!(parse_entry(two, &path).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn git_comes_from_an_absolute_path_directory_outside_the_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let program = |dir: &Path, mode: u32| {
+            std::fs::create_dir_all(dir).unwrap();
+            let git = dir.join("git");
+            std::fs::write(&git, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(mode)).unwrap();
+            git
+        };
+        let repo = root.join("repo");
+        program(&repo, 0o755);
+        program(&repo.join("bin"), 0o755);
+        let not_executable = root.join("plain");
+        program(&not_executable, 0o644);
+        let link_dir = root.join("link");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(repo.join("git"), link_dir.join("git")).unwrap();
+        let good = program(&root.join("good"), 0o755);
+        let path = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("repo"),
+            &repo,
+            &repo.join("bin"),
+            &not_executable,
+            &link_dir,
+            &root.join("missing"),
+            &root.join("good"),
+        ])
+        .unwrap();
+        let (found, path_env) = find_git(Some(&path), &repo).unwrap();
+        assert_eq!(found, good);
+        let passed: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
+        assert_eq!(passed, [not_executable, link_dir, root.join("good")]);
+        assert!(find_git(None, &repo).is_none());
+        assert!(find_git(Some(OsStr::new(".:")), &repo).is_none());
+    }
+
     #[test]
     fn git_gets_only_the_allowlisted_environment() {
-        let command = base_command(Some(&OsString::from("/usr/bin")), Path::new("/"));
+        let command = base_command(
+            Path::new("/usr/bin/git"),
+            OsStr::new("/usr/bin"),
+            Path::new("/"),
+        );
         let names: Vec<String> = command
             .get_envs()
             .filter(|(_, v)| v.is_some())
