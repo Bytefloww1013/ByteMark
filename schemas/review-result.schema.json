@@ -63,7 +63,7 @@
     }
   },
   "$defs": {
-    "factor": {"description": "A Merge Risk factor score, 1 to 5.", "type": "integer"},
+    "factor": {"description": "A Merge Risk factor score, 1 to 5.", "type": "integer", "minimum": 1, "maximum": 5},
     "Finding": {
       "description": "One confirmed finding. id is unique in the run, and end_line is line or more.",
       "type": "object",

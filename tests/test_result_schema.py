@@ -76,6 +76,14 @@ class TestResultSchema(unittest.TestCase):
             VALIDATOR.validate(block)
             run_opencode.validate_and_normalize_result(json.dumps(block), "two-way-door")
 
+    def test_each_risk_factor_is_an_integer_from_1_to_5(self) -> None:
+        block = prompt_example()
+        for factor in ("blast_radius", "finding_severity", "reversibility", "verification", "scope_alignment"):
+            for score in (0, 1, 2.5, 5, 6):
+                with self.subTest(factor=factor, score=score):
+                    block["risk_breakdown"] = {factor: score}
+                    self.assertEqual(VALIDATOR.is_valid(block), score in (1, 5))
+
     def test_normalizer_accepts_a_minimal_clean_block_the_schema_accepts(self) -> None:
         block = {"merge_risk": 1, "max_severity": "none", "findings": []}
         VALIDATOR.validate(block)
