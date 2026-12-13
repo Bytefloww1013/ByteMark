@@ -1,9 +1,10 @@
 //! The contract between the review kernel and its plugins.
 //!
 //! Every plugin implements [`Plugin`] and one of the review traits. This crate holds the
-//! `Provider`, `FindingFilter` and `Sink` traits. The other six traits arrive with their first
-//! plugin, under the same shape rules: dyn compatible, a [`BoxFuture`] for async work, a context
-//! argument that never holds a token value, and `#[non_exhaustive]` on every public type.
+//! `Provider`, `FindingFilter`, `Sink` and `Observer` traits, and the run-event types beside
+//! `Observer`. The other five traits arrive with their first plugin, under the same shape rules:
+//! dyn compatible, a [`BoxFuture`] for async work, a context argument that never holds a token
+//! value, and `#[non_exhaustive]` on every public type.
 
 use std::fmt;
 use std::future::Future;
@@ -11,6 +12,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
+
+mod events;
+
+pub use events::{
+    ConfigSource, EVENT_SCHEMA_VERSION, EVENT_TEXT_LIMIT_BYTES, Event, EventError, Level, Observer,
+    Point, RunEvent, RunStatus, Source, ToolStatus,
+};
 
 /// The plugin API version that this crate defines. A manifest must carry the same number.
 pub const API_VERSION: u32 = 1;
@@ -20,7 +28,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// An effect that a plugin declares in its manifest. The set is closed.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Effect {
     Write,
     Exec,
@@ -48,7 +57,8 @@ impl fmt::Display for Effect {
 
 /// How a plugin reaches the kernel: compiled in, or read from a data file by a built-in plugin.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Form {
     BuiltIn,
     Declarative,
@@ -273,31 +283,170 @@ pub fn result_block(text: &str) -> Option<String> {
     last
 }
 
+/// A skill that the review pass loads: its text goes to the model with the prompt.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skill {
+    /// The profile that loads the skill.
+    pub profile: String,
+    pub name: String,
+    pub source: Source,
+    /// The commit the skill was read from. Absent for a built-in skill.
+    pub sha: Option<String>,
+    pub text: String,
+}
+
+impl Skill {
+    pub fn new(
+        profile: impl Into<String>,
+        name: impl Into<String>,
+        source: Source,
+        text: impl Into<String>,
+    ) -> Self {
+        Skill {
+            profile: profile.into(),
+            name: name.into(),
+            source,
+            sha: None,
+            text: text.into(),
+        }
+    }
+}
+
 /// The request that the loop sends to a provider.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub prompt: String,
+    pub skills: Vec<Skill>,
+    /// The results of the tool calls that the previous turn asked for. Empty on the first turn.
+    pub tool_results: Vec<ToolOutcome>,
 }
 
 impl Request {
     pub fn new(prompt: impl Into<String>) -> Self {
         Request {
             prompt: prompt.into(),
+            skills: Vec::new(),
+            tool_results: Vec::new(),
+        }
+    }
+
+    pub fn with_skills(mut self, skills: Vec<Skill>) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    pub fn with_tool_results(mut self, tool_results: Vec<ToolOutcome>) -> Self {
+        self.tool_results = tool_results;
+        self
+    }
+}
+
+/// Tokens and cost that a provider reports for one request. A count it does not report stays
+/// `None`, never zero.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// In US dollars.
+    pub cost: Option<f64>,
+}
+
+impl Usage {
+    pub fn new(input_tokens: Option<u64>, output_tokens: Option<u64>, cost: Option<f64>) -> Self {
+        Usage {
+            input_tokens,
+            output_tokens,
+            cost,
+        }
+    }
+
+    /// Adds `other` to the totals. A total stays `None` until some request reports that count.
+    pub fn add(&mut self, other: &Usage) {
+        fn sum<T: Copy + std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, None) => a,
+                (None, b) => b,
+            }
+        }
+        self.input_tokens = sum(self.input_tokens, other.input_tokens);
+        self.output_tokens = sum(self.output_tokens, other.output_tokens);
+        self.cost = sum(self.cost, other.cost);
+    }
+}
+
+/// A tool call that the model plans.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub tool: String,
+    /// The arguments as the model wrote them.
+    pub arguments: String,
+}
+
+impl ToolCall {
+    pub fn new(
+        id: impl Into<String>,
+        tool: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        ToolCall {
+            id: id.into(),
+            tool: tool.into(),
+            arguments: arguments.into(),
         }
     }
 }
 
-/// A provider's answer to one request.
+/// How one tool call ended, as the next turn tells the model.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolOutcome {
+    pub call: String,
+    pub status: ToolStatus,
+    pub output: String,
+}
+
+impl ToolOutcome {
+    pub fn new(call: impl Into<String>, status: ToolStatus, output: impl Into<String>) -> Self {
+        ToolOutcome {
+            call: call.into(),
+            status,
+            output: output.into(),
+        }
+    }
+}
+
+/// A provider's answer to one request: text, the tool calls the model plans, and usage.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Response {
     pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Option<Usage>,
 }
 
 impl Response {
     pub fn new(text: impl Into<String>) -> Self {
-        Response { text: text.into() }
+        Response {
+            text: text.into(),
+            tool_calls: Vec::new(),
+            usage: None,
+        }
+    }
+
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCall>) -> Self {
+        self.tool_calls = tool_calls;
+        self
+    }
+
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = Some(usage);
+        self
     }
 }
 
@@ -431,9 +580,11 @@ mod tests {
         fn provider(_: Option<Box<dyn Provider>>) {}
         fn filter(_: Option<Box<dyn FindingFilter>>) {}
         fn sink(_: Option<Box<dyn Sink>>) {}
+        fn observer(_: Option<Box<dyn Observer>>) {}
         provider(None);
         filter(None);
         sink(None);
+        observer(None);
     }
 
     #[test]

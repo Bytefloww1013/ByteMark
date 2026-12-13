@@ -4,8 +4,15 @@
 //! `review-core`, checks every finding against the `Finding` contract, passes the answer through
 //! each filter, checks the findings again after each one and, only when a result survives, hands
 //! the review to each sink.
+//!
+//! Each run publishes the run events on the event bus, from `run_started` to `run_finished`.
+//! Observers see each event only after the kernel has removed its secret values and bounded its
+//! text, and nothing an observer does changes the run.
 
-use std::collections::HashSet;
+mod bus;
+mod secrets;
+
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
@@ -13,17 +20,24 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
+use std::time::Instant;
 
 use plugin_api::{
-    API_VERSION, Answer, Effect, FilterCtx, FindingFilter, Form, Manifest, PluginError, Provider,
-    ProviderCtx, Request, Review, ReviewResult, Sink, SinkCtx,
+    API_VERSION, Answer, Effect, Event, EventError, FilterCtx, FindingFilter, Form, Manifest,
+    Observer, PluginError, Point, Provider, ProviderCtx, Request, Response, Review, ReviewResult,
+    RunStatus, Sink, SinkCtx, Source, ToolCall, ToolOutcome, ToolStatus, Usage,
 };
+
+use bus::Bus;
+pub use bus::panic_message;
+pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
 
 /// A plugin as the binary's registry hands it to the kernel.
 pub enum PluginSlot {
     Provider(Box<dyn Provider>),
     FindingFilter(Box<dyn FindingFilter>),
     Sink(Box<dyn Sink>),
+    Observer(Box<dyn Observer>),
 }
 
 impl PluginSlot {
@@ -32,6 +46,16 @@ impl PluginSlot {
             PluginSlot::Provider(p) => p.manifest(),
             PluginSlot::FindingFilter(f) => f.manifest(),
             PluginSlot::Sink(s) => s.manifest(),
+            PluginSlot::Observer(o) => o.manifest(),
+        }
+    }
+
+    fn point(&self) -> Point {
+        match self {
+            PluginSlot::Provider(_) => Point::Provider,
+            PluginSlot::FindingFilter(_) => Point::FindingFilter,
+            PluginSlot::Sink(_) => Point::Sink,
+            PluginSlot::Observer(_) => Point::Observer,
         }
     }
 }
@@ -46,6 +70,15 @@ impl Registered {
     pub fn new(form: Form, plugin: PluginSlot) -> Self {
         Registered { form, plugin }
     }
+}
+
+/// What `plugin_loaded` reports for one plugin.
+struct Loaded {
+    point: Point,
+    id: String,
+    api: u32,
+    effects: Vec<Effect>,
+    form: Form,
 }
 
 /// Why the host refused a plugin.
@@ -118,11 +151,14 @@ pub fn check_manifest(manifest: &Manifest, _form: Form) -> Result<(), LoadError>
     Ok(())
 }
 
-/// The loaded plugins.
+/// The loaded plugins and the secret values that the kernel holds.
 pub struct Host {
     providers: Vec<Box<dyn Provider>>,
     filters: Vec<Box<dyn FindingFilter>>,
     sinks: Vec<Box<dyn Sink>>,
+    observers: Vec<Box<dyn Observer>>,
+    loaded: Vec<Loaded>,
+    secrets: Secrets,
 }
 
 impl Host {
@@ -142,36 +178,124 @@ impl Host {
             providers: Vec::new(),
             filters: Vec::new(),
             sinks: Vec::new(),
+            observers: Vec::new(),
+            loaded: Vec::new(),
+            secrets: Secrets::default(),
         };
         for entry in registry {
+            let manifest = entry.plugin.manifest();
+            host.loaded.push(Loaded {
+                point: entry.plugin.point(),
+                id: manifest.id.clone(),
+                api: manifest.api,
+                effects: manifest.effects.clone(),
+                form: entry.form,
+            });
             match entry.plugin {
                 PluginSlot::Provider(p) => host.providers.push(p),
                 PluginSlot::FindingFilter(f) => host.filters.push(f),
                 PluginSlot::Sink(s) => host.sinks.push(s),
+                PluginSlot::Observer(o) => host.observers.push(o),
             }
         }
         Ok(host)
     }
 
+    /// Gives the kernel the secret values it holds. The kernel removes each of them from every
+    /// event before an observer sees it, and from its own log lines.
+    pub fn with_secrets(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
     /// Runs one review on the provider with id `provider` and writes it through every sink.
     ///
-    /// On any failure the run stops before the sinks, so a failed run writes no result.
+    /// On any failure the run stops before the sinks, so a failed run writes no result. Every
+    /// run, failed or not, publishes `run_started` first and `run_finished` last.
     pub fn review(
         &self,
         provider: &str,
         request: &Request,
         out_dir: &Path,
     ) -> Result<ReviewResult, RunError> {
+        let mut bus = Bus::new(&self.observers, &self.secrets);
+        // No v1 grant exists yet, so the list is empty.
+        bus.emit(|_| Event::run_started(Vec::new()));
+        for plugin in &self.loaded {
+            bus.emit(|_| {
+                Event::plugin_loaded(
+                    plugin.point,
+                    plugin.id.clone(),
+                    plugin.api,
+                    plugin.effects.clone(),
+                    plugin.form,
+                    // Every v1 plugin in the registry is compiled in.
+                    Source::BuiltIn,
+                )
+            });
+        }
+        let mut tally = Tally::default();
+        let outcome = self.run(&mut bus, &mut tally, provider, request, out_dir);
+        let (status, error) = match &outcome {
+            Ok(_) => (RunStatus::Ok, None),
+            Err(e) => (RunStatus::Failed, Some(e.to_string())),
+        };
+        let kept = match &outcome {
+            Ok(result) => result.findings().len() as u64,
+            Err(_) => 0,
+        };
+        let (fields_cut, bytes_cut) = bus.cut_totals();
+        bus.emit(|_| {
+            Event::run_finished(
+                status,
+                error,
+                &tally.usage,
+                kept,
+                tally.dropped,
+                fields_cut,
+                bytes_cut,
+            )
+        });
+        outcome
+    }
+
+    fn run(
+        &self,
+        bus: &mut Bus<'_>,
+        tally: &mut Tally,
+        provider: &str,
+        request: &Request,
+        out_dir: &Path,
+    ) -> Result<ReviewResult, RunError> {
+        for skill in &request.skills {
+            bus.emit(|_| {
+                Event::skill_loaded(
+                    skill.profile.clone(),
+                    skill.name.clone(),
+                    skill.source,
+                    skill.sha.clone(),
+                    skill.text.len() as u64,
+                )
+            });
+        }
         let provider = self
             .providers
             .iter()
             .find(|p| p.manifest().id == provider)
             .ok_or_else(|| RunError::UnknownProvider(provider.to_string()))?;
 
+        let mut turns = KernelTurns {
+            bus,
+            usage: &mut tally.usage,
+            provider: &provider.manifest().id,
+            requests: 0,
+            started: None,
+        };
         let text = block_on(review_core::run(
             provider.as_ref(),
             &ProviderCtx::new(),
             request,
+            &mut turns,
         ))
         .map_err(|error| RunError::Plugin {
             plugin: provider.manifest().id.clone(),
@@ -186,12 +310,17 @@ impl Host {
 
         let mut answer = Answer::new(text, result);
         for filter in &self.filters {
+            let before = finding_count(&answer);
             answer = block_on(filter.filter(&FilterCtx::new(), answer)).map_err(|error| {
                 RunError::Plugin {
                     plugin: filter.manifest().id.clone(),
                     error,
                 }
             })?;
+            *tally
+                .dropped
+                .entry(filter.manifest().id.clone())
+                .or_insert(0) += before.saturating_sub(finding_count(&answer));
             // A filter may change the findings, so the contract holds again before the next
             // filter or any sink sees them.
             if let Some(result) = &answer.result {
@@ -200,6 +329,9 @@ impl Host {
         }
 
         let result = answer.result.ok_or(RunError::NoResult)?;
+        for finding in result.findings() {
+            bus.emit(|full| Event::finding_produced(finding, full));
+        }
         let review = Review::new(strip_result_block(&answer.text), result);
         let ctx = SinkCtx::new(out_dir);
         for sink in &self.sinks {
@@ -210,6 +342,81 @@ impl Host {
         }
         Ok(review.result)
     }
+}
+
+/// What a run counts for `run_finished`.
+#[derive(Default)]
+struct Tally {
+    usage: Usage,
+    dropped: BTreeMap<String, u64>,
+}
+
+fn finding_count(answer: &Answer) -> u64 {
+    answer.result.as_ref().map_or(0, |r| r.findings().len()) as u64
+}
+
+/// The kernel's side of the review loop: it publishes each request, response and tool call, and
+/// it is the gate that every planned tool call passes.
+struct KernelTurns<'a, 'h> {
+    bus: &'a mut Bus<'h>,
+    usage: &'a mut Usage,
+    provider: &'a str,
+    requests: u64,
+    started: Option<Instant>,
+}
+
+impl review_core::Turns for KernelTurns<'_, '_> {
+    fn request_sent(&mut self, turn: u32, _request: &Request) {
+        self.requests += 1;
+        let request = self.requests;
+        self.bus
+            .emit(|_| Event::request_sent(request, self.provider, turn));
+        self.started = Some(Instant::now());
+    }
+
+    fn response_received(&mut self, result: &Result<Response, PluginError>) {
+        let duration_ms = elapsed_ms(self.started.take());
+        let (usage, error) = match result {
+            Ok(response) => (response.usage.as_ref(), None),
+            Err(error) => (None, Some(EventError::from(error))),
+        };
+        if let Some(usage) = usage {
+            self.usage.add(usage);
+        }
+        let request = self.requests;
+        self.bus
+            .emit(|_| Event::response_received(request, usage, duration_ms, error));
+    }
+
+    fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
+        self.bus.emit(|full| {
+            Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
+        });
+        let started = Instant::now();
+        // No Tool plugin exists yet, so every planned call ends as an error that names the tool.
+        let outcome = ToolOutcome::new(
+            &call.id,
+            ToolStatus::Error,
+            format!("no tool named `{}` is available in this review", call.tool),
+        );
+        let duration_ms = elapsed_ms(Some(started));
+        self.bus.emit(|full| {
+            Event::tool_result(
+                &call.id,
+                outcome.status,
+                duration_ms,
+                outcome.output.len() as u64,
+                full.then(|| outcome.output.clone()),
+            )
+        });
+        outcome
+    }
+}
+
+fn elapsed_ms(started: Option<Instant>) -> u64 {
+    started.map_or(0, |s| {
+        s.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+    })
 }
 
 /// Why a run failed.

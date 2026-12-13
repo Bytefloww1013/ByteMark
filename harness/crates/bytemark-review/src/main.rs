@@ -3,26 +3,36 @@
 //! Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or
 //! config. A failed run writes no result and runs no sink. An output directory that already holds
 //! `result.json` or `review-body.md` is invalid input, and the run leaves it as it was.
+//!
+//! Every line the binary writes to the job log passes the kernel's secret store first: the run
+//! error, the observer warnings, the `usage-log` lines and any panic message.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use plugin_api::{Form, PluginError, Request};
-use review_kernel::{Host, PluginSlot, Registered, RunError};
+use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Form, PluginError, Request};
+use review_kernel::{Host, PluginSlot, Registered, RunError, Secrets, clean_text};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
 const EXIT_INVALID_INPUT: u8 = 2;
 
 fn usage() -> String {
     let fake = if cfg!(feature = "test-provider") {
-        " [--fake-answer <file>]"
+        " [--fake-answer <file> | --fake-script <file>] [--fake-events <file>] [--fake-observers <mode>]"
     } else {
         ""
     };
     let fake_option = if cfg!(feature = "test-provider") {
-        "  --fake-answer <file>  The answer for the fake provider.\n"
+        "  --fake-answer <file>  The answer for the fake provider.\n\
+         \x20 --fake-script <file>  A JSON script of skills and provider turns for the fake provider.\n\
+         \x20 --fake-events <file>  Write every run event, at the full level, to <file> as JSON lines.\n\
+         \x20 --fake-observers <mode>\n\
+         \x20                       none: register no observer. panic or error: add an observer\n\
+         \x20                       that fails that way on its first event.\n\
+         \x20 The fake provider's key comes from BYTEMARK_FAKE_PROVIDER_KEY, if set.\n"
     } else {
         ""
     };
@@ -43,7 +53,16 @@ struct Args {
     out_dir: PathBuf,
     provider: String,
     #[cfg(feature = "test-provider")]
-    fake_answer: Option<PathBuf>,
+    fake: FakeArgs,
+}
+
+/// The options that only a `test-provider` build reads.
+#[cfg(feature = "test-provider")]
+struct FakeArgs {
+    answer: Option<PathBuf>,
+    script: Option<PathBuf>,
+    events: Option<PathBuf>,
+    observers: Option<String>,
 }
 
 enum Parsed {
@@ -55,6 +74,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut out_dir = None;
     let mut provider = None;
     let mut fake_answer = None;
+    let mut fake_script = None;
+    let mut fake_events = None;
+    let mut fake_observers = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let arg = arg
@@ -65,6 +87,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "--out-dir" => &mut out_dir,
             "--provider" => &mut provider,
             "--fake-answer" if cfg!(feature = "test-provider") => &mut fake_answer,
+            "--fake-script" if cfg!(feature = "test-provider") => &mut fake_script,
+            "--fake-events" if cfg!(feature = "test-provider") => &mut fake_events,
+            "--fake-observers" if cfg!(feature = "test-provider") => &mut fake_observers,
             other => return Err(format!("unknown argument `{other}`")),
         };
         let value = args
@@ -78,60 +103,169 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         .ok_or("`--provider` is required")?
         .into_string()
         .map_err(|p| format!("provider id {p:?} is not valid UTF-8"))?;
+    #[cfg(feature = "test-provider")]
+    let fake = {
+        if fake_answer.is_some() && fake_script.is_some() {
+            return Err("give `--fake-answer` or `--fake-script`, not both".to_string());
+        }
+        let observers = fake_observers
+            .map(|mode| {
+                mode.into_string()
+                    .map_err(|m| format!("observer mode {m:?} is not valid UTF-8"))
+            })
+            .transpose()?;
+        if let Some(mode) = &observers {
+            if !["none", "panic", "error"].contains(&mode.as_str()) {
+                return Err(format!(
+                    "`--fake-observers` takes none, panic or error, not `{mode}`"
+                ));
+            }
+        }
+        FakeArgs {
+            answer: fake_answer.map(PathBuf::from),
+            script: fake_script.map(PathBuf::from),
+            events: fake_events.map(PathBuf::from),
+            observers,
+        }
+    };
+    #[cfg(not(feature = "test-provider"))]
+    let _ = (fake_answer, fake_script, fake_events, fake_observers);
     Ok(Parsed::Run(Args {
         out_dir: out_dir.ok_or("`--out-dir` is required")?.into(),
         provider,
         #[cfg(feature = "test-provider")]
-        fake_answer: fake_answer.map(PathBuf::from),
+        fake,
     }))
 }
 
-/// Every built-in plugin and its form.
-fn registry(args: &Args) -> Result<Vec<Registered>, String> {
-    let mut entries = vec![
-        Registered::new(
-            Form::BuiltIn,
-            PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
-        ),
-        Registered::new(
-            Form::BuiltIn,
-            PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
-        ),
-    ];
-    entries.extend(test_providers(args)?);
-    Ok(entries)
+/// What the registry builds for one run: the plugins and the request.
+struct Setup {
+    registry: Vec<Registered>,
+    request: Request,
 }
 
-/// The fake provider, scripted with the answer file. Only a `test-provider` build links it.
-#[cfg(feature = "test-provider")]
-fn test_providers(args: &Args) -> Result<Option<Registered>, String> {
-    let Some(path) = &args.fake_answer else {
-        return Ok(None);
+/// Every built-in plugin and its form.
+fn setup(args: &Args) -> Result<Setup, String> {
+    let mut setup = Setup {
+        registry: vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+            ),
+        ],
+        request: Request::default(),
     };
-    let answer = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read the fake answer {}: {e}", path.display()))?;
-    Ok(Some(Registered::new(
-        Form::BuiltIn,
-        PluginSlot::Provider(Box::new(plugin_fake_provider::FakeProvider::new([Ok(
-            answer,
-        )]))),
-    )))
+    if observers_on(args) {
+        setup.registry.push(Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(plugin_usage_log::UsageLog::new(Box::new(
+                io::stderr(),
+            )))),
+        ));
+    }
+    add_test_plugins(args, &mut setup)?;
+    Ok(setup)
+}
+
+#[cfg(feature = "test-provider")]
+fn observers_on(args: &Args) -> bool {
+    args.fake.observers.as_deref() != Some("none")
 }
 
 #[cfg(not(feature = "test-provider"))]
-fn test_providers(_args: &Args) -> Result<Option<Registered>, String> {
-    Ok(None)
+fn observers_on(_args: &Args) -> bool {
+    true
 }
 
-fn run(args: &Args) -> Result<(), (u8, String)> {
+/// The environment variable that plants the fake provider's key in a `test-provider` build.
+#[cfg(feature = "test-provider")]
+const FAKE_KEY_ENV: &str = "BYTEMARK_FAKE_PROVIDER_KEY";
+
+/// The secret values that the kernel holds. No real provider exists yet, so only the fake
+/// provider's planted key can be one.
+#[cfg(feature = "test-provider")]
+fn secrets() -> Secrets {
+    Secrets::new(std::env::var(FAKE_KEY_ENV).ok())
+}
+
+#[cfg(not(feature = "test-provider"))]
+fn secrets() -> Secrets {
+    Secrets::default()
+}
+
+/// The fake provider, scripted with the answer or script file, and the test observers. Only a
+/// `test-provider` build links them.
+#[cfg(feature = "test-provider")]
+fn add_test_plugins(args: &Args, setup: &mut Setup) -> Result<(), String> {
+    use plugin_fake_provider::{EventRecorder, FailingObserver, Failure, FakeProvider};
+
+    let read = |what: &str, path: &PathBuf| {
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read the fake {what} {}: {e}", path.display()))
+    };
+    let provider = if let Some(path) = &args.fake.answer {
+        Some(FakeProvider::new([Ok(read("answer", path)?)]))
+    } else if let Some(path) = &args.fake.script {
+        let (skills, provider) = plugin_fake_provider::from_script(&read("script", path)?)?;
+        setup.request = Request::default().with_skills(skills);
+        Some(provider)
+    } else {
+        None
+    };
+    if let Some(provider) = provider {
+        setup.registry.push(Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(provider)),
+        ));
+    }
+    if !observers_on(args) {
+        return Ok(());
+    }
+    let failure = match args.fake.observers.as_deref() {
+        Some("panic") => Some(Failure::Panic),
+        Some("error") => Some(Failure::Error),
+        _ => None,
+    };
+    if let Some(failure) = failure {
+        // The observer quotes the planted key, so the test sees whether its message is redacted.
+        let quoted = std::env::var(FAKE_KEY_ENV).unwrap_or_default();
+        let observer = FailingObserver::new(failure, quoted);
+        // First in line, so the observers after it show that the run goes on.
+        setup.registry.insert(
+            0,
+            Registered::new(Form::BuiltIn, PluginSlot::Observer(Box::new(observer))),
+        );
+    }
+    if let Some(path) = &args.fake.events {
+        let recorder = EventRecorder::create(path)?;
+        setup.registry.push(Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(recorder)),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "test-provider"))]
+fn add_test_plugins(_args: &Args, _setup: &mut Setup) -> Result<(), String> {
+    Ok(())
+}
+
+fn run(args: &Args, secrets: &Secrets) -> Result<(), (u8, String)> {
     let invalid = |message: String| (EXIT_INVALID_INPUT, message);
     // Refuse a reused output directory before the review starts, so a failed run cannot leave
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
-    let host = Host::load(registry(args).map_err(invalid)?)
-        .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?;
-    match host.review(&args.provider, &Request::default(), &args.out_dir) {
+    let setup = setup(args).map_err(invalid)?;
+    let host = Host::load(setup.registry)
+        .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
+        .with_secrets(secrets.clone());
+    match host.review(&args.provider, &setup.request, &args.out_dir) {
         Ok(_) => Ok(()),
         Err(e @ RunError::UnknownProvider(_))
         | Err(
@@ -144,7 +278,26 @@ fn run(args: &Args) -> Result<(), (u8, String)> {
     }
 }
 
+/// Prints a panic's message and place with the kernel's secrets removed, in place of the
+/// default hook, which would print the message as it is.
+fn install_panic_hook(secrets: Arc<Secrets>) {
+    std::panic::set_hook(Box::new(move |info| {
+        let message = review_kernel::panic_message(info.payload());
+        let place = info
+            .location()
+            .map(|l| format!(" at {}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let (message, _) = clean_text(&secrets, message, EVENT_TEXT_LIMIT_BYTES);
+        let _ = writeln!(
+            io::stderr(),
+            "bytemark-review: internal error{place}: {message}"
+        );
+    }));
+}
+
 fn main() -> ExitCode {
+    let secrets = Arc::new(secrets());
+    install_panic_hook(Arc::clone(&secrets));
     // A closed log stream must not change the status of the review.
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(Parsed::Run(args)) => args,
@@ -153,21 +306,25 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(message) => {
+            // The message can echo an argument, and an argument can hold a secret.
+            let message = secrets.redact(&message);
             let _ = writeln!(io::stderr(), "bytemark-review: {message}\n\n{}", usage());
             return ExitCode::from(EXIT_INVALID_INPUT);
         }
     };
-    match run(&args) {
+    match run(&args, &secrets) {
         Ok(()) => {
-            let _ = writeln!(
-                io::stdout(),
+            let line = format!(
                 "bytemark-review: wrote {} and {}",
                 args.out_dir.join(plugin_json_file::RESULT_FILE).display(),
                 args.out_dir.join(plugin_json_file::BODY_FILE).display()
             );
+            let _ = writeln!(io::stdout(), "{}", secrets.redact(&line));
             ExitCode::SUCCESS
         }
         Err((code, message)) => {
+            // Plugin messages can quote a secret, so the error passes the secret store too.
+            let message = secrets.redact(&message);
             let _ = writeln!(io::stderr(), "bytemark-review: {message}");
             ExitCode::from(code)
         }

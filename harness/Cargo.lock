@@ -84,6 +84,7 @@ dependencies = [
  "plugin-fake-provider",
  "plugin-json-file",
  "plugin-schema",
+ "plugin-usage-log",
  "review-kernel",
  "serde_json",
 ]
@@ -383,6 +384,8 @@ name = "plugin-fake-provider"
 version = "0.1.0"
 dependencies = [
  "plugin-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -401,6 +404,13 @@ dependencies = [
  "jsonschema",
  "plugin-api",
  "serde_json",
+]
+
+[[package]]
+name = "plugin-usage-log"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
 ]
 
 [[package]]

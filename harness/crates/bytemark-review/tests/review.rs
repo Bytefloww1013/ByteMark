@@ -465,4 +465,36 @@ fn closed_log_streams_preserve_the_exit_status_and_outputs() {
             assert_eq!(out.join(name).is_file(), code == 0);
         }
     }
+
+    // `usage-log` and the kernel's observer warnings write to the closed stream too.
+    let turn = |text: &str| serde_json::json!({"text": text, "usage": {"input_tokens": 5}});
+    for (answer, code) in [(with_block(GOOD_BLOCK), 0), ("no block".to_owned(), 1)] {
+        for mode in ["panic", "error"] {
+            let dir = scratch();
+            let script = dir.join("script.json");
+            let out = dir.join("out");
+            fs::write(
+                &script,
+                serde_json::json!({"turns": [turn(&answer)]}).to_string(),
+            )
+            .unwrap();
+            let status = command()
+                .arg("--out-dir")
+                .arg(&out)
+                .args([
+                    "--provider",
+                    "fake",
+                    "--fake-observers",
+                    mode,
+                    "--fake-script",
+                ])
+                .arg(script)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code), "{mode}");
+            for name in ["result.json", "review-body.md"] {
+                assert_eq!(out.join(name).is_file(), code == 0, "{mode}");
+            }
+        }
+    }
 }

@@ -16,6 +16,7 @@ review-kernel.workspace = true
 plugin-api.workspace = true
 plugin-schema.workspace = true
 plugin-json-file.workspace = true
+plugin-usage-log.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -24,4 +25,8 @@ serde_json.workspace = true
 
 [[test]]
 name = "review"
+required-features = ["test-provider"]
+
+[[test]]
+name = "events"
 required-features = ["test-provider"]
