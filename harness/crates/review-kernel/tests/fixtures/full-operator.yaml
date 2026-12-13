@@ -1,0 +1,55 @@
+# An operator review.yaml that sets every key. The loader's size cap and parse budget are sized at
+# about ten times this file, and a test keeps them there.
+version: 1
+plugins:
+  tools:
+    enable: [read, grep, find, diff, git-log, git-blame, github-pr, jq, shell]
+    disable: [jq]
+    require: [read]
+  context-packs:
+    enable: [pr-context]
+  guards:
+    enable: [budget]
+    require: [budget]
+  filters:
+    enable: [schema, in-diff]
+    require: [schema]
+  sinks:
+    enable: [json-file]
+    require: [json-file]
+  observers:
+    enable: [usage-log]
+  load:
+    - profile: .github/review/profiles/security.md
+    - skill: .github/review/skills/threat-model
+    - rules: .github/review/rules/no-unwrap.yml
+    - catalog: .github/review/catalog/extra-models.yml
+settings:
+  budget:
+    run-time: 30m
+  output-bounds:
+    grep: 16384
+    read: 8192
+models:
+  chains:
+    default: [opencode/primary-model, opencode/fallback-model]
+    critical: [opencode/strong-model, opencode/primary-model]
+    light: [opencode/small-model]
+  retry:
+    resends-per-request: 2
+    resends-per-run: 6
+    backoff-start: 1s
+    backoff-max: 20s
+    retry-after-max: 60s
+providers:
+  - id: opencode
+    origin: https://opencode.ai/inference
+    credential-env: OPENCODE_API_KEY
+  - id: opencode-go
+    origin: https://opencode.ai/inference/go
+    credential-env: OPENCODE_API_KEY
+grants:
+  env-allowlist: [RUST_LOG]
+  output-bounds:
+    grep: 32768
+repo-config-source: base

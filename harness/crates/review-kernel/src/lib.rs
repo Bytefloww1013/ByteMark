@@ -5,6 +5,8 @@
 //! each filter, checks the findings again after each one and, only when a result survives, hands
 //! the review to each sink.
 
+pub mod config;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
@@ -14,6 +16,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
+use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Effect, FilterCtx, FindingFilter, Form, Manifest, PluginError, Provider,
     ProviderCtx, Request, Review, ReviewResult, Sink, SinkCtx,
@@ -34,6 +37,17 @@ impl PluginSlot {
             PluginSlot::Sink(s) => s.manifest(),
         }
     }
+
+    /// The `plugins` block that turns this plugin on and off, or `None` for a provider, which the
+    /// run picks by id. The match is exhaustive, so a new slot cannot skip the config or the
+    /// FF-0003-7 matrix.
+    pub fn config_kind(&self) -> Option<PluginKind> {
+        match self {
+            PluginSlot::Provider(_) => None,
+            PluginSlot::FindingFilter(_) => Some(PluginKind::Filters),
+            PluginSlot::Sink(_) => Some(PluginKind::Sinks),
+        }
+    }
 }
 
 /// One registry entry: a plugin and its form.
@@ -46,6 +60,28 @@ impl Registered {
     pub fn new(form: Form, plugin: PluginSlot) -> Self {
         Registered { form, plugin }
     }
+
+    /// The plugin's id, from its manifest.
+    pub fn id(&self) -> &str {
+        &self.plugin.manifest().id
+    }
+
+    pub fn config_kind(&self) -> Option<PluginKind> {
+        self.plugin.config_kind()
+    }
+}
+
+/// The registry entries that the config leaves on: every provider, and each other plugin whose
+/// kind's sets make it active.
+pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
+    registry
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .config_kind()
+                .is_none_or(|kind| config.is_active(kind, entry.id()))
+        })
+        .collect()
 }
 
 /// Why the host refused a plugin.

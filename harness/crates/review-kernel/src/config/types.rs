@@ -1,0 +1,589 @@
+//! The shape of one `review.yaml`. Every layer's file has this shape, and the JSON Schema comes
+//! from it. Each key but `version` is optional, so the merge can tell a key a file leaves unset.
+//!
+//! Every struct rejects an unknown key. Key names are stable API under `version: 1`: a new
+//! optional key keeps the version, and a removed or renamed key, or a changed meaning, raises it.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
+
+/// One `review.yaml`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[schemars(
+    title = "review.yaml",
+    description = "The ByteMark harness config for one layer."
+)]
+pub struct ReviewFile {
+    /// The config version. This harness reads version 1.
+    pub version: u32,
+    /// Which plugins are on, and the declarative plugins to load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<PluginsFile>,
+    /// Limits for the run and for each tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<SettingsFile>,
+    /// The model chains and the retry limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<ModelsFile>,
+    /// Operator layer only: the provider origins and their credential bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<ProviderEntry>>,
+    /// Operator layer only: the grants that relax a kernel safety rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<GrantsFile>,
+    /// Operator layer only: where repo config comes from, `base` (the default) or `head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_config_source: Option<RepoConfigSource>,
+}
+
+/// The plugin sets for each plugin kind, and the declarative plugins to load.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PluginsFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<PluginSets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_packs: Option<PluginSets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guards: Option<PluginSets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<PluginSets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sinks: Option<PluginSets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observers: Option<PluginSets>,
+    /// Declarative plugins, each named by a path. Config is data only, so no entry may name a
+    /// process plugin, a dynamic library or a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<Vec<LoadEntry>>,
+}
+
+impl PluginsFile {
+    pub(crate) fn sets(&self, kind: PluginKind) -> Option<&PluginSets> {
+        match kind {
+            PluginKind::Tools => self.tools.as_ref(),
+            PluginKind::ContextPacks => self.context_packs.as_ref(),
+            PluginKind::Guards => self.guards.as_ref(),
+            PluginKind::Filters => self.filters.as_ref(),
+            PluginKind::Sinks => self.sinks.as_ref(),
+            PluginKind::Observers => self.observers.as_ref(),
+        }
+    }
+}
+
+/// The `enable`, `disable` and `require` sets of one plugin kind. Every layer adds to them, and a
+/// disable from any layer wins over an enable.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PluginSets {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable: Option<Vec<PluginId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable: Option<Vec<PluginId>>,
+    /// Operator layer only. Nothing can disable a required plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require: Option<Vec<PluginId>>,
+}
+
+/// A plugin kind that the `plugins` block turns on and off. Providers are not a kind here: the
+/// run picks its provider from `providers` and the model chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PluginKind {
+    Tools,
+    ContextPacks,
+    Guards,
+    Filters,
+    Sinks,
+    Observers,
+}
+
+impl PluginKind {
+    pub const ALL: [PluginKind; 6] = [
+        PluginKind::Tools,
+        PluginKind::ContextPacks,
+        PluginKind::Guards,
+        PluginKind::Filters,
+        PluginKind::Sinks,
+        PluginKind::Observers,
+    ];
+
+    /// The kind's key under `plugins`.
+    pub fn key(self) -> &'static str {
+        match self {
+            PluginKind::Tools => "tools",
+            PluginKind::ContextPacks => "context-packs",
+            PluginKind::Guards => "guards",
+            PluginKind::Filters => "filters",
+            PluginKind::Sinks => "sinks",
+            PluginKind::Observers => "observers",
+        }
+    }
+}
+
+/// A declarative plugin, named by a path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoadEntry {
+    /// A review profile.
+    Profile(#[schemars(length(min = 1))] String),
+    /// A skill.
+    Skill(#[schemars(length(min = 1))] String),
+    /// A rules file.
+    Rules(#[schemars(length(min = 1))] String),
+    /// Catalog rows.
+    Catalog(#[schemars(length(min = 1))] String),
+}
+
+impl LoadEntry {
+    const KINDS: &'static [&'static str] = &["profile", "skill", "rules", "catalog"];
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            LoadEntry::Profile(_) => "profile",
+            LoadEntry::Skill(_) => "skill",
+            LoadEntry::Rules(_) => "rules",
+            LoadEntry::Catalog(_) => "catalog",
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        match self {
+            LoadEntry::Profile(p)
+            | LoadEntry::Skill(p)
+            | LoadEntry::Rules(p)
+            | LoadEntry::Catalog(p) => p,
+        }
+    }
+}
+
+/// Keys that would load code. Config is data only, so each is refused with its own message.
+fn code_kind(key: &str) -> Option<&'static str> {
+    match key {
+        "process" => Some("names a process plugin"),
+        "library" => Some("names a dynamic library"),
+        "command" => Some("registers or runs a command"),
+        _ => None,
+    }
+}
+
+impl<'de> Deserialize<'de> for LoadEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = LoadEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map with one key: profile, skill, rules or catalog")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LoadEntry, A::Error> {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(de::Error::custom(
+                        "a load entry needs one key: profile, skill, rules or catalog",
+                    ));
+                };
+                if let Some(what) = code_kind(&key) {
+                    return Err(de::Error::custom(format_args!(
+                        "`{key}` {what}; config is data only, so it can load only a profile, a skill, rules or catalog rows"
+                    )));
+                }
+                let path: String = map.next_value()?;
+                let entry = match key.as_str() {
+                    "profile" => LoadEntry::Profile(path),
+                    "skill" => LoadEntry::Skill(path),
+                    "rules" => LoadEntry::Rules(path),
+                    "catalog" => LoadEntry::Catalog(path),
+                    _ => {
+                        return Err(de::Error::custom(format_args!(
+                            "unknown load kind `{key}`; expected one of {}",
+                            LoadEntry::KINDS.join(", ")
+                        )));
+                    }
+                };
+                if entry.path().is_empty() {
+                    return Err(de::Error::custom("the path is empty"));
+                }
+                if map.next_key::<String>()?.is_some() {
+                    return Err(de::Error::custom(
+                        "a load entry has exactly one key; give each plugin its own entry",
+                    ));
+                }
+                Ok(entry)
+            }
+        }
+
+        deserializer.deserialize_map(EntryVisitor)
+    }
+}
+
+/// Limits for the run and for each tool.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SettingsFile {
+    /// The run budget. The repo layer may only lower it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetFile>,
+    /// The output bound of each tool, in bytes, keyed by plugin id. It may only lower the
+    /// kernel's bound, and the repo layer may only lower it further.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bounds: Option<BTreeMap<PluginId, u64>>,
+}
+
+/// The run budget, which the `budget` Guard enforces.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct BudgetFile {
+    /// The time for the whole run, over every model, attempt and wait. Default `30m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_time: Option<Duration>,
+}
+
+/// The model chains and the retry limits.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ModelsFile {
+    /// One model chain per tier, first model first. A later layer replaces a tier's whole chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chains: Option<BTreeMap<Tier, Chain>>,
+    /// The resend limits. The repo layer may only lower them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryFile>,
+}
+
+/// One model chain: the models to try in order.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct Chain(#[schemars(length(min = 1))] pub Vec<ModelId>);
+
+/// The resend limits from the #45 decision.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RetryFile {
+    /// Resends of one request after a `transient` failure. Default 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resends_per_request: Option<u32>,
+    /// Resends in the whole run, over every model. Default 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resends_per_run: Option<u32>,
+    /// The first backoff ceiling. Default `1s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_start: Option<Duration>,
+    /// The largest backoff ceiling. Default `20s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_max: Option<Duration>,
+    /// The longest `retry-after` the run waits for. Default `60s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_max: Option<Duration>,
+}
+
+/// One provider origin and its credential binding.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ProviderEntry {
+    pub id: PluginId,
+    /// An `https://` origin with no user name, password, query or fragment.
+    pub origin: Origin,
+    /// The environment variable that holds the credential. Config never holds the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_env: Option<EnvName>,
+}
+
+/// The grants from the #13 amendment: environment allowlist extensions and output bounds.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct GrantsFile {
+    /// Environment variables added to the allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_allowlist: Option<Vec<EnvName>>,
+    /// The kernel output bound of each tool, in bytes. A bound above the default logs a warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bounds: Option<BTreeMap<PluginId, u64>>,
+}
+
+/// Where repo config comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepoConfigSource {
+    /// The pull request's base commit.
+    Base,
+    /// The pull request head, only for trusted authors on same-repo pull requests.
+    Head,
+}
+
+impl RepoConfigSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RepoConfigSource::Base => "base",
+            RepoConfigSource::Head => "head",
+        }
+    }
+}
+
+/// Defines a string newtype that a pattern checks on load and in the schema. The error never
+/// repeats the value, which may be a secret pasted into the wrong key.
+macro_rules! checked_string {
+    ($(#[$doc:meta])* $name:ident, $pattern:literal, $what:literal, $check:expr) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = &'static str;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                let check: fn(&str) -> bool = $check;
+                if check(&value) {
+                    Ok($name(value))
+                } else {
+                    Err(concat!("expected ", $what))
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let value = String::deserialize(deserializer)?;
+                $name::try_from(value).map_err(de::Error::custom)
+            }
+        }
+
+        impl JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut SchemaGenerator) -> Schema {
+                json_schema!({
+                    "type": "string",
+                    "pattern": $pattern,
+                    "description": concat!("Expected ", $what, ".")
+                })
+            }
+        }
+    };
+}
+
+fn is_slug(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+checked_string!(
+    /// A plugin id, such as `shell` or `json-file`. Plugin ids are stable API.
+    PluginId,
+    "^[a-z][a-z0-9-]*$",
+    "a plugin id: lowercase letters, digits and `-`, starting with a letter",
+    is_slug
+);
+
+checked_string!(
+    /// A model tier, such as `default`, `critical` or `light`.
+    Tier,
+    "^[a-z][a-z0-9-]*$",
+    "a tier name: lowercase letters, digits and `-`, starting with a letter",
+    is_slug
+);
+
+checked_string!(
+    /// A model id as the catalog names it, such as `opencode/some-model`.
+    ModelId,
+    "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+    "a model id: letters, digits and `.`, `_`, `:`, `/` or `-`, starting with a letter or digit",
+    |v| {
+        let mut chars = v.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c))
+    }
+);
+
+checked_string!(
+    /// An environment variable name, such as `OPENCODE_API_KEY`.
+    EnvName,
+    "^[A-Z_][A-Z0-9_]*$",
+    "an environment variable name: uppercase letters, digits and `_`, not starting with a digit",
+    |v| {
+        let mut chars = v.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+            && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    }
+);
+
+checked_string!(
+    /// A provider origin: `https://` and a host, with an optional port and path.
+    Origin,
+    "^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$",
+    "an `https://` origin with no user name, password, query or fragment",
+    |v| {
+        let Some(rest) = v.strip_prefix("https://") else {
+            return false;
+        };
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            && port.is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            && path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._~/-".contains(c))
+    }
+);
+
+/// A length of time written as a whole number and a unit: `ms`, `s`, `m` or `h`, such as `30m`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Duration {
+    millis: u64,
+}
+
+impl Duration {
+    pub const fn from_millis(millis: u64) -> Self {
+        Duration { millis }
+    }
+
+    pub const fn from_secs(secs: u64) -> Self {
+        Duration {
+            millis: secs * 1000,
+        }
+    }
+
+    pub fn as_std(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.millis)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let split = text.find(|c: char| !c.is_ascii_digit())?;
+        let (number, unit) = text.split_at(split);
+        if number.is_empty() || (number.len() > 1 && number.starts_with('0')) {
+            return None;
+        }
+        let number: u64 = number.parse().ok()?;
+        let scale = match unit {
+            "ms" => 1,
+            "s" => 1000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            _ => return None,
+        };
+        number.checked_mul(scale).map(Duration::from_millis)
+    }
+}
+
+impl fmt::Display for Duration {
+    /// The largest unit that divides the value, such as `30m` or `1500ms`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = self.millis;
+        for (scale, unit) in [(3_600_000, "h"), (60_000, "m"), (1000, "s")] {
+            if m != 0 && m.is_multiple_of(scale) {
+                return write!(f, "{}{unit}", m / scale);
+            }
+        }
+        if m == 0 {
+            f.write_str("0s")
+        } else {
+            write!(f, "{m}ms")
+        }
+    }
+}
+
+impl Serialize for Duration {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Duration {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Duration::parse(&text).ok_or_else(|| {
+            de::Error::custom(
+                "expected a whole number and a unit, `ms`, `s`, `m` or `h`, such as `30m`",
+            )
+        })
+    }
+}
+
+impl JsonSchema for Duration {
+    fn schema_name() -> Cow<'static, str> {
+        "Duration".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)(ms|s|m|h)$",
+            "description": "A whole number and a unit, `ms`, `s`, `m` or `h`, such as `30m`."
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_parse_and_print() {
+        for (text, millis, printed) in [
+            ("30m", 1_800_000, "30m"),
+            ("1s", 1000, "1s"),
+            ("1500ms", 1500, "1500ms"),
+            ("2h", 7_200_000, "2h"),
+            ("0s", 0, "0s"),
+            ("120s", 120_000, "2m"),
+        ] {
+            let d = Duration::parse(text).unwrap();
+            assert_eq!(d, Duration::from_millis(millis), "{text}");
+            assert_eq!(d.to_string(), printed);
+        }
+        for bad in ["", "30", "m", "1.5s", "-1s", "01s", "1d", "1 s"] {
+            assert_eq!(Duration::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn origins_refuse_credentials_queries_and_plain_http() {
+        for good in [
+            "https://opencode.ai",
+            "https://opencode.ai/inference",
+            "https://host:8443/v1",
+        ] {
+            assert!(Origin::try_from(good.to_string()).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://opencode.ai",
+            "https://user:secret@host",
+            "https://host/?key=secret",
+            "https://host/#frag",
+            "https://",
+            "https://host:",
+        ] {
+            assert!(Origin::try_from(bad.to_string()).is_err(), "{bad}");
+        }
+    }
+}
