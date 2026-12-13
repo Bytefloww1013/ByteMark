@@ -164,6 +164,7 @@ fn ff_0003_5_repo_files_and_config_come_from_the_base_commit() {
         .and_then(|layer| operator(&fixture.root, None).merge(&catalog(), Some(layer)))
         .unwrap_err();
     assert_eq!(e.path.as_deref(), Some("plugins.load[0].process"), "{e}");
+    assert!(e.message.contains("names a process plugin"), "{e}");
 }
 
 #[test]
@@ -230,6 +231,7 @@ fn an_invalid_base_copy_fails_under_head_and_says_so() {
         )
         .unwrap_err();
     assert_eq!(e.path.as_deref(), Some("plugins.load[0].process"), "{e}");
+    assert!(e.message.contains("names a process plugin"), "{e}");
     assert!(e.message.contains("in the base commit's copy"), "{e}");
 }
 
