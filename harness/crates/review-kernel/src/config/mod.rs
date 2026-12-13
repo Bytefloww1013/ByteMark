@@ -125,7 +125,10 @@ pub struct RepoLayer {
 }
 
 impl RepoLayer {
-    /// Repo config text that the caller already holds, as if read from the base commit.
+    /// Repo config text that the caller already holds, as if read from the base commit. Only
+    /// tests may label text this way: a release build reads repo config only through
+    /// [`Operator::read_repo`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_text(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
         RepoLayer {
             side: RepoConfigSource::Base,

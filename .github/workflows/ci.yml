@@ -190,6 +190,15 @@ jobs:
             exit 1
           fi
 
+      - name: Check that a default build has no test-only kernel API
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          cargo tree --manifest-path harness/Cargo.toml -p bytemark-review -e normal,features --locked > "$RUNNER_TEMP/tree-features.txt"
+          if [[ $(<"$RUNNER_TEMP/tree-features.txt") == *test-support* ]]; then
+            echo "::error::A default build of bytemark-review turns on the review-kernel test-support feature."
+            exit 1
+          fi
+
       - name: Check the crate graph (FF-0003-2, FF-0003-3)
         if: steps.selector.outputs.run == 'true'
         run: python3 harness/scripts/check_crate_graph.py
