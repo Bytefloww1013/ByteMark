@@ -32,7 +32,7 @@ fn usage() -> String {
          \x20 --provider <id>       The provider plugin to send the review to.\n\
          {fake_option}\
          \x20 -h, --help            Print this help.\n\n\
-         Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input."
+         Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or config."
     )
 }
 
@@ -132,7 +132,7 @@ fn run(args: &Args) -> Result<(), (u8, String)> {
                 error: PluginError::Config(_),
                 ..
             },
-        ) => Err(invalid(format!("the review failed: {e}"))),
+        ) => Err(invalid(format!("invalid input or config: {e}"))),
         Err(e) => Err((EXIT_REVIEW_FAILED, format!("the review failed: {e}"))),
     }
 }
