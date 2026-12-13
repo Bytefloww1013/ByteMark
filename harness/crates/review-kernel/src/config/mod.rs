@@ -414,20 +414,25 @@ fn read_at(
         RepoConfigSource::Base => "base",
         RepoConfigSource::Head => "PR head",
     };
+    let short = commit.short();
     let bytes = bytes.map_err(|e| match e {
-        ReadError::TooLarge { .. } => ConfigError::file(source, e.to_string()),
+        ReadError::TooLarge { cap } => ConfigError::file(
+            source,
+            format!("the copy in the {where_} commit {short} is larger than the {cap}-byte cap"),
+        ),
         e => ConfigError::file(
             source,
-            format!(
-                "cannot read the file from the {where_} commit {}: {e}",
-                commit.short()
-            ),
+            format!("cannot read the file from the {where_} commit {short}: {e}"),
         ),
     })?;
     bytes
         .map(|bytes| {
-            String::from_utf8(bytes)
-                .map_err(|_| ConfigError::file(source, "the file is not valid UTF-8"))
+            String::from_utf8(bytes).map_err(|_| {
+                ConfigError::file(
+                    source,
+                    format!("the copy in the {where_} commit {short} is not valid UTF-8"),
+                )
+            })
         })
         .transpose()
 }

@@ -236,6 +236,69 @@ fn an_invalid_base_copy_fails_under_head_and_says_so() {
 }
 
 #[test]
+fn an_oversized_or_non_utf8_copy_names_its_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let good = commit(
+        &repo_dir,
+        &[("review.yaml", Some(git_fixture::BASE_CONFIG))],
+        "good",
+    );
+    let big = commit(
+        &repo_dir,
+        &[(
+            "review.yaml",
+            Some(&"#".repeat(MAX_FILE_BYTES as usize + 1)),
+        )],
+        "big",
+    );
+    fs::write(repo_dir.join("review.yaml"), b"version: 1\n# \xff\n").unwrap();
+    let binary = commit(&repo_dir, &[], "binary");
+    let short = |sha: &str| sha[..12].to_string();
+    let too_large = format!("is larger than the {MAX_FILE_BYTES}-byte cap");
+    let cases = [
+        (
+            &big,
+            &good,
+            format!("the copy in the base commit {} {too_large}", short(&big)),
+        ),
+        (
+            &good,
+            &big,
+            format!("the copy in the PR head commit {} {too_large}", short(&big)),
+        ),
+        (
+            &binary,
+            &good,
+            format!(
+                "the copy in the base commit {} is not valid UTF-8",
+                short(&binary)
+            ),
+        ),
+        (
+            &good,
+            &binary,
+            format!(
+                "the copy in the PR head commit {} is not valid UTF-8",
+                short(&binary)
+            ),
+        ),
+    ];
+    for (base, head, want) in cases {
+        let e = operator(&root, Some(HEAD_MODE))
+            .read_repo(
+                &repo(&repo_dir, base, head),
+                &path("review.yaml"),
+                TRUSTED_SAME_REPO,
+            )
+            .unwrap_err();
+        assert_eq!(e.message, want, "{e}");
+    }
+}
+
+#[test]
 fn the_service_reads_one_exact_regular_file_under_the_size_cap() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
