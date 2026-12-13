@@ -1083,3 +1083,82 @@ fn both_operator_sources_bind_secrets_before_any_test_file_is_read() {
     assert!(stderr.contains("[REDACTED].md"), "{stderr}");
     assert!(!stderr.contains(second), "{stderr}");
 }
+
+#[test]
+fn overlapping_bound_values_and_a_value_inside_the_marker_never_print() {
+    let provider = |env: &str| {
+        format!(
+            "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: {env}\ngrants:\n  env-allowlist: [RUST_LOG]\n"
+        )
+    };
+    // Two bound values overlap in "token-ab12-tail", and "REDACTED" sits inside the marker.
+    for (env, joined) in [
+        (
+            vec![
+                ("FIRST_BINDING", "token-ab12"),
+                ("SECOND_BINDING", "ab12-tail"),
+            ],
+            "token-ab12-tail",
+        ),
+        (
+            vec![
+                ("FIRST_BINDING", "REDACTED"),
+                ("SECOND_BINDING", "unused-59"),
+            ],
+            "REDACTED",
+        ),
+    ] {
+        let operator_name = format!("{joined}-op.yaml");
+        let inputs = provider("FIRST_BINDING");
+        let operator = provider("SECOND_BINDING");
+        let block = format!(
+            r#"{{"merge_risk": 1, "findings": [{{"id": "F1", "file": "src/lib.rs", "severity": "low", "title": "t", "summary": "{joined}"}}]}}"#
+        );
+        let (run, events) = review_with_events(
+            &with_block(&block),
+            &[
+                ("--action-inputs", "inputs.yaml", &inputs),
+                ("--operator-config", &operator_name, &operator),
+            ],
+            &env,
+        );
+        assert_eq!(run.code(), Some(0), "{}", run.stderr());
+        // The operator file's name is in a grant warning, so the store had a line to clean.
+        assert_eq!(
+            lines_with(&run, "bytemark-review: warning: ").len(),
+            1,
+            "{}",
+            run.stderr()
+        );
+        let text = serde_json::to_string(&events).unwrap();
+        for (_, value) in &env {
+            assert_eq!(lines_with(&run, value), Vec::<String>::new(), "{joined}");
+            assert!(!text.contains(value), "{joined}: {text}");
+        }
+        let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
+        assert!(result.contains(joined), "{result}");
+
+        // A config error that quotes the file name is cleaned the same way.
+        let (failed, _) = review_with_events(
+            &with_block(&block),
+            &[
+                ("--action-inputs", "inputs.yaml", &inputs),
+                (
+                    "--operator-config",
+                    &operator_name,
+                    &format!("{operator}plugins:\n  tools:\n    disable: [shel]\n"),
+                ),
+            ],
+            &env,
+        );
+        assert_eq!(failed.code(), Some(2), "{}", failed.stderr());
+        assert!(
+            failed.stderr().contains("bytemark-review: "),
+            "{}",
+            failed.stderr()
+        );
+        for (_, value) in &env {
+            assert_eq!(lines_with(&failed, value), Vec::<String>::new(), "{joined}");
+        }
+    }
+}

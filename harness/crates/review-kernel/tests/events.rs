@@ -463,6 +463,9 @@ fn a_run_reads_an_observer_manifest_once_through_config_active_and_load() {
         })),
     );
     let (recorder, seen) = observer("after", Level::Full, Mode::Record);
+    // An observer whose manifest panics has no id. `active` keeps it, and the host skips it.
+    let (broken, broken_seen) = observer("broken", Level::Full, Mode::PanicOnManifest);
+    assert_eq!(broken.id(), None);
     let mut catalog = Catalog::default();
     for entry in [&counting, &recorder] {
         let (kind, id) = entry.config_kind().zip(entry.id()).unwrap();
@@ -470,10 +473,13 @@ fn a_run_reads_an_observer_manifest_once_through_config_active_and_load() {
         catalog.add(kind, id);
     }
     let config = Config::defaults(&catalog);
-    let registry = review_kernel::active(vec![counting, recorder], &config);
-    assert_eq!(registry.len(), 2);
+    let registry = review_kernel::active(vec![counting, broken, recorder], &config);
+    assert_eq!(registry.len(), 3);
+    let baseline = run(turns("Short."), vec![]);
     let run = run(turns("Short."), registry);
-    assert!(run.result.is_ok());
+    assert_eq!(run.result, baseline.result);
+    assert_eq!(run.reviews, baseline.reviews);
+    assert!(broken_seen.lock().unwrap().is_empty());
     let loaded: Vec<serde_json::Value> = json(&seen)
         .into_iter()
         .filter(|e| e["event"] == "plugin_loaded")

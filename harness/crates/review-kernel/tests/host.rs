@@ -497,3 +497,58 @@ fn filters_run_in_the_configured_order() {
         ["second"]
     );
 }
+
+#[test]
+fn a_filter_order_moves_only_the_filters() {
+    let ran: &'static Mutex<Vec<String>> = Box::leak(Box::new(Mutex::new(Vec::new())));
+    let order_filter = |id: &str| {
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::FindingFilter(Box::new(OrderFilter {
+                manifest: Manifest::new(id, API_VERSION, []),
+                ran,
+            })),
+        )
+    };
+    let registry = vec![
+        order_filter("first"),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Sink(Box::new(&*Box::leak(Box::new(Fixture::new(
+                "fixture-sink",
+                API_VERSION,
+                &[],
+            ))))),
+        ),
+        order_filter("second"),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(Fixture::answering("unused"))),
+        ),
+    ];
+    let mut catalog = Catalog::default();
+    for entry in &registry {
+        if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
+            catalog.add(kind, id);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("operator.yaml");
+    std::fs::write(
+        &file,
+        "version: 1\nplugins:\n  filters:\n    order: [second, first]\n",
+    )
+    .unwrap();
+    let sources = Sources {
+        operator_file: Some(file),
+        ..Sources::default()
+    };
+    let config = config::load(&sources, &catalog)
+        .config
+        .unwrap_or_else(|e| panic!("{e}"));
+    let ids: Vec<String> = review_kernel::active(registry, &config)
+        .iter()
+        .map(|e| e.id().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["second", "fixture-sink", "first", "fixture-provider"]);
+}

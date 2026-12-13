@@ -114,11 +114,12 @@ impl Registered {
 
 /// The registry entries that the config leaves on: every provider, each other plugin whose
 /// kind's sets make it active, and each observer whose manifest panicked, which the host skips
-/// with a warning. With `plugins.filters.order` set, the filters come in that order,
-/// which is the order they run in; the loader has checked that it names each active filter once.
-/// The host keeps each slot kind in its own list, so only the order among filters matters.
+/// with a warning. With `plugins.filters.order` set, the filters come in that order, which is
+/// the order they run in; the loader has checked that it names each active filter once. The
+/// filters trade places among their own registry slots, so every other plugin keeps its place
+/// and `plugin_loaded` still follows the registry.
 pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
-    let mut entries: Vec<Registered> = registry
+    let entries: Vec<Registered> = registry
         .into_iter()
         .filter(|entry| {
             entry
@@ -127,17 +128,36 @@ pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
                 .is_none_or(|(kind, id)| config.is_active(kind, id))
         })
         .collect();
-    if let Some(order) = &config.filter_order {
-        // A stable sort: other plugins keep their registry order.
-        entries.sort_by_key(|entry| match entry.config_kind() {
-            Some(PluginKind::Filters) => order
-                .value
-                .iter()
-                .position(|id| Some(id.as_str()) == entry.id()),
-            _ => None,
-        });
+    let Some(order) = &config.filter_order else {
+        return entries;
+    };
+    let is_filter = |entry: &Registered| entry.config_kind() == Some(PluginKind::Filters);
+    let mut filters: Vec<Registered> = Vec::new();
+    let mut slots: Vec<Option<Registered>> = entries
+        .into_iter()
+        .map(|entry| {
+            if is_filter(&entry) {
+                filters.push(entry);
+                None
+            } else {
+                Some(entry)
+            }
+        })
+        .collect();
+    // The loader has checked that the order names every active filter.
+    filters.sort_by_key(|entry| {
+        order
+            .value
+            .iter()
+            .position(|id| Some(id.as_str()) == entry.id())
+    });
+    let mut filters = filters.into_iter();
+    for slot in &mut slots {
+        if slot.is_none() {
+            *slot = filters.next();
+        }
     }
-    entries
+    slots.into_iter().flatten().collect()
 }
 
 /// What `plugin_loaded` reports for one plugin.
