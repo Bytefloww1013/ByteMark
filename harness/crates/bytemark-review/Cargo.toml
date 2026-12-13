@@ -19,6 +19,9 @@ plugin-json-file.workspace = true
 plugin-usage-log.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 plugin-schema.workspace = true
 serde_json.workspace = true

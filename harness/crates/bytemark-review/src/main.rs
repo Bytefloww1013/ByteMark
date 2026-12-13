@@ -344,7 +344,22 @@ fn install_panic_hook(secrets: Arc<Secrets>) {
     }));
 }
 
+/// Let file writes report the process size limit as an ordinary I/O error. Otherwise
+/// SIGXFSZ can terminate a valid review when just the job log or an observer file fills up.
+#[cfg(unix)]
+fn handle_file_size_limit() {
+    // A caught signal resets to the default on exec, so child programs keep their own policy.
+    extern "C" fn on_limit(_: libc::c_int) {}
+    // SAFETY: At startup the binary owns signal setup. The handler has the C signal
+    // signature, lives for the whole process and performs no operations.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, on_limit as *const () as libc::sighandler_t);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    handle_file_size_limit();
     let secrets = Arc::new(secrets());
     install_panic_hook(Arc::clone(&secrets));
     // A closed log stream must not change the status of the review.

@@ -421,8 +421,7 @@ fn a_file_size_limit_cannot_publish_a_partial_result() {
         .arg(&answer)
         .output()
         .unwrap();
-    assert_ne!(output.status.code(), Some(125));
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(out.is_dir());
     Run {
         out_dir: out,

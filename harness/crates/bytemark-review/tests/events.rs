@@ -684,3 +684,53 @@ fn a_key_inside_the_redaction_marker_never_reaches_an_event_or_the_log() {
         assert_eq!(run.names().last().map(String::as_str), Some("run_finished"));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_observer_hitting_the_file_size_limit_cannot_stop_the_review() {
+    let mut turns = vec![
+        json!({"tool_calls": [{"id": "c", "tool": "read", "arguments": "{}"}],
+               "usage": {"input_tokens": 8, "output_tokens": 9, "cost": 0.009}});
+        14
+    ];
+    turns.push(json!({"text": plain_answer()}));
+    let script = json!({"turns": turns}).to_string();
+    let off = review(
+        &Input::Script(script.clone()),
+        Opts {
+            observers: Some("none"),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(off.code(), Some(0));
+    for recorder in [true, false] {
+        let dir = scratch();
+        fs::write(dir.join("script"), &script).unwrap();
+        // Both review files fit. Only the event recording or the redirected job log fills up.
+        let mut cmd = Command::new("prlimit");
+        cmd.current_dir(&dir)
+            .args(["--core=0", "--fsize=1024", "--", BIN])
+            .args([
+                "--out-dir",
+                "out",
+                "--provider",
+                "fake",
+                "--fake-script",
+                "script",
+            ]);
+        let limited_file = dir.join("limited");
+        if recorder {
+            cmd.arg("--fake-events").arg(&limited_file);
+        } else {
+            cmd.stderr(fs::File::create(&limited_file).unwrap());
+        }
+        let run = Run {
+            out_dir: dir.join("out"),
+            events_file: limited_file.clone(),
+            output: cmd.output().unwrap(),
+        };
+        assert_eq!(run.code(), Some(0), "recorder={recorder}: {:?}", run.output);
+        assert_eq!(fs::metadata(limited_file).unwrap().len(), 1024);
+        assert_eq!(run.outputs(), off.outputs());
+    }
+}
