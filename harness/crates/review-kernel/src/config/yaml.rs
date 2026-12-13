@@ -179,29 +179,73 @@ pub(crate) fn read_text(source: &Source) -> Result<String, ConfigError> {
 }
 
 /// The `providers[].credential-env` names in an operator file's text, read leniently: every
-/// other key, known or not, is skipped. So a file that the strict parse refuses still gives its
-/// bindings, and its own error line can be redacted. Text that is not YAML of this shape gives
-/// none.
+/// other key, known or not, is skipped, and a repeated key keeps every value. So a file that the
+/// strict parse refuses, even for a duplicate key, still gives its bindings, and its own error
+/// line can be redacted. Text that is not YAML of this shape gives none.
 pub(crate) fn credential_envs(text: &str) -> Vec<EnvName> {
-    #[derive(Deserialize)]
-    struct Bindings {
-        #[serde(default)]
-        providers: Option<Vec<Binding>>,
+    let mut options = options();
+    options.duplicate_keys = DuplicateKeyPolicy::PassThrough;
+    serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
+        de.deserialize_map(Collect {
+            key: "providers",
+            inner: true,
+        })
+    })
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|name| EnvName::try_from(name).ok())
+    .collect()
+}
+
+/// Gathers the values of `key` in a map. With `inner`, each value is a list of providers, each
+/// gathered for `credential-env`; without it, each value is a string. A repeated key adds to
+/// the list instead of replacing it.
+struct Collect {
+    key: &'static str,
+    inner: bool,
+}
+
+impl<'de> serde::de::Visitor<'de> for Collect {
+    type Value = Vec<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a mapping")
     }
 
-    #[derive(Deserialize)]
-    struct Binding {
-        #[serde(default, rename = "credential-env")]
-        credential_env: Option<String>,
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut names = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key != self.key {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            } else if self.inner {
+                names.extend(map.next_value::<Providers>()?.0);
+            } else {
+                names.push(map.next_value::<String>()?);
+            }
+        }
+        Ok(names)
     }
+}
 
-    parse::<Bindings>(text)
-        .ok()
-        .and_then(|b| b.providers)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| EnvName::try_from(p.credential_env?).ok())
-        .collect()
+/// The `credential-env` names of a provider list.
+struct Providers(Vec<String>);
+
+impl<'de> Deserialize<'de> for Providers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Provider(Vec<String>);
+        impl<'de> Deserialize<'de> for Provider {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                deserializer
+                    .deserialize_map(Collect {
+                        key: "credential-env",
+                        inner: false,
+                    })
+                    .map(Provider)
+            }
+        }
+        let providers = Vec::<Provider>::deserialize(deserializer)?;
+        Ok(Providers(providers.into_iter().flat_map(|p| p.0).collect()))
+    }
 }
 
 /// The reason for an I/O error, without the OS message, which may quote a path or a value.

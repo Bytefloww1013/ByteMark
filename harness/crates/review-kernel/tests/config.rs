@@ -1040,4 +1040,15 @@ fn the_credential_bindings_of_both_operator_sources_are_known_even_when_the_load
     assert!(loaded.config.is_err());
     let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
     assert_eq!(names, ["FILE_KEY"]);
+
+    // A file refused for a duplicate key keeps every binding: from both `providers` lists, and
+    // both `credential-env` values of one provider.
+    let (_dir, loaded) = Layers {
+        operator: Some("version: 1\nproviders:\n  - id: b\n    origin: https://b.test\n    credential-env: FIRST_KEY\n    credential-env: SECOND_KEY\nmodels: {chains: {x: [a], x: [b]}}\nproviders:\n  - id: c\n    origin: https://c.test\n    credential-env: THIRD_KEY\n"),
+        ..Default::default()
+    }
+    .load();
+    assert!(loaded.config.is_err());
+    let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
+    assert_eq!(names, ["FIRST_KEY", "SECOND_KEY", "THIRD_KEY"]);
 }

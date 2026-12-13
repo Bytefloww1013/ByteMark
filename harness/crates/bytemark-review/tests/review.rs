@@ -743,6 +743,23 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
         "{}",
         run.stderr()
     );
+
+    // So does a file refused for a duplicate key, even when the key is the secret itself.
+    let operator = format!(
+        "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\nmodels: {{chains: {{{secret}: [a], {secret}: [b]}}}}\n"
+    );
+    let run = review_with_config(
+        &[("--operator-config", &op_name, &operator)],
+        &[("BYTEMARK_TEST_BINDING", secret)],
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    assert_eq!(lines_with(&run, secret), Vec::<String>::new());
+    assert!(
+        run.stderr()
+            .contains("models.chains.[REDACTED]: duplicate mapping key: [REDACTED]"),
+        "{}",
+        run.stderr()
+    );
 }
 
 #[test]
