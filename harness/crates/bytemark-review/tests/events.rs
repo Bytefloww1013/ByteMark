@@ -242,6 +242,10 @@ fn a_scripted_review_emits_the_nine_events_in_seq_order() {
     assert_eq!(
         ids,
         [
+            "read",
+            "grep",
+            "find",
+            "jq",
             "schema",
             "json-file",
             "usage-log",

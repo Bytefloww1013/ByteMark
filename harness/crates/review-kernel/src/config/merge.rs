@@ -157,6 +157,24 @@ impl Config {
             .map_or(DEFAULT_OUTPUT_BOUND, |g| g.value)
     }
 
+    /// The effective output bound of the tool `id`: the configured setting when set, or the kernel
+    /// bound.
+    pub fn output_bound(&self, id: &PluginId) -> u64 {
+        self.output_bounds
+            .get(id)
+            .map_or_else(|| self.kernel_output_bound(id), |b| b.value)
+    }
+
+    /// The effective output bound for every tool configured via `settings.output-bounds` or
+    /// `grants.output-bounds`. Tools absent from this map use [`DEFAULT_OUTPUT_BOUND`].
+    pub fn effective_output_bounds(&self) -> BTreeMap<String, u64> {
+        self.output_bounds
+            .keys()
+            .chain(self.granted_output_bounds.keys())
+            .map(|id| (id.as_str().to_string(), self.output_bound(id)))
+            .collect()
+    }
+
     /// The name of each active operator grant, such as `grants.env-allowlist.RUST_LOG`, with no
     /// value. `run_started` reports them.
     pub fn grants(&self) -> Vec<String> {
@@ -199,7 +217,7 @@ impl Config {
                 (
                     format!("grants.output-bounds.{id}"),
                     format!(
-                        "grants.output-bounds.{id} raises the output bound of `{id}` from {DEFAULT_OUTPUT_BOUND} to {} bytes, set by {}",
+                        "grants.output-bounds.{id} raises the output bound of `{id}` from {DEFAULT_OUTPUT_BOUND} to {} bytes; larger tool outputs use more model context and token budget; set by {}",
                         g.value, g.source
                     ),
                 )

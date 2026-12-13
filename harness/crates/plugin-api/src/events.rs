@@ -386,15 +386,17 @@ impl Event {
         status: ToolStatus,
         duration_ms: u64,
         bytes: u64,
+        bytes_cut: u64,
+        refused_by: Option<String>,
         result: Option<String>,
     ) -> Self {
         Event::ToolResult {
             call: call.into(),
             status,
-            refused_by: None,
+            refused_by,
             duration_ms,
             bytes,
-            bytes_cut: 0,
+            bytes_cut,
             result,
         }
     }
@@ -616,10 +618,8 @@ mod tests {
         let p = || PLANT.to_string();
         let mut finding = Finding::new(p(), p(), Severity::High, p(), p());
         finding.evidence = Some(vec![p(), p()]);
-        let mut tool_result = Event::tool_result(p(), ToolStatus::Refused, 1, 2, Some(p()));
-        if let Event::ToolResult { refused_by, .. } = &mut tool_result {
-            *refused_by = Some(p());
-        }
+        let tool_result =
+            Event::tool_result(p(), ToolStatus::Refused, 1, 2, 0, Some(p()), Some(p()));
         let mut started = Event::run_started(vec![p()]);
         if let Event::RunStarted {
             base_sha, head_sha, ..

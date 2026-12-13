@@ -957,11 +957,15 @@ fn a_reserved_plugin_prints_as_not_built() {
     let line = lines_with(&run, "not built into this binary yet");
     assert_eq!(line.len(), 1, "{stderr}");
     let line = &line[0];
-    for id in ["tools.read", "guards.budget", "filters.in-diff"] {
+    for id in ["tools.diff", "guards.budget", "filters.in-diff"] {
         assert!(line.contains(id), "{line}");
     }
-    // `usage-log` is built, so it runs and is not on the line.
+    // Built-in tools, filters, sinks and observers run and are not on the line.
     for id in [
+        "tools.read",
+        "tools.grep",
+        "tools.find",
+        "tools.jq",
         "tools.shell",
         "filters.schema",
         "sinks.json-file",

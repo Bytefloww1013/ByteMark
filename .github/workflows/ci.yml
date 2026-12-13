@@ -150,6 +150,15 @@ jobs:
             | tee "$RUNNER_TEMP/ff-0003-7.txt"
           [[ $(<"$RUNNER_TEMP/ff-0003-7.txt") == *"test result: ok. 1 passed"* ]]
 
+      - name: Check built-in tools declare no write, exec or net (FF-0003-1)
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --locked \
+            --bin bytemark-review -- --exact tools::ff_0003_1_built_in_tools_declare_no_write_exec_or_net \
+            | tee "$RUNNER_TEMP/ff-0003-1.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-1.txt") == *"test result: ok. 1 passed"* ]]
+
       - name: Compare the generated review.yaml schema with the committed file (FF-0003-8)
         if: steps.selector.outputs.run == 'true'
         run: |
