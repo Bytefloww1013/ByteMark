@@ -3,6 +3,11 @@
 //! Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or
 //! config. A failed run writes no result and runs no sink. An output directory that already holds
 //! `result.json` or `review-body.md` is invalid input, and the run leaves it as it was.
+//!
+//! Each run prints the merged config to stderr, with the source of each value.
+
+#[cfg(all(test, feature = "test-provider"))]
+mod registry_matrix;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -10,6 +15,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use plugin_api::{Form, PluginError, Request};
+use review_kernel::config::{self, Config, Sources};
 use review_kernel::{Host, PluginSlot, Registered, RunError};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
@@ -27,12 +33,18 @@ fn usage() -> String {
         ""
     };
     format!(
-        "Usage: bytemark-review --out-dir <dir> --provider <id>{fake}\n\n\
+        "Usage: bytemark-review --out-dir <dir> --provider <id> [--operator-config <file>]\n\
+         \x20                      [--action-inputs <file>] [--repo-config <file>]{fake}\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
          \x20 --out-dir <dir>       Where to write the result and the review body.\n\
          \x20 --provider <id>       The provider plugin to send the review to.\n\
+         \x20 --operator-config <file>\n\
+         \x20                       The operator's review.yaml. It wins over the Action inputs.\n\
+         \x20 --action-inputs <file>\n\
+         \x20                       The review.yaml that the ByteMark Action writes from its inputs.\n\
+         \x20 --repo-config <file>  The repo's review.yaml.\n\
          {fake_option}\
          \x20 -h, --help            Print this help.\n\n\
          Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or config."
@@ -42,6 +54,7 @@ fn usage() -> String {
 struct Args {
     out_dir: PathBuf,
     provider: String,
+    config: Sources,
     #[cfg(feature = "test-provider")]
     fake_answer: Option<PathBuf>,
 }
@@ -54,6 +67,9 @@ enum Parsed {
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
     let mut out_dir = None;
     let mut provider = None;
+    let mut operator_config = None;
+    let mut action_inputs = None;
+    let mut repo_config = None;
     let mut fake_answer = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -64,6 +80,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "-h" | "--help" => return Ok(Parsed::Help),
             "--out-dir" => &mut out_dir,
             "--provider" => &mut provider,
+            "--operator-config" => &mut operator_config,
+            "--action-inputs" => &mut action_inputs,
+            "--repo-config" => &mut repo_config,
             "--fake-answer" if cfg!(feature = "test-provider") => &mut fake_answer,
             other => return Err(format!("unknown argument `{other}`")),
         };
@@ -81,6 +100,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     Ok(Parsed::Run(Args {
         out_dir: out_dir.ok_or("`--out-dir` is required")?.into(),
         provider,
+        config: Sources {
+            operator_file: operator_config.map(PathBuf::from),
+            action_inputs: action_inputs.map(PathBuf::from),
+            repo_file: repo_config.map(PathBuf::from),
+        },
         #[cfg(feature = "test-provider")]
         fake_answer: fake_answer.map(PathBuf::from),
     }))
@@ -123,16 +147,55 @@ fn test_providers(_args: &Args) -> Result<Option<Registered>, String> {
     Ok(None)
 }
 
-fn run(args: &Args) -> Result<(), (u8, String)> {
+/// Prints the merged config, then any grant warning. A closed log stream is ignored.
+fn print_config(log: &mut dyn Write, config: &Config) {
+    // Config holds only the names of credential variables; their values are removed if they
+    // appear anywhere.
+    let secrets: Vec<String> = config
+        .providers
+        .value
+        .iter()
+        .filter_map(|p| p.credential_env.as_ref())
+        .filter_map(|name| std::env::var(name.as_str()).ok())
+        .collect();
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let _ = writeln!(
+        log,
+        "bytemark-review: merged config, secrets removed. After each `#` is the source of the value:"
+    );
+    for line in config.render(&secrets) {
+        let _ = writeln!(log, "  {line}");
+    }
+    for warning in config.warnings() {
+        let _ = writeln!(log, "bytemark-review: warning: {warning}");
+    }
+}
+
+/// What a finished review wrote.
+enum Wrote {
+    Files,
+    /// No sink is on, so the review wrote nothing.
+    Nothing,
+}
+
+fn run(args: &Args, log: &mut dyn Write) -> Result<Wrote, (u8, String)> {
     let invalid = |message: String| (EXIT_INVALID_INPUT, message);
+    let config = config::load(&args.config).map_err(|e| invalid(format!("invalid config: {e}")))?;
+    print_config(log, &config);
     // Refuse a reused output directory before the review starts, so a failed run cannot leave
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
-    let host = Host::load(registry(args).map_err(invalid)?)
-        .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?;
+    let registry = review_kernel::active(registry(args).map_err(invalid)?, &config);
+    let wrote = if registry.iter().any(|e| e.id() == plugin_json_file::ID) {
+        Wrote::Files
+    } else {
+        Wrote::Nothing
+    };
+    let host =
+        Host::load(registry).map_err(|e| invalid(format!("cannot load the plugins: {e}")))?;
     match host.review(&args.provider, &Request::default(), &args.out_dir) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(wrote),
         Err(e @ RunError::UnknownProvider(_))
         | Err(
             e @ RunError::Plugin {
@@ -157,13 +220,20 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_INVALID_INPUT);
         }
     };
-    match run(&args) {
-        Ok(()) => {
+    match run(&args, &mut io::stderr()) {
+        Ok(Wrote::Files) => {
             let _ = writeln!(
                 io::stdout(),
                 "bytemark-review: wrote {} and {}",
                 args.out_dir.join(plugin_json_file::RESULT_FILE).display(),
                 args.out_dir.join(plugin_json_file::BODY_FILE).display()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Wrote::Nothing) => {
+            let _ = writeln!(
+                io::stdout(),
+                "bytemark-review: the review finished, but no sink is on, so it wrote no file"
             );
             ExitCode::SUCCESS
         }

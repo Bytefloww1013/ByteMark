@@ -1,0 +1,185 @@
+//! FF-0003-7: turning off any one plugin leaves a working review.
+//!
+//! The matrix reads the same `registry()` that a run uses, so each plugin joins it when it joins
+//! the registry. `PluginSlot::config_kind` matches every slot, so a new kind of plugin cannot
+//! skip it. Providers have no `plugins` block: the run picks one by id, so they are not rows.
+//!
+//! A required plugin cannot be turned off. For each one (the built-in defaults require the
+//! `budget` Guard and the `schema` filter), a disable from each source must fail the run with
+//! exit 2 and an error that names the key path, the file and the layer.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use review_kernel::config::{Config, PluginKind};
+
+use super::*;
+
+const ANSWER: &str =
+    "## Summary\nFine.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n";
+
+struct Case {
+    dir: tempfile::TempDir,
+    answer: PathBuf,
+}
+
+impl Case {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = dir.path().join("answer.md");
+        fs::write(&answer, ANSWER).unwrap();
+        Case { dir, answer }
+    }
+
+    fn out(&self) -> PathBuf {
+        self.dir.path().join("out")
+    }
+
+    fn args(&self, config: Sources) -> Args {
+        Args {
+            out_dir: self.out(),
+            provider: plugin_fake_provider::ID.to_string(),
+            config,
+            fake_answer: Some(self.answer.clone()),
+        }
+    }
+
+    fn file(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn wrote(&self, name: &str) -> bool {
+        self.out().join(name).exists()
+    }
+}
+
+fn disable(kind: PluginKind, id: &str) -> String {
+    format!(
+        "version: 1\nplugins:\n  {}:\n    disable: [{id}]\n",
+        kind.key()
+    )
+}
+
+/// Every row: each registered plugin with a `plugins` block, and each required plugin.
+fn rows() -> BTreeSet<(PluginKind, String)> {
+    let case = Case::new();
+    let registry = registry(&case.args(Sources::default())).unwrap();
+    let mut rows: BTreeSet<(PluginKind, String)> = registry
+        .iter()
+        .filter_map(|e| e.config_kind().map(|kind| (kind, e.id().to_string())))
+        .collect();
+    assert!(!rows.is_empty(), "the registry lists no plugin to turn off");
+    let defaults = Config::default();
+    for (kind, id) in &rows {
+        assert!(
+            defaults.is_active(*kind, id),
+            "the built-in defaults leave `{id}` off, so turning it off tests nothing"
+        );
+    }
+    for kind in PluginKind::ALL {
+        for id in defaults.sets(kind).require.keys() {
+            rows.insert((kind, id.to_string()));
+        }
+    }
+    rows
+}
+
+fn is_required(kind: PluginKind, id: &str) -> bool {
+    Config::default()
+        .sets(kind)
+        .require
+        .keys()
+        .any(|k| k.as_str() == id)
+}
+
+#[test]
+fn ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review() {
+    let rows = rows();
+    for kind in [PluginKind::Guards, PluginKind::Filters] {
+        assert!(
+            rows.iter()
+                .any(|(k, id)| *k == kind && is_required(kind, id)),
+            "the matrix lacks the required {} plugin",
+            kind.key()
+        );
+    }
+    for (kind, id) in rows {
+        if is_required(kind, &id) {
+            check_required_row(kind, &id);
+        } else {
+            check_row(kind, &id);
+        }
+    }
+}
+
+/// With the plugin off, the review still runs and exits 0.
+fn check_row(kind: PluginKind, id: &str) {
+    let case = Case::new();
+    let operator = case.file("operator.yaml", &disable(kind, id));
+    let mut log = Vec::new();
+    let result = run(
+        &case.args(Sources {
+            operator_file: Some(operator),
+            ..Sources::default()
+        }),
+        &mut log,
+    );
+    let log = String::from_utf8(log).unwrap();
+    let wrote = match result {
+        Ok(wrote) => wrote,
+        Err((code, message)) => panic!("with `{id}` off the review failed ({code}): {message}"),
+    };
+    let disabled = format!("  plugins.{}.disable: {id}  # ", kind.key());
+    assert!(
+        log.contains(&disabled),
+        "the printed config lacks `{disabled}`:\n{log}"
+    );
+    let sink_left = id != plugin_json_file::ID;
+    assert_eq!(matches!(wrote, Wrote::Files), sink_left, "`{id}` off");
+    for name in [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE] {
+        assert_eq!(case.wrote(name), sink_left, "`{id}` off: {name}");
+    }
+}
+
+/// A disable of a required plugin fails from each source, and the run writes nothing.
+fn check_required_row(kind: PluginKind, id: &str) {
+    let path = format!("plugins.{}.disable", kind.key());
+    for (name, layer) in [
+        ("inputs.yaml", "operator layer, Action inputs"),
+        ("operator.yaml", "operator layer, operator file"),
+        ("repo.yaml", "repo layer"),
+    ] {
+        let case = Case::new();
+        let file = case.file(name, &disable(kind, id));
+        let config = match name {
+            "inputs.yaml" => Sources {
+                action_inputs: Some(file),
+                ..Sources::default()
+            },
+            "operator.yaml" => Sources {
+                operator_file: Some(file),
+                ..Sources::default()
+            },
+            _ => Sources {
+                repo_file: Some(file),
+                ..Sources::default()
+            },
+        };
+        let Err((code, message)) = run(&case.args(config), &mut Vec::new()) else {
+            panic!("a disable of the required `{id}` in {name} loaded");
+        };
+        assert_eq!(code, EXIT_INVALID_INPUT, "{message}");
+        let named = Path::new(name);
+        for part in [path.as_str(), layer, &format!("`{id}` is required")] {
+            assert!(message.contains(part), "`{message}` lacks `{part}`");
+        }
+        assert!(
+            message.contains(&*named.to_string_lossy()),
+            "`{message}` lacks the file"
+        );
+        assert!(!case.out().exists(), "the run created the output directory");
+    }
+}

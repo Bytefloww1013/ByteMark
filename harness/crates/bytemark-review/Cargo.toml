@@ -21,6 +21,7 @@ plugin-fake-provider = { workspace = true, optional = true }
 [dev-dependencies]
 plugin-schema.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [[test]]
 name = "review"

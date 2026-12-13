@@ -466,3 +466,200 @@ fn closed_log_streams_preserve_the_exit_status_and_outputs() {
         }
     }
 }
+
+/// Runs a review with config files. Each `(flag, name, text)` writes `name` beside the output.
+fn review_with_config(files: &[(&str, &str, &str)], env: &[(&str, &str)]) -> Run {
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer = dir.join("answer.md");
+    fs::write(&answer, with_block(GOOD_BLOCK)).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer);
+    for (flag, name, text) in files {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        cmd.arg(flag).arg(path);
+    }
+    cmd.envs(env.iter().copied());
+    Run {
+        out_dir: out,
+        output: cmd.output().unwrap(),
+    }
+}
+
+#[test]
+fn a_run_prints_the_merged_config_with_the_source_of_each_value() {
+    let secret = "sentinel-credential-value";
+    let run = review_with_config(
+        &[
+            (
+                "--action-inputs",
+                "inputs.yaml",
+                "version: 1\nplugins:\n  tools:\n    disable: [shell]\n",
+            ),
+            (
+                "--operator-config",
+                "operator.yaml",
+                "version: 1\nplugins:\n  tools:\n    disable: [jq]\nproviders:\n  - id: opencode\n    origin: https://opencode.ai/inference\n    credential-env: BYTEMARK_TEST_CREDENTIAL\n",
+            ),
+            (
+                "--repo-config",
+                "repo.yaml",
+                &format!(
+                    "version: 1\nplugins:\n  load:\n    - rules: \"rules/{secret}.yml\"\nsettings:\n  budget:\n    run-time: 10m\n"
+                ),
+            ),
+        ],
+        &[("BYTEMARK_TEST_CREDENTIAL", secret)],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("bytemark-review: merged config, secrets removed."),
+        "{stderr}"
+    );
+    for (line, file) in [
+        (
+            "plugins.tools.disable: shell  # ",
+            "inputs.yaml (operator layer, Action inputs)",
+        ),
+        (
+            "plugins.tools.disable: jq  # ",
+            "operator.yaml (operator layer, operator file)",
+        ),
+        (
+            "settings.budget.run-time: 10m  # ",
+            "repo.yaml (repo layer)",
+        ),
+        (
+            "plugins.load.rules: rules/***.yml  # ",
+            "repo.yaml (repo layer)",
+        ),
+        (
+            "providers.opencode: https://opencode.ai/inference, credential from $BYTEMARK_TEST_CREDENTIAL  # ",
+            "operator.yaml (operator layer, operator file)",
+        ),
+    ] {
+        let found = stderr
+            .lines()
+            .any(|l| l.starts_with(&format!("  {line}")) && l.ends_with(file));
+        assert!(found, "no line `{line}...{file}` in:\n{stderr}");
+    }
+    assert!(
+        stderr.contains("  models.retry.resends-per-run: 6  # built-in defaults"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(secret), "{stderr}");
+}
+
+#[test]
+fn a_config_error_exits_2_writes_nothing_and_names_the_key_file_and_layer() {
+    let run = review_with_config(
+        &[(
+            "--repo-config",
+            "repo.yaml",
+            "version: 1\nplugins:\n  tools:\n    enabel: [shell]\n",
+        )],
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("repo.yaml:4:5 (repo layer): plugins.tools.enabel: unknown field `enabel`"),
+        "{stderr}"
+    );
+    assert!(
+        !run.out_dir.exists(),
+        "the run created the output directory"
+    );
+
+    let run = review_with_config(
+        &[(
+            "--operator-config",
+            "operator.yaml",
+            "version: 1\nmodels:\n  retry:\n    resends-per-run: not-a-number-sk-123\n",
+        )],
+        &[],
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    assert!(!run.stderr().contains("sk-123"), "{}", run.stderr());
+}
+
+#[test]
+fn a_disabled_sink_leaves_a_review_that_writes_nothing() {
+    let run = review_with_config(
+        &[(
+            "--operator-config",
+            "operator.yaml",
+            "version: 1\nplugins:\n  sinks:\n    disable: [json-file]\n",
+        )],
+        &[],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    assert!(
+        stdout.contains("no sink is on, so it wrote no file"),
+        "{stdout}"
+    );
+    run.assert_wrote_nothing();
+}
+
+#[test]
+fn config_flags_need_a_value_and_take_it_once() {
+    for args in [
+        vec!["--out-dir", "x", "--provider", "fake", "--repo-config"],
+        vec![
+            "--out-dir",
+            "x",
+            "--provider",
+            "fake",
+            "--operator-config",
+            "a",
+            "--operator-config",
+            "b",
+        ],
+    ] {
+        let output = Command::new(BIN).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_log_streams_preserve_the_exit_status_of_config_runs() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    for (config, code) in [
+        ("version: 1\nplugins:\n  tools:\n    disable: [shell]\n", 0),
+        (
+            "version: 1\nplugins:\n  guards:\n    disable: [budget]\n",
+            2,
+        ),
+    ] {
+        let dir = scratch();
+        let source = dir.join("answer.md");
+        let operator = dir.join("operator.yaml");
+        let out = dir.join("out");
+        fs::write(&source, with_block(GOOD_BLOCK)).unwrap();
+        fs::write(&operator, config).unwrap();
+        let (writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let status = Command::new(BIN)
+            .stdout(OwnedFd::from(writer.try_clone().unwrap()))
+            .stderr(OwnedFd::from(writer))
+            .arg("--out-dir")
+            .arg(&out)
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(source)
+            .arg("--operator-config")
+            .arg(operator)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{config}");
+        assert_eq!(out.join("result.json").is_file(), code == 0);
+    }
+}

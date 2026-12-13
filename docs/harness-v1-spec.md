@@ -236,7 +236,37 @@ The [#48 decision](https://github.com/Bytefloww1013/ByteMark/issues/48#issuecomm
 - **A generated JSON Schema.** CI generates the schema from the Rust config types with `schemars` and compares it with the committed `harness/schemas/review.schema.json` (FF-0003-8). Each harness release attaches that file. Unknown keys and duplicate keys are errors.
 - **Errors and the printed config.** Every error names the key path, the file and the layer. Each run prints the merged config, with secrets removed and the layer that set each value.
 
-The shell switch needs no new key. `plugins.tools.disable: [shell]` in the operator layer turns the shell off, and repo config cannot enable it again ([ADR-0003 amendment, item 4](adr/0003-plugin-kernel-shape.md#how-the-kernel-provides-the-shell)). In the ByteMark Action, `allow-bash: "false"` maps to that operator-layer disable. The other key names in the #48 sketch are illustrative. The build ticket fixes them when it commits the schema.
+The shell switch needs no new key. `plugins.tools.disable: [shell]` in the operator layer turns the shell off, and repo config cannot enable it again ([ADR-0003 amendment, item 4](adr/0003-plugin-kernel-shape.md#how-the-kernel-provides-the-shell)). In the ByteMark Action, `allow-bash: "false"` maps to that operator-layer disable.
+
+#### The keys in version 1
+
+[#59](https://github.com/Bytefloww1013/ByteMark/issues/59) fixed the key names when it committed the schema. Every key but `version` is optional in every layer's file.
+
+| Key | Holds | Who may set it |
+| --- | --- | --- |
+| `version` | The config version, `1` | Every layer, required |
+| `plugins.<kind>.enable`, `.disable` | Plugin ids. `<kind>` is `tools`, `context-packs`, `guards`, `filters`, `sinks` or `observers` | Every layer |
+| `plugins.<kind>.require` | Plugin ids that nothing can disable | Operator layer |
+| `plugins.load` | Declarative plugins, each one key from `profile`, `skill`, `rules` or `catalog` with a path | Every layer, added up across layers |
+| `settings.budget.run-time` | The run's time budget, default `30m` | Every layer. The repo layer may only lower it |
+| `settings.output-bounds.<tool>` | A tool's output bound in bytes | Every layer, at most the kernel bound. The repo layer may only lower it |
+| `models.chains.<tier>` | One model chain per tier | Every layer. A later layer replaces a tier's whole chain |
+| `models.retry` | `resends-per-request` (2), `resends-per-run` (6), `backoff-start` (`1s`), `backoff-max` (`20s`), `retry-after-max` (`60s`) | Every layer. The repo layer may only lower them |
+| `providers` | Each provider's `id`, `https://` `origin` and `credential-env`, the name of the variable that holds the credential | Operator layer |
+| `grants.env-allowlist`, `grants.output-bounds.<tool>` | The v1 grants | Operator layer |
+| `repo-config-source` | `base` or `head` | Operator layer |
+
+The built-in defaults turn on every v1 plugin of these kinds from [Every v1 plugin](#every-v1-plugin), `shell` included, and require `budget` and `schema`. An id with no plugin in the binary's registry does nothing. No decision sets the kernel's default output bound, so the loader uses 16 KiB until one does.
+
+#### Decisions from the build of the loader
+
+The maintainer decided the first two on 2026-12-12 in #59 and confirmed the third during its build.
+
+- **The Action inputs are a file.** The Action's prepare step is to write a `review.yaml` from its workflow inputs, as `prepare_config.py` writes the OpenCode config today. That Action step is not built yet. The binary reads it with `--action-inputs` and the operator file with `--operator-config`, and it reads repo config with `--repo-config`. The operator file merges over the Action-input file. An input fills only a key that the file leaves unset.
+- **The two operator disable sets merge as a union.** `allow-bash: "false"` writes `plugins.tools.disable: [shell]` into the Action-input file. The shell stays off when the operator file has its own `plugins.tools.disable` list.
+- **A disable of a required plugin is an error.** It does not leave the plugin on in silence. The error names the key path, the file and the layer. FF-0003-7 checks a disable of `budget` and of `schema` from the Action inputs, the operator file and repo config.
+
+FF-0003-7 reads the binary's own registry. Each registered plugin with a `plugins` block is one row, so a new plugin joins the matrix when it joins the registry. Providers are not rows: a run picks its provider by id. A run with a sink turned off finishes with exit 0 and writes no file.
 
 ### Repo layout
 

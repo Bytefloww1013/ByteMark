@@ -109,6 +109,7 @@ dependencies = [
  "plugin-schema",
  "review-kernel",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
