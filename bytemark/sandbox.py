@@ -21,6 +21,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 from bytemark import common
@@ -36,6 +37,32 @@ MODE_SANDBOX = "sandbox"
 MODE_DENY = "deny"
 MODE_UNSANDBOXED = "unsandboxed"
 SHELL_MODES = (MODE_SANDBOX, MODE_DENY, MODE_UNSANDBOXED)
+
+
+class ShellDenial(Enum):
+    """Why a review ran without a shell. Every reason gets the same Merge Risk floor."""
+
+    OPERATOR = "operator"  # allow-bash: "false"
+    REPO_CONFIG = "repo-config"  # only the harness records this reason
+    SANDBOX = "sandbox"  # the sandbox setup or its probe failed
+
+
+@dataclass(frozen=True)
+class ShellState:
+    """The run's shell: on when denial is None, otherwise denied for that reason."""
+
+    denial: ShellDenial | None = None
+
+    def __post_init__(self) -> None:
+        if self.denial is not None and not isinstance(self.denial, ShellDenial):
+            raise TypeError(f"shell denial must be a ShellDenial or None, not {self.denial!r}")
+
+    @property
+    def denied(self) -> bool:
+        return self.denial is not None
+
+
+SHELL_ON = ShellState()
 
 # Inside the sandbox: a private HOME on the /tmp tmpfs, and the only variables the shell gets.
 SHELL_HOME = "/tmp/bytemark-home"
@@ -617,6 +644,9 @@ def setup_shell(
         return ok, detail
 
     mode, reason = decide_mode(allow_bash, allow_unsandboxed, sandbox_ready)
+    denial = None
+    if mode == MODE_DENY:
+        denial = ShellDenial.OPERATOR if not allow_bash else ShellDenial.SANDBOX
     if mode == MODE_UNSANDBOXED:
         common.warn(
             "allow-unsandboxed-bash is enabled. OpenCode shell commands run without the sandbox and can read the "
@@ -632,7 +662,7 @@ def setup_shell(
         shutil.rmtree(paths.root, ignore_errors=True)
     if mode == MODE_DENY:
         wrapper = install_deny_wrapper(action_path, paths, python)
-    write_state(isolated_home, mode, wrapper)
+    write_state(isolated_home, mode, wrapper, denial)
     return mode, wrapper
 
 
@@ -678,11 +708,14 @@ def share_review_patch(diff_file: str, skills_dir: str, max_bytes: int = REVIEW_
     return dest, truncated
 
 
-def write_state(isolated_home: str, mode: str, wrapper: str) -> None:
-    """Record the shell mode for the run step, which passes it to the OpenCode plugin."""
+def write_state(isolated_home: str, mode: str, wrapper: str, denial: ShellDenial | None = None) -> None:
+    """Record the shell mode for the run step, which passes it to the OpenCode plugin, and why deny mode applies."""
     paths = SandboxPaths.under(isolated_home)
     os.makedirs(paths.root, exist_ok=True)
-    common.write_json_file(paths.state, {"mode": mode, "wrapper": wrapper}, compact=True)
+    state: dict[str, str] = {"mode": mode, "wrapper": wrapper}
+    if denial is not None:
+        state["denial"] = denial.value
+    common.write_json_file(paths.state, state, compact=True)
 
 
 def _validate_wrapper(paths: SandboxPaths, mode: str, wrapper: str) -> str:
@@ -768,3 +801,22 @@ def require_shell_state(isolated_home: str) -> tuple[str, str]:
         return MODE_UNSANDBOXED, ""
     validated = _validate_wrapper(paths, str(mode), wrapper)
     return str(mode), validated
+
+
+def recorded_shell_state(isolated_home: str) -> ShellState:
+    """Return the shell state prepare recorded: on, or denied with its reason.
+
+    Raise SandboxError when require_shell_state does, or when deny mode has no valid reason.
+    """
+    mode, _ = require_shell_state(isolated_home)
+    if mode != MODE_DENY:
+        return SHELL_ON
+    paths = SandboxPaths.under(isolated_home)
+    try:
+        data: Any = common.read_json_file(paths.state)
+    except (OSError, ValueError) as exc:
+        raise SandboxError(f"Shell state file '{paths.state}' is unreadable ({exc}).") from exc
+    try:
+        return ShellState(ShellDenial(data.get("denial") if isinstance(data, dict) else None))
+    except ValueError as exc:
+        raise SandboxError(f"Shell state file '{paths.state}' records deny mode without a valid reason.") from exc

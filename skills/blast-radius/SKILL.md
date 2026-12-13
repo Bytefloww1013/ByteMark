@@ -38,7 +38,7 @@ A blast-radius narrative sounds convincing whether it is true or false. Identify
    - `contract-or-data`: touches schemas, migrations, public APIs, CLI interfaces, wire formats, auth boundaries, or persisted state.
    - `system-wide`: changes build/deploy/runtime plumbing, shared middleware, global configuration, or cross-repo interfaces.
 6. Door rule:
-   - On a `one-way-door` PR, an unproven safety fact (proof step below 4 when runnable checks exist, or any unverified migration/rollback path) must be flagged clearly and pushes Merge Risk to at least 4.
+   - On a `one-way-door` PR, an unproven safety fact (proof step below 4 when runnable checks exist, or any unverified migration/rollback path) must be flagged clearly. It pushes Merge Risk to at least 4 when the shell is on, and to at least 3 when the shell is denied for the review.
    - On a `two-way-door` PR, if reach is `local` or `cross-module` with passing tests and no unverified contract break, record that clearly so Merge Risk stays low.
 
 ## What to include in your review

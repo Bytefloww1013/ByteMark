@@ -50,7 +50,7 @@ Start from the weighted synthesis of the five dimensions, with these hard floors
 
 - Any confirmed `critical` finding -> `merge_risk` MUST be `5` (`BLOCK`).
 - Any confirmed `high` finding -> `merge_risk` MUST be at least `4` (`FIX_BEFORE_MERGE`).
-- A `one-way-door` PR whose Blast Radius safety fact is unproven (`proven: false`) -> `merge_risk` MUST be at least `4`.
+- A `one-way-door` PR whose Blast Radius safety fact is unproven (`proven: false`) -> `merge_risk` MUST be at least `4` when the shell is on, and at least `3` when the shell is denied for the review.
 - A `two-way-door` PR with no confirmed `medium`+ findings, local/clear Blast Radius, and passing checks should score `1` or `2`.
 
 ## Scale summary
