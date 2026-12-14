@@ -396,6 +396,22 @@ fn setup(args: &Args, secrets: &Secrets, custom_rows: Vec<CatalogRow>) -> Result
     registry.extend([
         Registered::new(
             Form::BuiltIn,
+            PluginSlot::Provider(Box::new(
+                plugin_anthropic_messages::AnthropicMessagesProvider::new(),
+            )),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(plugin_openai_chat::OpenAiChatProvider::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(
+                plugin_openai_responses::OpenAiResponsesProvider::new(),
+            )),
+        ),
+        Registered::new(
+            Form::BuiltIn,
             PluginSlot::ContextPack(Box::new(plugin_pr_context::PrContextPack::new())),
         ),
         Registered::new(
@@ -1398,5 +1414,191 @@ mod private_path_tests {
         assert_eq!(catalogs, [root.join("operator/models.yaml")]);
         assert!(private.contains(&summary_outside), "{private:?}");
         workspace_check(&checkout, &private).expect("no private file in the checkout");
+    }
+}
+
+#[cfg(test)]
+mod provider_dispatch_tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use plugin_api::{BoxFuture, HttpAuth, HttpRequest, HttpResponse, HttpTransport, WireFormat};
+
+    use super::*;
+
+    struct ScriptedTransport {
+        origin: String,
+        responses: Mutex<VecDeque<Result<HttpResponse, PluginError>>>,
+        recorded: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(
+            origin: &str,
+            responses: Vec<Result<HttpResponse, PluginError>>,
+        ) -> (Arc<Self>, Arc<Mutex<Vec<HttpRequest>>>) {
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let transport = Arc::new(ScriptedTransport {
+                origin: origin.to_string(),
+                responses: Mutex::new(VecDeque::from(responses)),
+                recorded: Arc::clone(&recorded),
+            });
+            (transport, recorded)
+        }
+    }
+
+    impl HttpTransport for ScriptedTransport {
+        fn origin(&self) -> &str {
+            &self.origin
+        }
+
+        fn send<'a>(
+            &'a self,
+            request: HttpRequest,
+        ) -> BoxFuture<'a, Result<HttpResponse, PluginError>> {
+            self.recorded.lock().unwrap().push(request);
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(PluginError::Transient("unexpected extra request".into())));
+            Box::pin(async move { next })
+        }
+    }
+
+    #[test]
+    fn host_review_chain_dispatches_all_three_wire_formats_with_no_fake_override() {
+        let registry = vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(
+                    plugin_anthropic_messages::AnthropicMessagesProvider::new(),
+                )),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(plugin_openai_chat::OpenAiChatProvider::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(
+                    plugin_openai_responses::OpenAiResponsesProvider::new(),
+                )),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Guard(Box::new(plugin_budget::BudgetGuard::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+            ),
+        ];
+
+        let formats = review_kernel::supported_wire_formats(&registry);
+        for wf in WireFormat::ALL {
+            assert!(formats.contains(&wf), "missing {wf}");
+        }
+
+        let (transport, recorded) = ScriptedTransport::new(
+            "https://opencode.ai/inference",
+            vec![
+                Ok(HttpResponse::new(
+                    401,
+                    vec![],
+                    br#"{"type":"error","error":{"type":"authentication_error","message":"bad key"}}"#
+                        .to_vec(),
+                )),
+                Ok(HttpResponse::new(
+                    429,
+                    vec![("retry-after".into(), "73574".into())],
+                    br#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"limit"}}"#
+                        .to_vec(),
+                )),
+                Ok(HttpResponse::new(
+                    200,
+                    vec![],
+                    br###"{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Summary\nGood.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"}]}],"usage":{"input_tokens":100,"output_tokens":20}}"###
+                        .to_vec(),
+                )),
+            ],
+        );
+
+        let chain = vec![
+            CatalogRow::new(
+                "opencode/claude-sonnet-4-5#high",
+                WireFormat::AnthropicMessages,
+                "https://opencode.ai/inference",
+            ),
+            CatalogRow::new(
+                "opencode/big-pickle",
+                WireFormat::OpenAiChat,
+                "https://opencode.ai/inference",
+            )
+            .with_quota_codes(["FreeUsageLimitError"]),
+            CatalogRow::new(
+                "opencode/gpt-5#medium",
+                WireFormat::OpenAiResponses,
+                "https://opencode.ai/inference",
+            ),
+        ];
+
+        let out = tempfile::tempdir().unwrap();
+        let out_dir = out.path().join("review");
+        let host = Host::load(registry).unwrap().with_http_transport(transport);
+        let result = host
+            .review_chain(&chain, None, &Request::new("Review this PR."), &out_dir)
+            .unwrap();
+        assert_eq!(result.merge_risk, 1);
+        assert!(out_dir.join(plugin_json_file::RESULT_FILE).is_file());
+        assert!(out_dir.join(plugin_json_file::BODY_FILE).is_file());
+
+        let sent = recorded.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].path, "/anthropic/v1/messages");
+        assert_eq!(sent[0].auth, HttpAuth::XApiKey);
+        assert_eq!(sent[1].path, "/openai/v1/chat/completions");
+        assert_eq!(sent[1].auth, HttpAuth::Bearer);
+        assert_eq!(sent[2].path, "/openai/v1/responses");
+        assert_eq!(sent[2].auth, HttpAuth::Bearer);
+
+        let attempts = host.last_attempts();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].outcome, "auth");
+        assert_eq!(attempts[1].outcome, "quota");
+        assert_eq!(attempts[2].outcome, "ok");
+    }
+
+    #[test]
+    fn host_review_chain_builds_kernel_transport_and_rejects_plain_http_origin() {
+        let registry = vec![Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(plugin_openai_chat::OpenAiChatProvider::new())),
+        )];
+        let chain = vec![CatalogRow::new(
+            "custom/insecure",
+            WireFormat::OpenAiChat,
+            "http://insecure.example.test",
+        )];
+        let out = tempfile::tempdir().unwrap();
+        let host = Host::load(registry).unwrap();
+        let err = host
+            .review_chain(&chain, None, &Request::new("hi"), &out.path().join("out"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RunError::Plugin {
+                    error: PluginError::Config(_),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 }

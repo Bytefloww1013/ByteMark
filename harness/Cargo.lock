@@ -155,6 +155,7 @@ name = "bytemark-review"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "plugin-anthropic-messages",
  "plugin-api",
  "plugin-budget",
  "plugin-custom",
@@ -167,6 +168,8 @@ dependencies = [
  "plugin-grep",
  "plugin-jq",
  "plugin-json-file",
+ "plugin-openai-chat",
+ "plugin-openai-responses",
  "plugin-opencode",
  "plugin-opencode-go",
  "plugin-pr-context",
@@ -817,6 +820,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plugin-anthropic-messages"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "plugin-api"
 version = "0.1.0"
 dependencies = [
@@ -923,6 +935,24 @@ dependencies = [
  "plugin-api",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "plugin-openai-chat"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plugin-openai-responses"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

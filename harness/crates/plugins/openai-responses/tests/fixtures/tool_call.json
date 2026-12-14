@@ -1,0 +1,33 @@
+{
+  "id": "resp_01ToolCallExample",
+  "object": "response",
+  "created_at": 1796960011,
+  "status": "completed",
+  "model": "muse-ember-1.1-free",
+  "output": [
+    {
+      "id": "msg_02",
+      "type": "message",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "Reading the diff."
+        }
+      ]
+    },
+    {
+      "id": "fc_01",
+      "type": "function_call",
+      "call_id": "call_diff_1",
+      "name": "diff",
+      "arguments": "{\"path\":\"src/lib.rs\"}"
+    }
+  ],
+  "usage": {
+    "input_tokens": 800,
+    "output_tokens": 40,
+    "total_tokens": 840
+  }
+}

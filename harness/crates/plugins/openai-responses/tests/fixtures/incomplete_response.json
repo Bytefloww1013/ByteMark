@@ -1,0 +1,27 @@
+{
+  "id": "resp_01Incomplete",
+  "object": "response",
+  "status": "incomplete",
+  "incomplete_details": {
+    "reason": "max_output_tokens"
+  },
+  "output": [
+    {
+      "id": "msg_inc",
+      "type": "message",
+      "status": "incomplete",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "## Summary\nCut off mid-sentence"
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 500,
+    "output_tokens": 4096,
+    "total_tokens": 4596
+  }
+}

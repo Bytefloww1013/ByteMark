@@ -1,0 +1,31 @@
+{
+  "id": "chatcmpl-9xExampleToolCall",
+  "object": "chat.completion",
+  "created": 1796960001,
+  "model": "glm-5.3",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_read_1",
+            "type": "function",
+            "function": {
+              "name": "read",
+              "arguments": "{\"path\":\"src/main.rs\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 700,
+    "completion_tokens": 35,
+    "total_tokens": 735
+  }
+}

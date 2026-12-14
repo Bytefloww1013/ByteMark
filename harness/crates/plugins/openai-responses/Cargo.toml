@@ -1,0 +1,13 @@
+[package]
+name = "plugin-openai-responses"
+description = "The openai-responses Provider: speaks the OpenAI Responses wire format over the kernel's origin-bound HttpTransport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
