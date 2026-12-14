@@ -31,11 +31,24 @@ SUPPORTED_SCHEMA_VERSION = 1
 KERNEL_WARNING_PREFIX = "bytemark-review: warning:"
 DOWNLOAD_CHUNK_BYTES = 1 << 16
 DOWNLOAD_TIMEOUT_SECONDS = 120
+MAX_DOWNLOAD_REDIRECTS = 5
+MAX_HARNESS_BINARY_BYTES = 128 * 1024 * 1024
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+TRUSTED_RELEASE_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
+VALID_DOORS: frozenset[str] = frozenset({"one-way-door", "two-way-door", "unspecified"})
 
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 TAG_RE = re.compile(r"^harness-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/#-]*$")
+ATTEMPT_SUMMARY_OK_ROW_RE = re.compile(r"^\|\s*\d+\s*\|\s*`([^`]+)`\s*\|\s*\d+\s*\|\s*ok\s*\|")
 
 TARGET_MAP: dict[tuple[str, str], str] = {
     ("linux", "x86_64"): "linux-x64",
@@ -152,13 +165,20 @@ class HarnessError(Exception):
 
 
 def validate_engine(raw: str | None) -> str:
-    """Validate the `engine` input and return 'opencode' or 'harness'."""
-    value = (raw or "").strip()
-    if not value:
+    """Validate the `engine` input strictly and return 'opencode' or 'harness'."""
+    if raw is None:
         return DEFAULT_ENGINE
-    if value not in VALID_ENGINES:
-        raise ValueError(f"Invalid engine '{value}'. Expected one of: {', '.join(VALID_ENGINES)}.")
-    return value
+    if not isinstance(raw, str) or raw not in VALID_ENGINES:
+        raise ValueError(f"Invalid engine {raw!r}. Expected one of: {', '.join(VALID_ENGINES)}.")
+    return raw
+
+
+def engine_from_env(env: Mapping[str, str] | None = None) -> str:
+    """Read and strictly validate `ENGINE` from `env` (unset defaults to 'opencode'; explicit empty/padded fails)."""
+    source = os.environ if env is None else env
+    if "ENGINE" not in source:
+        return DEFAULT_ENGINE
+    return validate_engine(source["ENGINE"])
 
 
 def check_engine_input_warnings(
@@ -287,12 +307,74 @@ def _resolve_release_base_url(base_url: str | None, env: Mapping[str, str] | Non
     override = common.env_str(env, TEST_RELEASE_BASE_URL_ENV, "")
     if override:
         parsed = urllib.parse.urlparse(override)
-        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in LOOPBACK_HOSTS
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             raise HarnessError(
                 f"{TEST_RELEASE_BASE_URL_ENV} is only permitted for local loopback test servers, got {override!r}."
             )
         return override.rstrip("/")
     return RELEASE_BASE_URL
+
+
+def _validate_download_url(
+    url: str,
+    *,
+    loopback_origin: tuple[str, str, int | None] | None,
+) -> urllib.parse.ParseResult:
+    """Validate an initial or redirected harness download URL before issuing a request."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise HarnessError(f"Refusing harness download URL with embedded credentials: {url!r}.")
+    if loopback_origin is not None:
+        if (parsed.scheme, parsed.hostname, parsed.port) != loopback_origin:
+            raise HarnessError(
+                f"Refusing harness download redirect to {url!r}: loopback test overrides may only "
+                f"follow redirects on the original origin {loopback_origin!r}."
+            )
+        return parsed
+    if parsed.scheme != "https":
+        raise HarnessError(f"Refusing non-HTTPS harness download URL {url!r}.")
+    host = (parsed.hostname or "").lower()
+    if host not in TRUSTED_RELEASE_HOSTS:
+        raise HarnessError(f"Refusing harness download URL on untrusted host {host!r}: {url!r}.")
+    return parsed
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that validates every hop before sending the redirected request."""
+
+    def __init__(
+        self,
+        *,
+        loopback_origin: tuple[str, str, int | None] | None,
+        max_redirects: int = MAX_DOWNLOAD_REDIRECTS,
+    ) -> None:
+        super().__init__()
+        self._loopback_origin = loopback_origin
+        self._max_redirects = max_redirects
+        self._redirects = 0
+        self.max_redirections = max_redirects
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        self._redirects += 1
+        if self._redirects > self._max_redirects:
+            raise HarnessError(
+                f"Refusing harness download from {req.full_url!r}: exceeded {self._max_redirects} redirects."
+            )
+        _validate_download_url(newurl, loopback_origin=self._loopback_origin)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def release_asset_url(
@@ -311,32 +393,63 @@ def release_asset_url(
     return f"{root}/{tag}/{asset}"
 
 
-def _download_file(url: str, dest: Path) -> None:
-    """Download `url` to `dest` using stdlib urllib with strict status handling."""
+def _download_file(
+    url: str,
+    dest: Path,
+    *,
+    max_bytes: int = MAX_HARNESS_BINARY_BYTES,
+    max_redirects: int = MAX_DOWNLOAD_REDIRECTS,
+) -> None:
+    """Download `url` to `dest` with per-hop redirect validation and a strict byte limit."""
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("https", "http"):
-        raise HarnessError(f"Refusing non-HTTP harness download URL {url!r}.")
-    if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
-        raise HarnessError(f"Refusing plaintext non-loopback harness download URL {url!r}.")
+    if parsed.scheme == "http" and parsed.hostname in LOOPBACK_HOSTS:
+        loopback_origin: tuple[str, str, int | None] | None = (parsed.scheme, parsed.hostname, parsed.port)
+    else:
+        loopback_origin = None
+    _validate_download_url(url, loopback_origin=loopback_origin)
 
+    opener = urllib.request.build_opener(
+        _SafeRedirectHandler(loopback_origin=loopback_origin, max_redirects=max_redirects)
+    )
     req = urllib.request.Request(url, headers={"User-Agent": "ByteMark-Action"})
     try:
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
+        with opener.open(req, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
             status = getattr(resp, "status", 200)
             if status != 200:
                 raise HarnessError(f"Failed to download harness binary from {url}: HTTP {status}.")
+            raw_len = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
+            if raw_len is not None:
+                try:
+                    declared = int(raw_len.strip())
+                except ValueError:  # quiet-ok: malformed Content-Length falls through to streaming byte cap
+                    declared = -1
+                if declared > max_bytes:
+                    raise HarnessError(
+                        f"Refusing harness download from {url}: Content-Length {declared} exceeds limit of {max_bytes} bytes."
+                    )
+            total = 0
             with open(dest, "wb") as fh:
                 while True:
                     chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise HarnessError(
+                            f"Aborted harness download from {url}: response exceeded limit of {max_bytes} bytes."
+                        )
                     fh.write(chunk)
+    except HarnessError:
+        dest.unlink(missing_ok=True)
+        raise
     except urllib.error.HTTPError as exc:
+        dest.unlink(missing_ok=True)
         raise HarnessError(
             f"Failed to download pinned harness binary from {url}: HTTP {exc.code} {exc.reason} "
             "(missing release or asset; no fallback to OpenCode)."
         ) from exc
     except (urllib.error.URLError, OSError) as exc:
+        dest.unlink(missing_ok=True)
         raise HarnessError(
             f"Failed to download pinned harness binary from {url}: {exc} (no fallback to OpenCode)."
         ) from exc
@@ -363,6 +476,7 @@ def fetch_verified(
     base_url: str | None = None,
     downloader: Callable[[str, Path], None] | None = None,
     env: Mapping[str, str] | None = None,
+    max_bytes: int = MAX_HARNESS_BINARY_BYTES,
 ) -> Path:
     """Download the pinned harness binary, verify its SHA-256 before chmod +x, and return its path."""
     pin = read_pin(action_path)
@@ -378,9 +492,11 @@ def fetch_verified(
         if stale.exists() or stale.is_symlink():
             stale.unlink()
 
-    dl = _download_file if downloader is None else downloader
     try:
-        dl(url, tmp_path)
+        if downloader is None:
+            _download_file(url, tmp_path, max_bytes=max_bytes)
+        else:
+            downloader(url, tmp_path)
     except Exception:
         if tmp_path.exists() or tmp_path.is_symlink():
             tmp_path.unlink(missing_ok=True)
@@ -592,10 +708,10 @@ def normalize_harness_result(
     if not isinstance(raw_result, Mapping):
         raise ValueError("Harness result must be a JSON object.")
     schema_version = raw_result.get("schema_version")
-    if isinstance(schema_version, bool) or schema_version != SUPPORTED_SCHEMA_VERSION:
+    if type(schema_version) is not int or schema_version != SUPPORTED_SCHEMA_VERSION:
         raise ValueError(
             f"Unsupported or missing harness result schema_version {schema_version!r} "
-            f"(expected {SUPPORTED_SCHEMA_VERSION})."
+            f"(expected integer {SUPPORTED_SCHEMA_VERSION})."
         )
     if "shell" not in raw_result:
         raise ValueError("Harness result is missing required 'shell' state object.")
@@ -603,6 +719,38 @@ def normalize_harness_result(
 
     block = {k: v for k, v in raw_result.items() if k not in ("schema_version", "shell")}
     return run_opencode.validate_and_normalize_result(block, door=door, shell_state=shell_state)
+
+
+def parse_accepted_model(summary_text: str) -> str | None:
+    """Extract the last accepted (`ok`) model ID from the kernel-written attempt summary Markdown table."""
+    accepted: str | None = None
+    for raw_line in summary_text.splitlines():
+        match = ATTEMPT_SUMMARY_OK_ROW_RE.match(raw_line.strip())
+        if match:
+            candidate = match.group(1).strip()
+            if MODEL_ID_RE.match(candidate):
+                accepted = candidate
+    return accepted
+
+
+def _read_accepted_model(run_output_dir: str, env: Mapping[str, str]) -> str:
+    """Read the accepted model from trusted kernel metadata, falling back to 'harness'."""
+    explicit = common.env_str(env, "ATTEMPT_SUMMARY_FILE")
+    summary_path: Path | None = None
+    if explicit:
+        summary_path = Path(explicit)
+    elif run_output_dir:
+        summary_path = Path(run_output_dir) / "attempt-summary.md"
+    if summary_path is not None and not summary_path.is_symlink() and summary_path.is_file():
+        try:
+            text = summary_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            common.warn(f"Could not read harness attempt summary '{summary_path}': {exc}")
+            return "harness"
+        model = parse_accepted_model(text)
+        if model:
+            return model
+    return "harness"
 
 
 def _harness_subprocess_env(source: Mapping[str, str], *, pass_github_token: bool) -> dict[str, str]:
@@ -679,7 +827,7 @@ def main_warnings(env: Mapping[str, str] | None = None) -> int:
     """CLI entry point for `harness-warnings`: validate `engine` and warn on cross-engine inputs."""
     source = os.environ if env is None else env
     try:
-        engine = validate_engine(common.env_str(source, "ENGINE", DEFAULT_ENGINE))
+        engine = engine_from_env(source)
     except ValueError as exc:
         common.error(str(exc))
         return 1
@@ -771,13 +919,15 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         return 1
 
     if proc.stdout:
-        sys.stdout.write(common.sanitize_utf8(proc.stdout))
+        safe_stdout = collect_logs.redact_text(common.sanitize_utf8(proc.stdout), env=source)
+        sys.stdout.write(safe_stdout)
         sys.stdout.flush()
     if proc.stderr:
-        stderr_log_path.write_text(common.sanitize_utf8(proc.stderr), encoding="utf-8")
-        sys.stderr.write(common.sanitize_utf8(proc.stderr))
+        safe_stderr = collect_logs.redact_text(common.sanitize_utf8(proc.stderr), env=source)
+        stderr_log_path.write_text(safe_stderr, encoding="utf-8")
+        sys.stderr.write(safe_stderr)
         sys.stderr.flush()
-        forward_kernel_warnings(proc.stderr, env=source)
+        forward_kernel_warnings(safe_stderr, env=source)
 
     if attempt_summary_path.is_file() and not attempt_summary_path.is_symlink():
         summary_md = collect_logs.redact_text(
@@ -836,7 +986,11 @@ def main_normalize(env: Mapping[str, str] | None = None) -> int:
     if not isinstance(route_data, Mapping):
         common.error(f"Route file '{route_file}' must contain a JSON object.")
         return 1
-    door = str(route_data.get("door") or "unspecified")
+    raw_door = route_data.get("door")
+    if not isinstance(raw_door, str) or raw_door not in VALID_DOORS:
+        common.error(f"Route file '{route_file}' is missing or has invalid 'door' value {raw_door!r}.")
+        return 1
+    door = raw_door
 
     try:
         raw_result = common.read_json_file(raw_result_path)
@@ -858,8 +1012,9 @@ def main_normalize(env: Mapping[str, str] | None = None) -> int:
     else:
         normalized_path = out_dir / "normalized-result.json"
 
+    model_used = _read_accepted_model(run_output_dir, source)
     common.write_json_file(normalized_path, normalized, compact=True)
     common.set_output("result-file", str(normalized_path), env=source)
     common.set_output("review-body-file", str(body_path), env=source)
-    common.set_output("model-used", "harness", env=source)
+    common.set_output("model-used", model_used, env=source)
     return 0

@@ -512,7 +512,7 @@ def route_pr(
 ) -> dict[str, Any]:
     """Compute the complete routing decision for a pull request event JSON file."""
     source = os.environ if env is None else env
-    engine = harness.validate_engine(common.env_str(source, "ENGINE", harness.DEFAULT_ENGINE))
+    engine = harness.engine_from_env(source)
     event = common.read_json_file(event_file)
 
     skip_reason = check_skip_reason(

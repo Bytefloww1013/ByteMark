@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -426,12 +426,14 @@ def _make_stub_harness_binary(
     launch_log: Path,
     *,
     exit_code: int = 0,
+    stdout_lines: list[str] | None = None,
     stderr_lines: list[str] | None = None,
     shell_state: dict[str, str] | None = None,
     harmless_cargo_comment: bool = False,
 ) -> bytes:
     """Create an executable stub harness binary that records its launches and writes sink outputs."""
     shell_obj = shell_state or {"state": "on"}
+    extra_stdout = "".join(f"sys.stdout.write({line!r} + '\\n')\n" for line in (stdout_lines or []))
     extra_stderr = "".join(f"sys.stderr.write({line!r} + '\\n')\n" for line in (stderr_lines or []))
     comment = "# Harmless mention of cargo in comment only.\n" if harmless_cargo_comment else ""
     body = (
@@ -440,11 +442,18 @@ def _make_stub_harness_binary(
         "import json, pathlib, sys\n"
         f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps(sys.argv) + '\\n')\n"
+        f"{extra_stdout}"
         f"{extra_stderr}"
         "args = sys.argv[1:]\n"
         "if '--attempt-summary' in args:\n"
         "    summary_path = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
-        "    summary_path.write_text('| Attempt | Model | Status |\\n| --- | --- | --- |\\n| 1 | stub/model | ok |\\n', encoding='utf-8')\n"
+        "    summary_path.write_text(\n"
+        "        '### Model attempts\\n\\n'\n"
+        "        '| Attempt | Model | Turn | Outcome | HTTP status | Detail / Moved to | Tokens / Duration |\\n'\n"
+        "        '| --- | --- | --- | --- | --- | --- | --- |\\n'\n"
+        "        '| 1 | `stub/model` | 1 | ok | - | - | 100 in / 25 out, 34ms |\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
         f"if {exit_code} != 0:\n"
         f"    raise SystemExit({exit_code})\n"
         "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
@@ -472,6 +481,9 @@ def _check_step_exec_allowlist(
     stub_bin: Path,
     runner_temp: Path,
     expected_asset: str,
+    expected_binary: str | None = None,
+    step_script: str | None = None,
+    require_single_verified_exec: bool = False,
 ) -> list[str]:
     """Validate every execve/execveat recorded for one step against the reviewed FF-0002-5 allowlist."""
     violations: list[str] = []
@@ -481,6 +493,8 @@ def _check_step_exec_allowlist(
     bytemark_script = str(action_path / "scripts" / "bytemark.py")
     gh_stub = str(stub_bin / "gh")
     python_names = {"python3", "python", os.path.basename(sys.executable)}
+    python_check_code = "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
+    verified_exec_count = 0
 
     def is_python_exe(path: str) -> bool:
         base = os.path.basename(path)
@@ -508,12 +522,16 @@ def _check_step_exec_allowlist(
             violations.append(f"[{step_id}] forbidden cargo command in argv: {ev.path} {ev.argv}")
             continue
 
-        # Every shell step starts with bash executing the generated step script under runner_temp.
-        if is_bash_exe(ev.path) and len(ev.argv) >= 2 and ev.argv[-1].startswith(temp_str):
-            continue
+        # Every shell step starts with bash executing ONLY its exact generated step script.
+        if is_bash_exe(ev.path):
+            if step_script is not None:
+                if ev.argv[1:] == ("-euo", "pipefail", step_script) or ev.argv[1:] == ("-e", step_script):
+                    continue
+            elif len(ev.argv) >= 2 and ev.argv[-1].startswith(temp_str):
+                continue
 
         if step_id == "python-check":
-            if is_python_exe(ev.path) and len(ev.argv) >= 3 and ev.argv[1] == "-I" and ev.argv[2] == "-c":
+            if is_python_exe(ev.path) and ev.argv[1:] == ("-I", "-c", python_check_code):
                 continue
         elif step_id == "route":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "route"):
@@ -524,7 +542,13 @@ def _check_step_exec_allowlist(
                 continue
             if is_git_exe(ev.path) and len(ev.argv) >= 3 and ev.argv[1] == "-C" and ev.argv[2] == repo_str:
                 continue
-            if is_python_exe(ev.path) and len(ev.argv) >= 3 and ev.argv[1] == "-I" and ev.argv[2].startswith(f"{action_str}/skills/"):
+            if (
+                is_python_exe(ev.path)
+                and len(ev.argv) >= 3
+                and ev.argv[1] == "-I"
+                and ev.argv[2].startswith(f"{action_str}/skills/")
+                and ev.argv[2].endswith(".py")
+            ):
                 continue
         elif step_id == "engine-warnings":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "harness-warnings"):
@@ -542,18 +566,29 @@ def _check_step_exec_allowlist(
         elif step_id == "scans":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "scans"):
                 continue
-            if is_python_exe(ev.path) and len(ev.argv) >= 3 and ev.argv[1] == "-I" and ev.argv[2].startswith(f"{action_str}/skills/"):
+            if (
+                is_python_exe(ev.path)
+                and len(ev.argv) >= 3
+                and ev.argv[1] == "-I"
+                and ev.argv[2].startswith(f"{action_str}/skills/")
+                and ev.argv[2].endswith(".py")
+            ):
                 continue
             if is_git_exe(ev.path) and len(ev.argv) >= 3 and ev.argv[1] == "-C":
                 continue
         elif step_id == "harness-run":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "harness-run"):
                 continue
-            # Allow the verified pinned asset under runner_temp/harness-run-*/bin/<asset> (and its shebang interpreter).
-            if ev.path.startswith(temp_str) and os.path.basename(ev.path) == expected_asset:
-                continue
-            if is_python_exe(ev.path) and len(ev.argv) >= 2 and ev.argv[1].startswith(temp_str) and os.path.basename(ev.argv[1]) == expected_asset:
-                continue
+            # Allow ONLY the exact verified pinned asset under the run's verified bin directory.
+            if expected_binary is not None:
+                if ev.path == expected_binary and ev.argv and ev.argv[0] == expected_binary:
+                    verified_exec_count += 1
+                    continue
+            else:
+                expected_suffix = f"{os.sep}bin{os.sep}{expected_asset}"
+                if ev.path.startswith(f"{temp_str}{os.sep}") and ev.path.endswith(expected_suffix):
+                    verified_exec_count += 1
+                    continue
         elif step_id == "harness-normalize":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "harness-normalize"):
                 continue
@@ -575,6 +610,11 @@ def _check_step_exec_allowlist(
                 continue
 
         violations.append(f"[{step_id}] unreviewed exec: {ev.syscall}({ev.path!r}, {list(ev.argv)!r})")
+
+    if require_single_verified_exec and step_id == "harness-run" and verified_exec_count != 1:
+        violations.append(
+            f"[{step_id}] expected exactly 1 execution of verified binary {expected_binary!r}, saw {verified_exec_count}"
+        )
     return violations
 
 
@@ -629,6 +669,7 @@ def _run_traced_harness_action(
     executed: list[str] = []
     skipped: list[str] = []
     step_events: dict[str, list[ExecEvent]] = {}
+    step_scripts: dict[str, str] = {}
     step_logs: dict[str, dict[str, Any]] = {}
 
     for idx, step in enumerate(action_doc["runs"]["steps"]):
@@ -657,6 +698,7 @@ def _run_traced_harness_action(
         run_body = interpolate(step["run"], ctx)
         script_file = runner_temp / f"step-{idx}-{step_id}.sh"
         script_file.write_text(run_body, encoding="utf-8")
+        step_scripts[step_id] = str(script_file)
 
         shell_parts = shell_spec.split()
         cmd = [str(script_file) if part == "{0}" else part for part in shell_parts]
@@ -718,6 +760,7 @@ def _run_traced_harness_action(
         "executed": executed,
         "skipped": skipped,
         "step_events": step_events,
+        "step_scripts": step_scripts,
         "step_logs": step_logs,
         "job_status": ctx["job"]["status"],
         "summary_file": summary_file,
@@ -848,6 +891,8 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                 self.assertIn(oc_step, res["skipped"])
 
             # Every recorded execve/execveat across every active step must pass the reviewed allowlist.
+            run_output_dir = res["ctx"]["steps"]["harness-run"]["outputs"]["run-output-dir"]
+            expected_binary = str(Path(run_output_dir) / "bin" / asset_name)
             all_violations: list[str] = []
             for sid, events in res["step_events"].items():
                 all_violations.extend(
@@ -859,6 +904,9 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                         stub_bin=stub_bin,
                         runner_temp=runner_temp,
                         expected_asset=asset_name,
+                        expected_binary=expected_binary,
+                        step_script=res["step_scripts"].get(sid),
+                        require_single_verified_exec=(sid == "harness-run" and sys.platform.startswith("linux")),
                     )
                 )
             self.assertEqual(all_violations, [])
@@ -1077,6 +1125,8 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+            run_output_dir = res["ctx"]["steps"]["harness-run"]["outputs"]["run-output-dir"]
+            expected_binary = str(Path(run_output_dir) / "bin" / asset_name)
             violations = _check_step_exec_allowlist(
                 "harness-run",
                 res["step_events"]["harness-run"],
@@ -1085,8 +1135,116 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                 stub_bin=stub_bin,
                 runner_temp=runner_temp,
                 expected_asset=asset_name,
+                expected_binary=expected_binary,
+                step_script=res["step_scripts"].get("harness-run"),
+                require_single_verified_exec=True,
             )
             self.assertTrue(any("cargo" in v for v in violations), msg=str(violations))
+
+    def test_ff0002_5_catches_decoy_same_name_binary_under_runner_temp(self) -> None:
+        """Mutation test (Finding 5): executing a second same-name binary under RUNNER_TEMP must fail FF-0002-5."""
+        if not sys.platform.startswith("linux"):
+            self.skipTest("strace exec tracing is Linux-only")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "checkout"
+            base_sha, head_sha = _create_checkout_with_harness_source_and_conflicting_pin(repo)
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+
+            stub_bin = tmp / "bin"
+            state_dir = tmp / "state"
+            _make_ff0002_5_stub_bin(stub_bin, state_dir)
+            launch_log = state_dir / "harness-launches.jsonl"
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            tag = "harness-v0.1.0"
+            stub_bytes = _make_stub_harness_binary(launch_log)
+
+            # Plant an unrelated executable with the EXACT pinned basename under RUNNER_TEMP.
+            decoy_dir = runner_temp / "decoy"
+            decoy_dir.mkdir()
+            decoy_bin = decoy_dir / asset_name
+            _write_exec(decoy_bin, f"#!{sys.executable}\nraise SystemExit(0)\n")
+
+            # Inject execution of the decoy binary alongside the legitimate verified binary.
+            harness_py = action_copy / "bytemark" / "harness.py"
+            original = harness_py.read_text(encoding="utf-8")
+            injected = original.replace(
+                '    common.set_output("run-output-dir", run_output_dir, env=source)',
+                (
+                    '    common.set_output("run-output-dir", run_output_dir, env=source)\n'
+                    f"    subprocess.run([{str(decoy_bin)!r}], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+                ),
+                1,
+            )
+            self.assertNotEqual(original, injected)
+            harness_py.write_text(injected, encoding="utf-8")
+
+            (action_copy / "bytemark" / "harness-pin.json").write_text(
+                json.dumps(
+                    {
+                        "version": "0.1.0",
+                        "tag": tag,
+                        "targets": {target_key: {"asset": asset_name, "sha256": hashlib.sha256(stub_bytes).hexdigest()}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            try:
+                event = {
+                    "action": "opened",
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {
+                        "number": 45,
+                        "title": "feat: decoy same-name binary",
+                        "draft": False,
+                        "author_association": "OWNER",
+                        "additions": 1,
+                        "deletions": 1,
+                        "changed_files": 1,
+                        "user": {"type": "User"},
+                        "labels": [{"name": "feature"}],
+                        "base": {"ref": "main", "sha": base_sha},
+                        "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                    },
+                }
+                res = _run_traced_harness_action(
+                    self.action_doc,
+                    action_path=action_copy,
+                    repo=repo,
+                    event_data=event,
+                    runner_temp=runner_temp,
+                    stub_bin=stub_bin,
+                    input_overrides={"engine": "harness"},
+                    extra_env={
+                        harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
+                    },
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            run_output_dir = res["ctx"]["steps"]["harness-run"]["outputs"]["run-output-dir"]
+            expected_binary = str(Path(run_output_dir) / "bin" / asset_name)
+            violations = _check_step_exec_allowlist(
+                "harness-run",
+                res["step_events"]["harness-run"],
+                action_path=action_copy,
+                repo=repo,
+                stub_bin=stub_bin,
+                runner_temp=runner_temp,
+                expected_asset=asset_name,
+                expected_binary=expected_binary,
+                step_script=res["step_scripts"].get("harness-run"),
+                require_single_verified_exec=True,
+            )
+            self.assertTrue(any(str(decoy_bin) in v for v in violations), msg=str(violations))
 
     def test_strace_parser_handles_execveat_long_args_and_rejects_truncation(self) -> None:
         """FF-0002-5 parser self-tests: execveat, >4096 byte arg suffix, abbreviated/unfinished records."""
@@ -1159,9 +1317,10 @@ class TestHarnessContract(unittest.TestCase):
         block_only = {k: v for k, v in self.raw_fixture.items() if k not in ("schema_version", "shell")}
         RESULT_VALIDATOR.validate(block_only)
 
-        # Invalid schema_version or shell objects are rejected cleanly.
+        # Invalid schema_version or shell objects are rejected cleanly (including float 1.0 and bool True).
         for bad_patch in (
             {"schema_version": 2},
+            {"schema_version": 1.0},
             {"schema_version": True},
             {"schema_version": None},
             {"shell": {"state": "unknown"}},
@@ -1272,6 +1431,96 @@ class TestHarnessContract(unittest.TestCase):
                 self.assertEqual(post_outputs["verdict"], expected_verdict)
                 self.assertEqual(post_outputs["status-set"], "true")
 
+    def test_fallback_attempt_summary_preserves_accepted_model_through_post_review(self) -> None:
+        """Finding 7: parse accepted model from trusted kernel attempt-summary.md and pass to post_review."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out_dir = tmp / "out"
+            out_dir.mkdir()
+            run_dir = tmp / "run"
+            run_dir.mkdir()
+
+            (out_dir / "result.json").write_text(json.dumps(self.raw_fixture), encoding="utf-8")
+            (out_dir / "review-body.md").write_text(self.body_fixture, encoding="utf-8")
+            (run_dir / "attempt-summary.md").write_text(
+                "### Model attempts\n\n"
+                "| Attempt | Model | Turn | Outcome | HTTP status | Detail / Moved to | Tokens / Duration |\n"
+                "| --- | --- | --- | --- | --- | --- | --- |\n"
+                "| 1 | `anthropic/claude-sonnet-5-5#high` | 1 | auth | 401 | moved to `opencode/gpt-5` | 12ms |\n"
+                "| 1 | `opencode/gpt-5` | 1 | ok | - | - | 100 in / 25 out, 34ms |\n",
+                encoding="utf-8",
+            )
+
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            norm_out = tmp / "norm-output.txt"
+            rc = harness.main_normalize(
+                env={
+                    "ROUTE_FILE": str(route_file),
+                    "HARNESS_OUT_DIR": str(out_dir),
+                    "RUN_OUTPUT_DIR": str(run_dir),
+                    "GITHUB_OUTPUT": str(norm_out),
+                }
+            )
+            self.assertEqual(rc, 0)
+            from tests.test_action_wiring import _parse_github_output
+
+            outputs = _parse_github_output(norm_out)
+            self.assertEqual(outputs["model-used"], "opencode/gpt-5")
+
+            # Verify post_review embeds the accepted fallback model into the persisted review state and summary.
+            stub_bin = tmp / "bin"
+            state_dir = tmp / "state"
+            logs = _make_ff0002_5_stub_bin(stub_bin, state_dir)
+            post_out = tmp / "post-output.txt"
+            summary_file = tmp / "summary.md"
+            post_rc = post_review.main(
+                env={
+                    "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "GH_TOKEN": "ghs_test_token",
+                    "ROUTE_FILE": str(route_file),
+                    "RESULT_FILE": outputs["result-file"],
+                    "REVIEW_BODY_FILE": outputs["review-body-file"],
+                    "MODEL_USED": outputs["model-used"],
+                    "FAIL_ON_RISK": "4",
+                    "FAIL_JOB_ON_RISK": "false",
+                    "POST_INLINE_COMMENTS": "false",
+                    "GITHUB_OUTPUT": str(post_out),
+                    "GITHUB_STEP_SUMMARY": str(summary_file),
+                }
+            )
+            self.assertEqual(post_rc, 0)
+            posted = json.loads(logs["reviews"].read_text(encoding="utf-8").splitlines()[0])
+            self.assertIn('"model":"opencode/gpt-5"', posted["body"].replace(" ", ""))
+            self.assertIn("opencode/gpt-5", summary_file.read_text(encoding="utf-8"))
+
+    def test_main_normalize_rejects_malformed_route_missing_or_invalid_door(self) -> None:
+        """Finding 8: malformed route files missing or having an invalid `door` fail cleanly."""
+        for bad_route in (
+            {k: v for k, v in SAMPLE_ROUTE.items() if k != "door"},
+            {**SAMPLE_ROUTE, "door": ""},
+            {**SAMPLE_ROUTE, "door": "side-door"},
+        ):
+            with self.subTest(door=bad_route.get("door")), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                out_dir = tmp / "out"
+                out_dir.mkdir()
+                (out_dir / "result.json").write_text(json.dumps(self.raw_fixture), encoding="utf-8")
+                (out_dir / "review-body.md").write_text(self.body_fixture, encoding="utf-8")
+                route_file = tmp / "route.json"
+                route_file.write_text(json.dumps(bad_route), encoding="utf-8")
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc = harness.main_normalize(
+                        env={
+                            "ROUTE_FILE": str(route_file),
+                            "HARNESS_OUT_DIR": str(out_dir),
+                            "RUN_OUTPUT_DIR": str(tmp / "run"),
+                        }
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("door", err_buf.getvalue())
+
 
 class TestEngineWarningsAndKernelForwarding(unittest.TestCase):
     """Per-engine input classification, warnings (68.D4), and kernel warning forwarding (68.S1)."""
@@ -1345,27 +1594,51 @@ class TestEngineWarningsAndKernelForwarding(unittest.TestCase):
             self.assertIn("operator-config-file", summary.read_text(encoding="utf-8"))
 
     def test_invalid_engine_fails_cleanly(self) -> None:
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            rc = harness.main_warnings(env={"ENGINE": "bogus"})
-        self.assertEqual(rc, 1)
-        self.assertIn("::error::", buf.getvalue())
-        self.assertIn("bogus", buf.getvalue())
+        """Finding 8: reject unknown, whitespace-padded, and explicit empty engine values."""
+        for bad_engine in ("bogus", " harness ", "opencode ", " ", ""):
+            with self.subTest(engine=bad_engine):
+                with self.assertRaises(ValueError):
+                    harness.validate_engine(bad_engine)
 
-        with tempfile.TemporaryDirectory() as td:
-            event_file = Path(td) / "event.json"
-            event_file.write_text("{}", encoding="utf-8")
-            buf2 = io.StringIO()
-            with redirect_stderr(buf2):
-                rc2 = route.main(
-                    env={
-                        "GITHUB_EVENT_PATH": str(event_file),
-                        "ACTION_PATH": str(REPO_ROOT),
-                        "ENGINE": "bogus",
-                    }
-                )
-            self.assertEqual(rc2, 1)
-            self.assertIn("bogus", buf2.getvalue())
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    rc = harness.main_warnings(env={"ENGINE": bad_engine})
+                self.assertEqual(rc, 1)
+                self.assertIn("::error::", buf.getvalue())
+
+                with tempfile.TemporaryDirectory() as td:
+                    event_file = Path(td) / "event.json"
+                    event_file.write_text("{}", encoding="utf-8")
+                    buf2 = io.StringIO()
+                    with redirect_stderr(buf2):
+                        rc2 = route.main(
+                            env={
+                                "GITHUB_EVENT_PATH": str(event_file),
+                                "ACTION_PATH": str(REPO_ROOT),
+                                "ENGINE": bad_engine,
+                            }
+                        )
+                    self.assertEqual(rc2, 1)
+                    self.assertIn("::error::", buf2.getvalue())
+
+                    route_file = Path(td) / "route.json"
+                    route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+                    buf3 = io.StringIO()
+                    with redirect_stderr(buf3):
+                        rc3 = prepare_config.main(
+                            env={
+                                "ACTION_PATH": str(REPO_ROOT),
+                                "ROUTE_FILE": str(route_file),
+                                "RUNNER_TEMP": td,
+                                "ENGINE": bad_engine,
+                            }
+                        )
+                    self.assertEqual(rc3, 1)
+                    self.assertIn("::error::", buf3.getvalue())
+
+        # Unset ENGINE defaults to opencode.
+        self.assertEqual(harness.validate_engine(None), "opencode")
+        self.assertEqual(harness.engine_from_env({}), "opencode")
 
     def test_kernel_warnings_forwarded_to_job_log_and_step_summary(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1652,9 +1925,10 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
             stub_bytes = _make_stub_harness_binary(
                 launch_log,
                 exit_code=1,
+                stdout_lines=[f"child stdout leaked {secret_token}"],
                 stderr_lines=[
                     f"bytemark-review: warning: failed with secret {secret_token}",
-                    "fatal: provider unreachable",
+                    f"fatal: provider unreachable with key {secret_token}",
                 ],
             )
             (action_copy / "bytemark" / "harness-pin.json").write_text(
@@ -1675,8 +1949,9 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
 
             server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
-                buf = io.StringIO()
-                with redirect_stderr(buf):
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
                     rc = harness.main_run(
                         env={
                             "ACTION_PATH": str(action_copy),
@@ -1701,6 +1976,16 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
             self.assertNotIn("out-dir", outputs)
             self.assertFalse((run_dir / "result.json").exists())
             self.assertFalse((run_dir / "out" / "result.json").exists())
+
+            # Finding 6: secret must be redacted BEFORE printing to stdout/stderr or writing harness.err.
+            self.assertNotIn(secret_token, out_buf.getvalue())
+            self.assertIn("***", out_buf.getvalue())
+            self.assertNotIn(secret_token, err_buf.getvalue())
+            self.assertIn("***", err_buf.getvalue())
+            original_err = (run_dir / "harness.err").read_text(encoding="utf-8")
+            self.assertNotIn(secret_token, original_err)
+            self.assertIn("***", original_err)
+
             summary_text = summary.read_text(encoding="utf-8")
             self.assertIn("failed with secret", summary_text)
             self.assertNotIn(secret_token, summary_text)
@@ -1715,6 +2000,329 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
             err_redacted = (Path(collected_dir) / "harness.err").read_text(encoding="utf-8")
             self.assertNotIn(secret_token, err_redacted)
             self.assertIn("***", err_redacted)
+
+
+class TestDownloaderRedirectAndSizeBounds(unittest.TestCase):
+    """Findings 3 & 4: per-hop redirect validation and bounded download size with cleanup."""
+
+    def test_redirect_from_127_0_0_1_to_localhost_rejected_before_second_request(self) -> None:
+        target_hits: list[str] = []
+
+        class _TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                target_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "4")
+                self.end_headers()
+                self.wfile.write(b"evil")
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+        target_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
+        target_port = target_server.server_address[1]
+        threading.Thread(target=target_server.serve_forever, daemon=True).start()
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{target_port}/hijacked")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+        redir_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        redir_port = redir_server.server_address[1]
+        threading.Thread(target=redir_server.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                dest = Path(td) / "asset.bin"
+                with self.assertRaises(harness.HarnessError):
+                    harness._download_file(f"http://127.0.0.1:{redir_port}/harness-v0.1.0/asset", dest)
+                self.assertEqual(target_hits, [], "Target server must NEVER receive a request after rejected redirect")
+                self.assertFalse(dest.exists())
+        finally:
+            redir_server.shutdown()
+            redir_server.server_close()
+            target_server.shutdown()
+            target_server.server_close()
+
+    def test_production_url_and_redirect_host_validation(self) -> None:
+        for allowed in (
+            "https://github.com/Bytefloww1013/ByteMark/releases/download/harness-v0.1.0/bytemark-review-linux-x64",
+            "https://objects.githubusercontent.com/github-production-release-asset/foo",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/foo",
+            "https://github-releases.githubusercontent.com/1234/foo",
+        ):
+            harness._validate_download_url(allowed, loopback_origin=None)
+
+        for rejected in (
+            "http://github.com/Bytefloww1013/ByteMark/releases/download/harness-v0.1.0/asset",
+            "https://evil.example.com/asset",
+            "https://user:pass@github.com/Bytefloww1013/ByteMark/releases/download/harness-v0.1.0/asset",
+            "file:///etc/passwd",
+        ):
+            with self.subTest(url=rejected):
+                with self.assertRaises(harness.HarnessError):
+                    harness._validate_download_url(rejected, loopback_origin=None)
+
+    def test_oversized_response_without_content_length_fails_and_deletes_temp_file(self) -> None:
+        payload = b"X" * 8192
+
+        class _StreamHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                # Deliberately omit Content-Length to exercise the streaming byte counter.
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StreamHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                pin_dir = tmp / "action"
+                (pin_dir / "bytemark").mkdir(parents=True)
+                target_key = harness.platform_target()
+                asset_name = f"bytemark-review-{target_key}"
+                (pin_dir / "bytemark" / "harness-pin.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "0.1.0",
+                            "tag": "harness-v0.1.0",
+                            "targets": {target_key: {"asset": asset_name, "sha256": hashlib.sha256(payload).hexdigest()}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dest_dir = tmp / "bin"
+                with self.assertRaises(harness.HarnessError) as ctx:
+                    harness.fetch_verified(
+                        pin_dir,
+                        dest_dir,
+                        env={harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}"},
+                        max_bytes=1024,
+                    )
+                self.assertIn("exceeded", str(ctx.exception))
+                self.assertEqual(list(dest_dir.iterdir()), [], "Partial download temp file must be removed")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+@unittest.skipUnless(
+    os.environ.get("BYTEMARK_HARNESS_CARGO_TESTS") == "1",
+    "Set BYTEMARK_HARNESS_CARGO_TESTS=1 to build and verify real bytemark-review binaries",
+)
+class TestRealBinaryCompatibility(unittest.TestCase):
+    """Findings 1 & 2: verify full Action CLI + action-inputs variants against real default & test-provider binaries."""
+
+    @staticmethod
+    def _cargo_target_dir() -> Path:
+        env_dir = os.environ.get("CARGO_TARGET_DIR")
+        if env_dir:
+            return Path(env_dir)
+        return REPO_ROOT / "harness" / "target"
+
+    def test_default_binary_accepts_full_action_command_and_all_action_inputs_variants(self) -> None:
+        cargo_env = dict(os.environ)
+        subprocess.run(
+            ["cargo", "build", "--locked", "--manifest-path", str(REPO_ROOT / "harness" / "Cargo.toml"), "--bin", "bytemark-review"],
+            env=cargo_env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        built_bin = self._cargo_target_dir() / "debug" / "bytemark-review"
+        self.assertTrue(built_bin.is_file(), f"Missing default binary at {built_bin}")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            default_bin = tmp / "bytemark-review-default"
+            shutil.copy2(built_bin, default_bin)
+
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "compat@example.invalid")
+            _git(repo, "config", "user.name", "Compat")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: head")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            base_route: dict[str, Any] = {
+                "skip": False,
+                "primary_workflow": "feature",
+                "door": "two-way-door",
+                "model_tier": "default",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "pr_author": "trusted",
+                "pr_from": "same-repo",
+            }
+            variants: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+                "defaults": ({"allow_bash": True}, base_route),
+                "openai_override": ({"allow_bash": True, "primary_override": "openai/gpt-5#high"}, base_route),
+                "builtin_only": (
+                    {
+                        "allow_bash": True,
+                        "default_model": "opencode-go/glm-5.3#max",
+                        "critical_model": "opencode-go/glm-5.3#max",
+                        "light_model": "opencode-go/muse-ember-1.1-free#max",
+                        "default_fallback": "opencode-go/muse-spark-1.3-contributor#xhigh",
+                        "critical_fallback": "opencode-go/glm-5.3#max",
+                        "last_fallback": "opencode/deepseek-v4.1-flash-free#max",
+                    },
+                    base_route,
+                ),
+                "allow_bash_false": ({"allow_bash": False}, base_route),
+                "with_pr_flags": ({"allow_bash": False}, {**base_route, "pr_number": 42, "repository": "o/r"}),
+            }
+
+            for name, (inputs_kwargs, route_data) in variants.items():
+                with self.subTest(variant=name):
+                    vdir = tmp / name
+                    vdir.mkdir()
+                    route_file = vdir / "route.json"
+                    route_file.write_text(json.dumps(route_data), encoding="utf-8")
+                    inputs_path, _ = harness.write_action_inputs(vdir / "cfg", **inputs_kwargs)
+                    cmd, pass_gh = harness.build_harness_command(
+                        default_bin,
+                        route_file=route_file,
+                        action_path=REPO_ROOT,
+                        action_inputs_file=inputs_path,
+                        out_dir=vdir / "out",
+                        attempt_summary_file=vdir / "attempt-summary.md",
+                        repo_root=repo,
+                        route_data=route_data,
+                    )
+                    run_env = {
+                        "PATH": os.environ.get("PATH", ""),
+                        "HOME": str(vdir),
+                        "HTTPS_PROXY": "http://127.0.0.1:1",
+                        "ALL_PROXY": "http://127.0.0.1:1",
+                    }
+                    if pass_gh:
+                        run_env["GH_TOKEN"] = "ghs_dummy_compat_token"
+                    proc = subprocess.run(
+                        cmd,
+                        env=run_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertNotEqual(
+                        proc.returncode,
+                        2,
+                        f"Default binary rejected CLI/config/provider/bundle for {name}:\n{proc.stderr}",
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    if name == "allow_bash_false":
+                        self.assertNotIn("bubblewrap", proc.stderr)
+
+    def test_test_provider_allow_bash_false_records_operator_denial_and_normalizes_to_risk_3(self) -> None:
+        cargo_env = dict(os.environ)
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--manifest-path",
+                str(REPO_ROOT / "harness" / "Cargo.toml"),
+                "--features",
+                "test-provider",
+                "--bin",
+                "bytemark-review",
+            ],
+            env=cargo_env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        built_bin = self._cargo_target_dir() / "debug" / "bytemark-review"
+        self.assertTrue(built_bin.is_file(), f"Missing test-provider binary at {built_bin}")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "fake@example.invalid")
+            _git(repo, "config", "user.name", "Fake")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: head")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            route_data = {
+                "skip": False,
+                "primary_workflow": "feature",
+                "door": "one-way-door",
+                "model_tier": "default",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "pr_author": "trusted",
+                "pr_from": "same-repo",
+            }
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(route_data), encoding="utf-8")
+            inputs_path, _ = harness.write_action_inputs(tmp / "cfg", allow_bash=False, timeout_minutes="17")
+
+            raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
+            block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
+            answer_file = tmp / "answer.md"
+            answer_file.write_text(
+                f"## Summary\n\nLooks good.\n\n```opencode-review-result\n{json.dumps(block_only)}\n```\n",
+                encoding="utf-8",
+            )
+
+            out_dir = tmp / "out"
+            cmd, _ = harness.build_harness_command(
+                built_bin,
+                route_file=route_file,
+                action_path=REPO_ROOT,
+                action_inputs_file=inputs_path,
+                out_dir=out_dir,
+                attempt_summary_file=tmp / "attempt-summary.md",
+                repo_root=repo,
+                route_data=route_data,
+            )
+            cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
+            proc = subprocess.run(
+                cmd,
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["shell"], {"state": "denied", "reason": "operator"})
+            normalized = harness.normalize_harness_result(result, door="one-way-door")
+            self.assertEqual(normalized["merge_risk"], 3)
+            self.assertEqual(normalized["verdict"], "MERGE_WITH_CAUTION")
 
 
 if __name__ == "__main__":

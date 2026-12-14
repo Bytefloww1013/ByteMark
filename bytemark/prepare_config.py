@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from bytemark import common, post_review, sandbox
+from bytemark import common, harness, post_review, sandbox
 
 DENIED_BASH_PATTERNS: tuple[str, ...] = (
     "git push*",
@@ -335,7 +335,11 @@ def main(env: Mapping[str, str] | None = None) -> int:
     allow_unsandboxed = common.env_bool(source, "ALLOW_UNSANDBOXED_BASH", False)
     allow_web_tools = common.env_bool(source, "ALLOW_WEB_TOOLS", False)
     repo_root = common.env_str(source, "REPO_ROOT", ".")
-    engine = common.env_str(source, "ENGINE", "opencode") or "opencode"
+    try:
+        engine = harness.engine_from_env(source)
+    except ValueError as exc:
+        common.error(str(exc))
+        return 1
 
     if allow_web_tools and engine != "harness":
         common.warn(
