@@ -71,6 +71,13 @@ impl Secrets {
         self.values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     }
 
+    /// Whether `bytes` contain any held value, compared byte for byte.
+    pub(crate) fn found_in(&self, bytes: &[u8]) -> bool {
+        self.values
+            .iter()
+            .any(|value| contains_bytes(bytes, value.as_bytes()))
+    }
+
     /// `text` with every secret value replaced by [`REDACTED`].
     ///
     /// Every match is found in the original text, and overlapping matches become one marker. The
@@ -130,6 +137,14 @@ impl fmt::Debug for Secrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Secrets({} values)", self.values.len())
     }
+}
+
+/// Whether `needle`, which is not empty, occurs in `haystack`.
+pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 /// Cuts `text` to at most `limit` bytes at a UTF-8 character boundary. Returns the bytes cut.

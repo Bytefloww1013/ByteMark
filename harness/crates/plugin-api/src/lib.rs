@@ -1242,23 +1242,87 @@ impl fmt::Debug for ContextPackCtx {
     }
 }
 
-/// The context of a sink call: the output directory that the kernel was given. It never holds a
-/// token value.
+/// Why the kernel denied the shell for a run. The tokens match `ShellDenial` in
+/// `bytemark/sandbox.py`, which the ByteMark Action reads.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellDenial {
+    /// The operator layer turned the shell off.
+    Operator,
+    /// Repo config turned the shell off.
+    RepoConfig,
+    /// The sandbox could not start for this run.
+    Sandbox,
+}
+
+impl ShellDenial {
+    /// The reason token: `operator`, `repo-config` or `sandbox`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShellDenial::Operator => "operator",
+            ShellDenial::RepoConfig => "repo-config",
+            ShellDenial::Sandbox => "sandbox",
+        }
+    }
+}
+
+impl fmt::Display for ShellDenial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The run's shell as the kernel decided it: on, or denied with one reason. A sink takes it from
+/// [`SinkCtx`], never from the model's output.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellState {
+    On,
+    Denied(ShellDenial),
+}
+
+impl ShellState {
+    /// The state token: `on` or `denied`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShellState::On => "on",
+            ShellState::Denied(_) => "denied",
+        }
+    }
+
+    /// The denial reason, or `None` when the shell is on.
+    pub fn reason(self) -> Option<ShellDenial> {
+        match self {
+            ShellState::On => None,
+            ShellState::Denied(reason) => Some(reason),
+        }
+    }
+}
+
+/// The context of a sink call: the output directory that the kernel was given and the run's
+/// shell state. It never holds a token value.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct SinkCtx {
     out_dir: PathBuf,
+    shell: ShellState,
 }
 
 impl SinkCtx {
-    pub fn new(out_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(out_dir: impl Into<PathBuf>, shell: ShellState) -> Self {
         SinkCtx {
             out_dir: out_dir.into(),
+            shell,
         }
     }
 
     pub fn out_dir(&self) -> &Path {
         &self.out_dir
+    }
+
+    /// The run's shell state, as the kernel recorded it.
+    pub fn shell(&self) -> ShellState {
+        self.shell
     }
 }
 

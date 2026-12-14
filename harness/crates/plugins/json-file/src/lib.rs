@@ -1,5 +1,6 @@
 //! The `json-file` sink. It writes `result.json`, the result block's keys plus
-//! `schema_version: 1`, and `review-body.md`, the model's Markdown without the result block.
+//! `schema_version: 1` and the kernel's `shell` state, and `review-body.md`, the model's Markdown
+//! without the result block.
 //!
 //! The sink never replaces a file: an output directory that already holds either name is
 //! refused, so each review needs a fresh one. An existing empty directory is fine, and other
@@ -9,8 +10,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use plugin_api::{API_VERSION, BoxFuture, Manifest, Plugin, PluginError, Review, Sink, SinkCtx};
-use serde_json::Value;
+use plugin_api::{
+    API_VERSION, BoxFuture, Manifest, Plugin, PluginError, Review, ShellState, Sink, SinkCtx,
+};
+use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 
 pub const ID: &str = "json-file";
@@ -18,6 +21,9 @@ pub const RESULT_FILE: &str = "result.json";
 pub const BODY_FILE: &str = "review-body.md";
 /// The version of the `result.json` format. The shared block schema does not list it.
 pub const SCHEMA_VERSION: u64 = 1;
+/// The `result.json` key that holds the kernel's shell state. The shared block schema does not
+/// list it, because the model never writes it.
+pub const SHELL_KEY: &str = "shell";
 
 pub struct JsonFileSink {
     manifest: Manifest,
@@ -43,8 +49,19 @@ impl Plugin for JsonFileSink {
     }
 }
 
-/// The JSON object that `result.json` holds.
-pub fn result_document(review: &Review) -> Result<Value, PluginError> {
+/// The `shell` value: `{"state": "on"}`, or `{"state": "denied", "reason": <reason>}`.
+pub fn shell_value(shell: ShellState) -> Value {
+    let mut object = Map::new();
+    object.insert("state".to_string(), Value::from(shell.as_str()));
+    if let Some(reason) = shell.reason() {
+        object.insert("reason".to_string(), Value::from(reason.as_str()));
+    }
+    Value::Object(object)
+}
+
+/// The JSON object that `result.json` holds. The kernel's `shell` state replaces any key of that
+/// name in the result, so the model's output never sets it.
+pub fn result_document(review: &Review, shell: ShellState) -> Result<Value, PluginError> {
     let mut value = serde_json::to_value(&review.result)
         .map_err(|e| PluginError::BadResult(format!("cannot encode the review result: {e}")))?;
     let Some(object) = value.as_object_mut() else {
@@ -53,6 +70,7 @@ pub fn result_document(review: &Review) -> Result<Value, PluginError> {
         ));
     };
     object.insert("schema_version".to_string(), Value::from(SCHEMA_VERSION));
+    object.insert(SHELL_KEY.to_string(), shell_value(shell));
     Ok(value)
 }
 
@@ -99,8 +117,8 @@ fn publish(file: NamedTempFile, path: &Path) -> Result<(), PluginError> {
 
 /// Stage both files before publishing either. Publish the result last so an interrupted
 /// write cannot leave a partial result under the name that the Action reads.
-fn write_files(out_dir: &Path, review: &Review) -> Result<(), PluginError> {
-    let document = result_document(review)?;
+fn write_files(out_dir: &Path, review: &Review, shell: ShellState) -> Result<(), PluginError> {
+    let document = result_document(review, shell)?;
     let mut json = serde_json::to_string(&document)
         .map_err(|e| PluginError::BadResult(format!("cannot encode the review result: {e}")))?;
     json.push('\n');
@@ -120,7 +138,7 @@ impl Sink for JsonFileSink {
         ctx: &'a SinkCtx,
         review: &'a Review,
     ) -> BoxFuture<'a, Result<(), PluginError>> {
-        Box::pin(async move { write_files(ctx.out_dir(), review) })
+        Box::pin(async move { write_files(ctx.out_dir(), review, ctx.shell()) })
     }
 }
 
@@ -155,7 +173,7 @@ mod tests {
         // `result.json` appears after that check.
         let dir = scratch("rollback");
         fs::write(dir.join(RESULT_FILE), "earlier").unwrap();
-        let err = write_files(&dir, &review()).unwrap_err();
+        let err = write_files(&dir, &review(), ShellState::On).unwrap_err();
         assert!(
             err.message().contains("Use a fresh output directory"),
             "{err}"
@@ -172,10 +190,36 @@ mod tests {
     fn an_existing_body_is_kept_and_no_result_is_written() {
         let dir = scratch("body");
         fs::write(dir.join(BODY_FILE), "earlier").unwrap();
-        assert!(write_files(&dir, &review()).is_err());
+        assert!(write_files(&dir, &review(), ShellState::On).is_err());
         assert_eq!(names(&dir), [BODY_FILE]);
         assert_eq!(fs::read_to_string(dir.join(BODY_FILE)).unwrap(), "earlier");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_shell_state_sits_beside_schema_version_in_every_state() {
+        use plugin_api::ShellDenial;
+        use serde_json::json;
+        let cases = [
+            (ShellState::On, json!({"state": "on"})),
+            (
+                ShellState::Denied(ShellDenial::Operator),
+                json!({"state": "denied", "reason": "operator"}),
+            ),
+            (
+                ShellState::Denied(ShellDenial::RepoConfig),
+                json!({"state": "denied", "reason": "repo-config"}),
+            ),
+            (
+                ShellState::Denied(ShellDenial::Sandbox),
+                json!({"state": "denied", "reason": "sandbox"}),
+            ),
+        ];
+        for (shell, expected) in cases {
+            let document = result_document(&review(), shell).unwrap();
+            assert_eq!(document["schema_version"], json!(SCHEMA_VERSION));
+            assert_eq!(document[SHELL_KEY], expected, "{shell:?}");
+        }
     }
 
     #[test]

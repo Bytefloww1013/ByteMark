@@ -1,7 +1,9 @@
 //! `RepoLayer::from_text` labels any text as the base commit's repo config, so only tests may
-//! call it: it exists under `cfg(test)` or the kernel's `test-support` feature, and only the
-//! kernel's own dev-dependency turns that feature on. A release build of the binary has no
-//! route around the commit that `Operator::read_repo` selects.
+//! call it: it exists under `cfg(test)` or the kernel's `test-support` feature, and only a
+//! dev-dependency turns that feature on: the kernel's own, and the binary crate's for its
+//! in-process FF-0003-11 case. Cargo never builds a dev-dependency's features into a default
+//! build, and CI checks the binary's feature tree for `test-support`. A release build of the
+//! binary has no route around the commit that `Operator::read_repo` selects.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,11 +58,12 @@ fn from_text_exists_only_for_tests() {
 }
 
 #[test]
-fn only_the_kernel_dev_dependency_turns_on_test_support() {
+fn only_a_dev_dependency_turns_on_test_support() {
     let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .canonicalize()
         .unwrap();
     let harness = kernel.join("../..").canonicalize().unwrap();
+    let binary = harness.join("crates/bytemark-review/Cargo.toml");
     let mut all = Vec::new();
     manifests(&harness, &mut all);
     let mut offenders = Vec::new();
@@ -70,8 +73,9 @@ fn only_the_kernel_dev_dependency_turns_on_test_support() {
             if !lines.iter().any(|line| line.contains("test-support")) {
                 continue;
             }
-            let allowed = path == kernel.join("Cargo.toml")
-                && (header == "[features]" || header == "[dev-dependencies]");
+            let allowed = (path == kernel.join("Cargo.toml")
+                && (header == "[features]" || header == "[dev-dependencies]"))
+                || (path == binary && header == "[dev-dependencies]");
             if !allowed {
                 offenders.push(format!("{} {header}", path.display()));
             }

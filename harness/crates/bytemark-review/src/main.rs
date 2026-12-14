@@ -759,6 +759,9 @@ fn run(
             repo.as_ref().and_then(|(_, layer)| layer.clone()),
         )
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
+    let granted_env = config
+        .granted_env(|name| std::env::var_os(name), secrets)
+        .map_err(|e| invalid(format!("invalid config: {e}")))?;
     print_config(log, secrets, &config, &setup.registry);
     let mut registry = review_kernel::active(setup.registry, &config);
     if !observers_on(args) {
@@ -778,6 +781,7 @@ fn run(
             .with_run_deadline(run_started + config.run_time.value.as_std())
             .with_output_bound(shell_bound)
             .with_harness_private_paths(harness_private_paths(args))
+            .with_extra_env(granted_env)
     });
     let sandbox: Option<Arc<dyn SandboxExec>> =
         review_kernel::prepare_shell_sandbox(&mut registry, sandbox_config, secrets, log)
@@ -796,6 +800,7 @@ fn run(
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
         .with_secrets(secrets.clone())
         .with_grants(config.grants())
+        .with_shell_config(&config)
         .with_output_bounds(effective_bounds);
     if let Some((repo, layer)) = &repo {
         let side = layer

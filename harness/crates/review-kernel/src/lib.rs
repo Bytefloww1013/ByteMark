@@ -34,8 +34,8 @@ use plugin_api::{
     API_VERSION, Answer, ConfigSource, ContextPack, ContextPackCtx, Effect, Event, EventError,
     FilterCtx, FindingFilter, Form, GitHubPrReader, Manifest, Observer, PluginError, Point,
     Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewResult,
-    RunStatus, SandboxExec, SendError, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome,
-    ToolOutput,
+    RunStatus, SandboxExec, SendError, ShellDenial, ShellState, Sink, SinkCtx, Source, Tool,
+    ToolCall, ToolCtx, ToolOutcome, ToolOutput,
 };
 
 use bus::Bus;
@@ -184,6 +184,27 @@ pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
         }
     }
     slots.into_iter().flatten().collect()
+}
+
+/// Why config turns the shell off, or `None` when config leaves it on.
+///
+/// Each id keeps the first layer that disabled it, and the operator layers merge before repo
+/// config, so an operator disable names the operator even when repo config disables `shell` too.
+/// Only a disable that repo config alone made names repo config.
+pub fn config_shell_denial(config: &Config) -> Option<ShellDenial> {
+    if config.is_active(PluginKind::Tools, SHELL_TOOL_ID) {
+        return None;
+    }
+    let source = config
+        .sets(PluginKind::Tools)
+        .disable
+        .iter()
+        .find(|(id, _)| id.as_str() == SHELL_TOOL_ID)
+        .map(|(_, source)| source);
+    Some(match source {
+        Some(source) if source.is_repo() => ShellDenial::RepoConfig,
+        _ => ShellDenial::Operator,
+    })
 }
 
 /// Removes the `shell` tool entry from `registry`, if present.
@@ -367,6 +388,7 @@ pub struct Host {
     history: Option<Arc<dyn RepoHistory>>,
     github_pr: Option<Arc<dyn GitHubPrReader>>,
     sandbox: Option<Arc<dyn SandboxExec>>,
+    shell_denial: Option<ShellDenial>,
 }
 
 /// The commits that `run_started` names.
@@ -440,6 +462,7 @@ impl Host {
             history: None,
             github_pr: None,
             sandbox,
+            shell_denial: None,
         };
         for (manifest, entry) in checked {
             let declares_sandboxed_exec = manifest.effects.contains(&Effect::SandboxedExec);
@@ -493,6 +516,30 @@ impl Host {
     pub fn with_grants(mut self, grants: Vec<String>) -> Self {
         self.grants = grants;
         self
+    }
+
+    /// Gives the kernel the reason, if any, that config turned the shell off, so sinks get the
+    /// operator or repo-config reason.
+    pub fn with_shell_config(mut self, config: &Config) -> Self {
+        self.shell_denial = config_shell_denial(config);
+        self
+    }
+
+    /// The run's shell state. The shell is on only when the host holds a sandbox handle and loaded
+    /// the built-in `shell` tool that declares `sandboxed-exec`. Otherwise it is denied, for the
+    /// reason config gave, or because the sandbox could not start.
+    pub fn shell_state(&self) -> ShellState {
+        let on = self.sandbox.is_some()
+            && self.tools.iter().any(|tool| {
+                tool.id == SHELL_TOOL_ID
+                    && tool.form == Form::BuiltIn
+                    && tool.declares_sandboxed_exec
+            });
+        if on {
+            ShellState::On
+        } else {
+            ShellState::Denied(self.shell_denial.unwrap_or(ShellDenial::Sandbox))
+        }
     }
 
     /// Gives the kernel the effective output bound in bytes for each configured tool. Any tool not
@@ -705,7 +752,7 @@ impl Host {
             bus.emit(|full| Event::finding_produced(finding, full));
         }
         let review = Review::new(strip_result_block(&answer.text), result);
-        let ctx = SinkCtx::new(out_dir);
+        let ctx = SinkCtx::new(out_dir, self.shell_state());
         for sink in &self.sinks {
             block_on(sink.plugin.write(&ctx, &review)).map_err(|error| RunError::Plugin {
                 plugin: sink.id.clone(),

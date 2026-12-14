@@ -12,6 +12,7 @@
 //! - `providers`, `grants`, `require` and `repo-config-source` are errors in repo config.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fmt::Display;
 
 use super::catalog::Catalog;
@@ -24,6 +25,7 @@ use super::{
     ConfigError, DEFAULT_OUTPUT_BOUND, DEFAULT_SHELL_COMMAND_TIMEOUT,
     DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, Source,
 };
+use crate::secrets::{Secrets, contains_bytes};
 
 /// A value and the source that set it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +197,64 @@ impl Config {
     /// value. `run_started` reports them.
     pub fn grants(&self) -> Vec<String> {
         self.active_grants().map(|(name, _)| name).collect()
+    }
+
+    /// Each `grants.env-allowlist` name with its value from `lookup`, once, for the shell sandbox's
+    /// environment. Call it before sandbox setup. The loader has already refused secret,
+    /// credential, token and fixed sandbox names; this checks the values. A name that `lookup`
+    /// does not find is unset in the harness process and is left out. Each of these is an error
+    /// that names the list entry and never the value:
+    ///
+    /// - a value that contains a nonempty value in `secrets` (the held credentials) or the
+    ///   nonempty value of a GitHub or runner token that `lookup` finds, compared byte for byte;
+    /// - a value that is not UTF-8, since the sandbox passes only UTF-8 values.
+    ///
+    /// Nothing else receives these values.
+    pub fn granted_env(
+        &self,
+        lookup: impl Fn(&str) -> Option<OsString>,
+        secrets: &Secrets,
+    ) -> Result<Vec<(String, String)>, ConfigError> {
+        let allow = &self.env_allowlist;
+        let tokens: Vec<OsString> = TOKEN_NAMES
+            .iter()
+            .filter_map(|name| lookup(name))
+            .filter(|value| !value.is_empty())
+            .collect();
+        let mut seen = HashSet::new();
+        let mut env = Vec::new();
+        for (i, name) in allow.value.iter().enumerate() {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            let Some(value) = lookup(name.as_str()) else {
+                continue;
+            };
+            let refuse = |reason: &str| {
+                ConfigError::at(
+                    &allow.source,
+                    format!("grants.env-allowlist[{i}]"),
+                    format!(
+                        "the value of `{name}` {reason}; change the value or remove `{name}` from this list"
+                    ),
+                )
+            };
+            let bytes = value.as_encoded_bytes();
+            if secrets.found_in(bytes)
+                || tokens
+                    .iter()
+                    .any(|token| contains_bytes(bytes, token.as_encoded_bytes()))
+            {
+                return Err(refuse(
+                    "contains a provider credential or a GitHub or runner token, and no grant passes a secret into the shell sandbox",
+                ));
+            }
+            let value = value.into_string().map_err(|_| {
+                refuse("is not valid UTF-8, and the shell sandbox passes only UTF-8 values")
+            })?;
+            env.push((name.as_str().to_string(), value));
+        }
+        Ok(env)
     }
 
     /// One warning for each active grant: each granted environment variable, and each grant that
@@ -684,26 +744,33 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
         || name.ends_with("_KEY_ID")
 }
 
-/// `grants.env-allowlist` may not name a credential binding, a GitHub or runner token, or a name
-/// that the secret-name rule matches. v1 has no override.
+/// The keys that the shell sandbox sets itself, after the granted variables, in
+/// `sandbox::build_shell_env`. A grant of one would never reach the sandbox.
+pub(crate) const SANDBOX_FIXED_ENV: &[&str] =
+    &["PATH", "HOME", "TMPDIR", "USER", "GIT_CONFIG_NOSYSTEM"];
+
+/// `grants.env-allowlist` may not name a credential binding, a GitHub or runner token, a name
+/// that the secret-name rule matches, or a key that the sandbox sets itself. v1 has no override.
 fn check_env_allowlist(config: &Config, credential_envs: &[EnvName]) -> Result<(), ConfigError> {
+    const NO_SECRET: &str = "and no grant passes a secret into the shell sandbox";
     let allow = &config.env_allowlist;
     for (i, name) in allow.value.iter().enumerate() {
         let reason = if credential_envs.contains(name) {
-            "is the `credential-env` of a provider in the operator layer"
+            format!("is the `credential-env` of a provider in the operator layer, {NO_SECRET}")
         } else if TOKEN_NAMES.contains(&name.as_str()) {
-            "is a GitHub or runner token"
+            format!("is a GitHub or runner token, {NO_SECRET}")
         } else if is_secret_name(name.as_str()) {
-            "matches the secret-name rule"
+            format!("matches the secret-name rule, {NO_SECRET}")
+        } else if SANDBOX_FIXED_ENV.contains(&name.as_str()) {
+            "is a key that the shell sandbox sets itself, so its value would never reach the sandbox"
+                .to_string()
         } else {
             continue;
         };
         return Err(ConfigError::at(
             &allow.source,
             format!("grants.env-allowlist[{i}]"),
-            format!(
-                "`{name}` {reason}, and no grant passes a secret into the shell sandbox; remove it from this list"
-            ),
+            format!("`{name}` {reason}; remove it from this list"),
         ));
     }
     Ok(())
@@ -745,5 +812,22 @@ mod tests {
         for name in TOKEN_NAMES {
             assert!(EnvName::try_from(name.to_string()).is_ok(), "{name}");
         }
+    }
+
+    /// The fixed keys must be the keys that the sandbox sets after the granted variables, even
+    /// with a grant of each one and an empty host environment.
+    #[test]
+    fn the_fixed_sandbox_keys_match_the_sandbox_environment() {
+        let grants: Vec<(String, String)> = SANDBOX_FIXED_ENV
+            .iter()
+            .map(|key| (key.to_string(), "granted".to_string()))
+            .collect();
+        let env =
+            crate::sandbox::build_shell_env(&BTreeMap::<String, String>::new(), &[], &grants, &[]);
+        let set: Vec<&str> = env.keys().map(String::as_str).collect();
+        let mut fixed = SANDBOX_FIXED_ENV.to_vec();
+        fixed.sort_unstable();
+        assert_eq!(set, fixed);
+        assert!(env.values().all(|value| value != "granted"), "{env:?}");
     }
 }

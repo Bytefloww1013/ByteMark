@@ -1,5 +1,6 @@
 //! Runs the real `bytemark-review` binary on the fake provider.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -117,6 +118,7 @@ fn a_review_writes_the_result_and_the_body() {
     let block: Value = serde_json::from_str(GOOD_BLOCK).unwrap();
     let mut without_version = result.as_object().unwrap().clone();
     without_version.remove("schema_version");
+    without_version.remove("shell");
     assert_eq!(
         Value::Object(without_version),
         block,
@@ -132,11 +134,46 @@ fn the_sink_output_passes_the_shared_schema_and_carries_schema_version_1() {
         serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
             .unwrap();
 
-    // The shared schema describes only the model's block, so `schema_version` is checked alone.
+    // The shared schema describes only the model's block, so `schema_version` and `shell` are
+    // checked alone.
     assert_eq!(result["schema_version"], Value::from(1));
     let mut block = result.as_object().unwrap().clone();
     block.remove("schema_version");
+    block.remove("shell");
     assert_eq!(plugin_schema::validate_block(&Value::Object(block)), Ok(()));
+}
+
+/// The kernel's shell state sits beside `schema_version`, as its own case. A run with no
+/// repository has no checkout for the sandbox, so the kernel records the sandbox reason. The
+/// shared block schema does not list the key, and refuses it in a block.
+#[test]
+fn the_sink_output_carries_the_kernel_shell_state_beside_schema_version() {
+    let run = review(&with_block(GOOD_BLOCK));
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["schema_version"], Value::from(1));
+    assert_eq!(
+        result["shell"],
+        serde_json::json!({"state": "denied", "reason": "sandbox"})
+    );
+
+    let schema: Value = serde_json::from_str(
+        &fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../schemas/review-result.schema.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        schema["properties"].get("shell").is_none(),
+        "the shared result-block schema must not list `shell`"
+    );
+    let mut block = result.as_object().unwrap().clone();
+    block.remove("schema_version");
+    assert!(plugin_schema::validate_block(&Value::Object(block)).is_err());
 }
 
 #[test]
@@ -148,7 +185,11 @@ fn a_minimal_block_keeps_only_its_own_keys() {
             .unwrap();
     assert_eq!(
         result,
-        serde_json::json!({"merge_risk": 1, "schema_version": 1})
+        serde_json::json!({
+            "merge_risk": 1,
+            "schema_version": 1,
+            "shell": {"state": "denied", "reason": "sandbox"}
+        })
     );
 }
 
@@ -528,6 +569,12 @@ fn add_config(cmd: &mut Command, dir: &Path, files: &[(&str, &str, &str)]) {
 
 /// Runs a review with config files. Each `(flag, name, text)` writes `name` beside the output.
 fn review_with_config(files: &[(&str, &str, &str)], env: &[(&str, &str)]) -> Run {
+    let env: Vec<(&str, &OsStr)> = env.iter().map(|(k, v)| (*k, OsStr::new(v))).collect();
+    review_with_config_os(files, &env)
+}
+
+/// [`review_with_config`] with environment values that need not be UTF-8.
+fn review_with_config_os(files: &[(&str, &str, &str)], env: &[(&str, &OsStr)]) -> Run {
     let dir = scratch();
     let out = dir.join("out");
     let answer = dir.join("answer.md");
@@ -850,6 +897,10 @@ fn a_grant_of_a_secret_or_token_name_fails_with_its_index() {
             "[RUST_LOG, OWN_BINDING]",
             "is the `credential-env` of a provider",
         ),
+        (
+            "[RUST_LOG, HOME]",
+            "`HOME` is a key that the shell sandbox sets itself",
+        ),
     ] {
         let operator = format!(
             "version: 1\nproviders:\n  - id: x\n    origin: https://example.test\n    credential-env: OWN_BINDING\ngrants:\n  env-allowlist: {grant}\n"
@@ -866,6 +917,32 @@ fn a_grant_of_a_secret_or_token_name_fails_with_its_index() {
         assert!(stderr.contains(reason), "{stderr}");
         run.assert_wrote_nothing();
     }
+}
+
+/// An unset granted name is left out and the review runs. A granted value that is not UTF-8
+/// fails the run before the review, names the entry and never shows the value.
+#[cfg(unix)]
+#[test]
+fn a_granted_value_that_is_not_utf8_fails_and_an_unset_name_is_left_out() {
+    use std::os::unix::ffi::OsStrExt;
+
+    const OPERATOR: &str = "version: 1\ngrants:\n  env-allowlist: [NOT_SET_HERE, RUST_LOG]\n";
+    let config = [("--operator-config", "operator.yaml", OPERATOR)];
+    let unset = review_with_config(&config, &[]);
+    assert_eq!(unset.code(), Some(0), "{}", unset.stderr());
+
+    let value = OsStr::from_bytes(b"marker-\xff-value");
+    let run = review_with_config_os(&config, &[("RUST_LOG", value)]);
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "operator.yaml (operator layer, operator file): grants.env-allowlist[1]: the value of `RUST_LOG` is not valid UTF-8"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("marker"), "{stderr}");
+    run.assert_wrote_nothing();
 }
 
 #[test]
@@ -1070,10 +1147,25 @@ fn run_started_names_each_active_grant_and_no_value() {
 #[test]
 fn turning_off_usage_log_stops_its_lines_and_leaves_the_review_unchanged() {
     let usage = |run: &Run| lines_with(run, "bytemark-review: usage:");
+    // The review without the kernel's `shell` key, and that key on its own.
     let outputs = |run: &Run| {
-        ["result.json", "review-body.md"].map(|name| fs::read(run.out_dir.join(name)).unwrap())
+        let mut result: Value =
+            serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
+                .unwrap();
+        let shell = result.as_object_mut().unwrap().remove("shell");
+        let body = fs::read_to_string(run.out_dir.join("review-body.md")).unwrap();
+        (result, body, shell)
     };
-    let (on, on_events) = review_with_events(&with_block(GOOD_BLOCK), &[], &[]);
+    // Both runs pass the same repo config, so both get a checkout (`--repo`) and the same
+    // shell sandbox setup: the operator disable is the only input that differs. A run with no
+    // checkout drops the shell before setup, so it would record the shell as denied while a
+    // run with one records it on wherever bwrap starts.
+    let repo_enable = (
+        "--repo-config",
+        "repo.yaml",
+        "version: 1\nplugins:\n  observers:\n    enable: [usage-log]\n",
+    );
+    let (on, on_events) = review_with_events(&with_block(GOOD_BLOCK), &[repo_enable], &[]);
     assert_eq!(on.code(), Some(0), "{}", on.stderr());
     assert_eq!(usage(&on).len(), 1, "{}", on.stderr());
     assert!(loaded_plugins(&on_events).contains(&"usage-log".to_string()));
@@ -1087,18 +1179,28 @@ fn turning_off_usage_log_stops_its_lines_and_leaves_the_review_unchanged() {
                 "operator.yaml",
                 "version: 1\nplugins:\n  observers:\n    disable: [usage-log]\n",
             ),
-            (
-                "--repo-config",
-                "repo.yaml",
-                "version: 1\nplugins:\n  observers:\n    enable: [usage-log]\n",
-            ),
+            repo_enable,
         ],
         &[],
     );
     assert_eq!(off.code(), Some(0), "{}", off.stderr());
     assert_eq!(usage(&off), Vec::<String>::new(), "{}", off.stderr());
     assert!(!loaded_plugins(&off_events).contains(&"usage-log".to_string()));
-    assert_eq!(outputs(&off), outputs(&on));
+
+    let (off_result, off_body, off_shell) = outputs(&off);
+    let (on_result, on_body, on_shell) = outputs(&on);
+    let stderrs = format!(
+        "usage-log off stderr:\n{}\nusage-log on stderr:\n{}",
+        off.stderr(),
+        on.stderr()
+    );
+    assert_eq!(off_result, on_result, "result.json differs\n{stderrs}");
+    assert_eq!(off_body, on_body, "review-body.md differs\n{stderrs}");
+    assert_eq!(
+        off_shell, on_shell,
+        "both runs had the same checkout, so the shell state must match: a difference means \
+         sandbox setup gave two results on one machine\n{stderrs}"
+    );
 }
 
 #[test]

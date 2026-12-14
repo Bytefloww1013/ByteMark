@@ -219,6 +219,21 @@ jobs:
             | tee "$RUNNER_TEMP/ff-0003-10.txt"
           [[ $(<"$RUNNER_TEMP/ff-0003-10.txt") == *"test result: ok. 1 passed"* ]]
 
+      - name: Record the kernel's shell state for every sink (FF-0003-11)
+        if: steps.selector.outputs.run == 'true'
+        env:
+          BYTEMARK_REQUIRE_SANDBOX: "1"
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p review-kernel --locked \
+            --test sandbox -- --exact ff_0003_11_the_kernel_records_the_shell_state_for_every_sink \
+            | tee "$RUNNER_TEMP/ff-0003-11-kernel.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-11-kernel.txt") == *"test result: ok. 1 passed"* ]] || exit 1
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --test sandbox -- --exact ff_0003_11_the_json_file_output_carries_the_kernel_shell_state \
+            | tee "$RUNNER_TEMP/ff-0003-11-binary.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-11-binary.txt") == *"test result: ok. 1 passed"* ]]
+
       - name: Check that a default build links no fake provider
         if: steps.selector.outputs.run == 'true'
         run: |
