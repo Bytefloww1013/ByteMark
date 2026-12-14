@@ -2354,3 +2354,61 @@ fn a_sink_sees_the_run_deadline() {
     expect_budget_spent(review_on(&host, false), "deadline-sink");
     assert_eq!(*seen.lock().unwrap(), [false, true]);
 }
+
+#[test]
+fn a_slow_finding_observer_with_no_sinks_fails_the_run_on_expiry() {
+    use plugin_api::{CatalogRow, WireFormat};
+    let answer = answer_with(
+        r#"{"merge_risk":1,"findings":[{"id":"F1","file":"a.rs","severity":"low","title":"T1","summary":"S1."},{"id":"F2","file":"b.rs","severity":"low","title":"T2","summary":"S2."}]}"#,
+    );
+    for chain in [false, true] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::load(vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(Fixture::answering(&answer))),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Observer(Box::new(SlowObserver {
+                    manifest: Manifest::new("slow-finding", API_VERSION, []),
+                    on: "finding_produced",
+                    delay: SHORT_RUN + Duration::from_millis(100),
+                    armed: std::sync::atomic::AtomicBool::new(true),
+                    events: Arc::clone(&events),
+                })),
+            ),
+        ])
+        .unwrap()
+        .with_run_time(SHORT_RUN);
+
+        let request = Request::new("Review this PR.");
+        let result = if chain {
+            let rows = [CatalogRow::new(
+                "custom/model",
+                WireFormat::OpenAiChat,
+                "https://a.test",
+            )];
+            host.review_chain(
+                &rows,
+                Some("fixture-provider"),
+                &request,
+                Path::new("unused"),
+            )
+        } else {
+            host.review("fixture-provider", &request, Path::new("unused"))
+        };
+
+        expect_budget_spent(result.map(|_| ()), "while reporting findings");
+        assert_eq!(
+            count(&events, "finding_produced"),
+            1,
+            "second finding was delivered after expiry (chain: {chain})"
+        );
+        assert_eq!(
+            run_finished_status(&events),
+            Some(RunStatus::BudgetSpent),
+            "chain: {chain}"
+        );
+    }
+}

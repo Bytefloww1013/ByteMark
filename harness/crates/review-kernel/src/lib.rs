@@ -1248,6 +1248,11 @@ impl Host {
         }
         for finding in review.result.findings() {
             bus.emit(|full| Event::finding_produced(finding, full));
+            if deadline_expired(deadline) {
+                return Err(RunError::BudgetSpent(
+                    "run-time budget exceeded while reporting findings".to_string(),
+                ));
+            }
         }
         let ctx = SinkCtx::new(out_dir, self.shell_state()).with_deadline(deadline);
         for sink in &self.sinks {
