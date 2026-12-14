@@ -1013,6 +1013,7 @@ enum Stub {
     Probe,
     PrivateCopy,
     Mounts,
+    Budget,
 }
 
 /// One FF-0003-11 case: the config layers, the stub, and what the kernel must record.
@@ -1150,7 +1151,7 @@ fn run_shell_case(root: &Path, case: &ShellCase) -> ShellCaseRun {
             fs::create_dir_all(&inside).unwrap();
             host_env.insert("RUNNER_TEMP".into(), inside.to_string_lossy().into_owned());
         }
-        Stub::Nothing | Stub::Probe => {}
+        Stub::Nothing | Stub::Probe | Stub::Budget => {}
     }
 
     let invoke_log = dir.join("bwrap-invocations.log");
@@ -1241,9 +1242,13 @@ fn run_shell_case(root: &Path, case: &ShellCase) -> ShellCaseRun {
 
     // The same order as the binary: the config filter, then sandbox setup, then the load.
     let mut registry = review_kernel::active(registry, &config);
-    let sandbox_config = SandboxConfig::new(&repo, NO_CREDENTIALS)
+    let mut sandbox_config = SandboxConfig::new(&repo, NO_CREDENTIALS)
         .with_bwrap_path(&bwrap)
         .with_host_env(host_env);
+    // A run deadline already past: setup fails on the run budget before any bwrap call.
+    if case.stub == Stub::Budget {
+        sandbox_config = sandbox_config.with_run_deadline(Instant::now() - Duration::from_secs(1));
+    }
     let mut log = Vec::new();
     let prepared = prepare_shell_sandbox(
         &mut registry,
@@ -1314,7 +1319,8 @@ impl Observer for CollectingObserver {
 
 /// FF-0003-11, kernel half: an operator disable wins over a repo enable, a repo disable records
 /// repo config, both disables record the operator, and a setup that fails at the probe, the
-/// private copy or the mounts denies the shell for the run with one warning and no fallback.
+/// private copy, the mounts or the run budget denies the shell for the run with one warning and
+/// no fallback.
 /// In every case and with the shell on, the fixture sink gets the kernel's state, never the
 /// model's opposite claim.
 #[test]
@@ -1371,6 +1377,14 @@ fn ff_0003_11_the_kernel_records_the_shell_state_for_every_sink() {
             failure: Some(SetupFailureKind::ProtectedPath),
         },
         ShellCase {
+            name: "run-budget-spent",
+            operator: None,
+            repo: None,
+            stub: Stub::Budget,
+            expected: ShellState::Denied(ShellDenial::Sandbox),
+            failure: Some(SetupFailureKind::Budget),
+        },
+        ShellCase {
             name: "shell-on",
             operator: None,
             repo: None,
@@ -1422,7 +1436,7 @@ fn ff_0003_11_the_kernel_records_the_shell_state_for_every_sink() {
                     // The probe is the one bwrap call.
                     Stub::Probe => (1, 1),
                     // Setup stops before any bwrap call.
-                    Stub::PrivateCopy | Stub::Mounts => (1, 0),
+                    Stub::PrivateCopy | Stub::Mounts | Stub::Budget => (1, 0),
                 };
                 assert_eq!(run.warnings.len(), warnings, "{name}: {:?}", run.warnings);
                 for warning in &run.warnings {
