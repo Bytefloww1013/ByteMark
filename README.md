@@ -281,3 +281,4 @@ cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locke
 python3 harness/scripts/check_crate_graph.py
 BYTEMARK_HARNESS_CARGO_TESTS=1 python3 -m unittest tests.test_harness_crate_graph
 ```
+
