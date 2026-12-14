@@ -620,8 +620,23 @@ fn each_registered_tool_takes_the_shared_ceiling_and_rejects_one_more() {
     let root = fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
     init(&repo);
-    let base = commit(&repo, &[("a.txt", Some("a\n"))], "base");
-    let head = commit(&repo, &[("a.txt", Some("b\n"))], "head");
+    // One change in the middle of 61 lines, so the hunk header shows how much context the kernel
+    // returned.
+    let lines = |middle: &str| {
+        (1..=61)
+            .map(|i| {
+                if i == 31 {
+                    middle.to_string()
+                } else {
+                    format!("line {i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    let base = commit(&repo, &[("a.txt", Some(&lines("old")))], "base");
+    let head = commit(&repo, &[("a.txt", Some(&lines("new")))], "head");
 
     let max_context = plugin_api::MAX_DIFF_CONTEXT_LINES;
     let max_count = plugin_api::MAX_LOG_COUNT;
@@ -678,4 +693,7 @@ fn each_registered_tool_takes_the_shared_ceiling_and_rejects_one_more() {
         let result = run.by_call(&format!("c{i}"));
         assert_eq!(result["status"], *status, "{tool} {arguments}: {result}");
     }
+    // The kernel returned all 20 context lines on each side of line 31.
+    let diff = run.by_call("c0")["result"].as_str().unwrap();
+    assert!(diff.contains("@@ -11,41 +11,41 @@"), "{diff}");
 }
