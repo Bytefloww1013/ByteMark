@@ -1147,10 +1147,25 @@ fn run_started_names_each_active_grant_and_no_value() {
 #[test]
 fn turning_off_usage_log_stops_its_lines_and_leaves_the_review_unchanged() {
     let usage = |run: &Run| lines_with(run, "bytemark-review: usage:");
+    // The review without the kernel's `shell` key, and that key on its own.
     let outputs = |run: &Run| {
-        ["result.json", "review-body.md"].map(|name| fs::read(run.out_dir.join(name)).unwrap())
+        let mut result: Value =
+            serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
+                .unwrap();
+        let shell = result.as_object_mut().unwrap().remove("shell");
+        let body = fs::read_to_string(run.out_dir.join("review-body.md")).unwrap();
+        (result, body, shell)
     };
-    let (on, on_events) = review_with_events(&with_block(GOOD_BLOCK), &[], &[]);
+    // Both runs pass the same repo config, so both get a checkout (`--repo`) and the same
+    // shell sandbox setup: the operator disable is the only input that differs. A run with no
+    // checkout drops the shell before setup, so it would record the shell as denied while a
+    // run with one records it on wherever bwrap starts.
+    let repo_enable = (
+        "--repo-config",
+        "repo.yaml",
+        "version: 1\nplugins:\n  observers:\n    enable: [usage-log]\n",
+    );
+    let (on, on_events) = review_with_events(&with_block(GOOD_BLOCK), &[repo_enable], &[]);
     assert_eq!(on.code(), Some(0), "{}", on.stderr());
     assert_eq!(usage(&on).len(), 1, "{}", on.stderr());
     assert!(loaded_plugins(&on_events).contains(&"usage-log".to_string()));
@@ -1164,18 +1179,28 @@ fn turning_off_usage_log_stops_its_lines_and_leaves_the_review_unchanged() {
                 "operator.yaml",
                 "version: 1\nplugins:\n  observers:\n    disable: [usage-log]\n",
             ),
-            (
-                "--repo-config",
-                "repo.yaml",
-                "version: 1\nplugins:\n  observers:\n    enable: [usage-log]\n",
-            ),
+            repo_enable,
         ],
         &[],
     );
     assert_eq!(off.code(), Some(0), "{}", off.stderr());
     assert_eq!(usage(&off), Vec::<String>::new(), "{}", off.stderr());
     assert!(!loaded_plugins(&off_events).contains(&"usage-log".to_string()));
-    assert_eq!(outputs(&off), outputs(&on));
+
+    let (off_result, off_body, off_shell) = outputs(&off);
+    let (on_result, on_body, on_shell) = outputs(&on);
+    let stderrs = format!(
+        "usage-log off stderr:\n{}\nusage-log on stderr:\n{}",
+        off.stderr(),
+        on.stderr()
+    );
+    assert_eq!(off_result, on_result, "result.json differs\n{stderrs}");
+    assert_eq!(off_body, on_body, "review-body.md differs\n{stderrs}");
+    assert_eq!(
+        off_shell, on_shell,
+        "both runs had the same checkout, so the shell state must match: a difference means \
+         sandbox setup gave two results on one machine\n{stderrs}"
+    );
 }
 
 #[test]
