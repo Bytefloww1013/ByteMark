@@ -3,25 +3,72 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
+
+use crate::config::escape;
 
 /// What a secret value becomes in event text and in the run log.
 pub const REDACTED: &str = "[REDACTED]";
 
-/// The secret values that the kernel holds, such as provider keys. Only the kernel holds them:
-/// no plugin context carries one.
+/// The secret values that the kernel holds, such as provider keys and the GitHub token. Only the
+/// kernel holds them: no plugin context carries one.
 #[derive(Clone, Default)]
 pub struct Secrets {
     // Longest first, and without duplicates.
     values: Vec<String>,
+    // One of `values`. The kernel's GitHub reader is built from the store, so it can only send a
+    // token that the store also removes from text.
+    github: Option<GitHubCredential>,
+}
+
+/// The GitHub token that the kernel's GitHub reader sends. Only this crate can read the value, and
+/// only from a [`Secrets`] store that holds it.
+#[derive(Clone)]
+pub(crate) struct GitHubCredential(Arc<str>);
+
+impl GitHubCredential {
+    pub(crate) fn value(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Secrets {
     /// The store for these values. An empty value is ignored.
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
-        let mut values: Vec<String> = values.into_iter().filter(|v| !v.is_empty()).collect();
-        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-        values.dedup();
-        Secrets { values }
+        let mut secrets = Secrets::default();
+        secrets.add(values);
+        secrets
+    }
+
+    /// The store with the GitHub token values added, in order of preference: the binary passes
+    /// `GH_TOKEN` and then `GITHUB_TOKEN`, each read once. Every value that is set and not empty
+    /// is removed from text, as is and with its control characters escaped. The first one is the
+    /// credential that the kernel's GitHub reader sends.
+    pub fn with_github_tokens(mut self, tokens: impl IntoIterator<Item = Option<String>>) -> Self {
+        let tokens: Vec<String> = tokens
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.is_empty())
+            .collect();
+        if let Some(first) = tokens.first() {
+            self.github = Some(GitHubCredential(Arc::from(first.as_str())));
+        }
+        self.add(tokens.into_iter().flat_map(|t| [escape(&t), t]));
+        self
+    }
+
+    /// The credential for the kernel's GitHub reader, when the store holds a GitHub token.
+    pub(crate) fn github_credential(&self) -> Option<&GitHubCredential> {
+        self.github.as_ref()
+    }
+
+    fn add(&mut self, values: impl IntoIterator<Item = String>) {
+        self.values
+            .extend(values.into_iter().filter(|v| !v.is_empty()));
+        self.values.sort_unstable();
+        self.values.dedup();
+        // Stable, so equal lengths keep the sorted order.
+        self.values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     }
 
     /// `text` with every secret value replaced by [`REDACTED`].
@@ -120,6 +167,24 @@ mod tests {
         );
         assert!(matches!(secrets.redact("clean"), Cow::Borrowed(_)));
         assert_eq!(format!("{secrets:?}"), "Secrets(2 values)");
+    }
+
+    #[test]
+    fn github_tokens_are_redacted_and_the_first_set_one_is_the_credential() {
+        let secrets = Secrets::new(["provider-key".to_string()]).with_github_tokens([
+            Some(String::new()),
+            Some("ghp_from_github_token".to_string()),
+            Some("ghp_later".to_string()),
+        ]);
+        let credential = secrets.github_credential().map(GitHubCredential::value);
+        assert_eq!(credential, Some("ghp_from_github_token"));
+        assert_eq!(
+            secrets.redact("ghp_from_github_token ghp_later provider-key"),
+            "[REDACTED] [REDACTED] [REDACTED]"
+        );
+        assert_eq!(format!("{secrets:?}"), "Secrets(3 values)");
+        let none = Secrets::default().with_github_tokens([None, Some(String::new())]);
+        assert!(none.github_credential().is_none());
     }
 
     #[test]

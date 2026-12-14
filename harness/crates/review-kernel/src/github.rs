@@ -15,6 +15,7 @@ use plugin_api::{
 use serde::Deserialize;
 
 use crate::config::Origin;
+use crate::secrets::{GitHubCredential, Secrets};
 
 /// Default GitHub REST API origin.
 pub const DEFAULT_GITHUB_API_ORIGIN: &str = "https://api.github.com";
@@ -181,7 +182,7 @@ pub struct GitHubPrHandle {
     repo: GitHubRepo,
     pr_number: u64,
     reviewed_head: Option<String>,
-    token: Option<String>,
+    credential: Option<GitHubCredential>,
     transport: Box<dyn GitHubTransport>,
     cached_pr: Mutex<Option<PullRequestInfo>>,
 }
@@ -193,27 +194,26 @@ impl fmt::Debug for GitHubPrHandle {
             .field("origin", &self.origin.as_str())
             .field("repo", &self.repo.to_string())
             .field("pr_number", &self.pr_number)
-            .field(
-                "has_token",
-                &self.token.as_ref().is_some_and(|t| !t.is_empty()),
-            )
+            .field("has_token", &self.credential.is_some())
             .finish()
     }
 }
 
 impl GitHubPrHandle {
-    /// Creates a live HTTPS origin-bound handle for `repo` pull request `pr_number`.
+    /// Creates a live HTTPS origin-bound handle for `repo` pull request `pr_number`. It sends the
+    /// GitHub credential that `secrets` holds, if any, so every token it sends is one the store
+    /// removes from text.
     pub fn new(
         origin: Origin,
         repo: GitHubRepo,
         pr_number: u64,
-        token: Option<String>,
+        secrets: &Secrets,
     ) -> Result<Self, String> {
         Self::with_transport(
             origin,
             repo,
             pr_number,
-            token,
+            secrets,
             Box::new(UreqTransport::new()),
         )
     }
@@ -230,7 +230,7 @@ impl GitHubPrHandle {
         origin: Origin,
         repo: GitHubRepo,
         pr_number: u64,
-        token: Option<String>,
+        secrets: &Secrets,
         transport: Box<dyn GitHubTransport>,
     ) -> Result<Self, String> {
         if pr_number == 0 {
@@ -246,7 +246,7 @@ impl GitHubPrHandle {
             repo,
             pr_number,
             reviewed_head: None,
-            token: token.filter(|t| !t.is_empty()),
+            credential: secrets.github_credential().cloned(),
             transport,
             cached_pr: Mutex::new(None),
         })
@@ -269,7 +269,8 @@ impl GitHubPrHandle {
                     "refused cross-origin GitHub API request".into(),
                 ));
             }
-            let response = self.transport.get(&current, self.token.as_deref())?;
+            let token = self.credential.as_ref().map(GitHubCredential::value);
+            let response = self.transport.get(&current, token)?;
             if (200..300).contains(&response.status) {
                 return Ok((response.body, response.link));
             }
@@ -671,10 +672,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::secrets::REDACTED;
 
     struct RecordedRequest {
         url: String,
-        saw_token: bool,
+        token: Option<String>,
     }
 
     struct MockTransport {
@@ -699,7 +701,7 @@ mod tests {
         fn get(&self, url: &str, token: Option<&str>) -> Result<HttpResponse, PluginError> {
             self.requests.lock().unwrap().push(RecordedRequest {
                 url: url.to_string(),
-                saw_token: token.is_some(),
+                token: token.map(str::to_string),
             });
             self.responses
                 .lock()
@@ -735,18 +737,58 @@ mod tests {
         responses: Vec<HttpResponse>,
         token: Option<&str>,
     ) -> (GitHubPrHandle, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let secrets = Secrets::default().with_github_tokens([token.map(str::to_string)]);
+        handle_from_store(responses, &secrets)
+    }
+
+    fn handle_from_store(
+        responses: Vec<HttpResponse>,
+        secrets: &Secrets,
+    ) -> (GitHubPrHandle, Arc<Mutex<Vec<RecordedRequest>>>) {
         let (transport, requests) = MockTransport::new(responses);
         let origin = Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string()).unwrap();
         let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
-        let handle = GitHubPrHandle::with_transport(
-            origin,
-            repo,
-            42,
-            token.map(str::to_string),
-            Box::new(transport),
-        )
-        .unwrap();
+        let handle =
+            GitHubPrHandle::with_transport(origin, repo, 42, secrets, Box::new(transport)).unwrap();
         (handle, requests)
+    }
+
+    #[test]
+    fn the_token_sent_for_authorization_is_redacted_from_returned_text() {
+        let gh = "ghp_from_gh_token_variable";
+        let github = "ghp_from_github_token_variable";
+        for (tokens, sent) in [
+            ([Some(gh), Some(github)], gh),
+            ([None, Some(github)], github),
+            ([Some(""), Some(github)], github),
+            ([Some(gh), None], gh),
+        ] {
+            let secrets = Secrets::new(["provider-key".to_string()])
+                .with_github_tokens(tokens.map(|t| t.map(str::to_string)));
+            let body = format!("{gh} and {github}");
+            let pr_json = serde_json::json!({
+                "number": 42,
+                "title": format!("title {body}"),
+                "body": format!("body {body}"),
+                "user": {"login": "alice"},
+                "head": {"sha": "0123456789abcdef0123456789abcdef01234567"},
+                "labels": [],
+            })
+            .to_string();
+            let (handle, reqs) = handle_from_store(vec![ok_resp(&pr_json, None)], &secrets);
+            let pr = handle.pull_request().unwrap();
+            let recorded = reqs.lock().unwrap()[0].token.clone();
+            assert_eq!(recorded.as_deref(), Some(sent), "{tokens:?}");
+
+            // The kernel passes every tool result through this store before the model sees it.
+            let returned = format!("{} {}", pr.title, pr.body);
+            let redacted = secrets.redact(&returned);
+            assert!(!redacted.contains(sent), "{tokens:?}: {redacted}");
+            for set in tokens.iter().flatten().filter(|t| !t.is_empty()) {
+                assert!(!redacted.contains(set), "{tokens:?}: {redacted}");
+            }
+            assert!(redacted.contains(REDACTED), "{redacted}");
+        }
     }
 
     #[test]
@@ -818,7 +860,7 @@ mod tests {
         assert_eq!(pr.labels, vec!["bug"]);
         let reqs = reqs.lock().unwrap();
         assert_eq!(reqs.len(), 2);
-        assert!(reqs[0].saw_token);
+        assert_eq!(reqs[0].token.as_deref(), Some("ghp_never_show_this_token"));
         assert_eq!(
             reqs[1].url,
             "https://api.github.com/repositories/1/pulls/42"

@@ -407,30 +407,30 @@ fn observers_on(_args: &Args) -> bool {
 #[cfg(feature = "test-provider")]
 const FAKE_KEY_ENV: &str = "BYTEMARK_FAKE_PROVIDER_KEY";
 
+/// The GitHub token variables, in the order the GitHub reader prefers them.
+const GITHUB_TOKEN_ENVS: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
+
 /// The secret values that the kernel holds: the value of each credential variable that the
-/// operator layer binds, from both of its sources, the GitHub token environment values when PR
-/// flags are used, and in a `test-provider` build the fake provider's planted key. Only those
-/// trusted names are read: repo config never names a variable to read. Each value is held as is
-/// and with its control characters escaped, because a log line escapes them before it is printed.
+/// operator layer binds, from both of its sources, the GitHub token values when PR flags are
+/// used, and in a `test-provider` build the fake provider's planted key. Only those trusted names
+/// are read: repo config never names a variable to read. Each value is held as is and with its
+/// control characters escaped, because a log line escapes them before it is printed. This is the
+/// only place that reads the GitHub token variables: the GitHub reader takes its credential from
+/// the store.
 fn secrets(credential_envs: &[EnvName], include_github_tokens: bool) -> Secrets {
     let bound = credential_envs
         .iter()
         .filter_map(|name| std::env::var(name.as_str()).ok());
-    let gh_tokens = if include_github_tokens {
-        ["GH_TOKEN", "GITHUB_TOKEN"]
-            .into_iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .filter(|v| !v.is_empty())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    Secrets::new(
+    let store = Secrets::new(
         bound
-            .chain(gh_tokens)
             .chain(planted_key())
             .flat_map(|value| [escape(&value), value]),
-    )
+    );
+    if include_github_tokens {
+        store.with_github_tokens(GITHUB_TOKEN_ENVS.map(|name| std::env::var(name).ok()))
+    } else {
+        store
+    }
 }
 
 fn has_github_context(args: &Args) -> bool {
@@ -441,18 +441,12 @@ fn has_github_context(args: &Args) -> bool {
     args.github.is_some()
 }
 
-/// Reads the GitHub token from `GH_TOKEN` or `GITHUB_TOKEN`. Only the kernel's origin-bound
-/// handle receives it; never any plugin context.
-fn github_token_from_env() -> Option<String> {
-    std::env::var("GH_TOKEN")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|v| !v.is_empty()))
-}
-
+/// Opens the PR reader. The live handle takes its credential from `secrets`, never from the
+/// environment, so it only sends a token the store removes from text.
 fn open_github_pr(
     args: &Args,
     reviewed_head: Option<&str>,
+    secrets: &Secrets,
 ) -> Result<Option<Arc<dyn GitHubPrReader>>, String> {
     #[cfg(feature = "test-provider")]
     if let Some(dir) = &args.fake.github_fixture {
@@ -461,12 +455,7 @@ fn open_github_pr(
     let Some(gh) = &args.github else {
         return Ok(None);
     };
-    let mut handle = GitHubPrHandle::new(
-        gh.api_origin.clone(),
-        gh.repo.clone(),
-        gh.pr,
-        github_token_from_env(),
-    )?;
+    let mut handle = GitHubPrHandle::new(gh.api_origin.clone(), gh.repo.clone(), gh.pr, secrets)?;
     if let Some(head) = reviewed_head {
         handle = handle.with_reviewed_head(head);
     }
@@ -763,8 +752,8 @@ fn run(
         host = host.with_repo(repo, side);
     }
     let reviewed_head = repo.as_ref().map(|(r, _)| r.head().as_str());
-    if let Some(github_pr) =
-        open_github_pr(args, reviewed_head).map_err(|e| invalid(format!("invalid input: {e}")))?
+    if let Some(github_pr) = open_github_pr(args, reviewed_head, secrets)
+        .map_err(|e| invalid(format!("invalid input: {e}")))?
     {
         host = host.with_github_pr(github_pr);
     }
