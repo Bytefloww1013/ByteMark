@@ -1,3 +1,7 @@
+---
+description: ADR-0001 deciding safe defaults with explicit operator opt-in for high-trust options.
+---
+
 # Safe-by-default with explicit operator opt-in
 
 ByteMark runs automated pull request reviews with access to model API keys and GitHub credentials, and must balance security against effectiveness and user experience. We decided that ByteMark ships with safe defaults and warns clearly about the implications of high-trust options, while always letting the **operator** (whoever defines configuration and option behavior) explicitly enable those options rather than hard-locking capabilities with no switch.

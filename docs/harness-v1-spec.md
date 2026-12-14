@@ -1,3 +1,7 @@
+---
+description: Build-ready specification for ByteMark harness v1 config, routing, sink format, and CI fitness functions.
+---
+
 # Harness v1 spec
 
 - Status: ready to build, 2026-12-12.

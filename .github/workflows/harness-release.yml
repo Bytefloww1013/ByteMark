@@ -19,7 +19,7 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-tags: true
 
@@ -60,7 +60,7 @@ jobs:
             asset: bytemark-review-linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Check default build excludes test-provider and test-support
         run: |
@@ -123,7 +123,7 @@ jobs:
           fi
 
       - name: Upload built executable artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -138,16 +138,16 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download linux-x64 executable
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: bytemark-review-linux-x64
           path: release-assets
 
       - name: Download linux-arm64 executable
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: bytemark-review-linux-arm64
           path: release-assets
@@ -166,7 +166,7 @@ jobs:
           cat release-assets/SHA256SUMS
 
       - name: Upload SHA256SUMS for pin-bump job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sha256sums
           path: release-assets/SHA256SUMS
@@ -201,7 +201,7 @@ jobs:
             release-assets/review.schema.json
 
       - name: Attest build provenance on all release assets
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
             release-assets/bytemark-review-linux-x64
@@ -240,18 +240,18 @@ jobs:
     steps:
       - name: Mint GitHub App token for pin-bump PR
         id: app-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.HARNESS_PIN_APP_ID }}
           private-key: ${{ secrets.HARNESS_PIN_APP_PRIVATE_KEY }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
           token: ${{ steps.app-token.outputs.token }}
 
       - name: Download SHA256SUMS artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: sha256sums
           path: sha256sums

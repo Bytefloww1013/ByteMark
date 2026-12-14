@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -139,9 +140,9 @@ class PlantedWorkspaceTests(unittest.TestCase):
         self.ws = self.tmp / "harness"
         shutil.copytree(HARNESS, self.ws, ignore=shutil.ignore_patterns("target"))
 
-    def run_check(self) -> subprocess.CompletedProcess[str]:
+    def run_check(self, *extra_args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(SCRIPT), "--manifest-path", str(self.ws / "Cargo.toml")],
+            [sys.executable, str(SCRIPT), "--manifest-path", str(self.ws / "Cargo.toml"), *extra_args],
             capture_output=True,
             text=True,
         )
@@ -187,6 +188,19 @@ class PlantedWorkspaceTests(unittest.TestCase):
         proc = self.run_check()
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("FF-0003-3: `review-core` depends on the HTTP or git crate `ureq`", proc.stderr)
+
+    def test_locked_rejects_stale_lockfile_without_modifying_it(self) -> None:
+        lockfile = self.ws / "Cargo.lock"
+        original_lock = lockfile.read_bytes()
+        manifest = self.ws / "Cargo.toml"
+        text = manifest.read_text(encoding="utf-8")
+        updated, count = re.subn(r'(?m)^version = "[^"]+"$', 'version = "9.9.9"', text, count=1)
+        self.assertEqual(count, 1, "expected workspace version in Cargo.toml")
+        manifest.write_text(updated, encoding="utf-8")
+
+        proc = self.run_check("--locked")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(lockfile.read_bytes(), original_lock)
 
 
 if __name__ == "__main__":
