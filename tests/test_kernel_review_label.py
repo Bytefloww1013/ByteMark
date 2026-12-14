@@ -342,17 +342,36 @@ class KernelReviewLabelGateTests(unittest.TestCase):
                 ["git", "push", "-q", "origin", "HEAD:refs/pull/42/head"], cwd=author, check=True
             )
 
-            # Runner checks out ONLY the trusted base branch and fetches PR head without checkout.
+            # Advance refs/pull/42/head with a second commit that removes the kernel edit;
+            # evaluating the exact event head SHA must still require the label.
+            event_head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=author, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            (author / "harness/crates/review-kernel/src/lib.rs").write_text("// base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=author, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "drop kernel edit"], cwd=author, env=GIT_ENV, check=True)
+            subprocess.run(
+                ["git", "push", "-q", "origin", "HEAD:refs/pull/42/head"], cwd=author, check=True
+            )
+
+            # Runner checks out ONLY the trusted event base SHA and fetches PR objects without checkout.
             subprocess.run(["git", "clone", "-q", "--branch", "main", str(origin), str(runner)], check=True)
+            subprocess.run(["git", "checkout", "-q", base_sha], cwd=runner, check=True)
             subprocess.run(
                 [
                     "git",
                     "fetch",
                     "-q",
                     "--no-recurse-submodules",
+                    "--no-tags",
                     "origin",
-                    "refs/pull/42/head:refs/remotes/origin/pr-head",
+                    "refs/pull/42/head",
                 ],
+                cwd=runner,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "cat-file", "-e", f"{event_head_sha}^{{commit}}"],
                 cwd=runner,
                 check=True,
             )
@@ -362,7 +381,7 @@ class KernelReviewLabelGateTests(unittest.TestCase):
                 "--base",
                 base_sha,
                 "--head",
-                "refs/remotes/origin/pr-head",
+                event_head_sha,
                 script=runner / "harness/scripts/check_kernel_review_label.py",
                 cwd=runner,
             )
@@ -386,18 +405,20 @@ class KernelReviewWorkflowTests(unittest.TestCase):
         job = wf["jobs"]["kernel-review-label"]
         steps = job["steps"]
         checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
-        self.assertEqual(checkout["with"]["ref"], "${{ github.event.pull_request.base.ref }}")
+        self.assertEqual(checkout["with"]["ref"], "${{ github.event.pull_request.base.sha }}")
         self.assertEqual(checkout["with"]["fetch-depth"], 0)
 
         runs = "\n".join(s.get("run", "") for s in steps)
-        self.assertIn("refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head", runs)
+        self.assertIn('refs/pull/${PR_NUMBER}/head', runs)
+        self.assertIn('git cat-file -e "${PR_HEAD_SHA}^{commit}"', runs)
         self.assertIn("harness/scripts/check_kernel_review_label.py", runs)
-        self.assertIn("--base \"$PR_BASE_SHA\"", runs)
-        self.assertIn("--head refs/remotes/origin/pr-head", runs)
+        self.assertIn('--base "$PR_BASE_SHA"', runs)
+        self.assertIn('--head "$PR_HEAD_SHA"', runs)
 
         check_step = next(s for s in steps if "check_kernel_review_label.py" in s.get("run", ""))
         self.assertIn("GH_TOKEN", check_step["env"])
         self.assertIn("GITHUB_REPOSITORY", check_step["env"])
+        self.assertEqual(check_step["env"]["PR_HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
 
         # FF-0003-9 must live in its own workflow file, never in ci.yml.
         ci_text = CI_WORKFLOW.read_text(encoding="utf-8")

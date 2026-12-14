@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -159,10 +163,71 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(asset, attest_subjects)
 
-        latest_run = steps[idx_latest].get("run", "")
+        latest_step = steps[idx_latest]
+        latest_run = latest_step.get("run", "")
+        self.assertEqual(latest_step.get("shell"), "bash")
         self.assertIn("gh api graphql --paginate", latest_run)
         self.assertIn("isLatest", latest_run)
         self.assertNotIn("gh release list --limit", latest_run)
+        self.assertNotIn("| python3 harness/scripts/check_release_tag.py", latest_run)
+        self.assertIn('"$RELEASES_JSON"', latest_run)
+
+    def test_interrupted_graphql_pagination_fails_latest_step_and_parser(self) -> None:
+        publish = self.workflow["jobs"]["publish"]
+        latest_step = next(
+            s for s in publish["steps"] if "check_release_tag.py" in s.get("run", "") and "--check-not-latest" in s.get("run", "")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            stub_gh = fake_bin / "gh"
+            stub_gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf \'{"data":{"repository":{"releases":{"nodes":[{"tagName":"harness-v0.1.0","isLatest":false}],"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}}}\\n\'\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            stub_gh.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "GITHUB_REPOSITORY": "Bytefloww1013/ByteMark",
+                "RELEASE_TAG": "harness-v0.1.0",
+                "RUNNER_TEMP": str(tmp_path),
+            }
+            proc = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", latest_step["run"]],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, "interrupted gh pagination must fail the step")
+
+            # Even if the file is passed directly, hasNextPage=true on the final page must fail.
+            truncated = tmp_path / "truncated.json"
+            truncated.write_text(
+                '{"data":{"repository":{"releases":{"nodes":[{"tagName":"harness-v0.1.0","isLatest":false}],"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}}}\n',
+                encoding="utf-8",
+            )
+            check = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "harness/scripts/check_release_tag.py"),
+                    "--check-not-latest",
+                    str(truncated),
+                    "--tag",
+                    "harness-v0.1.0",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 2, check.stdout + check.stderr)
+            self.assertIn("hasNextPage=true", check.stderr)
 
     def test_pin_bump_uses_app_token_updater_and_version_rule(self) -> None:
         pin_bump = self.workflow["jobs"]["pin-bump"]

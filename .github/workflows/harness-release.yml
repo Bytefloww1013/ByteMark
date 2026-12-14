@@ -216,17 +216,20 @@ jobs:
         run: gh release edit "$RELEASE_TAG" --draft=false --latest=false
 
       - name: Verify no harness release is marked Latest (FF-0002-4)
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
         run: |
           OWNER="${GITHUB_REPOSITORY%%/*}"
           NAME="${GITHUB_REPOSITORY#*/}"
+          RELEASES_JSON="${RUNNER_TEMP}/harness-releases.json"
           gh api graphql --paginate \
             -F owner="$OWNER" \
             -F name="$NAME" \
             -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { releases(first: 100, after: $endCursor) { nodes { tagName isLatest } pageInfo { hasNextPage endCursor } } } }' \
-            | python3 harness/scripts/check_release_tag.py --check-not-latest - --tag "$RELEASE_TAG"
+            > "$RELEASES_JSON"
+          python3 harness/scripts/check_release_tag.py --check-not-latest "$RELEASES_JSON" --tag "$RELEASE_TAG"
 
   pin-bump:
     name: Open harness pin-bump pull request

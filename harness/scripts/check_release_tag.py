@@ -122,7 +122,7 @@ def check_all_tags(tags: list[str]) -> list[str]:
     return violations
 
 
-def _extract_graphql_release_nodes(page: dict[str, Any]) -> list[Any]:
+def _extract_graphql_release_nodes(page: dict[str, Any]) -> tuple[list[Any], bool]:
     errors = page.get("errors")
     if errors:
         raise CheckInputError(f"GraphQL release query returned errors: {errors!r}")
@@ -138,7 +138,16 @@ def _extract_graphql_release_nodes(page: dict[str, Any]) -> list[Any]:
     nodes = releases_conn.get("nodes")
     if not isinstance(nodes, list):
         raise CheckInputError("GraphQL release page must contain array `data.repository.releases.nodes`")
-    return nodes
+    has_next_page = False
+    page_info = releases_conn.get("pageInfo")
+    if page_info is not None:
+        if not isinstance(page_info, dict):
+            raise CheckInputError("GraphQL release page `pageInfo` must be an object")
+        raw_has_next = page_info.get("hasNextPage", False)
+        if not isinstance(raw_has_next, bool):
+            raise CheckInputError("GraphQL release page `pageInfo.hasNextPage` must be a boolean")
+        has_next_page = raw_has_next
+    return nodes, has_next_page
 
 
 def parse_releases_json(raw: str) -> list[Any]:
@@ -171,22 +180,32 @@ def parse_releases_json(raw: str) -> list[Any]:
         raise CheckInputError("invalid release list JSON: empty input")
 
     releases: list[Any] = []
+    saw_graphql = False
+    last_has_next_page = False
     for value in values:
         if isinstance(value, list):
             if value and all(
                 isinstance(item, dict) and ("data" in item or "errors" in item)
                 for item in value
             ):
+                saw_graphql = True
                 for page in value:
-                    releases.extend(_extract_graphql_release_nodes(page))
+                    nodes, last_has_next_page = _extract_graphql_release_nodes(page)
+                    releases.extend(nodes)
             else:
                 releases.extend(value)
         elif isinstance(value, dict) and ("data" in value or "errors" in value):
-            releases.extend(_extract_graphql_release_nodes(value))
+            saw_graphql = True
+            nodes, last_has_next_page = _extract_graphql_release_nodes(value)
+            releases.extend(nodes)
         else:
             raise CheckInputError(
                 "release list JSON must be a release array or paginated GraphQL response"
             )
+    if saw_graphql and last_has_next_page:
+        raise CheckInputError(
+            "GraphQL release pagination ended with hasNextPage=true (incomplete stream)"
+        )
     return releases
 
 
