@@ -26,9 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plugin_api::{
-    RepoEntry, RepoEntryKind, RepoFiles, RepoPath, RepoReadError, SEARCH_MAX_GLOB_BYTES,
-    SEARCH_MAX_MATCHES, SEARCH_MAX_OUTPUT_BYTES, SEARCH_MAX_PATTERN_BYTES, SearchError,
-    SearchMatch, SearchRequest, SearchResult, TextSearch,
+    RepoEntryKind, RepoFiles, RepoPath, RepoReadError, SEARCH_MAX_GLOB_BYTES, SEARCH_MAX_MATCHES,
+    SEARCH_MAX_OUTPUT_BYTES, SEARCH_MAX_PATTERN_BYTES, SearchError, SearchMatch, SearchRequest,
+    SearchResult, TextSearch,
 };
 use tempfile::TempDir;
 
@@ -391,7 +391,7 @@ fn build_snapshot(
     let mut first_failure: Option<String> = None;
     let mut scan_capped: Option<String> = None;
     let mut estimated_bytes = 0u64;
-    let mut selected: Vec<RepoEntry> = Vec::new();
+    let mut selected: Vec<RepoPath> = Vec::new();
 
     for entry in &listing.entries {
         if entry.kind != RepoEntryKind::File || entry.size > MAX_FILE_BYTES {
@@ -411,7 +411,16 @@ fn build_snapshot(
         }
         files_scanned += 1;
         estimated_bytes = estimated_bytes.saturating_add(entry.size);
-        selected.push(entry.clone());
+        match RepoPath::new(&entry.path) {
+            Ok(path) => selected.push(path),
+            Err(reason) => {
+                failed_files += 1;
+                if first_failure.is_none() {
+                    let formatted = format!("`{}`: {reason}", entry.path);
+                    first_failure = Some(secrets.redact(&formatted).into_owned());
+                }
+            }
+        }
     }
 
     if !selected.is_empty() {
@@ -428,7 +437,7 @@ fn build_snapshot(
                             first_failure = Some(secrets.redact(&formatted).into_owned());
                         }
                     };
-                    for (index, entry) in selected.iter().enumerate() {
+                    for (index, path) in selected.iter().enumerate() {
                         match results.get(index) {
                             Some(Ok(Some(bytes))) => {
                                 if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -438,21 +447,14 @@ fn build_snapshot(
                                 if bytes[..sniff_len].contains(&0) {
                                     continue;
                                 }
-                                let path = match RepoPath::new(&entry.path) {
-                                    Ok(path) => path,
-                                    Err(reason) => {
-                                        record_failure(&entry.path, &reason);
-                                        continue;
-                                    }
-                                };
                                 write_snapshot_file(root.path(), path.as_str(), bytes)?;
                             }
                             Some(Ok(None)) => {
-                                record_failure(&entry.path, "missing from the PR head tree")
+                                record_failure(path.as_str(), "missing from the PR head tree")
                             }
                             Some(Err(RepoReadError::TooLarge { .. })) => {}
-                            Some(Err(err)) => record_failure(&entry.path, &err.to_string()),
-                            None => record_failure(&entry.path, "read result is missing"),
+                            Some(Err(err)) => record_failure(path.as_str(), &err.to_string()),
+                            None => record_failure(path.as_str(), "read result is missing"),
                         }
                     }
                 }
@@ -460,10 +462,10 @@ fn build_snapshot(
                     if started.elapsed() >= timeout {
                         scan_capped = Some("time limit".to_string());
                     } else {
-                        for entry in &selected {
+                        for path in &selected {
                             failed_files += 1;
                             if first_failure.is_none() {
-                                let formatted = format!("`{}`: {err}", entry.path);
+                                let formatted = format!("`{}`: {err}", path.as_str());
                                 first_failure = Some(secrets.redact(&formatted).into_owned());
                             }
                         }

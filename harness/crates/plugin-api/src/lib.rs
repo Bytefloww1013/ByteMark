@@ -2257,24 +2257,20 @@ pub trait RepoFiles: Send + Sync {
         self.list_tree(prefix)
     }
 
-    /// Reads a batch of regular files in `entries` from the PR head tree, each up to `cap` bytes,
-    /// returning one result per entry in the same order.
+    /// Reads a batch of regular files at `paths` from the PR head tree, each up to `cap` bytes,
+    /// returning one result per path in the same order.
     ///
-    /// The kernel's implementation reads the whole batch with one timed `git cat-file --batch`
-    /// process. Test doubles fall back to one [`RepoFiles::read_file`] call per entry.
+    /// The kernel's implementation verifies each path's mode and object id against the pinned PR
+    /// head commit with timed `git ls-tree`, then reads the verified regular blobs with one timed
+    /// `git cat-file --batch` process. Test doubles fall back to one [`RepoFiles::read_file`] call
+    /// per path.
     fn read_files_batch(
         &self,
-        entries: &[RepoEntry],
+        paths: &[RepoPath],
         cap: u64,
         _timeout: Duration,
     ) -> RepoFilesBatchResult {
-        Ok(entries
-            .iter()
-            .map(|entry| match RepoPath::new(&entry.path) {
-                Ok(path) => self.read_file(&path, cap),
-                Err(reason) => Err(RepoReadError::InvalidPath(reason)),
-            })
-            .collect())
+        Ok(paths.iter().map(|path| self.read_file(path, cap)).collect())
     }
 }
 

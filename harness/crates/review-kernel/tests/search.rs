@@ -623,3 +623,57 @@ fn search_glob_starting_with_dash_is_passed_as_a_value_not_a_flag() {
         assert_eq!(out.matches[0].path, glob);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn head_tree_batch_read_enforces_head_and_regular_files() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    init(&repo_dir);
+    let base = commit(
+        &repo_dir,
+        &[
+            ("only_in_base.txt", Some("base secret payload\n")),
+            ("dir/regular.txt", Some("line with TOP_SECRET_BATCH_99\n")),
+        ],
+        "base",
+    );
+    std::fs::remove_file(repo_dir.join("only_in_base.txt")).unwrap();
+    symlink("dir/regular.txt", repo_dir.join("link.txt")).unwrap();
+    let head = commit(&repo_dir, &[], "remove base file and add symlink");
+
+    let pinned = repo(&repo_dir, &base, &head);
+    let files = pinned.head_files_with_secrets(Secrets::new(["TOP_SECRET_BATCH_99".to_string()]));
+    let batch = files
+        .read_files_batch(
+            &[
+                path("dir/regular.txt"),
+                path("only_in_base.txt"),
+                path("link.txt"),
+                path("dir"),
+                path("does_not_exist.txt"),
+            ],
+            1024,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+    assert_eq!(batch.len(), 5);
+    let regular = String::from_utf8(batch[0].as_ref().unwrap().clone().unwrap()).unwrap();
+    assert!(!regular.contains("TOP_SECRET_BATCH_99"), "{regular}");
+    assert!(regular.contains(REDACTED), "{regular}");
+    assert_eq!(batch[1].as_ref().unwrap(), &None);
+    assert!(
+        matches!(batch[2], Err(RepoReadError::NotAFile(ref reason)) if reason.contains("symbolic link")),
+        "{:?}",
+        batch[2]
+    );
+    assert!(
+        matches!(batch[3], Err(RepoReadError::NotAFile(ref reason)) if reason.contains("directory")),
+        "{:?}",
+        batch[3]
+    );
+    assert_eq!(batch[4].as_ref().unwrap(), &None);
+}

@@ -27,7 +27,7 @@
 //! [`plugin_api::RepoHistory`] handles for code-inspection tools and context packs. Those handles
 //! never feed config, profiles, prompts or repo plugins.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -284,29 +284,80 @@ impl Git {
         })
     }
 
-    /// Reads the regular-file blobs named by `entries` with one bounded, timed `git cat-file
-    /// --batch` process. Each result aligns with the entry at the same index.
+    /// Resolves `paths` authoritatively in `commit`'s tree, then reads the verified regular-file
+    /// blobs with one bounded, timed `git cat-file --batch` process. Each result aligns with the
+    /// path at the same index.
     fn read_files_batch(
         &self,
-        entries: &[RepoEntry],
+        commit: &CommitId,
+        paths: &[RepoPath],
         cap: u64,
         timeout: Duration,
     ) -> Result<Vec<RepoFileReadResult>, GitError> {
-        let mut slots: Vec<Option<RepoFileReadResult>> = (0..entries.len()).map(|_| None).collect();
-        let mut requests: Vec<(usize, String)> = Vec::new();
-        for (index, entry) in entries.iter().enumerate() {
-            if let Err(reason) = RepoPath::new(&entry.path) {
-                slots[index] = Some(Err(RepoReadError::InvalidPath(reason)));
-                continue;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        const LS_TREE_CHUNK: usize = 256;
+        let started = Instant::now();
+        let mut unique_paths: Vec<&str> = Vec::with_capacity(paths.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(paths.len());
+        for path in paths {
+            if seen.insert(path.as_str()) {
+                unique_paths.push(path.as_str());
             }
-            match entry.kind {
-                RepoEntryKind::File => {}
-                RepoEntryKind::Symlink => {
+        }
+        let mut resolved: BTreeMap<String, Entry> = BTreeMap::new();
+        for chunk in unique_paths.chunks(LS_TREE_CHUNK) {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(GitError::new(
+                    "git timed out listing the files in the commit",
+                ));
+            }
+            let mut command = self.command();
+            command
+                .args([
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "-l",
+                    "-t",
+                    "-z",
+                    "--full-tree",
+                ])
+                .arg(commit.as_str())
+                .arg("--");
+            for path in chunk {
+                command.arg(path);
+            }
+            let (listing, truncated) = run_bounded_timed(command, LIST_OUTPUT_CAP, remaining)
+                .map_err(|_| GitError::new("git cannot list the files in the commit"))?;
+            if truncated {
+                return Err(GitError::new("git tree listing exceeded size limit"));
+            }
+            for (name, entry) in parse_exact_entries(&listing)? {
+                resolved.insert(name, entry);
+            }
+        }
+
+        let mut slots: Vec<Option<RepoFileReadResult>> = (0..paths.len()).map(|_| None).collect();
+        let mut requests: Vec<(usize, String)> = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let Some(entry) = resolved.get(path.as_str()) else {
+                slots[index] = Some(Ok(None));
+                continue;
+            };
+            match (entry.mode.as_str(), entry.kind.as_str()) {
+                ("100644" | "100755", "blob") => {}
+                ("120000", _) => {
                     slots[index] =
                         Some(Err(RepoReadError::NotAFile("a symbolic link".to_string())));
                     continue;
                 }
-                RepoEntryKind::Submodule => {
+                (_, "tree") => {
+                    slots[index] = Some(Err(RepoReadError::NotAFile("a directory".to_string())));
+                    continue;
+                }
+                (_, "commit") => {
                     slots[index] = Some(Err(RepoReadError::NotAFile("a submodule".to_string())));
                     continue;
                 }
@@ -334,6 +385,12 @@ impl Git {
                 .into_iter()
                 .map(|slot| slot.expect("every entry has a result"))
                 .collect());
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(GitError::new(
+                "git timed out reading the files in the commit",
+            ));
         }
         let mut command = self.command();
         command.args(["cat-file", "--batch"]);
@@ -366,7 +423,7 @@ impl Git {
         });
         let reader_requests = requests.clone();
         let reader = thread::spawn(move || read_batch_objects(stdout, &reader_requests, cap));
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + remaining;
         let mut timed_out = false;
         let mut wait_failed = false;
         let mut status_success = false;
@@ -1193,14 +1250,14 @@ impl RepoFiles for HeadTreeHandle {
 
     fn read_files_batch(
         &self,
-        entries: &[RepoEntry],
+        paths: &[RepoPath],
         cap: u64,
         timeout: Duration,
     ) -> RepoFilesBatchResult {
         let results = self
             .repo
             .git
-            .read_files_batch(entries, cap, timeout)
+            .read_files_batch(&self.repo.head, paths, cap, timeout)
             .map_err(|e| RepoReadError::Git(e.to_string()))?;
         Ok(results
             .into_iter()
@@ -2167,6 +2224,44 @@ fn parse_entry(listing: &[u8], path: &RepoPath) -> Result<Option<Entry>, GitErro
         oid: oid.to_string(),
         size,
     }))
+}
+
+/// Parses every NUL-delimited `ls-tree -l -t -z` entry in `listing`, keyed by its exact path.
+fn parse_exact_entries(listing: &[u8]) -> Result<BTreeMap<String, Entry>, GitError> {
+    let bad = || GitError::new("git listed the files in an unexpected form");
+    let mut entries = BTreeMap::new();
+    for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let record = std::str::from_utf8(record).map_err(|_| bad())?;
+        let (meta, name) = record.split_once('\t').ok_or_else(bad)?;
+        let mut fields = meta.split_whitespace();
+        let (Some(mode), Some(kind), Some(oid), Some(size), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(bad());
+        };
+        if !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        let size = if size == "-" {
+            0
+        } else {
+            size.parse().map_err(|_| bad())?
+        };
+        entries.insert(
+            name.to_string(),
+            Entry {
+                mode: mode.to_string(),
+                kind: kind.to_string(),
+                oid: oid.to_string(),
+                size,
+            },
+        );
+    }
+    Ok(entries)
 }
 
 /// Parses a NUL-delimited `ls-tree -l -r -z` listing into [`RepoEntry`] records. When `truncated`
