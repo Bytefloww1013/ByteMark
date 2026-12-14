@@ -3478,3 +3478,215 @@ fn redacted_object_key_collisions_preserve_all_values() {
         assert!(!key.contains(secret_b), "{key}");
     }
 }
+
+#[test]
+fn nested_unicode_slash_and_numeric_secrets_never_reach_sinks_events_or_subagents() {
+    use plugin_api::{CatalogRow, Door, ReviewPass, WireFormat};
+    use review_kernel::Secrets;
+    use serde_json::json;
+
+    struct RecordingSink {
+        manifest: Manifest,
+        reviews: Arc<Mutex<Vec<Review>>>,
+    }
+    impl Plugin for RecordingSink {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Sink for RecordingSink {
+        fn write<'a>(
+            &'a self,
+            _ctx: &'a SinkCtx,
+            review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.reviews.lock().unwrap().push(review.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct CaptureProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<String>>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl Plugin for CaptureProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for CaptureProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.seen_prompts.lock().unwrap().push(req.prompt.clone());
+            let text = self.responses.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(Response::new(text)) })
+        }
+    }
+
+    let slash_secret = "alpha/beta-gt89";
+    let nested_secret = "cat\"quoted\\path\n\r\t\u{0001}end89";
+    let numeric_secret = "819347562091837";
+    let numeric_u64: u64 = numeric_secret.parse().unwrap();
+
+    let unicode_payload = r#"{"token":"\u0061lpha/beta-gt89"}"#;
+    let slash_payload = r#"{"token":"alpha\/beta-gt89"}"#;
+    let twice_nested_payload =
+        json!({ "data": json!({ "token": nested_secret }).to_string() }).to_string();
+
+    let secrets = Secrets::new([
+        slash_secret.to_string(),
+        nested_secret.to_string(),
+        numeric_secret.to_string(),
+    ]);
+    let block = json!({
+        "merge_risk": 3,
+        "max_severity": "high",
+        "verdict": unicode_payload,
+        "blast_radius": {
+            "echo": numeric_u64,
+            "nested": twice_nested_payload
+        },
+        "risk_breakdown": {
+            "echo": numeric_u64
+        },
+        "resolved_findings": [{
+            "echo": numeric_u64,
+            "slash": slash_payload
+        }],
+        "findings": [{
+            "id": "F-1",
+            "file": "src/lib.rs",
+            "line": 7,
+            "severity": "high",
+            "title": slash_payload,
+            "summary": twice_nested_payload,
+            "evidence": [unicode_payload]
+        }]
+    });
+    let answer = format!(
+        "## Summary\n{unicode_payload} {slash_payload} {twice_nested_payload}\n\n\
+         ```opencode-review-result\n{block}\n```\n"
+    );
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for use_chain in [false, true] {
+        let sink_reviews = Arc::new(Mutex::new(Vec::new()));
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = CaptureProvider {
+            manifest: Manifest::new("nested-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([answer.clone(), answer.clone()])),
+            seen_prompts: Arc::clone(&seen_prompts),
+        };
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(RecordingSink {
+                    manifest: Manifest::new("rec-sink", API_VERSION, []),
+                    reviews: Arc::clone(&sink_reviews),
+                })),
+            ),
+        ])
+        .unwrap()
+        .with_secrets(secrets.clone());
+
+        let req = Request::new("Review.");
+        let sub = ReviewPass::new(
+            "docs",
+            "sys",
+            "Verify prior findings.",
+            "default",
+            Door::TwoWayDoor,
+        );
+
+        if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("nested-provider"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap();
+        } else {
+            host.review_with_subagents("nested-provider", &req, &[sub], Path::new("unused"))
+                .unwrap();
+        }
+
+        let prompts = seen_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2, "subagent must receive second prompt");
+        let sub_prompt = &prompts[1];
+        let json_start = sub_prompt
+            .find("```json\n")
+            .expect("prior result block in subagent prompt")
+            + "```json\n".len();
+        let json_end = sub_prompt[json_start..]
+            .find("\n```")
+            .expect("closing fence in subagent prompt")
+            + json_start;
+        let prior_json: serde_json::Value =
+            serde_json::from_str(&sub_prompt[json_start..json_end]).unwrap();
+
+        let reviews = sink_reviews.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let final_json = serde_json::to_value(&reviews[0].result).unwrap();
+
+        for (label, doc) in [
+            ("subagent prior result", &prior_json),
+            ("sink result", &final_json),
+        ] {
+            let raw = serde_json::to_string(doc).unwrap();
+            assert!(
+                !raw.contains(numeric_secret),
+                "{label} raw leaked numeric: {raw}"
+            );
+            assert!(
+                !raw.contains(slash_secret),
+                "{label} raw leaked slash: {raw}"
+            );
+            assert!(
+                !raw.contains(nested_secret),
+                "{label} raw leaked nested: {raw}"
+            );
+
+            // Decode the embedded JSON payloads to confirm original credentials cannot be recovered.
+            let nested_outer: serde_json::Value =
+                serde_json::from_str(doc["findings"][0]["summary"].as_str().unwrap()).unwrap();
+            let nested_inner: serde_json::Value =
+                serde_json::from_str(nested_outer["data"].as_str().unwrap()).unwrap();
+            assert!(
+                !nested_inner["token"]
+                    .as_str()
+                    .unwrap()
+                    .contains(nested_secret),
+                "{label}: decoded twice-nested token recovered secret: {nested_inner}"
+            );
+            let unicode_decoded: serde_json::Value =
+                serde_json::from_str(doc["verdict"].as_str().unwrap()).unwrap();
+            assert!(
+                !unicode_decoded["token"]
+                    .as_str()
+                    .unwrap()
+                    .contains(slash_secret),
+                "{label}: decoded unicode token recovered secret: {unicode_decoded}"
+            );
+            let slash_decoded: serde_json::Value =
+                serde_json::from_str(doc["findings"][0]["title"].as_str().unwrap()).unwrap();
+            assert!(
+                !slash_decoded["token"]
+                    .as_str()
+                    .unwrap()
+                    .contains(slash_secret),
+                "{label}: decoded slash token recovered secret: {slash_decoded}"
+            );
+        }
+    }
+}

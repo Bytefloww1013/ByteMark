@@ -2281,7 +2281,13 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         };
 
         let mut review = Review::new(strip_result_block(&answer.text), result);
-        self.secrets.redact_review(&mut review);
+        if let Err(reason) = self.secrets.redact_review(&mut review) {
+            let redacted = self.secrets.redact(&reason).into_owned();
+            let safe_err = RunError::Contract(redacted);
+            let msg = self.secrets.redact(&safe_err.to_string()).into_owned();
+            self.last_run_error = Some(safe_err);
+            return FinalCheck::Fatal(msg);
+        }
         if let Err(err) = check_findings(&review.result) {
             let safe_err = match err {
                 RunError::Contract(reason) => {

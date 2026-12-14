@@ -13,6 +13,12 @@ use crate::config::escape;
 /// What a secret value becomes in event text and in the run log.
 pub const REDACTED: &str = "[REDACTED]";
 
+/// Maximum nested JSON string escape layers decoded while scanning for escaped secrets.
+const MAX_JSON_DECODE_DEPTH: usize = 16;
+
+/// Maximum candidate keys tried per suffix family when resolving colliding redacted JSON keys.
+const MAX_KEY_ALLOCATION_ATTEMPTS: usize = 1024;
+
 /// The secret values that the kernel holds, such as provider keys and the GitHub token. Only the
 /// kernel holds them: no plugin context carries one.
 #[derive(Clone, Default)]
@@ -151,19 +157,50 @@ impl Secrets {
     }
 
     fn contains_secret(&self, text: &str) -> bool {
-        self.values
+        if self.values.is_empty() {
+            return false;
+        }
+        if self
+            .values
             .iter()
             .any(|value| text.contains(value.as_str()))
+        {
+            return true;
+        }
+        if !text.contains('\\') {
+            return false;
+        }
+        let mut current = text.to_string();
+        let mut current_spans = initial_char_spans(text);
+        for _ in 0..MAX_JSON_DECODE_DEPTH {
+            let Some((decoded, decoded_spans)) =
+                decode_one_json_escape_layer(&current, &current_spans)
+            else {
+                break;
+            };
+            if self
+                .values
+                .iter()
+                .any(|value| decoded.contains(value.as_str()))
+            {
+                return true;
+            }
+            current = decoded;
+            current_spans = decoded_spans;
+        }
+        false
     }
 
-    /// Removes every held secret from `review.markdown` and every string field inside
-    /// `review.result`, including keys and string values inside open JSON maps and arrays.
-    pub fn redact_review(&self, review: &mut Review) {
+    /// Removes every held secret from `review.markdown` and every string or numeric value inside
+    /// `review.result`, including keys and values inside open JSON maps and arrays. Returns an
+    /// error if colliding redacted JSON object keys cannot be assigned unique secret-free names
+    /// within bounded attempts.
+    pub(crate) fn redact_review(&self, review: &mut Review) -> Result<(), String> {
         if self.values.is_empty() {
-            return;
+            return Ok(());
         }
         self.redact_string(&mut review.markdown);
-        self.redact_result(&mut review.result);
+        self.redact_result(&mut review.result)
     }
 
     fn redact_string(&self, text: &mut String) {
@@ -172,15 +209,15 @@ impl Secrets {
         }
     }
 
-    fn redact_result(&self, result: &mut ReviewResult) {
+    fn redact_result(&self, result: &mut ReviewResult) -> Result<(), String> {
         if let Some(verdict) = &mut result.verdict {
             self.redact_string(verdict);
         }
         if let Some(blast_radius) = &mut result.blast_radius {
-            self.redact_json_map(blast_radius);
+            self.redact_json_map(blast_radius)?;
         }
         if let Some(risk_breakdown) = &mut result.risk_breakdown {
-            self.redact_json_map(risk_breakdown);
+            self.redact_json_map(risk_breakdown)?;
         }
         if let Some(findings) = &mut result.findings {
             for finding in findings {
@@ -189,7 +226,7 @@ impl Secrets {
         }
         if let Some(resolved_findings) = &mut result.resolved_findings {
             for value in resolved_findings {
-                self.redact_json_value(value);
+                self.redact_json_value(value)?;
             }
         }
         if let Some(cleared) = &mut result.cleared {
@@ -202,6 +239,7 @@ impl Secrets {
                 self.redact_string(item);
             }
         }
+        Ok(())
     }
 
     fn redact_finding(&self, finding: &mut Finding) {
@@ -216,29 +254,36 @@ impl Secrets {
         }
     }
 
-    fn redact_json_value(&self, value: &mut serde_json::Value) {
+    fn redact_json_value(&self, value: &mut serde_json::Value) -> Result<(), String> {
         match value {
             serde_json::Value::String(s) => self.redact_string(s),
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    self.redact_json_value(item);
+            serde_json::Value::Number(n) => {
+                let rendered = n.to_string();
+                if let Cow::Owned(redacted) = self.redact(&rendered) {
+                    *value = serde_json::Value::String(redacted);
                 }
             }
-            serde_json::Value::Object(map) => self.redact_json_map(map),
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.redact_json_value(item)?;
+                }
             }
+            serde_json::Value::Object(map) => self.redact_json_map(map)?,
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
         }
+        Ok(())
     }
 
-    fn redact_json_map(&self, map: &mut serde_json::Map<String, serde_json::Value>) {
-        let entries: Vec<(String, String, serde_json::Value)> = std::mem::take(map)
-            .into_iter()
-            .map(|(orig_key, mut value)| {
-                let redacted_key = self.redact(&orig_key).into_owned();
-                self.redact_json_value(&mut value);
-                (orig_key, redacted_key, value)
-            })
-            .collect();
+    fn redact_json_map(
+        &self,
+        map: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        let mut entries = Vec::with_capacity(map.len());
+        for (orig_key, mut value) in std::mem::take(map) {
+            let redacted_key = self.redact(&orig_key).into_owned();
+            self.redact_json_value(&mut value)?;
+            entries.push((orig_key, redacted_key, value));
+        }
         let reserved_orig: HashSet<String> = entries.iter().map(|(o, _, _)| o.clone()).collect();
         let reserved_redacted: HashSet<String> =
             entries.iter().map(|(_, r, _)| r.clone()).collect();
@@ -255,12 +300,13 @@ impl Secrets {
         }
         for (redacted_key, value) in changed {
             let final_key = if map.contains_key(&redacted_key) {
-                self.allocate_unique_key(&redacted_key, map, &reserved_orig, &reserved_redacted)
+                self.allocate_unique_key(&redacted_key, map, &reserved_orig, &reserved_redacted)?
             } else {
                 redacted_key
             };
             map.insert(final_key, value);
         }
+        Ok(())
     }
 
     fn allocate_unique_key(
@@ -269,7 +315,7 @@ impl Secrets {
         taken: &serde_json::Map<String, serde_json::Value>,
         reserved_orig: &HashSet<String>,
         reserved_redacted: &HashSet<String>,
-    ) -> String {
+    ) -> Result<String, String> {
         let is_usable = |candidate: &str| {
             !taken.contains_key(candidate)
                 && !reserved_orig.contains(candidate)
@@ -277,40 +323,69 @@ impl Secrets {
                 && !self.contains_secret(candidate)
         };
         for sep in ["#", "_", "-", ":", "."] {
-            if self.contains_secret(sep) {
+            let prefix = format!("{base}{sep}");
+            if self.contains_secret(&prefix) {
                 continue;
             }
-            for n in 2usize.. {
-                let candidate = format!("{base}{sep}{n}");
+            for n in 2..=(MAX_KEY_ALLOCATION_ATTEMPTS + 1) {
+                let candidate = format!("{prefix}{n}");
                 if is_usable(&candidate) {
-                    return candidate;
-                }
-                if n >= 1024 && self.contains_secret(&n.to_string()) {
-                    break;
+                    return Ok(candidate);
                 }
             }
         }
-        for idx in 0usize.. {
-            let suffix = alphabetic_suffix(idx);
-            let candidate = format!("{base}{suffix}");
-            if is_usable(&candidate) {
-                return candidate;
+        if !self.contains_secret(base) {
+            for idx in 0..MAX_KEY_ALLOCATION_ATTEMPTS {
+                let suffix = alphabetic_suffix(idx);
+                let candidate = format!("{base}{suffix}");
+                if is_usable(&candidate) {
+                    return Ok(candidate);
+                }
             }
         }
-        unreachable!("infinite alphabetic suffixes always yield a unique key")
+        for neutral in ["redacted_key_", "key_", "k"] {
+            if self.contains_secret(neutral) {
+                continue;
+            }
+            for n in 1..=MAX_KEY_ALLOCATION_ATTEMPTS {
+                let candidate = format!("{neutral}{n}");
+                if is_usable(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err("could not allocate a secret-free key for colliding redacted object keys".to_string())
     }
 
-    /// The byte spans of every match of every value in `text`, overlapping matches included,
-    /// sorted and with overlapping spans merged.
+    /// The byte spans of every match of every value in `text` (both literal and through bounded
+    /// JSON escape decoding), overlapping matches included, sorted and with overlapping spans
+    /// merged.
     fn matches(&self, text: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        for value in &self.values {
-            let mut from = 0;
-            while let Some(found) = text[from..].find(value.as_str()) {
-                let start = from + found;
-                spans.push((start, start + value.len()));
-                // Step one character, so a match that overlaps this one is found too.
-                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        if self.values.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = self.find_literal_spans(text);
+        if text.contains('\\') {
+            let mut current = text.to_string();
+            let mut current_spans = initial_char_spans(text);
+            for _ in 0..MAX_JSON_DECODE_DEPTH {
+                let Some((decoded, decoded_spans)) =
+                    decode_one_json_escape_layer(&current, &current_spans)
+                else {
+                    break;
+                };
+                for (dec_start, dec_end) in self.find_literal_spans(&decoded) {
+                    let orig_start = decoded_spans[dec_start].0;
+                    let orig_end = decoded_spans[dec_end - 1].1;
+                    debug_assert!(
+                        text.is_char_boundary(orig_start)
+                            && text.is_char_boundary(orig_end)
+                            && orig_start < orig_end
+                    );
+                    spans.push((orig_start, orig_end));
+                }
+                current = decoded;
+                current_spans = decoded_spans;
             }
         }
         spans.sort_unstable();
@@ -322,6 +397,20 @@ impl Secrets {
             }
         }
         merged
+    }
+
+    fn find_literal_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        for value in &self.values {
+            let mut from = 0;
+            while let Some(found) = text[from..].find(value.as_str()) {
+                let start = from + found;
+                spans.push((start, start + value.len()));
+                // Step one character, so a match that overlaps this one is found too.
+                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        spans
     }
 }
 
@@ -353,6 +442,118 @@ fn json_string_interior(value: &str) -> Option<String> {
         None
     } else {
         Some(interior.to_string())
+    }
+}
+
+fn initial_char_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::with_capacity(text.len());
+    for (idx, ch) in text.char_indices() {
+        let len = ch.len_utf8();
+        for _ in 0..len {
+            spans.push((idx, idx + len));
+        }
+    }
+    spans
+}
+
+fn parse_hex4(s: &str) -> Option<u16> {
+    u16::from_str_radix(s, 16).ok()
+}
+
+/// Decodes one layer of JSON string escape sequences (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
+/// `\t`, `\uXXXX`, and UTF-16 surrogate pairs) while mapping every decoded UTF-8 byte back to its
+/// original `(start, end)` byte span in the top-level text. Returns `None` when no escape
+/// sequence was decoded.
+fn decode_one_json_escape_layer(
+    src: &str,
+    src_spans: &[(usize, usize)],
+) -> Option<(String, Vec<(usize, usize)>)> {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut out_spans = Vec::with_capacity(src.len());
+    let mut decoded_any = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && let Some(&next) = bytes.get(i + 1)
+        {
+            let simple = match next {
+                b'"' => Some('"'),
+                b'\\' => Some('\\'),
+                b'/' => Some('/'),
+                b'b' => Some('\u{0008}'),
+                b'f' => Some('\u{000C}'),
+                b'n' => Some('\n'),
+                b'r' => Some('\r'),
+                b't' => Some('\t'),
+                _ => None,
+            };
+            if let Some(ch) = simple {
+                let orig = (src_spans[i].0, src_spans[i + 1].1);
+                let mut buf = [0u8; 4];
+                let enc = ch.encode_utf8(&mut buf);
+                out.push_str(enc);
+                for _ in 0..enc.len() {
+                    out_spans.push(orig);
+                }
+                decoded_any = true;
+                i += 2;
+                continue;
+            }
+            if next == b'u'
+                && i + 6 <= bytes.len()
+                && let Some(u1) = src.get(i + 2..i + 6).and_then(parse_hex4)
+            {
+                if (0xD800..=0xDBFF).contains(&u1) {
+                    if i + 12 <= bytes.len()
+                        && &bytes[i + 6..i + 8] == b"\\u"
+                        && let Some(u2) = src.get(i + 8..i + 12).and_then(parse_hex4)
+                        && (0xDC00..=0xDFFF).contains(&u2)
+                    {
+                        let code =
+                            0x10000 + (u32::from(u1 - 0xD800) << 10) + u32::from(u2 - 0xDC00);
+                        if let Some(ch) = char::from_u32(code) {
+                            let orig = (src_spans[i].0, src_spans[i + 11].1);
+                            let mut buf = [0u8; 4];
+                            let enc = ch.encode_utf8(&mut buf);
+                            out.push_str(enc);
+                            for _ in 0..enc.len() {
+                                out_spans.push(orig);
+                            }
+                            decoded_any = true;
+                            i += 12;
+                            continue;
+                        }
+                    }
+                } else if !(0xDC00..=0xDFFF).contains(&u1)
+                    && let Some(ch) = char::from_u32(u32::from(u1))
+                {
+                    let orig = (src_spans[i].0, src_spans[i + 5].1);
+                    let mut buf = [0u8; 4];
+                    let enc = ch.encode_utf8(&mut buf);
+                    out.push_str(enc);
+                    for _ in 0..enc.len() {
+                        out_spans.push(orig);
+                    }
+                    decoded_any = true;
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().expect("i is on a char boundary");
+        let len = ch.len_utf8();
+        let orig = (src_spans[i].0, src_spans[i + len - 1].1);
+        out.push(ch);
+        for _ in 0..len {
+            out_spans.push(orig);
+        }
+        i += len;
+    }
+    if decoded_any {
+        Some((out, out_spans))
+    } else {
+        None
     }
 }
 
@@ -569,7 +770,7 @@ mod tests {
             result,
         );
 
-        secrets.redact_review(&mut review);
+        secrets.redact_review(&mut review).unwrap();
 
         let serialized_result = serde_json::to_string(&review.result).unwrap();
         let parsed_back: serde_json::Value = serde_json::from_str(&serialized_result).unwrap();
@@ -657,7 +858,7 @@ mod tests {
                 .clone(),
             );
             let mut review = Review::new(format!("prose {secret} and {escaped}"), result);
-            secrets.redact_review(&mut review);
+            secrets.redact_review(&mut review).unwrap();
 
             assert!(!review.markdown.contains(secret));
             assert!(!review.markdown.contains(escaped));
@@ -714,7 +915,7 @@ mod tests {
         })]);
 
         let mut review = Review::new("clean", result);
-        secrets.redact_review(&mut review);
+        secrets.redact_review(&mut review).unwrap();
 
         let br = review.result.blast_radius.as_ref().unwrap();
         assert_eq!(br.len(), 4, "no blast_radius entry may be dropped: {br:?}");
@@ -755,5 +956,191 @@ mod tests {
         let mut rf_values: Vec<&str> = rf.values().filter_map(|v| v.as_str()).collect();
         rf_values.sort_unstable();
         assert_eq!(rf_values, vec!["rf-first", "rf-literal", "rf-second"]);
+    }
+
+    #[test]
+    fn embedded_json_unicode_slash_surrogate_and_nested_escapes_are_redacted() {
+        let slash_secret = "alpha/beta-gt89";
+        let complex_secret = "cat\"quoted\\path\n\r\t\u{0001}end89";
+        let emoji_secret = "tok-\u{1F600}-89";
+        let secrets = Secrets::new([
+            slash_secret.to_string(),
+            complex_secret.to_string(),
+            emoji_secret.to_string(),
+        ]);
+
+        let unicode_json = r#"{"token":"\u0061lpha/beta-gt89"}"#;
+        let slash_json = r#"{"token":"alpha\/beta-gt89"}"#;
+        let surrogate_json = r#"{"token":"tok-\uD83D\uDE00-89"}"#;
+        let inner = serde_json::json!({ "token": complex_secret }).to_string();
+        let nested_json = serde_json::json!({ "data": inner }).to_string();
+
+        for (label, raw, secret) in [
+            ("unicode", unicode_json, slash_secret),
+            ("slash", slash_json, slash_secret),
+            ("surrogate", surrogate_json, emoji_secret),
+            ("nested", nested_json.as_str(), complex_secret),
+        ] {
+            let redacted = secrets.redact(raw);
+            assert!(
+                !redacted.contains(secret),
+                "{label}: raw redacted output leaked {secret:?}: {redacted}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&redacted)
+                .unwrap_or_else(|e| panic!("{label}: redacted JSON invalid ({e}): {redacted}"));
+            let decoded_str = match parsed.get("token").or_else(|| parsed.get("data")) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                other => panic!("{label}: unexpected parsed JSON {other:?}"),
+            };
+            assert!(
+                !decoded_str.contains(secret),
+                "{label}: decoded embedded JSON recovered {secret:?}: {decoded_str}"
+            );
+            if label == "nested" {
+                let inner_parsed: serde_json::Value = serde_json::from_str(&decoded_str)
+                    .unwrap_or_else(|e| panic!("nested inner JSON invalid ({e}): {decoded_str}"));
+                let inner_tok = inner_parsed["token"].as_str().unwrap();
+                assert!(
+                    !inner_tok.contains(secret),
+                    "nested inner token recovered {secret:?}: {inner_tok}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_credentials_are_redacted_across_all_open_json_structures() {
+        use serde_json::json;
+
+        let numeric_secret = "819347562091837";
+        let numeric_u64: u64 = numeric_secret.parse().unwrap();
+        let secrets = Secrets::new([numeric_secret.to_string()]);
+
+        let mut result = ReviewResult::new(3);
+        result.blast_radius = Some(
+            json!({
+                "echo": numeric_u64,
+                "nested": [numeric_u64, { "inner": numeric_u64 }],
+                "safe_count": 4
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        result.risk_breakdown = Some(
+            json!({
+                "echo": numeric_u64,
+                "safe": 2
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        result.resolved_findings = Some(vec![json!({
+            "echo": numeric_u64,
+            "nested": [numeric_u64]
+        })]);
+
+        let mut review = Review::new("Numeric open values.", result);
+        secrets.redact_review(&mut review).unwrap();
+
+        let serialized = serde_json::to_string(&review.result).unwrap();
+        assert!(
+            !serialized.contains(numeric_secret),
+            "serialized result leaked numeric secret: {serialized}"
+        );
+        let br = review.result.blast_radius.as_ref().unwrap();
+        assert_eq!(br["echo"].as_str(), Some(REDACTED));
+        assert_eq!(br["nested"][0].as_str(), Some(REDACTED));
+        assert_eq!(br["nested"][1]["inner"].as_str(), Some(REDACTED));
+        assert_eq!(br["safe_count"].as_u64(), Some(4));
+
+        let rb = review.result.risk_breakdown.as_ref().unwrap();
+        assert_eq!(rb["echo"].as_str(), Some(REDACTED));
+        assert_eq!(rb["safe"].as_u64(), Some(2));
+
+        let rf = &review.result.resolved_findings.as_ref().unwrap()[0];
+        assert_eq!(rf["echo"].as_str(), Some(REDACTED));
+        assert_eq!(rf["nested"][0].as_str(), Some(REDACTED));
+    }
+
+    #[test]
+    fn colliding_keys_with_secret_spanning_base_and_separator_finish_promptly_and_exhaustion_fails_cleanly()
+     {
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        // Holding "tail#" makes every "[REDACTED]tail#<n>" unsafe; allocation must skip '#'
+        // immediately and use the next safe separator without hanging.
+        let secret_a = "aaa-span-key-89";
+        let secret_b = "zzz-span-key-89";
+        let secrets = Secrets::new([
+            secret_a.to_string(),
+            secret_b.to_string(),
+            "tail#".to_string(),
+        ]);
+        let mut result = ReviewResult::new(2);
+        result.blast_radius = Some(
+            json!({
+                format!("{secret_a}tail"): "first",
+                format!("{secret_b}tail"): "second"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let mut review = Review::new("clean", result);
+        let started = Instant::now();
+        secrets.redact_review(&mut review).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "key allocation took too long: {:?}",
+            started.elapsed()
+        );
+        let br = review.result.blast_radius.as_ref().unwrap();
+        assert_eq!(br.len(), 2, "both colliding entries must survive: {br:?}");
+        for key in br.keys() {
+            assert!(!key.contains("tail#"), "key leaked tail#: {key}");
+            assert!(!key.contains(secret_a), "{key}");
+            assert!(!key.contains(secret_b), "{key}");
+        }
+
+        // If every separator, alphabetic suffix, and neutral fallback prefix is poisoned by held
+        // secrets, allocation must terminate within bounded attempts and return Err.
+        let mut blocked = vec![
+            secret_a.to_string(),
+            secret_b.to_string(),
+            "#".to_string(),
+            "_".to_string(),
+            "-".to_string(),
+            ":".to_string(),
+            ".".to_string(),
+            "k".to_string(),
+        ];
+        for ch in 'a'..='z' {
+            blocked.push(ch.to_string());
+        }
+        let exhausted = Secrets::new(blocked);
+        let mut exhausted_result = ReviewResult::new(2);
+        exhausted_result.blast_radius = Some(
+            json!({
+                secret_a: "first",
+                secret_b: "second"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let mut exhausted_review = Review::new("clean", exhausted_result);
+        let started = Instant::now();
+        let err = exhausted
+            .redact_review(&mut exhausted_review)
+            .expect_err("all bounded key families are blocked; must fail cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "exhausted key allocation took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("colliding redacted"), "{err}");
     }
 }

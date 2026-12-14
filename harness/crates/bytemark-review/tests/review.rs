@@ -1849,3 +1849,140 @@ fn json_escaped_secrets_and_colliding_keys_are_handled_in_cli_outputs() {
     br_values.sort_unstable();
     assert_eq!(br_values, vec!["first", "literal", "second"]);
 }
+
+#[test]
+fn embedded_json_numeric_and_separator_spanning_secrets_in_cli_outputs() {
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer_file = dir.join("answer.md");
+    let events_file = dir.join("events.jsonl");
+
+    let secret_a = "provider-89-r2-a";
+    let secret_b = "alpha/beta-gt89";
+    let nested_secret = "cat\"quoted\\path\n\r\t\u{0001}end89";
+    let numeric_secret = "819347562091837";
+    let numeric_u64: u64 = numeric_secret.parse().unwrap();
+
+    let unicode_payload = r#"{"token":"\u0061lpha/beta-gt89"}"#;
+    let slash_payload = r#"{"token":"alpha\/beta-gt89"}"#;
+    let twice_nested_payload = serde_json::json!({
+        "data": serde_json::json!({ "token": nested_secret }).to_string()
+    })
+    .to_string();
+
+    let block = serde_json::json!({
+        "merge_risk": 3,
+        "max_severity": "medium",
+        "verdict": unicode_payload,
+        "blast_radius": {
+            format!("{secret_a}tail"): "first",
+            format!("{secret_b}tail"): "second",
+            "echo": numeric_u64
+        },
+        "risk_breakdown": {
+            "echo": numeric_u64
+        },
+        "resolved_findings": [{
+            "echo": numeric_u64,
+            "slash": slash_payload
+        }],
+        "findings": [{
+            "id": "F-1",
+            "file": "src/lib.rs",
+            "line": 3,
+            "severity": "medium",
+            "confidence": "high",
+            "title": slash_payload,
+            "summary": twice_nested_payload,
+            "evidence": [unicode_payload]
+        }]
+    });
+    let answer = format!(
+        "## Summary\n{unicode_payload}\n{slash_payload}\n{twice_nested_payload}\n\n\
+         ```opencode-review-result\n{block}\n```\n"
+    );
+    fs::write(&answer_file, &answer).unwrap();
+
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--fake-events")
+        .arg(&events_file)
+        .envs([
+            ("GH_TOKEN", secret_b),
+            ("GITHUB_TOKEN", secret_a),
+            ("ACTIONS_RUNTIME_TOKEN", numeric_secret),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", nested_secret),
+            ("BYTEMARK_FAKE_PROVIDER_KEY", "tail#"),
+        ])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let body = fs::read_to_string(out.join("review-body.md")).unwrap();
+    let result_raw = fs::read_to_string(out.join("result.json")).unwrap();
+    let events_raw = fs::read_to_string(&events_file).unwrap();
+
+    let parsed_result: Value = serde_json::from_str(&result_raw).unwrap();
+    for (label, text) in [
+        ("review-body.md", body.as_str()),
+        ("result.json", result_raw.as_str()),
+        ("events.jsonl", events_raw.as_str()),
+    ] {
+        for forbidden in [
+            secret_a,
+            secret_b,
+            nested_secret,
+            numeric_secret,
+            r"\u0061lpha/beta-gt89",
+            r"alpha\/beta-gt89",
+            "tail#",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{label} leaked `{forbidden}`:\n{text}"
+            );
+        }
+    }
+
+    // Decode embedded JSON payloads in result.json and verify no secret recovers.
+    let decoded_verdict: Value =
+        serde_json::from_str(parsed_result["verdict"].as_str().unwrap()).unwrap();
+    assert!(
+        !decoded_verdict["token"]
+            .as_str()
+            .unwrap()
+            .contains(secret_b)
+    );
+    let decoded_nested_outer: Value =
+        serde_json::from_str(parsed_result["findings"][0]["summary"].as_str().unwrap()).unwrap();
+    let decoded_nested_inner: Value =
+        serde_json::from_str(decoded_nested_outer["data"].as_str().unwrap()).unwrap();
+    assert!(
+        !decoded_nested_inner["token"]
+            .as_str()
+            .unwrap()
+            .contains(nested_secret)
+    );
+
+    // Numeric credentials redacted across all three open structures, and colliding tail keys preserved.
+    let br = parsed_result["blast_radius"].as_object().unwrap();
+    assert_eq!(br["echo"].as_str(), Some("[REDACTED]"));
+    assert_eq!(
+        br.len(),
+        3,
+        "both colliding tail keys + echo must survive: {br:?}"
+    );
+    assert_eq!(
+        parsed_result["risk_breakdown"]["echo"].as_str(),
+        Some("[REDACTED]")
+    );
+    assert_eq!(
+        parsed_result["resolved_findings"][0]["echo"].as_str(),
+        Some("[REDACTED]")
+    );
+}
