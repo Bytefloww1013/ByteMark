@@ -23,6 +23,9 @@ jobs:
         with:
           fetch-tags: true
 
+      - name: Fetch all repository tags (FF-0002-3)
+        run: git fetch --no-recurse-submodules --tags origin
+
       - name: Validate release tag shape and Cargo workspace version (FF-0002-3)
         id: tag
         env:
@@ -198,7 +201,7 @@ jobs:
             release-assets/review.schema.json
 
       - name: Attest build provenance on all release assets
-        uses: actions/attest@v2
+        uses: actions/attest@v4
         with:
           subject-path: |
             release-assets/bytemark-review-linux-x64
@@ -217,7 +220,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
         run: |
-          gh release list --limit 1000 --json tagName,isLatest \
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          NAME="${GITHUB_REPOSITORY#*/}"
+          gh api graphql --paginate \
+            -F owner="$OWNER" \
+            -F name="$NAME" \
+            -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { releases(first: 100, after: $endCursor) { nodes { tagName isLatest } pageInfo { hasNextPage endCursor } } } }' \
             | python3 harness/scripts/check_release_tag.py --check-not-latest - --tag "$RELEASE_TAG"
 
   pin-bump:

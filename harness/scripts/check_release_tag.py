@@ -122,6 +122,74 @@ def check_all_tags(tags: list[str]) -> list[str]:
     return violations
 
 
+def _extract_graphql_release_nodes(page: dict[str, Any]) -> list[Any]:
+    errors = page.get("errors")
+    if errors:
+        raise CheckInputError(f"GraphQL release query returned errors: {errors!r}")
+    data = page.get("data")
+    if not isinstance(data, dict):
+        raise CheckInputError("GraphQL release page must contain object `data`")
+    repo = data.get("repository")
+    if not isinstance(repo, dict):
+        raise CheckInputError("GraphQL release page must contain object `data.repository`")
+    releases_conn = repo.get("releases")
+    if not isinstance(releases_conn, dict):
+        raise CheckInputError("GraphQL release page must contain object `data.repository.releases`")
+    nodes = releases_conn.get("nodes")
+    if not isinstance(nodes, list):
+        raise CheckInputError("GraphQL release page must contain array `data.repository.releases.nodes`")
+    return nodes
+
+
+def parse_releases_json(raw: str) -> list[Any]:
+    """Parse release JSON from either `gh release list --json` or `gh api graphql --paginate`.
+
+    Accepts:
+    - a single JSON array of `{tagName, isLatest}` objects,
+    - a stream of JSON arrays (concatenated pages),
+    - one or more GraphQL response objects containing `data.repository.releases.nodes`,
+    - a JSON array of GraphQL response objects (as produced by `gh api --paginate --slurp`).
+    """
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(raw)
+    values: list[Any] = []
+
+    while idx < length:
+        while idx < length and raw[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            value, end = decoder.raw_decode(raw, idx)
+        except ValueError as exc:
+            raise CheckInputError(f"invalid release list JSON: {exc}") from exc
+        values.append(value)
+        idx = end
+
+    if not values:
+        raise CheckInputError("invalid release list JSON: empty input")
+
+    releases: list[Any] = []
+    for value in values:
+        if isinstance(value, list):
+            if value and all(
+                isinstance(item, dict) and ("data" in item or "errors" in item)
+                for item in value
+            ):
+                for page in value:
+                    releases.extend(_extract_graphql_release_nodes(page))
+            else:
+                releases.extend(value)
+        elif isinstance(value, dict) and ("data" in value or "errors" in value):
+            releases.extend(_extract_graphql_release_nodes(value))
+        else:
+            raise CheckInputError(
+                "release list JSON must be a release array or paginated GraphQL response"
+            )
+    return releases
+
+
 def check_not_latest(releases: Any, *, tag: str | None = None) -> list[str]:
     if not isinstance(releases, list):
         raise CheckInputError("release list JSON must be an array")
@@ -193,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-not-latest",
         metavar="JSON_FILE_OR_STDIN",
-        help="FF-0002-4: path to `gh release list --json tagName,isLatest` output, or `-` for stdin",
+        help="FF-0002-4: path to `gh release list --json` or `gh api graphql --paginate` output, or `-` for stdin",
     )
     args = parser.parse_args(argv)
 
@@ -203,10 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.check_not_latest is not None:
             raw = _read_text_source(args.check_not_latest)
-            try:
-                releases = json.loads(raw)
-            except ValueError as exc:
-                raise CheckInputError(f"invalid release list JSON: {exc}") from exc
+            releases = parse_releases_json(raw)
             violations = check_not_latest(releases, tag=args.tag)
             if violations:
                 for line in violations:

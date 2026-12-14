@@ -21,6 +21,9 @@ SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 SHA256SUM_LINE_RE = re.compile(r"^([0-9a-f]{64}) [ *](\S+)$")
 
+BOOTSTRAP_PLACEHOLDER_VERSION = "0.1.0"
+BOOTSTRAP_PLACEHOLDER_TAG = f"harness-v{BOOTSTRAP_PLACEHOLDER_VERSION}"
+
 REQUIRED_TARGETS: dict[str, str] = {
     "linux-x64": "bytemark-review-linux-x64",
     "linux-arm64": "bytemark-review-linux-arm64",
@@ -74,8 +77,52 @@ def build_pin(version: str, digests: dict[str, str], *, tag: str | None = None) 
     }
 
 
+def is_bootstrap_placeholder(data: Any) -> bool:
+    """Return True iff `data` is the exact unpopulated 0.1.0 bootstrap pin placeholder."""
+    if not isinstance(data, dict):
+        return False
+    if set(data.keys()) != {"version", "tag", "targets"}:
+        return False
+    if data.get("version") != BOOTSTRAP_PLACEHOLDER_VERSION:
+        return False
+    if data.get("tag") != BOOTSTRAP_PLACEHOLDER_TAG:
+        return False
+    targets = data.get("targets")
+    if not isinstance(targets, dict) or set(targets.keys()) != set(REQUIRED_TARGETS.keys()):
+        return False
+    for target_key, expected_asset in REQUIRED_TARGETS.items():
+        entry = targets.get(target_key)
+        if not isinstance(entry, dict) or set(entry.keys()) != {"asset", "sha256"}:
+            return False
+        if entry.get("asset") != expected_asset or entry.get("sha256") != "":
+            return False
+    return True
+
+
+def has_populated_digests(data: Any) -> bool:
+    """Return True if any required target in `data` already carries a non-empty sha256 digest."""
+    if not isinstance(data, dict):
+        return False
+    targets = data.get("targets")
+    if not isinstance(targets, dict):
+        return False
+    for target_key in REQUIRED_TARGETS:
+        entry = targets.get(target_key)
+        if isinstance(entry, dict):
+            sha = entry.get("sha256")
+            if isinstance(sha, str) and sha != "":
+                return True
+    return False
+
+
 def validate_pin(data: Any, *, allow_empty_sha256: bool = False) -> list[str]:
-    """Validate a parsed `harness-pin.json` object against the C5 contract."""
+    """Validate a parsed `harness-pin.json` object against the C5 contract.
+
+    When `allow_empty_sha256=True`, empty digests are accepted ONLY for the exact
+    unpopulated bootstrap placeholder (`version == "0.1.0"`, `tag == "harness-v0.1.0"`,
+    and every required target having `sha256 == ""`). Mixed populated/empty states and
+    non-bootstrap empty digests are always rejected.
+    """
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["pin root must be a JSON object"]
@@ -106,6 +153,8 @@ def validate_pin(data: Any, *, allow_empty_sha256: bool = False) -> list[str]:
             f"pin target keys must be {sorted(REQUIRED_TARGETS.keys())}, got {sorted(targets.keys())}"
         )
 
+    allow_bootstrap = allow_empty_sha256 and is_bootstrap_placeholder(data)
+
     for target_key, expected_asset in REQUIRED_TARGETS.items():
         entry = targets.get(target_key)
         if not isinstance(entry, dict):
@@ -122,7 +171,7 @@ def validate_pin(data: Any, *, allow_empty_sha256: bool = False) -> list[str]:
         sha = entry.get("sha256")
         if not isinstance(sha, str):
             errors.append(f"pin target {target_key!r} sha256 must be a string")
-        elif sha == "" and allow_empty_sha256:
+        elif sha == "" and allow_bootstrap:
             continue
         elif not SHA256_HEX_RE.fullmatch(sha):
             errors.append(

@@ -36,7 +36,9 @@ jobs:
         run: python .github/scripts/check_layout.py
 
       - name: Check all repository release tag shapes (FF-0002-3)
-        run: git tag --list | python harness/scripts/check_release_tag.py --mode all-tags
+        run: |
+          git fetch --no-recurse-submodules --tags origin
+          git tag --list | python harness/scripts/check_release_tag.py --mode all-tags
 
       - name: Validate workflow JSON definitions and action YAML
         run: |

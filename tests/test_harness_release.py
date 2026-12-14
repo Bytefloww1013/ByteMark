@@ -12,6 +12,7 @@ except ImportError:  # pragma: no cover - CI installs PyYAML
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "harness-release.yml"
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
@@ -34,12 +35,45 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["publish"]["needs"], ["check-tag", "build"])
         self.assertEqual(jobs["pin-bump"]["needs"], ["check-tag", "publish"])
 
-    def test_check_tag_runs_ff_0002_3_before_any_build(self) -> None:
-        runs = "\n".join(s.get("run", "") for s in self.workflow["jobs"]["check-tag"]["steps"])
+    def test_check_tag_fetches_all_tags_and_runs_ff_0002_3_before_any_build(self) -> None:
+        steps = self.workflow["jobs"]["check-tag"]["steps"]
+        runs = "\n".join(s.get("run", "") for s in steps)
+        self.assertIn("git fetch --no-recurse-submodules --tags origin", runs)
         self.assertIn("harness/scripts/check_release_tag.py", runs)
         self.assertIn("--mode harness", runs)
         self.assertIn("--cargo-toml harness/Cargo.toml", runs)
         self.assertIn("--mode all-tags", runs)
+
+        idx_fetch = next(
+            i for i, s in enumerate(steps)
+            if "git fetch --no-recurse-submodules --tags origin" in s.get("run", "")
+        )
+        idx_tag = next(
+            i for i, s in enumerate(steps)
+            if "--mode harness" in s.get("run", "")
+        )
+        idx_all_tags = next(
+            i for i, s in enumerate(steps)
+            if "--mode all-tags" in s.get("run", "")
+        )
+        self.assertLess(idx_fetch, idx_tag)
+        self.assertLess(idx_fetch, idx_all_tags)
+
+    def test_ci_verify_fetches_all_tags_before_ff_0002_3_check(self) -> None:
+        ci = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+        steps = ci["jobs"]["verify"]["steps"]
+        tag_steps = [
+            s.get("run", "")
+            for s in steps
+            if "check_release_tag.py" in s.get("run", "")
+        ]
+        self.assertEqual(len(tag_steps), 1)
+        run_script = tag_steps[0]
+        self.assertIn("git fetch --no-recurse-submodules --tags origin", run_script)
+        self.assertLess(
+            run_script.index("git fetch --no-recurse-submodules --tags origin"),
+            run_script.index("git tag --list"),
+        )
 
     def test_build_matrix_targets_static_musl_without_test_provider(self) -> None:
         build = self.workflow["jobs"]["build"]
@@ -109,7 +143,14 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertLess(idx_attest, idx_publish)
         self.assertLess(idx_publish, idx_latest)
 
-        attest_subjects = steps[idx_attest]["with"]["subject-path"]
+        attest_step = steps[idx_attest]
+        attest_uses = str(attest_step.get("uses", ""))
+        self.assertRegex(
+            attest_uses,
+            r"^actions/attest@v([4-9]|[1-9][0-9]+)$",
+            f"automatic provenance requires actions/attest@v4+, got {attest_uses!r}",
+        )
+        attest_subjects = attest_step["with"]["subject-path"]
         for asset in (
             "bytemark-review-linux-x64",
             "bytemark-review-linux-arm64",
@@ -117,6 +158,11 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
             "review.schema.json",
         ):
             self.assertIn(asset, attest_subjects)
+
+        latest_run = steps[idx_latest].get("run", "")
+        self.assertIn("gh api graphql --paginate", latest_run)
+        self.assertIn("isLatest", latest_run)
+        self.assertNotIn("gh release list --limit", latest_run)
 
     def test_pin_bump_uses_app_token_updater_and_version_rule(self) -> None:
         pin_bump = self.workflow["jobs"]["pin-bump"]

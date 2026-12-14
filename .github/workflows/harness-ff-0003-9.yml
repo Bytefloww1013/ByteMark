@@ -1,8 +1,9 @@
 name: Harness Kernel Review Gate (FF-0003-9)
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+  pull_request_target:
+    # edited covers a base-branch change, so FF-0003-9 runs again against the new base.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -15,10 +16,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-          fetch-tags: true
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
+
+      - name: Fetch pull request head objects without checking out PR code
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-recurse-submodules origin "$PR_BASE_SHA"
+          fi
+          git fetch --no-recurse-submodules origin \
+            "refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
 
       - name: Check FF-0003-9 kernel review label gate
         env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
-        run: python3 harness/scripts/check_kernel_review_label.py
+        run: |
+          python3 harness/scripts/check_kernel_review_label.py \
+            --base "$PR_BASE_SHA" \
+            --head refs/remotes/origin/pr-head

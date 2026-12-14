@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -42,22 +43,148 @@ def run_updater(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def base_branch_has_populated_pin(
+    repo_root: Path = ROOT,
+    base_refs: tuple[str, ...] | None = None,
+) -> bool:
+    """Return True if the base branch already carries a populated `bytemark/harness-pin.json`."""
+    if base_refs is None:
+        candidates: list[str] = []
+        base_ref_env = os.environ.get("GITHUB_BASE_REF", "").strip()
+        if base_ref_env:
+            candidates.append(f"origin/{base_ref_env}")
+            candidates.append(base_ref_env)
+        candidates.extend(["origin/main", "main"])
+        base_refs = tuple(dict.fromkeys(candidates))
+
+    for ref in base_refs:
+        proc = subprocess.run(
+            ["git", "show", f"{ref}:bytemark/harness-pin.json"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            continue
+        try:
+            base_pin = json.loads(proc.stdout)
+        except ValueError:
+            continue
+        if UPDATER_MOD.has_populated_digests(base_pin):
+            return True
+        return False
+    return False
+
+
 class CommittedPinTests(unittest.TestCase):
-    def test_committed_pin_matches_schema_and_cargo_version(self) -> None:
+    def test_committed_pin_matches_schema_independent_of_workspace_version(self) -> None:
         data = json.loads(PIN_FILE.read_text(encoding="utf-8"))
-        # Before the first harness release publishes, sha256 may be empty "".
-        errors = UPDATER_MOD.validate_pin(data, allow_empty_sha256=True)
+        # Empty digests are only permitted for the exact 0.1.0 bootstrap placeholder
+        # before the base branch carries a populated pin.
+        allow_bootstrap = not base_branch_has_populated_pin()
+        errors = UPDATER_MOD.validate_pin(data, allow_empty_sha256=allow_bootstrap)
         self.assertEqual(errors, [], f"committed pin invalid: {errors}")
 
-        workspace_version = TAG_MOD.read_workspace_version(CARGO_TOML)
-        self.assertEqual(data["version"], workspace_version)
-        self.assertEqual(data["tag"], f"harness-v{workspace_version}")
+        self.assertEqual(data["tag"], f"harness-v{data['version']}")
         self.assertEqual(data["targets"]["linux-x64"]["asset"], "bytemark-review-linux-x64")
         self.assertEqual(data["targets"]["linux-arm64"]["asset"], "bytemark-review-linux-arm64")
+
+    def test_pin_at_0_1_0_coexists_with_0_1_1_workspace_cargo_toml(self) -> None:
+        pin = UPDATER_MOD.build_pin(
+            "0.1.0",
+            {
+                "bytemark-review-linux-x64": X64_SHA,
+                "bytemark-review-linux-arm64": ARM64_SHA,
+            },
+            tag="harness-v0.1.0",
+        )
+        self.assertEqual(UPDATER_MOD.validate_pin(pin, allow_empty_sha256=False), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo_toml = Path(tmp) / "Cargo.toml"
+            cargo_toml.write_text('[workspace.package]\nversion = "0.1.1"\n', encoding="utf-8")
+            self.assertEqual(TAG_MOD.read_workspace_version(cargo_toml), "0.1.1")
+            self.assertEqual(TAG_MOD.check_harness_tag("harness-v0.1.1", cargo_toml=cargo_toml), [])
+            # Pin stays valid at 0.1.0 while workspace advances to 0.1.1.
+            self.assertEqual(UPDATER_MOD.validate_pin(pin, allow_empty_sha256=False), [])
 
     def test_pin_file_is_outside_harness_shared_paths(self) -> None:
         selector_mod = load_module(ROOT / ".github" / "scripts" / "harness_select.py", "harness_select")
         self.assertFalse(selector_mod.is_shared(b"bytemark/harness-pin.json"))
+
+
+class PinBootstrapAndDigestPolicyTests(unittest.TestCase):
+    def _bootstrap_pin(self) -> dict:
+        return {
+            "version": "0.1.0",
+            "tag": "harness-v0.1.0",
+            "targets": {
+                "linux-x64": {"asset": "bytemark-review-linux-x64", "sha256": ""},
+                "linux-arm64": {"asset": "bytemark-review-linux-arm64", "sha256": ""},
+            },
+        }
+
+    def test_rejects_mixed_populated_and_empty_digests_even_with_allow_empty(self) -> None:
+        pin = UPDATER_MOD.build_pin(
+            "0.1.0",
+            {
+                "bytemark-review-linux-x64": X64_SHA,
+                "bytemark-review-linux-arm64": ARM64_SHA,
+            },
+            tag="harness-v0.1.0",
+        )
+        pin["targets"]["linux-x64"]["sha256"] = ""
+        errors = UPDATER_MOD.validate_pin(pin, allow_empty_sha256=True)
+        self.assertTrue(errors, "clearing one digest in a populated pin must fail validation")
+        self.assertTrue(any("linux-x64" in err for err in errors), errors)
+
+    def test_rejects_non_bootstrap_empty_digests(self) -> None:
+        pin = self._bootstrap_pin()
+        pin["version"] = "0.1.1"
+        pin["tag"] = "harness-v0.1.1"
+        errors = UPDATER_MOD.validate_pin(pin, allow_empty_sha256=True)
+        self.assertEqual(len(errors), 2, errors)
+
+    def test_bootstrap_placeholder_fails_when_empty_not_allowed(self) -> None:
+        errors = UPDATER_MOD.validate_pin(self._bootstrap_pin(), allow_empty_sha256=False)
+        self.assertEqual(len(errors), 2, errors)
+
+    def test_populated_base_branch_disables_bootstrap_empty_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git_env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            pin_path = repo / "bytemark" / "harness-pin.json"
+            pin_path.parent.mkdir(parents=True)
+
+            # Before digests are populated on main, bootstrap placeholder is allowed.
+            pin_path.write_text(UPDATER_MOD.format_pin_json(self._bootstrap_pin()), encoding="utf-8")
+            subprocess.run(["git", "add", "bytemark/harness-pin.json"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "bootstrap"], cwd=repo, env=git_env, check=True)
+            self.assertFalse(base_branch_has_populated_pin(repo, base_refs=("main",)))
+
+            # Once main has populated digests, bootstrap empty exception ends.
+            populated = UPDATER_MOD.build_pin(
+                "0.1.0",
+                {
+                    "bytemark-review-linux-x64": X64_SHA,
+                    "bytemark-review-linux-arm64": ARM64_SHA,
+                },
+                tag="harness-v0.1.0",
+            )
+            pin_path.write_text(UPDATER_MOD.format_pin_json(populated), encoding="utf-8")
+            subprocess.run(["git", "add", "bytemark/harness-pin.json"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "populate"], cwd=repo, env=git_env, check=True)
+            self.assertTrue(base_branch_has_populated_pin(repo, base_refs=("main",)))
+            allow_bootstrap = not base_branch_has_populated_pin(repo, base_refs=("main",))
+            self.assertFalse(allow_bootstrap)
+            self.assertTrue(UPDATER_MOD.validate_pin(self._bootstrap_pin(), allow_empty_sha256=allow_bootstrap))
 
 
 class UpdaterScriptTests(unittest.TestCase):
