@@ -81,6 +81,92 @@ impl fmt::Display for GitHubRepo {
     }
 }
 
+/// Validated target configuration for the kernel's live GitHub pull request handle.
+///
+/// Holds only the API origin, repository, pull request number, and optional pinned head commit
+/// SHA. It holds no secret store or token: [`crate::Host`] builds [`GitHubPrHandle`] from this
+/// configuration and its own [`Secrets`] store when a review starts, so passing a second secret
+/// store does not compile:
+///
+/// ```compile_fail,E0061
+/// use review_kernel::config::Origin;
+/// use review_kernel::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrConfig, GitHubRepo, Secrets};
+///
+/// let origin = Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string()).unwrap();
+/// let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
+/// let second_store = Secrets::default().with_github_tokens([Some("ghp_second".to_string())]);
+/// let _config = GitHubPrConfig::new(origin, repo, 42, &second_store);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHubPrConfig {
+    origin: Origin,
+    base_url: String,
+    origin_key: OriginKey,
+    repo: GitHubRepo,
+    pr_number: u64,
+    reviewed_head: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    loopback_tcp: bool,
+}
+
+impl GitHubPrConfig {
+    /// Validates the `https://` API origin, repository, and pull request number (`>= 1`).
+    pub fn new(origin: Origin, repo: GitHubRepo, pr_number: u64) -> Result<Self, String> {
+        if pr_number == 0 {
+            return Err("pull request number must be at least 1".into());
+        }
+        let origin_key = OriginKey::parse(origin.as_str())
+            .ok_or_else(|| "GitHub API origin must be a valid https:// origin".to_string())?;
+        let base_url = origin.as_str().trim_end_matches('/').to_string();
+        Ok(GitHubPrConfig {
+            origin,
+            base_url,
+            origin_key,
+            repo,
+            pr_number,
+            reviewed_head: None,
+            #[cfg(any(test, feature = "test-support"))]
+            loopback_tcp: false,
+        })
+    }
+
+    /// Pins check-run lookups to the kernel's resolved head commit SHA instead of the PR head
+    /// reported by the GitHub API, preventing a moving PR branch from returning checks for a
+    /// different commit than the one under review.
+    pub fn with_reviewed_head(mut self, head_sha: impl Into<String>) -> Self {
+        self.reviewed_head = Some(head_sha.into());
+        self
+    }
+
+    /// Routes the live `ureq` transport over plain loopback TCP (`127.0.0.1` only) so host-level
+    /// tests can inspect the real HTTP `Authorization` header against a local mock server.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_loopback_tcp(mut self) -> Self {
+        assert_eq!(
+            self.origin_key.host, "127.0.0.1",
+            "with_loopback_tcp only allows 127.0.0.1 origins"
+        );
+        self.loopback_tcp = true;
+        self
+    }
+
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    pub fn repo(&self) -> &GitHubRepo {
+        &self.repo
+    }
+
+    pub fn pr_number(&self) -> u64 {
+        self.pr_number
+    }
+
+    pub fn reviewed_head(&self) -> Option<&str> {
+        self.reviewed_head.as_deref()
+    }
+}
+
 /// One HTTP response from [`GitHubTransport`].
 #[derive(Clone, Debug)]
 struct HttpResponse {
@@ -98,6 +184,78 @@ trait GitHubTransport: Send + Sync {
     fn get(&self, url: &str, token: Option<&str>) -> Result<HttpResponse, PluginError>;
 }
 
+#[cfg(any(test, feature = "test-support"))]
+mod loopback_transport {
+    use std::fmt;
+
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, NextTimeout, TcpConnector, Transport,
+    };
+
+    /// Wraps a loopback TCP transport so `ureq`'s `https_only(true)` check accepts local mock
+    /// servers bound on `127.0.0.1` in tests without disabling production TLS or `https://` origin
+    /// validation.
+    pub(super) struct LoopbackTcpTransport<T>(T);
+
+    impl<T: fmt::Debug> fmt::Debug for LoopbackTcpTransport<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("LoopbackTcpTransport")
+                .field(&self.0)
+                .finish()
+        }
+    }
+
+    impl<T: Transport> Transport for LoopbackTcpTransport<T> {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.0.buffers()
+        }
+
+        fn transmit_output(
+            &mut self,
+            amount: usize,
+            timeout: NextTimeout,
+        ) -> Result<(), ureq::Error> {
+            self.0.transmit_output(amount, timeout)
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+            self.0.await_input(timeout)
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
+
+        fn is_tls(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct LoopbackTcpConnector;
+
+    impl Connector<()> for LoopbackTcpConnector {
+        type Out = LoopbackTcpTransport<Box<dyn Transport>>;
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            chained: Option<()>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            let is_loopback = details.uri.host().is_some_and(|h| h == "127.0.0.1")
+                && !details.addrs.is_empty()
+                && details.addrs.iter().all(|addr| addr.ip().is_loopback());
+            if !is_loopback {
+                return Err(ureq::Error::HostNotFound);
+            }
+            let Some(inner) = TcpConnector::default().connect(details, chained)? else {
+                return Ok(None);
+            };
+            Ok(Some(LoopbackTcpTransport(Box::new(inner))))
+        }
+    }
+}
+
 /// Live `ureq` HTTPS transport with redirects disabled so [`GitHubPrHandle`] enforces same-origin
 /// redirect checks itself.
 struct UreqTransport {
@@ -105,17 +263,31 @@ struct UreqTransport {
 }
 
 impl UreqTransport {
-    fn new() -> Self {
-        let config = ureq::Agent::config_builder()
+    fn config() -> ureq::config::Config {
+        ureq::Agent::config_builder()
             .https_only(true)
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
             .timeout_global(Some(REQUEST_TIMEOUT))
             .user_agent("bytemark-review")
-            .build();
+            .build()
+    }
+
+    fn new() -> Self {
         UreqTransport {
-            agent: ureq::Agent::new_with_config(config),
+            agent: ureq::Agent::new_with_config(Self::config()),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn loopback_tcp() -> Self {
+        UreqTransport {
+            agent: ureq::Agent::with_parts(
+                Self::config(),
+                loopback_transport::LoopbackTcpConnector,
+                ureq::unversioned::resolver::DefaultResolver::default(),
+            ),
         }
     }
 }
@@ -172,6 +344,33 @@ impl GitHubTransport for UreqTransport {
 }
 
 /// Origin-bound GET-only GitHub PR reader owned by the kernel.
+///
+/// Only [`crate::Host`] constructs a live handle, using its own [`Secrets`] store when a review
+/// starts. Callers outside `review-kernel` cannot invoke `GitHubPrHandle::new` or bind a handle
+/// to a second secret store:
+///
+/// ```compile_fail,E0624
+/// use review_kernel::config::Origin;
+/// use review_kernel::{
+///     DEFAULT_GITHUB_API_ORIGIN, GitHubPrConfig, GitHubPrHandle, GitHubRepo, Secrets,
+/// };
+///
+/// let origin = Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string()).unwrap();
+/// let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
+/// let config = GitHubPrConfig::new(origin, repo, 42).unwrap();
+/// let second_store = Secrets::default().with_github_tokens([Some("ghp_second".to_string())]);
+/// let _handle = GitHubPrHandle::new(&config, &second_store);
+/// ```
+///
+/// ```compile_fail,E0624
+/// use review_kernel::config::Origin;
+/// use review_kernel::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo, Secrets};
+///
+/// let origin = Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string()).unwrap();
+/// let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
+/// let second_store = Secrets::default().with_github_tokens([Some("ghp_second".to_string())]);
+/// let _handle = GitHubPrHandle::new(origin, repo, 42, &second_store);
+/// ```
 pub struct GitHubPrHandle {
     origin: Origin,
     base_url: String,
@@ -197,56 +396,38 @@ impl fmt::Debug for GitHubPrHandle {
 }
 
 impl GitHubPrHandle {
-    /// Creates a live HTTPS origin-bound handle for `repo` pull request `pr_number`. It sends the
-    /// GitHub credential that `secrets` holds, if any, so every token it sends is one the store
-    /// removes from text.
-    pub fn new(
-        origin: Origin,
-        repo: GitHubRepo,
-        pr_number: u64,
-        secrets: &Secrets,
-    ) -> Result<Self, String> {
-        Self::with_transport(
-            origin,
-            repo,
-            pr_number,
-            secrets,
-            Box::new(UreqTransport::new()),
-        )
-    }
+    /// Creates a live HTTPS origin-bound handle from a validated [`GitHubPrConfig`] and the
+    /// host's own [`Secrets`] store. Crate-private so no external caller can build a handle from
+    /// a separate secret store.
+    pub(crate) fn new(config: &GitHubPrConfig, secrets: &Secrets) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        let transport: Box<dyn GitHubTransport> = if config.loopback_tcp {
+            Box::new(UreqTransport::loopback_tcp())
+        } else {
+            Box::new(UreqTransport::new())
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let transport: Box<dyn GitHubTransport> = Box::new(UreqTransport::new());
 
-    /// Pins check-run lookups to the kernel's resolved head commit SHA instead of the PR head
-    /// reported by the GitHub API, preventing a moving PR branch from returning checks for a
-    /// different commit than the one under review.
-    pub fn with_reviewed_head(mut self, head_sha: impl Into<String>) -> Self {
-        self.reviewed_head = Some(head_sha.into());
-        self
+        Self::with_transport(config, secrets, transport)
     }
 
     fn with_transport(
-        origin: Origin,
-        repo: GitHubRepo,
-        pr_number: u64,
+        config: &GitHubPrConfig,
         secrets: &Secrets,
         transport: Box<dyn GitHubTransport>,
-    ) -> Result<Self, String> {
-        if pr_number == 0 {
-            return Err("pull request number must be at least 1".into());
-        }
-        let origin_key = OriginKey::parse(origin.as_str())
-            .ok_or_else(|| "GitHub API origin must be a valid https:// origin".to_string())?;
-        let base_url = origin.as_str().trim_end_matches('/').to_string();
-        Ok(GitHubPrHandle {
-            origin,
-            base_url,
-            origin_key,
-            repo,
-            pr_number,
-            reviewed_head: None,
+    ) -> Self {
+        GitHubPrHandle {
+            origin: config.origin.clone(),
+            base_url: config.base_url.clone(),
+            origin_key: config.origin_key.clone(),
+            repo: config.repo.clone(),
+            pr_number: config.pr_number,
+            reviewed_head: config.reviewed_head.clone(),
             credential: secrets.github_credential().cloned(),
             transport,
             cached_pr: Mutex::new(None),
-        })
+        }
     }
 
     fn endpoint(&self, suffix: &str) -> String {
@@ -742,11 +923,22 @@ mod tests {
         responses: Vec<HttpResponse>,
         secrets: &Secrets,
     ) -> (GitHubPrHandle, Arc<Mutex<Vec<RecordedRequest>>>) {
+        handle_from_config(responses, secrets, None)
+    }
+
+    fn handle_from_config(
+        responses: Vec<HttpResponse>,
+        secrets: &Secrets,
+        reviewed_head: Option<&str>,
+    ) -> (GitHubPrHandle, Arc<Mutex<Vec<RecordedRequest>>>) {
         let (transport, requests) = MockTransport::new(responses);
         let origin = Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string()).unwrap();
         let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
-        let handle =
-            GitHubPrHandle::with_transport(origin, repo, 42, secrets, Box::new(transport)).unwrap();
+        let mut config = GitHubPrConfig::new(origin, repo, 42).unwrap();
+        if let Some(head) = reviewed_head {
+            config = config.with_reviewed_head(head);
+        }
+        let handle = GitHubPrHandle::with_transport(&config, secrets, Box::new(transport));
         (handle, requests)
     }
 
@@ -943,11 +1135,11 @@ mod tests {
             r#"{{"number":42,"title":"PR","body":"","state":"open","head":{{"sha":"{moved}"}},"base":{{"ref":"main"}},"labels":[]}}"#
         );
         let checks_json = r#"{"total_count":1,"check_runs":[{"id":1,"name":"harness","status":"completed","conclusion":"success"}]}"#;
-        let (handle, reqs) = make_handle(
+        let (handle, reqs) = handle_from_config(
             vec![ok_resp(&pr_json, None), ok_resp(checks_json, None)],
-            None,
+            &Secrets::default(),
+            Some(reviewed),
         );
-        let handle = handle.with_reviewed_head(reviewed);
         let pr = handle.pull_request().unwrap();
         assert_eq!(pr.head_sha, moved);
         let checks = handle.check_runs(2).unwrap();
@@ -974,5 +1166,23 @@ mod tests {
         assert_eq!(implicit, explicit);
         assert_ne!(explicit, other);
         assert_ne!(implicit, other);
+    }
+
+    #[test]
+    fn github_pr_config_validates_pr_number_and_preserves_fields() {
+        let origin = Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string()).unwrap();
+        let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
+        assert!(GitHubPrConfig::new(origin.clone(), repo.clone(), 0).is_err());
+
+        let config = GitHubPrConfig::new(origin.clone(), repo.clone(), 84)
+            .unwrap()
+            .with_reviewed_head("0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(config.origin(), &origin);
+        assert_eq!(config.repo(), &repo);
+        assert_eq!(config.pr_number(), 84);
+        assert_eq!(
+            config.reviewed_head(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
     }
 }

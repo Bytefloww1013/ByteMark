@@ -29,9 +29,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use plugin_api::{
-    Catalog, CatalogRow, Door, EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Profile,
-    Request, ReviewPass, RouteInput, STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, SandboxExec, Skill,
-    Source, render_structural_rules_block,
+    Catalog, CatalogRow, Door, EVENT_TEXT_LIMIT_BYTES, Form, PluginError, Profile, Request,
+    ReviewPass, RouteInput, STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, SandboxExec, Skill, Source,
+    render_structural_rules_block,
 };
 use review_kernel::config::{
     self, Config, DeclarativeKind, EnvName, ModelCatalog, Origin, PluginIds, PluginKind,
@@ -39,7 +39,7 @@ use review_kernel::config::{
 };
 use review_kernel::git::RepoPath;
 use review_kernel::{
-    DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrHandle, GitHubRepo, Host, PluginSlot, Registered, Repo,
+    DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrConfig, GitHubRepo, Host, PluginSlot, Registered, Repo,
     RunError, SandboxConfig, Secrets, clean_text,
 };
 
@@ -562,25 +562,21 @@ fn has_github_context(args: &Args) -> bool {
     args.github.is_some()
 }
 
-/// Opens the PR reader. The live handle takes its credential from `secrets`, never from the
-/// environment, so it only sends a token the store removes from text.
-fn open_github_pr(
-    args: &Args,
-    reviewed_head: Option<&str>,
-    secrets: &Secrets,
-) -> Result<Option<Arc<dyn GitHubPrReader>>, String> {
+/// Attaches the configured GitHub PR source to `host`. Live runs pass a [`GitHubPrConfig`] so
+/// the host builds its handle from its own [`Secrets`] store when the review starts.
+fn attach_github_pr(host: Host, args: &Args, reviewed_head: Option<&str>) -> Result<Host, String> {
     #[cfg(feature = "test-provider")]
     if let Some(dir) = &args.fake.github_fixture {
-        return github_fixture::FixtureGitHubPr::open(dir).map(Some);
+        return Ok(host.with_github_pr_reader(github_fixture::FixtureGitHubPr::open(dir)?));
     }
     let Some(gh) = &args.github else {
-        return Ok(None);
+        return Ok(host);
     };
-    let mut handle = GitHubPrHandle::new(gh.api_origin.clone(), gh.repo.clone(), gh.pr, secrets)?;
+    let mut config = GitHubPrConfig::new(gh.api_origin.clone(), gh.repo.clone(), gh.pr)?;
     if let Some(head) = reviewed_head {
-        handle = handle.with_reviewed_head(head);
+        config = config.with_reviewed_head(head);
     }
-    Ok(Some(Arc::new(handle) as Arc<dyn GitHubPrReader>))
+    Ok(host.with_github_pr(config))
 }
 
 #[cfg(feature = "test-provider")]
@@ -1646,11 +1642,8 @@ fn run(
         host = host.with_repo(repo, side);
     }
     let reviewed_head = repo.as_ref().map(|(r, _)| r.head().as_str());
-    if let Some(github_pr) = open_github_pr(args, reviewed_head, secrets_slot)
-        .map_err(|e| invalid(format!("invalid input: {e}")))?
-    {
-        host = host.with_github_pr(github_pr);
-    }
+    host = attach_github_pr(host, args, reviewed_head)
+        .map_err(|e| invalid(format!("invalid input: {e}")))?;
 
     let (request, subagent_passes, selected_tier): (Request, Vec<ReviewPass>, Option<String>) =
         if let Some(route) = &route {
@@ -1983,7 +1976,7 @@ mod pr_context_prompt_tests {
         let host = Host::load(registry)
             .unwrap()
             .with_repo(&repo, RepoConfigSource::Base)
-            .with_github_pr(gh);
+            .with_github_pr_reader(gh);
         host.review("capture", &Request::default(), &root.join("out"))
             .unwrap();
 

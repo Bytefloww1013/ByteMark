@@ -58,6 +58,27 @@ fn from_text_exists_only_for_tests() {
 }
 
 #[test]
+fn github_loopback_tcp_exists_only_for_tests() {
+    let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(kernel.join("src/github.rs")).unwrap();
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("pub fn with_loopback_tcp("))
+        .expect("GitHubPrConfig::with_loopback_tcp is defined in github.rs");
+    let attributes: Vec<&str> = lines[..at]
+        .iter()
+        .rev()
+        .take_while(|line| line.starts_with("#[") || line.starts_with("///"))
+        .copied()
+        .collect();
+    assert!(
+        attributes.contains(&r#"#[cfg(any(test, feature = "test-support"))]"#),
+        "GitHubPrConfig::with_loopback_tcp is not gated to tests: {attributes:?}"
+    );
+}
+
+#[test]
 fn only_a_dev_dependency_turns_on_test_support() {
     let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .canonicalize()
