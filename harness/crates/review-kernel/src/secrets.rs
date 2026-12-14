@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use plugin_api::{Finding, Review, ReviewResult};
+
 use crate::config::escape;
 
 /// What a secret value becomes in event text and in the run log.
@@ -146,6 +148,89 @@ impl Secrets {
             redacted.clear();
         }
         Cow::Owned(redacted)
+    }
+
+    /// Removes every held secret from `review.markdown` and every string field inside
+    /// `review.result`, including keys and string values inside open JSON maps and arrays.
+    pub fn redact_review(&self, review: &mut Review) {
+        if self.values.is_empty() {
+            return;
+        }
+        self.redact_string(&mut review.markdown);
+        self.redact_result(&mut review.result);
+    }
+
+    fn redact_string(&self, text: &mut String) {
+        if let Cow::Owned(redacted) = self.redact(text) {
+            *text = redacted;
+        }
+    }
+
+    fn redact_result(&self, result: &mut ReviewResult) {
+        if let Some(verdict) = &mut result.verdict {
+            self.redact_string(verdict);
+        }
+        if let Some(blast_radius) = &mut result.blast_radius {
+            self.redact_json_map(blast_radius);
+        }
+        if let Some(risk_breakdown) = &mut result.risk_breakdown {
+            self.redact_json_map(risk_breakdown);
+        }
+        if let Some(findings) = &mut result.findings {
+            for finding in findings {
+                self.redact_finding(finding);
+            }
+        }
+        if let Some(resolved_findings) = &mut result.resolved_findings {
+            for value in resolved_findings {
+                self.redact_json_value(value);
+            }
+        }
+        if let Some(cleared) = &mut result.cleared {
+            for item in cleared {
+                self.redact_string(item);
+            }
+        }
+        if let Some(not_checked) = &mut result.not_checked {
+            for item in not_checked {
+                self.redact_string(item);
+            }
+        }
+    }
+
+    fn redact_finding(&self, finding: &mut Finding) {
+        self.redact_string(&mut finding.id);
+        self.redact_string(&mut finding.file);
+        self.redact_string(&mut finding.title);
+        self.redact_string(&mut finding.summary);
+        if let Some(evidence) = &mut finding.evidence {
+            for item in evidence {
+                self.redact_string(item);
+            }
+        }
+    }
+
+    fn redact_json_value(&self, value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) => self.redact_string(s),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.redact_json_value(item);
+                }
+            }
+            serde_json::Value::Object(map) => self.redact_json_map(map),
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
+        }
+    }
+
+    fn redact_json_map(&self, map: &mut serde_json::Map<String, serde_json::Value>) {
+        let entries = std::mem::take(map);
+        for (mut key, mut value) in entries {
+            self.redact_string(&mut key);
+            self.redact_json_value(&mut value);
+            map.insert(key, value);
+        }
     }
 
     /// The byte spans of every match of every value in `text`, overlapping matches included,
@@ -332,6 +417,104 @@ mod tests {
         assert_eq!(
             secrets.redact("bound-key-value ghp_one_store catalog-origin-key catalog-row-key"),
             "[REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redact_review_strips_secrets_from_markdown_and_every_result_field() {
+        use plugin_api::Severity;
+        use serde_json::json;
+
+        let provider_key = "sk-provider-secret-89";
+        let catalog_key = "cat-\"quoted\"\\slash-89";
+        let github_token = "ghp_github_token_89";
+        let runner_token = "runner_actions_token_89";
+        let secrets = Secrets::new([provider_key.to_string(), catalog_key.to_string()])
+            .with_github_tokens([Some(github_token.to_string())])
+            .with_values([runner_token.to_string()]);
+
+        let mut finding = Finding::new(
+            format!("F-{provider_key}"),
+            format!("src/{github_token}.rs"),
+            Severity::High,
+            format!("Leaked {catalog_key}"),
+            format!("Summary quotes {runner_token} and {provider_key}"),
+        );
+        finding.evidence = Some(vec![format!("evidence: {github_token}")]);
+
+        let mut result = ReviewResult::new(4);
+        result.verdict = Some(format!("BLOCK {provider_key}"));
+        result.blast_radius = Some(
+            json!({
+                format!("key-{provider_key}"): format!("val-{catalog_key}"),
+                "nested": [{ format!("inner-{runner_token}"): format!("leaf-{github_token}") }],
+                "count": 3
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        result.risk_breakdown = Some(
+            json!({
+                format!("dim-{catalog_key}"): format!("note-{runner_token}")
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        result.findings = Some(vec![finding]);
+        result.resolved_findings = Some(vec![json!({
+            "id": format!("R-{runner_token}"),
+            format!("k-{github_token}"): format!("v-{provider_key}")
+        })]);
+        result.cleared = Some(vec![format!("cleared-{catalog_key}")]);
+        result.not_checked = Some(vec![format!("unchecked-{runner_token}")]);
+
+        let mut review = Review::new(
+            format!(
+                "## Summary\nProse quotes {provider_key}, {catalog_key}, {github_token}, and {runner_token}.\n"
+            ),
+            result,
+        );
+
+        secrets.redact_review(&mut review);
+
+        let serialized_result = serde_json::to_string(&review.result).unwrap();
+        let parsed_back: serde_json::Value = serde_json::from_str(&serialized_result).unwrap();
+        assert!(parsed_back.is_object());
+
+        for secret in [provider_key, catalog_key, github_token, runner_token] {
+            assert!(
+                !review.markdown.contains(secret),
+                "markdown leaked {secret}: {}",
+                review.markdown
+            );
+            assert!(
+                !serialized_result.contains(secret),
+                "result leaked {secret}: {serialized_result}"
+            );
+        }
+        assert!(review.markdown.contains(REDACTED));
+        assert!(serialized_result.contains(REDACTED));
+        assert_eq!(review.result.verdict.as_deref(), Some("BLOCK [REDACTED]"));
+        assert_eq!(review.result.findings()[0].id, "F-[REDACTED]");
+        assert_eq!(review.result.findings()[0].file, "src/[REDACTED].rs");
+        assert_eq!(review.result.findings()[0].title, "Leaked [REDACTED]");
+        assert_eq!(
+            review.result.findings()[0].summary,
+            "Summary quotes [REDACTED] and [REDACTED]"
+        );
+        assert_eq!(
+            review.result.findings()[0].evidence.as_deref(),
+            Some(&["evidence: [REDACTED]".to_string()][..])
+        );
+        assert_eq!(
+            review.result.cleared.as_deref(),
+            Some(&["cleared-[REDACTED]".to_string()][..])
+        );
+        assert_eq!(
+            review.result.not_checked.as_deref(),
+            Some(&["unchecked-[REDACTED]".to_string()][..])
         );
     }
 }

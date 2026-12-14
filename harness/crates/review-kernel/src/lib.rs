@@ -2284,7 +2284,9 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             *self.dropped.entry(id).or_insert(0) += count;
         }
         self.last_run_error = None;
-        self.accepted_review = Some(Review::new(strip_result_block(&answer.text), result));
+        let mut review = Review::new(strip_result_block(&answer.text), result);
+        self.secrets.redact_review(&mut review);
+        self.accepted_review = Some(review);
         FinalCheck::Accepted
     }
 }

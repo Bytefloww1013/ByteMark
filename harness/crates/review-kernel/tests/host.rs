@@ -2752,3 +2752,212 @@ fn subagent_policy_matches_across_single_and_chain_dispatch() {
         );
     }
 }
+
+#[test]
+fn held_secrets_are_redacted_from_sinks_events_and_subagents() {
+    use plugin_api::{CatalogRow, Door, ReviewPass, WireFormat};
+    use review_kernel::{REDACTED, Secrets};
+    use serde_json::json;
+
+    struct RecordingSink {
+        manifest: Manifest,
+        reviews: Arc<Mutex<Vec<Review>>>,
+    }
+    impl Plugin for RecordingSink {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Sink for RecordingSink {
+        fn write<'a>(
+            &'a self,
+            _ctx: &'a SinkCtx,
+            review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.reviews.lock().unwrap().push(review.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct RecordingObserver {
+        manifest: Manifest,
+        events: Arc<Mutex<Vec<RunEvent>>>,
+    }
+    impl Plugin for RecordingObserver {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Observer for RecordingObserver {
+        fn level(&self) -> Level {
+            Level::Full
+        }
+        fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+            self.events.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    struct CaptureProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<String>>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl Plugin for CaptureProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for CaptureProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.seen_prompts.lock().unwrap().push(req.prompt.clone());
+            let text = self.responses.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(Response::new(text)) })
+        }
+    }
+
+    let provider_key = "provider-secret-key-89";
+    let catalog_key = "catalog-origin-secret-89";
+    let github_token = "ghp_github_secret_89";
+    let runner_token = "actions_runner_secret_89";
+    let all_secrets = [provider_key, catalog_key, github_token, runner_token];
+
+    let secrets = Secrets::new([provider_key.to_string()])
+        .with_origin_credential("https://api.example.test", catalog_key)
+        .with_github_tokens([Some(github_token.to_string())])
+        .with_values([runner_token.to_string()]);
+
+    let block = json!({
+        "merge_risk": 4,
+        "max_severity": "high",
+        "verdict": format!("BLOCK {provider_key}"),
+        "blast_radius": {
+            format!("key-{provider_key}"): format!("impact {catalog_key}"),
+            "nested": [{ "runner": format!("uses {runner_token}") }]
+        },
+        "risk_breakdown": {
+            format!("dim-{github_token}"): format!("score {runner_token}")
+        },
+        "findings": [{
+            "id": format!("F-{provider_key}"),
+            "file": format!("src/{github_token}.rs"),
+            "line": 10,
+            "severity": "high",
+            "title": format!("Title quotes {catalog_key}"),
+            "summary": format!("Summary quotes {runner_token} and {provider_key}"),
+            "evidence": [format!("evidence {github_token}")]
+        }],
+        "resolved_findings": [{
+            "id": format!("R-{catalog_key}"),
+            format!("note-{runner_token}"): format!("fixed {provider_key}")
+        }],
+        "cleared": [format!("cleared {github_token}")],
+        "not_checked": [format!("unchecked {runner_token}")]
+    });
+    let leaky_answer = format!(
+        "## Summary\nProse leaks {provider_key}, {catalog_key}, {github_token}, {runner_token}.\n\n\
+         ```opencode-review-result\n{block}\n```\n"
+    );
+
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for use_chain in [false, true] {
+        let sink_reviews = Arc::new(Mutex::new(Vec::new()));
+        let observed_events = Arc::new(Mutex::new(Vec::new()));
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = CaptureProvider {
+            manifest: Manifest::new("leak-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([leaky_answer.clone(), leaky_answer.clone()])),
+            seen_prompts: Arc::clone(&seen_prompts),
+        };
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(RecordingSink {
+                    manifest: Manifest::new("rec-sink", API_VERSION, []),
+                    reviews: Arc::clone(&sink_reviews),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Observer(Box::new(RecordingObserver {
+                    manifest: Manifest::new("rec-obs", API_VERSION, []),
+                    events: Arc::clone(&observed_events),
+                })),
+            ),
+        ])
+        .unwrap()
+        .with_secrets(secrets.clone());
+
+        let req = Request::new("Review this PR.");
+        let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor);
+        let returned = if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("leak-provider"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap()
+        } else {
+            host.review_with_subagents("leak-provider", &req, &[sub], Path::new("unused"))
+                .unwrap()
+        };
+
+        let reviews = sink_reviews.lock().unwrap();
+        assert_eq!(reviews.len(), 1, "use_chain={use_chain}");
+        let written = &reviews[0];
+        let written_result_json = serde_json::to_string(&written.result).unwrap();
+        let returned_json = serde_json::to_string(&returned).unwrap();
+
+        let prompts = seen_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2, "use_chain={use_chain}");
+        let subagent_prompt = &prompts[1];
+
+        let events = observed_events.lock().unwrap();
+        let finding_events: Vec<String> = events
+            .iter()
+            .filter(|e| matches!(e.event, Event::FindingProduced { .. }))
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        assert_eq!(finding_events.len(), 1, "use_chain={use_chain}");
+
+        for secret in all_secrets {
+            assert!(
+                !written.markdown.contains(secret),
+                "use_chain={use_chain}: sink markdown leaked {secret}: {}",
+                written.markdown
+            );
+            assert!(
+                !written_result_json.contains(secret),
+                "use_chain={use_chain}: sink result leaked {secret}: {written_result_json}"
+            );
+            assert!(
+                !returned_json.contains(secret),
+                "use_chain={use_chain}: returned result leaked {secret}: {returned_json}"
+            );
+            assert!(
+                !subagent_prompt.contains(secret),
+                "use_chain={use_chain}: subagent prompt leaked {secret}: {subagent_prompt}"
+            );
+            assert!(
+                !finding_events[0].contains(secret),
+                "use_chain={use_chain}: FindingProduced event leaked {secret}: {}",
+                finding_events[0]
+            );
+        }
+        assert!(written.markdown.contains(REDACTED));
+        assert!(written_result_json.contains(REDACTED));
+        assert!(subagent_prompt.contains(REDACTED));
+    }
+}

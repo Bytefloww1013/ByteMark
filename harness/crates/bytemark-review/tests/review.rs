@@ -1292,20 +1292,21 @@ fn both_operator_sources_bind_secrets_before_any_test_file_is_read() {
     let env = [("FIRST_BINDING", first), ("SECOND_BINDING", second)];
 
     // The operator file replaces the inputs' provider, and both values stay secret in the
-    // events, while the review keeps them.
+    // events and in the sink output.
     let block = format!(
         r#"{{"merge_risk": 1, "findings": [{{"id": "F1", "file": "src/lib.rs", "severity": "low", "title": "t", "summary": "{first} {second}"}}]}}"#
     );
     let (run, events) = review_with_events(&with_block(&block), &files, &env);
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
     let text = serde_json::to_string(&events).unwrap();
+    let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
     for value in [first, second] {
         assert!(!text.contains(value), "{text}");
+        assert!(!result.contains(value), "{result}");
         assert_eq!(lines_with(&run, value), Vec::<String>::new());
     }
     assert!(text.contains("[REDACTED] [REDACTED]"), "{text}");
-    let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
-    assert!(result.contains(&format!("{first} {second}")), "{result}");
+    assert!(result.contains("[REDACTED] [REDACTED]"), "{result}");
 
     // A fake answer that cannot be read names its path, and the path holds a bound value.
     let dir = scratch();
@@ -1374,12 +1375,13 @@ fn overlapping_bound_values_and_a_value_inside_the_marker_never_print() {
             run.stderr()
         );
         let text = serde_json::to_string(&events).unwrap();
+        let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
         for (_, value) in &env {
             assert_eq!(lines_with(&run, value), Vec::<String>::new(), "{joined}");
             assert!(!text.contains(value), "{joined}: {text}");
+            assert!(!result.contains(value), "{joined}: {result}");
         }
-        let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
-        assert!(result.contains(joined), "{result}");
+        assert!(!result.contains(joined), "{result}");
 
         // A config error that quotes the file name is cleaned the same way.
         let (failed, _) = review_with_events(
@@ -1571,4 +1573,129 @@ fn boolean_credential_names_and_initial_read_errors_never_leak_secrets() {
         "{}",
         run.stderr()
     );
+}
+
+#[test]
+fn held_secrets_are_redacted_from_all_sink_files_and_outputs() {
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer_file = dir.join("answer.md");
+    let events_file = dir.join("events.jsonl");
+    let summary_file = dir.join("attempt-summary.md");
+    let catalog_file = dir.join("catalog.yaml");
+    let operator_file = dir.join("operator.yaml");
+
+    let provider_key = "sk-cli-provider-secret-89";
+    let fake_key = "fake-planted-secret-89";
+    let catalog_key = "cat-custom-secret-89";
+    let github_token = "ghp_cli_github_secret_89";
+    let runner_token = "actions_cli_runner_secret_89";
+    let all_secrets = [
+        provider_key,
+        fake_key,
+        catalog_key,
+        github_token,
+        runner_token,
+    ];
+
+    fs::write(
+        &catalog_file,
+        "models:\n  - model: custom/model-89\n    wire-format: openai-chat\n    origin: https://custom.example.test\n    credential-env: CUSTOM_CATALOG_KEY_89\n",
+    )
+    .unwrap();
+    fs::write(
+        &operator_file,
+        "version: 1\nplugins:\n  load:\n    - catalog: catalog.yaml\nproviders:\n  - id: openai-chat\n    origin: https://provider.example.test\n    credential-env: CUSTOM_PROVIDER_KEY_89\n",
+    )
+    .unwrap();
+
+    let block = serde_json::json!({
+        "merge_risk": 3,
+        "max_severity": "medium",
+        "verdict": format!("MERGE_WITH_NOTES {provider_key}"),
+        "blast_radius": {
+            "reach": "local",
+            "safety_fact": format!("checked {catalog_key} and {fake_key}")
+        },
+        "risk_breakdown": {
+            "blast_radius": 1,
+            "finding_severity": 2,
+            "reversibility": 1,
+            "verification": 2,
+            "scope_alignment": 1
+        },
+        "findings": [{
+            "id": "F1",
+            "file": format!("src/{github_token}.rs"),
+            "line": 7,
+            "severity": "medium",
+            "confidence": "high",
+            "title": format!("Quotes {provider_key} and {catalog_key}"),
+            "summary": format!("Body quotes {runner_token} and {fake_key}"),
+            "evidence": [format!("src/lib.rs:7 {github_token}")]
+        }],
+        "resolved_findings": [{
+            "id": "R1",
+            "note": format!("resolved {runner_token}")
+        }],
+        "cleared": [format!("cleared {catalog_key}")],
+        "not_checked": [format!("unchecked {provider_key}")]
+    });
+    let answer = format!(
+        "## Summary\nProse quotes {provider_key}, {fake_key}, {catalog_key}, {github_token}, and {runner_token}.\n\n\
+         ```opencode-review-result\n{block}\n```\n"
+    );
+    fs::write(&answer_file, &answer).unwrap();
+
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--operator-config")
+        .arg(&operator_file)
+        .arg("--fake-events")
+        .arg(&events_file)
+        .arg("--attempt-summary")
+        .arg(&summary_file)
+        .envs([
+            ("CUSTOM_PROVIDER_KEY_89", provider_key),
+            ("BYTEMARK_FAKE_PROVIDER_KEY", fake_key),
+            ("CUSTOM_CATALOG_KEY_89", catalog_key),
+            ("GITHUB_TOKEN", github_token),
+            ("ACTIONS_RUNTIME_TOKEN", runner_token),
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let body = fs::read_to_string(out.join("review-body.md")).unwrap();
+    let result_raw = fs::read_to_string(out.join("result.json")).unwrap();
+    let events_raw = fs::read_to_string(&events_file).unwrap();
+    let summary_raw = fs::read_to_string(&summary_file).unwrap();
+
+    let parsed_result: Value =
+        serde_json::from_str(&result_raw).expect("result.json must parse as valid JSON");
+    assert_eq!(parsed_result["schema_version"], 1);
+    assert!(body.contains("[REDACTED]"), "{body}");
+    assert!(result_raw.contains("[REDACTED]"), "{result_raw}");
+
+    for (label, text) in [
+        ("review-body.md", body.as_str()),
+        ("result.json", result_raw.as_str()),
+        ("events.jsonl", events_raw.as_str()),
+        ("attempt-summary.md", summary_raw.as_str()),
+        ("stdout", stdout.as_str()),
+        ("stderr", stderr.as_str()),
+    ] {
+        for secret in all_secrets {
+            assert!(
+                !text.contains(secret),
+                "{label} leaked held secret `{secret}`:\n{text}"
+            );
+        }
+    }
 }
