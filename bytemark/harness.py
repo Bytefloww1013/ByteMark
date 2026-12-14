@@ -582,21 +582,25 @@ def _write_text_nofollow(path: Path, text: str, *, mode: int = 0o600) -> None:
     tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = -1
+    created_tmp = False
     try:
         fd = os.open(str(tmp_path), flags, mode)
+        created_tmp = True
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fd = -1
             fh.write(text)
         os.replace(str(tmp_path), str(path))
+        created_tmp = False
     except OSError as exc:
         raise HarnessError(f"Refusing to write '{path}': {exc}") from exc
     finally:
         if fd >= 0:
             os.close(fd)
-        try:
-            os.unlink(str(tmp_path))
-        except FileNotFoundError:  # quiet-ok: temp file was already moved into place by os.replace
-            pass
+        if created_tmp:
+            try:
+                os.unlink(str(tmp_path))
+            except FileNotFoundError:  # quiet-ok: temp file was already removed
+                pass
 
 
 def write_action_inputs(
