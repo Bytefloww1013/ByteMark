@@ -1017,7 +1017,7 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
             "{call}"
         );
     }
-    // Synthesized `.a + .b` (7,008 raw bytes) is redacted through `OutputRedactor::redact_json`
+    // Synthesized `.a + .b` (7,008 raw bytes) is redacted through `OutputRedactor`
     // before serialization, yielding a complete redacted JSON string without truncation.
     assert_eq!(
         run.by_call("c-jq-synth")["result"].as_str().unwrap(),
@@ -1347,4 +1347,193 @@ fn issue_83_jq_synthesized_escapes_multiline_short_lines_and_json_key_collisions
             "{call}: {parsed}"
         );
     }
+}
+
+#[test]
+fn cli_redacts_unicode_escaped_diff_and_porcelain_blame_and_preserves_large_jq_integers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+
+    let big_secret = format!("PLANTED-{}", "Q".repeat(7_000));
+    let encoded_line = format!("{}{}\n", &big_secret[..1_008], r"\u0051".repeat(6_000));
+    let blame_secret = "BRAVO77\n\nSECOND_TOKEN_456";
+
+    let base = commit(&repo, &[("base.txt", Some("base\n"))], "base");
+    commit(
+        &repo,
+        &[("blame.txt", Some("BRAVO77\n\n"))],
+        "commit first part",
+    );
+    let head = commit(
+        &repo,
+        &[
+            ("encoded.txt", Some(&encoded_line)),
+            (
+                "blame.txt",
+                Some("BRAVO77\n\nSECOND_TOKEN_456\nREAL_LINE_3\n"),
+            ),
+            ("unrelated.txt", Some("BRAVO77\nREAL_LINE_2\n")),
+            (
+                "number.json",
+                Some(r#"{"id":123456789012345678901234567890,"secret":"xyzxyz"}"#),
+            ),
+        ],
+        "head",
+    );
+
+    let op_config = root.join("operator-config.yaml");
+    fs::write(
+        &op_config,
+        "version: 1\nsettings:\n  output-bounds:\n    git-blame: 42\n    jq: 128\n    read: 128\n",
+    )
+    .unwrap();
+
+    let answer = "## Summary\nChecked.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n";
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-diff-enc", "tool": "diff", "arguments": r#"{"path":"encoded.txt"}"#},
+                    {"id": "c-read-enc", "tool": "read", "arguments": r#"{"path":"encoded.txt"}"#},
+                    {"id": "c-blame-capped", "tool": "git-blame", "arguments": r#"{"path":"blame.txt"}"#},
+                    {"id": "c-blame-range", "tool": "git-blame", "arguments": r#"{"path":"blame.txt","start_line":1,"end_line":1}"#},
+                    {"id": "c-blame-unrel", "tool": "git-blame", "arguments": r#"{"path":"unrelated.txt","start_line":1,"end_line":2}"#},
+                    {"id": "c-jq-id", "tool": "jq", "arguments": r#"{"path":"number.json","filter":".id"}"#},
+                    {"id": "c-jq-id-str", "tool": "jq", "arguments": r#"{"path":"number.json","filter":".id | tostring"}"#},
+                    {"id": "c-jq-id-inc", "tool": "jq", "arguments": r#"{"path":"number.json","filter":".id + 1"}"#},
+                    {"id": "c-jq-sec", "tool": "jq", "arguments": r#"{"path":"number.json","filter":".secret"}"#}
+                ]
+            },
+            {"text": answer}
+        ]
+    });
+
+    let fixtures = fixtures_dir();
+    let run = run_script(
+        &root,
+        "encoded-diff-blame-bigint",
+        &script,
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head,
+            "--github-fixture",
+            fixtures.to_str().unwrap(),
+            "--operator-config",
+            op_config.to_str().unwrap(),
+        ],
+        None,
+        &[
+            ("BYTEMARK_FAKE_PROVIDER_KEY", &big_secret),
+            ("GH_TOKEN", blame_secret),
+            ("GITHUB_TOKEN", "xyzxyz"),
+        ],
+    );
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+
+    let expected_calls = [
+        "c-diff-enc",
+        "c-read-enc",
+        "c-blame-capped",
+        "c-blame-range",
+        "c-blame-unrel",
+        "c-jq-id",
+        "c-jq-id-str",
+        "c-jq-id-inc",
+        "c-jq-sec",
+    ];
+    let provider_tool_results: Vec<&Value> = run
+        .requests
+        .iter()
+        .filter_map(|req| req.get("tool_results").and_then(Value::as_array))
+        .flatten()
+        .collect();
+    for call in expected_calls {
+        assert!(
+            provider_tool_results
+                .iter()
+                .any(|item| item["call"].as_str() == Some(call)),
+            "provider tool_results must record call `{call}`: {provider_tool_results:?}"
+        );
+    }
+
+    // Check BOTH events.jsonl AND provider tool_results for zero leaked prefixes on the encoded
+    // diff and blame calls.
+    for (call, forbidden) in [
+        ("c-diff-enc", &["PLANTED-", "QQQQQQQQ"][..]),
+        ("c-read-enc", &["PLANTED-", "QQQQQQQQ"][..]),
+        ("c-blame-capped", &["BRAVO", "SECOND_TOKEN_456"][..]),
+        ("c-blame-range", &["BRAVO", "SECOND_TOKEN_456"][..]),
+        ("c-jq-sec", &["xyzxyz"][..]),
+    ] {
+        let ev = run.by_call(call);
+        let ev_text = ev["result"].as_str().unwrap();
+        let prov = provider_tool_results
+            .iter()
+            .find(|item| item["call"].as_str() == Some(call))
+            .unwrap();
+        let prov_text = prov["output"].as_str().unwrap();
+        for needle in forbidden {
+            assert!(
+                !ev_text.contains(needle),
+                "event {call} leaked `{needle}`: {ev_text}"
+            );
+            assert!(
+                !prov_text.contains(needle),
+                "provider {call} leaked `{needle}`: {prov_text}"
+            );
+        }
+    }
+
+    assert!(
+        run.by_call("c-diff-enc")["result"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]")
+    );
+    assert_eq!(
+        run.by_call("c-read-enc")["result"].as_str().unwrap(),
+        "1: [REDACTED]"
+    );
+    assert!(
+        run.by_call("c-blame-capped")["result"]
+            .as_str()
+            .unwrap()
+            .contains("L1: [RE")
+    );
+    assert!(
+        run.by_call("c-blame-range")["result"]
+            .as_str()
+            .unwrap()
+            .contains("L1: [RE")
+    );
+    assert!(
+        run.by_call("c-blame-unrel")["result"]
+            .as_str()
+            .unwrap()
+            .contains("L1: BRAVO")
+    );
+
+    // Exact >u64 integer preserved across jq `.id`, `.id | tostring`, and `.id + 1`.
+    assert_eq!(
+        run.by_call("c-jq-id")["result"].as_str().unwrap(),
+        "123456789012345678901234567890"
+    );
+    assert_eq!(
+        run.by_call("c-jq-id-str")["result"].as_str().unwrap(),
+        "\"123456789012345678901234567890\""
+    );
+    assert_eq!(
+        run.by_call("c-jq-id-inc")["result"].as_str().unwrap(),
+        "123456789012345678901234567891"
+    );
+    assert_eq!(
+        run.by_call("c-jq-sec")["result"].as_str().unwrap(),
+        "\"[REDACTED]\""
+    );
 }

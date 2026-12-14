@@ -29,7 +29,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -459,8 +459,9 @@ impl Git {
     }
 
     /// Verifies that `path` exists and is a regular file in `commit`'s tree, rejecting missing
-    /// paths, symlinks, directories, and submodules before running `blame`.
-    fn verify_regular_file(&self, commit: &CommitId, path: &RepoPath) -> Result<(), ReadError> {
+    /// paths, symlinks, directories, and submodules before running `blame`. Returns the verified
+    /// blob object id.
+    fn verify_regular_file(&self, commit: &CommitId, path: &RepoPath) -> Result<String, ReadError> {
         let mut command = self.command();
         command
             .args(["ls-tree", "-l", "-z", "--full-tree"])
@@ -475,7 +476,7 @@ impl Git {
             )));
         };
         match (entry.mode.as_str(), entry.kind.as_str()) {
-            ("100644" | "100755", "blob") => Ok(()),
+            ("100644" | "100755", "blob") => Ok(entry.oid),
             ("120000", _) => Err(ReadError::NotAFile("a symbolic link")),
             (_, "tree") => Err(ReadError::NotAFile("a directory")),
             (_, "commit") => Err(ReadError::NotAFile("a submodule")),
@@ -492,7 +493,8 @@ impl Git {
         line_range: Option<(u32, u32)>,
         cap: u64,
     ) -> Result<BoundedGitOutput, GitError> {
-        self.verify_regular_file(commit, path)
+        let blob_oid = self
+            .verify_regular_file(commit, path)
             .map_err(|e| match e {
                 ReadError::NotAFile(what) => {
                     GitError::new(format!("cannot blame: it is {what}, not a regular file"))
@@ -502,13 +504,21 @@ impl Git {
                 }
                 ReadError::Git(err) => err,
             })?;
-        self.blame_verified(commit, path, line_range, cap, &Secrets::default())
+        self.blame_verified(
+            commit,
+            path,
+            &blob_oid,
+            line_range,
+            cap,
+            &Secrets::default(),
+        )
     }
 
     fn blame_verified(
         &self,
         commit: &CommitId,
         path: &RepoPath,
+        blob_oid: &str,
         line_range: Option<(u32, u32)>,
         cap: u64,
         secrets: &Secrets,
@@ -527,8 +537,245 @@ impl Git {
         }
         command.arg(commit.as_str()).arg("--").arg(path.as_str());
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped_redacted(command, cap_bytes, secrets)
-            .map_err(|_| GitError::new("git cannot blame the file at the commit and line range"))
+        if !secrets.has_multiline_secrets() {
+            return run_capped_redacted(command, cap_bytes, secrets).map_err(|_| {
+                GitError::new("git cannot blame the file at the commit and line range")
+            });
+        }
+
+        let read_cap = secrets.capture_read_cap(cap_bytes);
+        let (bytes, more_beyond_read_cap) = run_bounded(command, read_cap)
+            .map_err(|_| GitError::new("git cannot blame the file at the commit and line range"))?;
+        let stream_end = if more_beyond_read_cap {
+            StreamEnd::Truncated
+        } else {
+            StreamEnd::Complete
+        };
+        let finalized = secrets.finalize_bounded_bytes_with_extra_spans(
+            &bytes,
+            cap_bytes,
+            stream_end,
+            |decoded, effective_decoded_limit| {
+                self.porcelain_multiline_spans(
+                    decoded,
+                    effective_decoded_limit,
+                    blob_oid,
+                    line_range,
+                    cap_bytes,
+                    stream_end,
+                    secrets,
+                )
+            },
+        );
+        Ok(BoundedGitOutput::new(finalized.text, finalized.truncated))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn porcelain_multiline_spans(
+        &self,
+        decoded: &str,
+        effective_decoded_limit: usize,
+        blob_oid: &str,
+        line_range: Option<(u32, u32)>,
+        cap_bytes: usize,
+        stream_end: StreamEnd,
+        secrets: &Secrets,
+    ) -> Vec<(usize, usize)> {
+        let porcelain_lines = parse_porcelain_source_lines(decoded);
+        let visible_lines: Vec<&PorcelainLine> = porcelain_lines
+            .iter()
+            .filter(|line| line.start < effective_decoded_limit)
+            .collect();
+        if visible_lines.is_empty() {
+            return Vec::new();
+        }
+
+        // When porcelain contains the entire file without range slicing or capture truncation,
+        // consecutive `\t` source lines reconstruct the full file directly without another git call.
+        if line_range.is_none() && stream_end == StreamEnd::Complete {
+            let (source_text, source_ranges) =
+                reconstruct_source_from_porcelain(decoded, &porcelain_lines);
+            let source_spans = secrets.matches(&source_text);
+            return map_source_spans_to_porcelain(
+                decoded,
+                &visible_lines,
+                &source_ranges,
+                &source_spans,
+            );
+        }
+
+        // Range-sliced (`-L`) or cap-truncated porcelain may omit adjacent lines of a held
+        // multiline secret. Stream only the bounded `[min_line - pad ..= max_line + pad]` line
+        // window from the verified blob and map matches back onto the visible porcelain lines.
+        let min_line = visible_lines
+            .iter()
+            .map(|l| l.final_line)
+            .min()
+            .unwrap_or(1);
+        let max_line = visible_lines
+            .iter()
+            .map(|l| l.final_line)
+            .max()
+            .unwrap_or(min_line);
+        let pad =
+            u32::try_from(secrets.max_multiline_lines().saturating_sub(1)).unwrap_or(u32::MAX);
+        let window_start = min_line.saturating_sub(pad).max(1);
+        let window_end = max_line.saturating_add(pad);
+        let max_window_bytes = cap_bytes
+            .max(64 * 1024)
+            .saturating_add(secrets.capture_read_cap(0))
+            .min(4 * 1024 * 1024);
+
+        if let Ok(window) =
+            self.read_blob_line_window(blob_oid, window_start, window_end, max_window_bytes)
+        {
+            let mut source_spans = secrets.matches(&window.text);
+            if window.truncated
+                && let Some(orig_start) =
+                    secrets.trailing_unresolved_prefix_start(&window.text, window.text.len())
+            {
+                source_spans.push((orig_start, window.text.len()));
+            }
+            return map_source_spans_to_porcelain(
+                decoded,
+                &visible_lines,
+                &window.ranges,
+                &source_spans,
+            );
+        }
+
+        let (source_text, source_ranges) =
+            reconstruct_source_from_porcelain(decoded, &porcelain_lines);
+        let source_spans = secrets.matches(&source_text);
+        map_source_spans_to_porcelain(decoded, &visible_lines, &source_ranges, &source_spans)
+    }
+
+    /// Streams lines `window_start..=window_end` (1-based inclusive) of `blob_oid` through
+    /// `git cat-file blob`, skipping earlier lines without buffering them and capping the stored
+    /// window at `max_window_bytes`.
+    fn read_blob_line_window(
+        &self,
+        blob_oid: &str,
+        window_start: u32,
+        window_end: u32,
+        max_window_bytes: usize,
+    ) -> Result<BlobLineWindow, ()> {
+        let mut command = self.command();
+        command
+            .args(["cat-file", "blob"])
+            .arg(blob_oid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|_| ())?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(());
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut current_line = 1u32;
+        let mut window_text = String::new();
+        let mut ranges: Vec<(u32, usize, usize)> = Vec::new();
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut stopped_early = false;
+        let mut truncated = false;
+
+        let flush_line = |line_no: u32,
+                          buf: &mut Vec<u8>,
+                          window_text: &mut String,
+                          ranges: &mut Vec<(u32, usize, usize)>| {
+            if !ranges.is_empty() {
+                window_text.push('\n');
+            }
+            let start = window_text.len();
+            window_text.push_str(&String::from_utf8_lossy(buf));
+            let end = window_text.len();
+            ranges.push((line_no, start, end));
+            buf.clear();
+        };
+
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(());
+                }
+            };
+            let mut consumed = 0usize;
+            while consumed < chunk.len() {
+                if current_line > window_end {
+                    stopped_early = true;
+                    break;
+                }
+                let rest = &chunk[consumed..];
+                let nl = rest.iter().position(|&b| b == b'\n');
+                let seg = match nl {
+                    Some(idx) => &rest[..idx],
+                    None => rest,
+                };
+                if current_line >= window_start {
+                    let used = window_text.len().saturating_add(line_buf.len());
+                    let remaining = max_window_bytes.saturating_sub(used);
+                    if seg.len() > remaining {
+                        line_buf.extend_from_slice(&seg[..remaining]);
+                        flush_line(current_line, &mut line_buf, &mut window_text, &mut ranges);
+                        truncated = true;
+                        stopped_early = true;
+                        break;
+                    }
+                    line_buf.extend_from_slice(seg);
+                    if nl.is_some() {
+                        flush_line(current_line, &mut line_buf, &mut window_text, &mut ranges);
+                    }
+                }
+                match nl {
+                    Some(idx) => {
+                        consumed += idx + 1;
+                        current_line = current_line.saturating_add(1);
+                    }
+                    None => {
+                        consumed = chunk.len();
+                    }
+                }
+            }
+            reader.consume(consumed);
+            if stopped_early {
+                break;
+            }
+        }
+
+        if !stopped_early
+            && !line_buf.is_empty()
+            && current_line >= window_start
+            && current_line <= window_end
+        {
+            flush_line(current_line, &mut line_buf, &mut window_text, &mut ranges);
+        }
+
+        if stopped_early {
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(BlobLineWindow {
+                text: window_text,
+                ranges,
+                truncated,
+            })
+        } else {
+            let status = child.wait().map_err(|_| ())?;
+            if status.success() {
+                Ok(BlobLineWindow {
+                    text: window_text,
+                    ranges,
+                    truncated: false,
+                })
+            } else {
+                Err(())
+            }
+        }
     }
 }
 
@@ -677,20 +924,23 @@ impl RepoFiles for HeadTreeHandle {
         if self.secrets.is_empty() {
             return Ok(Some(bytes));
         }
-        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let Some((mut out, changed)) = self
+            .secrets
+            .redact_json_bytes(&bytes)
+            .map_err(RepoReadError::Git)?
+        else {
             return self.redact_file_bytes(bytes, cap).map(Some);
         };
-        let changed = self
-            .secrets
-            .redact_json_value(&mut value)
-            .map_err(RepoReadError::Git)?;
         let raw_has_secret = self.secrets.found_in(&bytes)
             || std::str::from_utf8(&bytes).is_ok_and(|s| self.secrets.contains_secret(s));
         if !changed && !raw_has_secret {
             return Ok(Some(bytes));
         }
-        let mut out = serde_json::to_vec(&value)
-            .map_err(|_| RepoReadError::Git("cannot serialize redacted JSON".to_string()))?;
+        if !changed {
+            // Raw JSON syntax formed a held secret even though no individual token matched; fall
+            // back to re-serializing or failing closed below.
+            out = bytes;
+        }
         let out_has_secret = self.secrets.found_in(&out)
             || std::str::from_utf8(&out).is_ok_and(|s| self.secrets.contains_secret(s));
         if out_has_secret {
@@ -786,13 +1036,21 @@ impl RepoHistory for HeadHistoryHandle {
         line_range: Option<(u32, u32)>,
         cap: u64,
     ) -> Result<BoundedGitOutput, RepoReadError> {
-        self.repo
+        let blob_oid = self
+            .repo
             .git
             .verify_regular_file(&self.repo.head, path)
             .map_err(map_read_error)?;
         self.repo
             .git
-            .blame_verified(&self.repo.head, path, line_range, cap, &self.secrets)
+            .blame_verified(
+                &self.repo.head,
+                path,
+                &blob_oid,
+                line_range,
+                cap,
+                &self.secrets,
+            )
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 }
@@ -1130,6 +1388,130 @@ fn run_capped_redacted(
     };
     let finalized = secrets.finalize_bounded_bytes(&bytes, cap, stream_end);
     Ok(BoundedGitOutput::new(finalized.text, finalized.truncated))
+}
+
+struct BlobLineWindow {
+    text: String,
+    ranges: Vec<(u32, usize, usize)>,
+    truncated: bool,
+}
+
+struct PorcelainLine {
+    final_line: u32,
+    start: usize,
+    end: usize,
+}
+
+/// Parses `\t`-prefixed source lines from `git blame --porcelain` text, returning each line's
+/// 1-based final line number and exact `(start, end)` content byte offsets inside `decoded`
+/// (excluding the leading `\t` and trailing `\n`).
+fn parse_porcelain_source_lines(decoded: &str) -> Vec<PorcelainLine> {
+    let mut lines = Vec::new();
+    let mut current_line: Option<u32> = None;
+    let bytes = decoded.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = match bytes[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                pos = line_start + rel + 1;
+                line_start + rel
+            }
+            None => {
+                pos = bytes.len();
+                bytes.len()
+            }
+        };
+        let raw_line = &decoded[line_start..line_end];
+        if raw_line.starts_with('\t') {
+            if let Some(final_line) = current_line.take() {
+                lines.push(PorcelainLine {
+                    final_line,
+                    start: line_start + 1,
+                    end: line_end,
+                });
+            }
+            continue;
+        }
+        if current_line.is_none() {
+            let mut parts = raw_line.split_whitespace();
+            if let (Some(sha), Some(_orig), Some(final_line)) =
+                (parts.next(), parts.next(), parts.next())
+                && (sha.len() == 40 || sha.len() == 64)
+                && sha.chars().all(|c| c.is_ascii_hexdigit())
+                && let Ok(line_no) = final_line.parse::<u32>()
+            {
+                current_line = Some(line_no);
+            }
+        }
+    }
+    lines
+}
+
+fn reconstruct_source_from_porcelain(
+    decoded: &str,
+    porcelain_lines: &[PorcelainLine],
+) -> (String, Vec<(u32, usize, usize)>) {
+    let mut text = String::new();
+    let mut ranges = Vec::with_capacity(porcelain_lines.len());
+    for (idx, line) in porcelain_lines.iter().enumerate() {
+        if idx > 0 {
+            text.push('\n');
+        }
+        let start = text.len();
+        text.push_str(&decoded[line.start..line.end]);
+        let end = text.len();
+        ranges.push((line.final_line, start, end));
+    }
+    (text, ranges)
+}
+
+fn map_source_spans_to_porcelain(
+    decoded: &str,
+    visible_lines: &[&PorcelainLine],
+    source_ranges: &[(u32, usize, usize)],
+    source_spans: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if source_spans.is_empty() || source_ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut mapped = Vec::new();
+    for pl in visible_lines {
+        let Ok(idx) = source_ranges.binary_search_by_key(&pl.final_line, |&(n, _, _)| n) else {
+            continue;
+        };
+        let (_, src_start, src_end) = source_ranges[idx];
+        let porc_len = pl.end.saturating_sub(pl.start);
+        if porc_len == 0 || src_start == src_end {
+            continue;
+        }
+        for &(s_start, s_end) in source_spans {
+            if s_end <= src_start {
+                continue;
+            }
+            if s_start >= src_end {
+                break;
+            }
+            let rel_start = s_start.saturating_sub(src_start);
+            let rel_end = s_end.min(src_end).saturating_sub(src_start);
+            if rel_start >= porc_len {
+                continue;
+            }
+            let mut mapped_start = pl.start + rel_start;
+            while mapped_start > pl.start && !decoded.is_char_boundary(mapped_start) {
+                mapped_start -= 1;
+            }
+            let mut mapped_end = (pl.start + rel_end.min(porc_len)).min(pl.end);
+            while mapped_end < pl.end && !decoded.is_char_boundary(mapped_end) {
+                mapped_end += 1;
+            }
+            if mapped_start < mapped_end {
+                mapped.push((mapped_start, mapped_end));
+            }
+        }
+    }
+    mapped
 }
 
 #[cfg(test)]

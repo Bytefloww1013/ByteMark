@@ -19,6 +19,10 @@ const MAX_JSON_DECODE_DEPTH: usize = 16;
 /// Maximum candidate keys tried per suffix family when resolving colliding redacted JSON keys.
 const MAX_KEY_ALLOCATION_ATTEMPTS: usize = 1024;
 
+/// Maximum JSON nesting depth accepted by [`Secrets::redact_json_bytes`] before falling back to
+/// raw-byte redaction.
+const MAX_JSON_PARSE_DEPTH: usize = 256;
+
 /// Minimum byte length for registering an individual line component of a multiline secret as a
 /// standalone match value. Shorter lines (or any line that is a substring of [`REDACTED`]) are
 /// matched only as part of the full or decorated multiline sequence so they cannot collide with
@@ -148,6 +152,20 @@ impl Secrets {
     /// Whether the store holds no secret values.
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// Whether the store holds any multiline secret.
+    pub(crate) fn has_multiline_secrets(&self) -> bool {
+        !self.multiline_secrets.is_empty()
+    }
+
+    /// The maximum number of lines in any held multiline secret, or `0` when none is held.
+    pub(crate) fn max_multiline_lines(&self) -> usize {
+        self.multiline_secrets
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
     }
 
     /// The byte length of the longest held secret, or `0` when the store is empty.
@@ -433,55 +451,189 @@ impl Secrets {
         &self,
         map: &mut serde_json::Map<String, serde_json::Value>,
     ) -> Result<bool, String> {
+        let mut orig_keys = Vec::with_capacity(map.len());
+        let mut values = Vec::with_capacity(map.len());
         let mut changed_any = false;
-        let mut entries = Vec::with_capacity(map.len());
         for (orig_key, mut value) in std::mem::take(map) {
-            let redacted_key = match self.redact(&orig_key) {
-                Cow::Borrowed(_) => orig_key.clone(),
-                Cow::Owned(redacted) => {
-                    changed_any = true;
-                    redacted
-                }
-            };
             if self.redact_json_value(&mut value)? {
                 changed_any = true;
             }
-            entries.push((orig_key, redacted_key, value));
+            orig_keys.push(orig_key);
+            values.push(value);
         }
-        let reserved_orig: HashSet<String> = entries.iter().map(|(o, _, _)| o.clone()).collect();
-        let reserved_redacted: HashSet<String> =
-            entries.iter().map(|(_, r, _)| r.clone()).collect();
-
-        // Keep keys that did not change at their original names so a colliding secret key does
-        // not displace an existing literal key (such as a literal `[REDACTED]` entry).
-        let mut changed = Vec::new();
-        for (orig_key, redacted_key, value) in entries {
-            if orig_key == redacted_key {
-                map.insert(redacted_key, value);
-            } else {
-                changed.push((redacted_key, value));
-            }
+        let (final_keys, keys_changed) = self.redact_object_keys(&orig_keys)?;
+        if keys_changed {
+            changed_any = true;
         }
-        for (redacted_key, value) in changed {
-            let final_key = if map.contains_key(&redacted_key) {
-                self.allocate_unique_key(&redacted_key, map, &reserved_orig, &reserved_redacted)?
-            } else {
-                redacted_key
-            };
-            map.insert(final_key, value);
+        for (key, value) in final_keys.into_iter().zip(values) {
+            map.insert(key, value);
         }
         Ok(changed_any)
+    }
+
+    /// Redacts JSON object keys in place using the kernel's non-overwriting collision policy:
+    /// unchanged keys keep their original names, and colliding redacted keys receive deterministic
+    /// unique secret-free names in the same order as `orig_keys`.
+    ///
+    /// Returns `(final_keys, changed_any)`.
+    pub(crate) fn redact_object_keys(
+        &self,
+        orig_keys: &[String],
+    ) -> Result<(Vec<String>, bool), String> {
+        if self.values.is_empty() || orig_keys.is_empty() {
+            return Ok((orig_keys.to_vec(), false));
+        }
+        let mut changed_any = false;
+        let mut redacted_keys = Vec::with_capacity(orig_keys.len());
+        for orig_key in orig_keys {
+            match self.redact(orig_key) {
+                Cow::Borrowed(_) => redacted_keys.push(orig_key.clone()),
+                Cow::Owned(redacted) => {
+                    changed_any = true;
+                    redacted_keys.push(redacted);
+                }
+            }
+        }
+        if !changed_any {
+            return Ok((redacted_keys, false));
+        }
+        let reserved_orig: HashSet<String> = orig_keys.iter().cloned().collect();
+        let reserved_redacted: HashSet<String> = redacted_keys.iter().cloned().collect();
+        let mut taken: HashSet<String> = HashSet::with_capacity(orig_keys.len());
+
+        // Reserve unchanged keys first so a colliding secret key never displaces an existing
+        // literal key (such as a literal `[REDACTED]` entry).
+        for (orig_key, redacted_key) in orig_keys.iter().zip(&redacted_keys) {
+            if orig_key == redacted_key {
+                taken.insert(redacted_key.clone());
+            }
+        }
+        let mut final_keys = Vec::with_capacity(orig_keys.len());
+        for (orig_key, redacted_key) in orig_keys.iter().zip(redacted_keys) {
+            if orig_key == &redacted_key {
+                final_keys.push(redacted_key);
+            } else {
+                let final_key = if taken.contains(&redacted_key) {
+                    self.allocate_unique_key(
+                        &redacted_key,
+                        &taken,
+                        &reserved_orig,
+                        &reserved_redacted,
+                    )?
+                } else {
+                    redacted_key
+                };
+                taken.insert(final_key.clone());
+                final_keys.push(final_key);
+            }
+        }
+        Ok((final_keys, true))
+    }
+
+    /// Parses and redacts a UTF-8 JSON document while preserving exact raw numeric tokens (such as
+    /// integers beyond `u64::MAX`) when unchanged, applying the kernel's non-overwriting key
+    /// collision policy.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when `bytes` is not valid JSON (or exceeds `MAX_JSON_PARSE_DEPTH`) so callers
+    ///   can fall back to raw-byte redaction.
+    /// - `Ok(Some((out, changed)))` when `bytes` parsed as valid JSON. When `!changed`, `out` is
+    ///   empty and callers may return the original bytes if raw-byte checks are clean.
+    pub(crate) fn redact_json_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Ok(None);
+        };
+        let Some(mut node) = parse_json_node(text) else {
+            return Ok(None);
+        };
+        let changed = self.redact_json_node(&mut node)?;
+        if !changed {
+            return Ok(Some((Vec::new(), false)));
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        write_json_node(&node, &mut out);
+        Ok(Some((out, true)))
+    }
+
+    fn redact_json_node(&self, node: &mut JsonNode) -> Result<bool, String> {
+        if self.values.is_empty() {
+            return Ok(false);
+        }
+        match node {
+            JsonNode::Null => {
+                if let Cow::Owned(redacted) = self.redact("null") {
+                    *node = JsonNode::String(redacted);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            JsonNode::Bool(b) => {
+                let rendered = if *b { "true" } else { "false" };
+                if let Cow::Owned(redacted) = self.redact(rendered) {
+                    *node = JsonNode::String(redacted);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            JsonNode::Number(raw) => {
+                if let Cow::Owned(redacted) = self.redact(raw) {
+                    *node = JsonNode::String(redacted);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            JsonNode::String(s) => match self.redact(s) {
+                Cow::Borrowed(_) => Ok(false),
+                Cow::Owned(redacted) => {
+                    *s = redacted;
+                    Ok(true)
+                }
+            },
+            JsonNode::Array(items) => {
+                let mut changed = false;
+                for item in items {
+                    if self.redact_json_node(item)? {
+                        changed = true;
+                    }
+                }
+                Ok(changed)
+            }
+            JsonNode::Object(entries) => {
+                let mut orig_keys = Vec::with_capacity(entries.len());
+                let mut changed = false;
+                for (key, value) in entries.iter_mut() {
+                    if self.redact_json_node(value)? {
+                        changed = true;
+                    }
+                    orig_keys.push(key.clone());
+                }
+                let (final_keys, keys_changed) = self.redact_object_keys(&orig_keys)?;
+                if keys_changed {
+                    changed = true;
+                    for ((key, _), new_key) in entries.iter_mut().zip(final_keys) {
+                        *key = new_key;
+                    }
+                }
+                Ok(changed)
+            }
+        }
     }
 
     fn allocate_unique_key(
         &self,
         base: &str,
-        taken: &serde_json::Map<String, serde_json::Value>,
+        taken: &HashSet<String>,
         reserved_orig: &HashSet<String>,
         reserved_redacted: &HashSet<String>,
     ) -> Result<String, String> {
         let is_usable = |candidate: &str| {
-            !taken.contains_key(candidate)
+            !taken.contains(candidate)
                 && !reserved_orig.contains(candidate)
                 && !reserved_redacted.contains(candidate)
                 && !self.contains_secret(candidate)
@@ -524,7 +676,7 @@ impl Secrets {
     /// The byte spans of every match of every value in `text` (literal, Git-decorated multiline,
     /// and through bounded JSON escape encoding/decoding), overlapping matches included, sorted
     /// and with overlapping spans merged.
-    fn matches(&self, text: &str) -> Vec<(usize, usize)> {
+    pub(crate) fn matches(&self, text: &str) -> Vec<(usize, usize)> {
         if self.values.is_empty() {
             return Vec::new();
         }
@@ -605,6 +757,19 @@ impl Secrets {
         raw_cap: usize,
         stream_end: StreamEnd,
     ) -> BoundedRedactedText {
+        self.finalize_bounded_bytes_with_extra_spans(bytes, raw_cap, stream_end, |_, _| Vec::new())
+    }
+
+    /// Like [`Secrets::finalize_bounded_bytes`], also merging caller-supplied extra byte spans
+    /// computed on the lossy-decoded buffer (such as consecutive porcelain blame source lines
+    /// mapped back to porcelain byte offsets) before applying redaction and bounding.
+    pub(crate) fn finalize_bounded_bytes_with_extra_spans(
+        &self,
+        bytes: &[u8],
+        raw_cap: usize,
+        stream_end: StreamEnd,
+        extra_spans: impl FnOnce(&str, usize) -> Vec<(usize, usize)>,
+    ) -> BoundedRedactedText {
         let raw_truncated = stream_end == StreamEnd::Truncated || bytes.len() > raw_cap;
         let source = if stream_end == StreamEnd::Truncated {
             trim_incomplete_utf8_tail_slice(bytes)
@@ -638,7 +803,7 @@ impl Secrets {
         let (decoded, decoded_limit) =
             lossy_decode_with_limit(source, effective_raw_limit, raw_truncated);
 
-        let effective_decoded_limit = if stream_end == StreamEnd::Incomplete {
+        let mut effective_decoded_limit = if stream_end == StreamEnd::Incomplete {
             let trailing = self.longest_trailing_prefix_len(decoded.as_bytes());
             let mut prefix_start = decoded.len().saturating_sub(trailing);
             while !decoded.is_char_boundary(prefix_start) {
@@ -649,7 +814,31 @@ impl Secrets {
             decoded_limit
         };
 
-        let spans = self.matches(&decoded);
+        let mut spans = self.matches(&decoded);
+        spans.extend(extra_spans(&decoded, effective_decoded_limit));
+        match stream_end {
+            StreamEnd::Truncated => {
+                if let Some(orig_start) =
+                    self.trailing_unresolved_prefix_start(&decoded, effective_decoded_limit)
+                {
+                    spans.push((orig_start, decoded.len()));
+                }
+            }
+            StreamEnd::Incomplete => {
+                if let Some(orig_start) =
+                    self.trailing_unresolved_prefix_start(&decoded, effective_decoded_limit)
+                {
+                    let mut end = orig_start;
+                    while !decoded.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    effective_decoded_limit = effective_decoded_limit.min(end);
+                }
+            }
+            StreamEnd::Complete => {}
+        }
+        let spans = merge_spans(spans);
+
         let redacted_bytes = if spans.is_empty() || spans[0].0 >= effective_decoded_limit {
             decoded.as_bytes()[..effective_decoded_limit].to_vec()
         } else {
@@ -789,6 +978,122 @@ impl Secrets {
         spans
     }
 
+    /// Finds the earliest byte offset `< max_orig_start` in `text` where an unresolved trailing
+    /// proper prefix of any held secret (literal, multiline, JSON-escaped, or through up to
+    /// `MAX_JSON_DECODE_DEPTH` JSON escape decode layers, even if cut mid-escape) starts and
+    /// reaches the end of `text`.
+    pub(crate) fn trailing_unresolved_prefix_start(
+        &self,
+        text: &str,
+        max_orig_start: usize,
+    ) -> Option<usize> {
+        if self.values.is_empty() || text.is_empty() || max_orig_start == 0 {
+            return None;
+        }
+        let mut earliest: Option<usize> = None;
+        let check_layer = |layer: &str, spans: &[(usize, usize)], earliest: &mut Option<usize>| {
+            let trimmed_end = layer.len() - incomplete_json_escape_tail_len(layer);
+            let endpoints = if trimmed_end < layer.len() {
+                [Some(layer.len()), Some(trimmed_end)]
+            } else {
+                [Some(layer.len()), None]
+            };
+            for end in endpoints.into_iter().flatten() {
+                if end == 0 {
+                    continue;
+                }
+                let slice = &layer.as_bytes()[..end];
+                let val_len = self.longest_trailing_prefix_len(slice);
+                if val_len > 0 {
+                    let dec_start = end - val_len;
+                    let orig_start = spans[dec_start].0;
+                    if orig_start < max_orig_start {
+                        *earliest = Some(earliest.map_or(orig_start, |prev| prev.min(orig_start)));
+                    }
+                }
+                if let Some(multi_start) = self.find_trailing_multiline_prefix_start(slice) {
+                    let orig_start = spans[multi_start].0;
+                    if orig_start < max_orig_start {
+                        *earliest = Some(earliest.map_or(orig_start, |prev| prev.min(orig_start)));
+                    }
+                }
+            }
+        };
+
+        let initial_spans = initial_char_spans(text);
+        check_layer(text, &initial_spans, &mut earliest);
+
+        if needs_json_escaping(text) {
+            let (encoded, encoded_spans) = encode_json_interior_with_spans(text);
+            let val_len = self.longest_trailing_prefix_len(encoded.as_bytes());
+            if val_len > 0 {
+                let enc_start = encoded.len() - val_len;
+                let orig_start = encoded_spans[enc_start].0;
+                if orig_start < max_orig_start {
+                    earliest = Some(earliest.map_or(orig_start, |prev| prev.min(orig_start)));
+                }
+            }
+        }
+
+        if text.contains('\\') {
+            let mut current = text.to_string();
+            let mut current_spans = initial_spans;
+            for _ in 0..MAX_JSON_DECODE_DEPTH {
+                let Some((decoded, decoded_spans)) =
+                    decode_one_json_escape_layer(&current, &current_spans)
+                else {
+                    break;
+                };
+                check_layer(&decoded, &decoded_spans, &mut earliest);
+                current = decoded;
+                current_spans = decoded_spans;
+            }
+        }
+        earliest
+    }
+
+    fn find_trailing_multiline_prefix_start(&self, bytes: &[u8]) -> Option<usize> {
+        if self.multiline_secrets.is_empty() || bytes.is_empty() {
+            return None;
+        }
+        let mut earliest: Option<usize> = None;
+        for lines in &self.multiline_secrets {
+            if lines.len() < 2 {
+                continue;
+            }
+            let first = lines[0].as_bytes();
+            if first.is_empty() {
+                if match_multiline_prefix_to_eof(bytes, 0, &lines[1..]) {
+                    return Some(0);
+                }
+                let mut i = 0;
+                while i < bytes.len() {
+                    if let Some(after_nl) = match_line_break(bytes, i) {
+                        if match_multiline_prefix_to_eof(bytes, after_nl, &lines[1..]) {
+                            earliest = Some(earliest.map_or(i, |prev| prev.min(i)));
+                            break;
+                        }
+                        i = after_nl;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                let mut from = 0;
+                while let Some(found) = find_bytes(&bytes[from..], first) {
+                    let start = from + found;
+                    let after_first = start + first.len();
+                    if match_multiline_prefix_to_eof(bytes, after_first, &lines[1..]) {
+                        earliest = Some(earliest.map_or(start, |prev| prev.min(start)));
+                        break;
+                    }
+                    from = start + 1;
+                }
+            }
+        }
+        earliest
+    }
+
     /// The byte length of the longest non-empty proper prefix of any held secret that appears as a
     /// suffix of `bytes`, or `0` when none matches.
     fn longest_trailing_prefix_len(&self, bytes: &[u8]) -> usize {
@@ -798,15 +1103,12 @@ impl Secrets {
         let mut best = 0usize;
         for value in &self.values {
             let needle = value.as_bytes();
-            let max_len = bytes.len().min(needle.len().saturating_sub(1));
-            if max_len <= best {
+            if needle.len().saturating_sub(1) <= best {
                 continue;
             }
-            for len in (best + 1..=max_len).rev() {
-                if bytes[bytes.len() - len..] == needle[..len] {
-                    best = len;
-                    break;
-                }
+            let len = longest_trailing_prefix_of_needle(bytes, needle);
+            if len > best {
+                best = len;
             }
         }
         best
@@ -828,8 +1130,15 @@ impl OutputRedactor for Secrets {
         BoundedGitOutput::new(finalized.text, finalized.truncated)
     }
 
-    fn redact_json(&self, value: &mut serde_json::Value) -> Result<(), String> {
-        self.redact_json_value(value).map(|_| ())
+    fn redact_text(&self, text: &str) -> Option<String> {
+        match self.redact(text) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(redacted) => Some(redacted),
+        }
+    }
+
+    fn redact_object_keys(&self, keys: &[String]) -> Result<Vec<String>, String> {
+        self.redact_object_keys(keys).map(|(keys, _)| keys)
     }
 }
 
@@ -1248,6 +1557,431 @@ fn decode_one_json_escape_layer(
         Some((out, out_spans))
     } else {
         None
+    }
+}
+
+/// Returns the length of the longest non-empty proper prefix of `needle` that is a suffix of
+/// `haystack`, in `O(min(haystack.len(), needle.len()))` time via KMP prefix function.
+fn longest_trailing_prefix_of_needle(haystack: &[u8], needle: &[u8]) -> usize {
+    if haystack.is_empty() || needle.len() < 2 {
+        return 0;
+    }
+    let tail_len = haystack.len().min(needle.len() - 1);
+    let tail = &haystack[haystack.len() - tail_len..];
+    let pattern = &needle[..tail_len];
+
+    let mut pi = vec![0usize; pattern.len()];
+    let mut k = 0usize;
+    for i in 1..pattern.len() {
+        while k > 0 && pattern[k] != pattern[i] {
+            k = pi[k - 1];
+        }
+        if pattern[k] == pattern[i] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+
+    let mut matched = 0usize;
+    for &b in tail {
+        while matched > 0 && pattern[matched] != b {
+            matched = pi[matched - 1];
+        }
+        if pattern[matched] == b {
+            matched += 1;
+        }
+    }
+    matched
+}
+
+fn match_multiline_prefix_to_eof(bytes: &[u8], pos: usize, rest: &[String]) -> bool {
+    let Some((line, tail)) = rest.split_first() else {
+        return false;
+    };
+    if pos == bytes.len() {
+        return true;
+    }
+    if pos + 1 == bytes.len() && bytes[pos] == b'\r' {
+        return true;
+    }
+    let Some(after_nl) = match_line_break(bytes, pos) else {
+        return false;
+    };
+    if after_nl == bytes.len() {
+        return true;
+    }
+    let needle = line.as_bytes();
+
+    let mut candidates = [0usize; 5];
+    let mut count = 0usize;
+    candidates[count] = after_nl;
+    count += 1;
+    match bytes[after_nl] {
+        b'+' | b'-' | b'\t' => {
+            candidates[count] = after_nl + 1;
+            count += 1;
+        }
+        b' ' => {
+            let mut spaces = 0;
+            while spaces < 4 && after_nl + spaces < bytes.len() && bytes[after_nl + spaces] == b' '
+            {
+                spaces += 1;
+                candidates[count] = after_nl + spaces;
+                count += 1;
+            }
+        }
+        _ => {}
+    }
+
+    for &start in &candidates[..count] {
+        if start == bytes.len() {
+            return true;
+        }
+        let rem = &bytes[start..];
+        if rem.len() < needle.len() && needle.starts_with(rem) {
+            return true;
+        }
+        if rem.starts_with(needle) {
+            let after_line = start + needle.len();
+            if !tail.is_empty() && match_multiline_prefix_to_eof(bytes, after_line, tail) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_unescaped_backslash(bytes: &[u8], pos: usize) -> bool {
+    if bytes.get(pos) != Some(&b'\\') {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    let mut i = pos;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes.is_multiple_of(2)
+}
+
+/// Returns the byte length of any trailing incomplete JSON escape sequence at the end of `text`
+/// (`\`, `\u`, `\uH`..`\uHHH`, or a high surrogate `\uD800`..`\uDBFF` followed by an incomplete low
+/// surrogate `\`, `\u`, `\uH`..`\uHHH`), or `0` when none is present.
+fn incomplete_json_escape_tail_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return 0;
+    }
+    // 1. High surrogate `\uHHHH` (6 bytes) plus 0..=5 bytes of an incomplete `\uLLLL` low surrogate.
+    for tail_len in (6..=11).rev() {
+        if len < tail_len {
+            continue;
+        }
+        let pos = len - tail_len;
+        if is_unescaped_backslash(bytes, pos)
+            && bytes[pos + 1] == b'u'
+            && let Some(u1) = text.get(pos + 2..pos + 6).and_then(parse_hex4)
+            && (0xD800..=0xDBFF).contains(&u1)
+        {
+            let rem = &bytes[pos + 6..];
+            let valid_rem = match rem.len() {
+                0 => true,
+                1 => rem[0] == b'\\',
+                2..=5 => {
+                    rem[0] == b'\\' && rem[1] == b'u' && rem[2..].iter().all(u8::is_ascii_hexdigit)
+                }
+                _ => false,
+            };
+            if valid_rem {
+                return tail_len;
+            }
+        }
+    }
+    // 2. Incomplete `\u` escape (`\u`, `\uH`, `\uHH`, `\uHHH`).
+    for tail_len in (2..=5).rev() {
+        if len < tail_len {
+            continue;
+        }
+        let pos = len - tail_len;
+        if is_unescaped_backslash(bytes, pos)
+            && bytes[pos + 1] == b'u'
+            && bytes[pos + 2..].iter().all(u8::is_ascii_hexdigit)
+        {
+            return tail_len;
+        }
+    }
+    // 3. Lone trailing unescaped backslash.
+    if is_unescaped_backslash(bytes, len - 1) {
+        return 1;
+    }
+    0
+}
+
+enum JsonNode {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonNode>),
+    Object(Vec<(String, JsonNode)>),
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        JsonParser {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonNode> {
+        if depth > MAX_JSON_PARSE_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        let &b = self.bytes.get(self.pos)?;
+        match b {
+            b'n' => self.parse_literal(b"null").map(|()| JsonNode::Null),
+            b't' => self.parse_literal(b"true").map(|()| JsonNode::Bool(true)),
+            b'f' => self.parse_literal(b"false").map(|()| JsonNode::Bool(false)),
+            b'"' => self.parse_string().map(JsonNode::String),
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonNode::Number),
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
+            _ => None,
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let &esc = self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self.src.get(self.pos..self.pos + 4)?;
+                            let u1 = parse_hex4(hex)?;
+                            self.pos += 4;
+                            if (0xD800..=0xDBFF).contains(&u1) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let hex2 = self.src.get(self.pos..self.pos + 4)?;
+                                let u2 = parse_hex4(hex2)?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return None;
+                                }
+                                self.pos += 4;
+                                let code = 0x10000
+                                    + (u32::from(u1 - 0xD800) << 10)
+                                    + u32::from(u2 - 0xDC00);
+                                out.push(char::from_u32(code)?);
+                            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                                return None;
+                            } else {
+                                out.push(char::from_u32(u32::from(u1))?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                _ => {
+                    let ch = self.src[self.pos..].chars().next()?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos)? {
+            b'0' => {
+                self.pos += 1;
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Some(self.src[start..self.pos].to_string())
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<JsonNode> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Some(JsonNode::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.bytes.get(self.pos)? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Some(JsonNode::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<JsonNode> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Some(JsonNode::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return None;
+            }
+            self.pos += 1;
+            let value = self.parse_value(depth)?;
+            entries.push((key, value));
+            self.skip_ws();
+            match self.bytes.get(self.pos)? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Some(JsonNode::Object(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn parse_json_node(src: &str) -> Option<JsonNode> {
+    let mut parser = JsonParser::new(src);
+    let node = parser.parse_value(0)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(node)
+}
+
+fn write_json_node(node: &JsonNode, out: &mut Vec<u8>) {
+    match node {
+        JsonNode::Null => out.extend_from_slice(b"null"),
+        JsonNode::Bool(true) => out.extend_from_slice(b"true"),
+        JsonNode::Bool(false) => out.extend_from_slice(b"false"),
+        JsonNode::Number(raw) => out.extend_from_slice(raw.as_bytes()),
+        JsonNode::String(s) => {
+            let encoded = serde_json::to_string(s).expect("UTF-8 string serializes to JSON");
+            out.extend_from_slice(encoded.as_bytes());
+        }
+        JsonNode::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_json_node(item, out);
+            }
+            out.push(b']');
+        }
+        JsonNode::Object(entries) => {
+            out.push(b'{');
+            for (idx, (key, value)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                let encoded = serde_json::to_string(key).expect("UTF-8 key serializes to JSON");
+                out.extend_from_slice(encoded.as_bytes());
+                out.push(b':');
+                write_json_node(value, out);
+            }
+            out.push(b'}');
+        }
     }
 }
 
@@ -2149,19 +2883,100 @@ mod tests {
     }
 
     #[test]
-    fn output_redactor_redact_json_preserves_colliding_keys_in_both_orders_and_nested() {
+    fn output_redactor_preserves_colliding_keys_in_both_orders_and_exact_large_numbers() {
         let secrets = Secrets::new(["xyzxyz".to_string()]);
-        for raw in [
-            r#"{"[REDACTED]":"safe","xyzxyz":"other","ok":true,"nested":{"[REDACTED]":"in-safe","xyzxyz":"in-other"}}"#,
-            r#"{"xyzxyz":"other","[REDACTED]":"safe","ok":true,"nested":{"xyzxyz":"in-other","[REDACTED]":"in-safe"}}"#,
-        ] {
-            let mut val: serde_json::Value = serde_json::from_str(raw).unwrap();
-            OutputRedactor::redact_json(&secrets, &mut val).unwrap();
-            assert_eq!(val["[REDACTED]"], "safe", "{raw} -> {val}");
-            assert_eq!(val["[REDACTED]#2"], "other", "{raw} -> {val}");
-            assert_eq!(val["ok"], true, "{raw} -> {val}");
-            assert_eq!(val["nested"]["[REDACTED]"], "in-safe", "{raw} -> {val}");
-            assert_eq!(val["nested"]["[REDACTED]#2"], "in-other", "{raw} -> {val}");
+        let forward = OutputRedactor::redact_object_keys(
+            &secrets,
+            &[REDACTED.to_string(), "xyzxyz".to_string(), "ok".to_string()],
+        )
+        .unwrap();
+        assert_eq!(forward, vec![REDACTED, "[REDACTED]#2", "ok"]);
+
+        let reversed = OutputRedactor::redact_object_keys(
+            &secrets,
+            &["ok".to_string(), "xyzxyz".to_string(), REDACTED.to_string()],
+        )
+        .unwrap();
+        assert_eq!(reversed, vec!["ok", "[REDACTED]#2", REDACTED]);
+
+        assert_eq!(
+            OutputRedactor::redact_text(&secrets, "123456789012345678901234567890"),
+            None
+        );
+        assert_eq!(
+            OutputRedactor::redact_text(&secrets, "prefix-xyzxyz-suffix"),
+            Some("prefix-[REDACTED]-suffix".to_string())
+        );
+
+        // Exact-number-preserving JSON redaction keeps integers beyond u64 verbatim even when
+        // sibling fields are redacted, and redacts a >u64 numeric secret itself.
+        let with_sibling = br#"{"id":123456789012345678901234567890,"secret":"xyzxyz"}"#;
+        let (redacted_bytes, changed) = secrets.redact_json_bytes(with_sibling).unwrap().unwrap();
+        assert!(changed);
+        assert_eq!(
+            String::from_utf8(redacted_bytes).unwrap(),
+            r#"{"id":123456789012345678901234567890,"secret":"[REDACTED]"}"#
+        );
+
+        let huge_secret = Secrets::new(["123456789012345678901234567890".to_string()]);
+        let huge_doc = br#"{"id":123456789012345678901234567890,"ok":true}"#;
+        let (redacted_huge, changed) = huge_secret.redact_json_bytes(huge_doc).unwrap().unwrap();
+        assert!(changed);
+        assert_eq!(
+            String::from_utf8(redacted_huge).unwrap(),
+            r#"{"id":"[REDACTED]","ok":true}"#
+        );
+    }
+
+    #[test]
+    fn finalize_bounded_bytes_redacts_unicode_escaped_suffix_beyond_lookahead() {
+        let secret = format!("PLANTED-{}", "Q".repeat(7_000));
+        let secrets = Secrets::new([secret.clone()]);
+        let mut encoded_line = format!("+{}{}", &secret[..1_008], r"\u0051".repeat(6_000));
+        encoded_line.push('\n');
+
+        let raw_cap = 20_480usize;
+        let capture_cap = secrets.capture_read_cap(raw_cap);
+        assert!(encoded_line.len() > capture_cap);
+
+        // Cut at capture_cap (and at 5 neighboring offsets that slice mid-`\u0051` escape!).
+        for delta in 0..6usize {
+            let buf = &encoded_line.as_bytes()[..capture_cap + delta];
+            let out = secrets.finalize_bounded_bytes(buf, raw_cap, StreamEnd::Truncated);
+            assert!(out.truncated, "delta={delta}");
+            assert!(
+                !out.text.contains("PLANTED-"),
+                "delta={delta}: leaked literal prefix in `{}`",
+                &out.text[..out.text.len().min(120)]
+            );
+            assert!(out.text.contains(REDACTED), "delta={delta}: {}", out.text);
+        }
+
+        // Double-escaped `\\u0051` cut mid-escape also redacts cleanly.
+        let double_escaped = format!("+{}{}", &secret[..1_008], r"\\u0051".repeat(6_000));
+        for delta in 0..7usize {
+            let buf = &double_escaped.as_bytes()[..capture_cap + delta];
+            let out = secrets.finalize_bounded_bytes(buf, raw_cap, StreamEnd::Truncated);
+            assert!(
+                !out.text.contains("PLANTED-"),
+                "double delta={delta}: leaked prefix"
+            );
+            assert!(out.text.contains(REDACTED), "double delta={delta}");
+        }
+
+        // Surrogate pair cut mid-pair (`\uD83D\uDE00`) on incomplete/truncated stream.
+        let emoji_secret = format!("PLANTED-{}", "😀".repeat(2_000));
+        let emoji_secrets = Secrets::new([emoji_secret.clone()]);
+        let emoji_encoded = format!("+{}{}", &emoji_secret[..16], r"\uD83D\uDE00".repeat(2_000));
+        let emoji_cap = 512usize;
+        let emoji_read = emoji_secrets.capture_read_cap(emoji_cap);
+        for delta in 0..12usize {
+            let buf = &emoji_encoded.as_bytes()[..emoji_read + delta];
+            let out = emoji_secrets.finalize_bounded_bytes(buf, emoji_cap, StreamEnd::Truncated);
+            assert!(
+                !out.text.contains("PLANTED-"),
+                "surrogate delta={delta}: leaked prefix"
+            );
         }
     }
 }

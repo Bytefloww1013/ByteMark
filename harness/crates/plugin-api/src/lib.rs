@@ -2255,13 +2255,20 @@ pub trait OutputRedactor: Send + Sync {
     /// Set `truncated` when the producer stopped before natural end-of-output.
     fn finalize_bounded(&self, bytes: &[u8], cap: usize, truncated: bool) -> BoundedGitOutput;
 
-    /// Redacts held secrets inside a structured JSON value in place (decoded strings, object keys
-    /// with non-overwriting unique key allocation on collision, and primitive tokens) before the
-    /// caller serializes or bounds it.
+    /// Redacts held secrets in `text`, returning `Some(redacted)` only when `text` changed and
+    /// `None` when no secret matched.
+    ///
+    /// Returning `None` for unchanged text lets callers preserve exact original representations
+    /// (such as arbitrary-precision JSON numeric tokens) without lossy round-trips.
+    fn redact_text(&self, text: &str) -> Option<String>;
+
+    /// Redacts JSON object keys using the kernel's non-overwriting collision policy: unchanged
+    /// keys stay at their original names, and colliding redacted keys receive deterministic unique
+    /// secret-free names in the same order as `keys`.
     ///
     /// Returns an error when colliding redacted object keys cannot be assigned unique secret-free
     /// names; callers must fail closed rather than emitting unredacted output.
-    fn redact_json(&self, value: &mut serde_json::Value) -> Result<(), String>;
+    fn redact_object_keys(&self, keys: &[String]) -> Result<Vec<String>, String>;
 }
 
 /// Bounded UTF-8 text returned by a read-only git history command.

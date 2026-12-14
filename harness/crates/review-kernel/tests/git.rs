@@ -1128,3 +1128,153 @@ fn issue_83_read_file_contract_json_multiline_git_and_lossy_utf8_lookahead() {
         );
     }
 }
+
+#[test]
+fn unicode_escaped_diff_porcelain_blame_and_large_json_numbers_hold_across_boundaries() {
+    use review_kernel::{REDACTED, Secrets};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init(&repo_dir);
+
+    let big_secret = format!("PLANTED-{}", "Q".repeat(7_000));
+    let encoded_line = format!("{}{}\n", &big_secret[..1_008], r"\u0051".repeat(6_000));
+    let short_first_secret = "BRAVO77\n\nSECOND_TOKEN_456";
+    let short_last_secret = "LONG_FIRST_TOKEN\n\nEND77";
+    let big_int_json = r#"{"id":123456789012345678901234567890,"secret":"xyzxyz"}"#;
+
+    let base = commit(&repo_dir, &[("base.txt", Some("base\n"))], "base");
+    // Two commits on `blame_multi.txt` so porcelain inserts full commit headers between lines.
+    commit(
+        &repo_dir,
+        &[("blame_multi.txt", Some("BRAVO77\n\n"))],
+        "add line 1 and blank line",
+    );
+    let head = commit(
+        &repo_dir,
+        &[
+            ("encoded.txt", Some(&encoded_line)),
+            (
+                "blame_multi.txt",
+                Some("BRAVO77\n\nSECOND_TOKEN_456\nREAL_LINE_3\n"),
+            ),
+            (
+                "blame_short_last.txt",
+                Some("LONG_FIRST_TOKEN\n\nEND77\nREAL_LINE_4\n"),
+            ),
+            ("unrelated_blame.txt", Some("BRAVO77\nOTHER_LINE\n")),
+            ("big_int.json", Some(big_int_json)),
+        ],
+        "head",
+    );
+
+    let pinned = repo(&repo_dir, &base, &head);
+    let secrets = Secrets::new([
+        big_secret.clone(),
+        short_first_secret.to_string(),
+        short_last_secret.to_string(),
+        "xyzxyz".to_string(),
+    ]);
+    let files = pinned.head_files_with_secrets(secrets.clone());
+    let history = pinned.history_with_secrets(secrets);
+    let raw_history = pinned.history();
+
+    // 1. Unicode-escaped 37 KiB spelling in 20 KiB capped diff must redact the 1,008-byte literal
+    //    prefix even though the full escaped spelling exceeds `capture_read_cap`.
+    let diff = history.diff(Some(&path("encoded.txt")), 3, 20_480).unwrap();
+    assert!(diff.truncated);
+    assert!(
+        !diff.text.contains("PLANTED-"),
+        "leaked literal prefix in diff: {}",
+        &diff.text[..diff.text.len().min(240)]
+    );
+    assert!(diff.text.contains(REDACTED), "{}", diff.text);
+
+    // 2. Real porcelain blame across multi-commit headers masks short first line `BRAVO77` and
+    //    `SECOND_TOKEN_456` while preserving `REAL_LINE_3`.
+    let full_blame = history.blame(&path("blame_multi.txt"), None, 8192).unwrap();
+    assert!(!full_blame.text.contains("BRAVO77"), "{}", full_blame.text);
+    assert!(
+        !full_blame.text.contains("SECOND_TOKEN_456"),
+        "{}",
+        full_blame.text
+    );
+    assert!(
+        full_blame.text.contains("\t[REDACTED]\n"),
+        "{}",
+        full_blame.text
+    );
+    assert!(
+        full_blame.text.contains("\tREAL_LINE_3"),
+        "{}",
+        full_blame.text
+    );
+
+    // 3. Range-sliced porcelain blame (`-L 1,1` and `-L 3,3`) still masks short boundary lines
+    //    using the bounded blob window.
+    let range_first = history
+        .blame(&path("blame_multi.txt"), Some((1, 1)), 8192)
+        .unwrap();
+    assert!(
+        !range_first.text.contains("BRAVO77"),
+        "{}",
+        range_first.text
+    );
+    assert!(
+        range_first.text.contains("\t[REDACTED]"),
+        "{}",
+        range_first.text
+    );
+
+    let range_last = history
+        .blame(&path("blame_short_last.txt"), Some((3, 3)), 8192)
+        .unwrap();
+    assert!(!range_last.text.contains("END77"), "{}", range_last.text);
+    assert!(
+        range_last.text.contains("\t[REDACTED]"),
+        "{}",
+        range_last.text
+    );
+
+    // 4. Cap-truncated porcelain blame cutting mid-way through `\tBRAVO77` never leaks `BRAVO`.
+    let raw_blame = raw_history
+        .blame(&path("blame_multi.txt"), None, 8192)
+        .unwrap();
+    let bravo_pos = raw_blame.text.find("BRAVO77").unwrap();
+    let mid_cap = (bravo_pos + 5) as u64;
+    let capped_blame = history
+        .blame(&path("blame_multi.txt"), None, mid_cap)
+        .unwrap();
+    assert!(capped_blame.truncated);
+    assert!(
+        !capped_blame.text.contains("BRAVO"),
+        "leaked partial first line: {}",
+        capped_blame.text
+    );
+
+    // 5. Unrelated file containing `BRAVO77` without `\n\nSECOND_TOKEN_456` stays intact.
+    let unrelated_blame = history
+        .blame(&path("unrelated_blame.txt"), None, 8192)
+        .unwrap();
+    assert!(
+        unrelated_blame.text.contains("\tBRAVO77"),
+        "{}",
+        unrelated_blame.text
+    );
+    assert!(
+        unrelated_blame.text.contains("\tOTHER_LINE"),
+        "{}",
+        unrelated_blame.text
+    );
+
+    // 6. `read_json_file` preserves exact >u64 integers even when a sibling field is redacted.
+    let big_int_bytes = files
+        .read_json_file(&path("big_int.json"), 1024)
+        .unwrap()
+        .unwrap();
+    let big_int_text = String::from_utf8(big_int_bytes).unwrap();
+    assert_eq!(
+        big_int_text,
+        r#"{"id":123456789012345678901234567890,"secret":"[REDACTED]"}"#
+    );
+}
