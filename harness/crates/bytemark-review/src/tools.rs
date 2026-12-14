@@ -52,7 +52,26 @@ pub const BUILT_IN_TOOLS: &[BuiltInTool] = &[
     entry(plugin_github_pr::ID, plugin_github_pr::EFFECTS, || {
         Box::new(plugin_github_pr::GitHubPrTool::new())
     }),
+    entry(plugin_shell::ID, plugin_shell::EFFECTS, || {
+        Box::new(plugin_shell::ShellTool::new())
+    }),
 ];
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 const fn assert_no_forbidden_effects(table: &[BuiltInTool]) {
     let mut i = 0;
@@ -66,7 +85,13 @@ const fn assert_no_forbidden_effects(table: &[BuiltInTool]) {
                         "FF-0003-1: a built-in tool declared a forbidden effect (write, exec, or net)"
                     );
                 }
-                Effect::SandboxedExec => {}
+                Effect::SandboxedExec => {
+                    if !const_str_eq(table[i].id, plugin_shell::ID) {
+                        panic!(
+                            "FF-0003-1: only the built-in `shell` tool may declare `sandboxed-exec`"
+                        );
+                    }
+                }
                 _ => {
                     panic!("FF-0003-1: a built-in tool declared an unrecognized effect");
                 }
@@ -91,8 +116,11 @@ pub fn built_in_tools() -> Vec<Registered> {
 #[cfg(test)]
 #[test]
 fn ff_0003_1_built_in_tools_declare_no_write_exec_or_net() {
+    use std::sync::Arc;
+
     use plugin_api::{
-        API_VERSION, BoxFuture, Manifest, Plugin, PluginError, ToolCall, ToolCtx, ToolOutput,
+        API_VERSION, BoxFuture, Manifest, Plugin, PluginError, SandboxError, SandboxExec,
+        ShellRequest, ShellResult, ToolCall, ToolCtx, ToolOutput,
     };
     use review_kernel::{Host, LoadError};
 
@@ -116,6 +144,19 @@ fn ff_0003_1_built_in_tools_declare_no_write_exec_or_net() {
         }
     }
 
+    struct DummySandbox;
+
+    impl SandboxExec for DummySandbox {
+        fn exec(&self, _request: &ShellRequest) -> Result<ShellResult, SandboxError> {
+            Ok(ShellResult::new(
+                Some(0),
+                "",
+                false,
+                std::time::Duration::from_secs(120),
+            ))
+        }
+    }
+
     // (a) Every registered built-in tool's live manifest matches its table row.
     let registered = built_in_tools();
     assert_eq!(
@@ -128,28 +169,53 @@ fn ff_0003_1_built_in_tools_declare_no_write_exec_or_net() {
         assert_eq!(manifest.id, row.id);
         assert_eq!(manifest.api, API_VERSION);
         assert_eq!(manifest.effects.as_slice(), row.effects);
-        // (b) No row declares Write, Exec, or Net.
+        // (b) No row declares Write, Exec, or Net, and only `shell` declares SandboxedExec.
         for &effect in &manifest.effects {
             assert!(
                 !matches!(effect, Effect::Write | Effect::Exec | Effect::Net),
                 "built-in tool `{}` declares forbidden effect `{effect}`",
                 manifest.id
             );
+            if effect == Effect::SandboxedExec {
+                assert_eq!(
+                    manifest.id,
+                    plugin_shell::ID,
+                    "only `shell` may declare `sandboxed-exec`"
+                );
+            }
         }
     }
 
-    // Every registered built-in tool loads cleanly into Host.
-    assert!(Host::load(registered).is_ok());
+    // Every registered built-in tool loads cleanly into Host once a sandbox is present.
+    let dummy: Arc<dyn SandboxExec> = Arc::new(DummySandbox);
+    assert!(Host::load_with_sandbox(registered, Some(Arc::clone(&dummy))).is_ok());
 
-    // (c) A fixture built-in tool declaring Effect::Write (and Exec/Net) fails Host::load with
-    // LoadError::ForbiddenEffect.
-    for effect in [Effect::Write, Effect::Exec, Effect::Net] {
-        let result = Host::load(vec![Registered::new(
-            Form::BuiltIn,
-            PluginSlot::Tool(Box::new(FixtureTool {
-                manifest: Manifest::new("fixture-forbidden-tool", API_VERSION, [effect]),
-            })),
-        )]);
+    // Without a sandbox handle, `shell` itself is refused at load.
+    assert_eq!(
+        Host::load(built_in_tools()).err(),
+        Some(LoadError::ForbiddenEffect {
+            plugin: plugin_shell::ID.into(),
+            effect: Effect::SandboxedExec,
+        })
+    );
+
+    // (c) A fixture built-in tool declaring Effect::Write, Exec, Net, or SandboxedExec (for a
+    // non-shell id) fails Host::load_with_sandbox with LoadError::ForbiddenEffect.
+    for effect in [
+        Effect::Write,
+        Effect::Exec,
+        Effect::Net,
+        Effect::SandboxedExec,
+    ] {
+        let result = Host::load_with_sandbox(
+            vec![Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(FixtureTool {
+                    manifest: Manifest::new("fixture-forbidden-tool", API_VERSION, [effect]),
+                })),
+            )],
+            Some(Arc::clone(&dummy)),
+        );
         assert_eq!(
             result.err(),
             Some(LoadError::ForbiddenEffect {

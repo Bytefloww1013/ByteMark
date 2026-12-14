@@ -158,11 +158,17 @@ fn log_failure(secrets: &Secrets, id: &str, failure: &str) {
     );
 }
 
+/// Writes one warning to `out`, with secrets removed and the text bounded. A log that cannot be
+/// written is ignored, so it never changes the run.
+pub fn log_warning_to(out: &mut dyn Write, secrets: &Secrets, message: &str) {
+    let (message, _) = clean_text(secrets, message, EVENT_TEXT_LIMIT_BYTES);
+    let _ = writeln!(out, "bytemark-review: warning: {message}");
+}
+
 /// Writes one warning to the run log, with secrets removed and the text bounded. A log that
 /// cannot be written is ignored, so it never changes the run.
 pub fn log_warning(secrets: &Secrets, message: &str) {
-    let (message, _) = clean_text(secrets, message, EVENT_TEXT_LIMIT_BYTES);
-    let _ = writeln!(io::stderr(), "bytemark-review: warning: {message}");
+    log_warning_to(&mut io::stderr(), secrets, message);
 }
 
 /// The text of a panic payload, when it holds one.
@@ -265,6 +271,7 @@ mod tests {
                 repo: None,
                 history: None,
                 github_pr: None,
+                sandbox: None,
                 requests: 0,
                 started: None,
             };

@@ -129,6 +129,15 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 .github/scripts/harness_select.py
 
+      - name: Provision the shell sandbox as prepare does (FF-0003-10)
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          python3 - <<'PY'
+          import os
+          from bytemark import sandbox
+          print("provisioned:", sandbox.provision(dict(os.environ)))
+          PY
+
       - name: Lint the harness
         if: steps.selector.outputs.run == 'true'
         run: |
@@ -189,6 +198,26 @@ jobs:
             --test repo -- --exact ff_0003_6_the_git_service_runs_no_repository_code \
             | tee "$RUNNER_TEMP/ff-0003-6.txt"
           [[ $(<"$RUNNER_TEMP/ff-0003-6.txt") == *"test result: ok. 1 passed"* ]]
+
+      - name: Allow sandboxed-exec and sandbox handle only for built-in shell (FF-0003-12)
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p review-kernel --locked \
+            --test host -- --exact ff_0003_12_only_built_in_shell_gets_sandboxed_exec_and_handle \
+            | tee "$RUNNER_TEMP/ff-0003-12.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-12.txt") == *"test result: ok. 1 passed"* ]]
+
+      - name: Isolate secrets, protected paths, host checkout, and network in bwrap (FF-0003-10)
+        if: steps.selector.outputs.run == 'true'
+        env:
+          BYTEMARK_REQUIRE_SANDBOX: "1"
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --test sandbox -- --exact ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network \
+            | tee "$RUNNER_TEMP/ff-0003-10.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-10.txt") == *"test result: ok. 1 passed"* ]]
 
       - name: Check that a default build links no fake provider
         if: steps.selector.outputs.run == 'true'

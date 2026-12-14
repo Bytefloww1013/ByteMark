@@ -27,6 +27,8 @@ SHARED_FILES = (
     b"bytemark/run_opencode.py",
     # The config loader's secret-name rule must match SECRET_ENV_VAR_PATTERN here (#59).
     b"bytemark/common.py",
+    # Harness CI provisions bwrap via bytemark.sandbox.provision (FF-0003-10, #64).
+    b"bytemark/sandbox.py",
     b"schemas/review-result.schema.json",
 )
 

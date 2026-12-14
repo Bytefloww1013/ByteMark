@@ -936,6 +936,115 @@ pub trait GitHubPrReader: Send + Sync {
     fn check_runs(&self, max_pages: u32) -> Result<CheckRuns, PluginError>;
 }
 
+/// One command to run inside the kernel's shell sandbox.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellRequest {
+    /// The shell command passed to `/bin/bash -c`.
+    pub command: String,
+    /// Optional per-command time limit in seconds. The kernel clamps this to the configured
+    /// maximum and the remaining run budget.
+    pub timeout_secs: Option<u64>,
+    /// Optional working directory relative to the checkout root.
+    pub workdir: Option<RepoPath>,
+}
+
+impl ShellRequest {
+    pub fn new(command: impl Into<String>) -> Self {
+        ShellRequest {
+            command: command.into(),
+            timeout_secs: None,
+            workdir: None,
+        }
+    }
+
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = Some(timeout_secs);
+        self
+    }
+
+    pub fn with_workdir(mut self, workdir: RepoPath) -> Self {
+        self.workdir = Some(workdir);
+        self
+    }
+}
+
+/// The outcome of running one command in the kernel's shell sandbox.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellResult {
+    /// Exit status of `/bin/bash`, or `None` when the command timed out or ended on a signal.
+    pub exit_code: Option<i32>,
+    /// Combined standard output and standard error collected up to the kernel's read cap.
+    pub output: String,
+    /// True when the command ran past its time limit and the kernel killed its process tree.
+    pub timed_out: bool,
+    /// The effective time limit applied to this command, after the kernel clamps it to the
+    /// configured maximum and the remaining run budget. It can hold a fraction of a second.
+    pub timeout: std::time::Duration,
+}
+
+impl ShellResult {
+    pub fn new(
+        exit_code: Option<i32>,
+        output: impl Into<String>,
+        timed_out: bool,
+        timeout: std::time::Duration,
+    ) -> Self {
+        ShellResult {
+            exit_code,
+            output: output.into(),
+            timed_out,
+            timeout,
+        }
+    }
+}
+
+/// Formats a command time limit for a message: whole seconds as `30s`, and any other limit in
+/// whole milliseconds, such as `1900ms`, so a fractional limit is never rounded to a second.
+pub fn format_time_limit(limit: std::time::Duration) -> String {
+    if limit.subsec_nanos() == 0 {
+        format!("{}s", limit.as_secs())
+    } else {
+        format!("{}ms", limit.as_millis().max(1))
+    }
+}
+
+/// Why a command could not run in the kernel's shell sandbox.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SandboxError {
+    /// The request itself is invalid (for example, an empty command or zero timeout).
+    InvalidRequest(String),
+    /// The run's overall time budget has no time left for another command.
+    BudgetExhausted,
+    /// The kernel could not start or wait for the sandboxed process.
+    ExecFailed(String),
+}
+
+impl fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SandboxError::InvalidRequest(reason) => f.write_str(reason),
+            SandboxError::BudgetExhausted => {
+                f.write_str("the run time budget is exhausted, so the command did not run")
+            }
+            SandboxError::ExecFailed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for SandboxError {}
+
+/// Handle to the kernel's bubblewrap shell sandbox.
+///
+/// Only the built-in `shell` tool receives this handle in its [`ToolCtx`], and only after sandbox
+/// setup passes for the run. Every other tool gets `None`.
+pub trait SandboxExec: Send + Sync {
+    /// Runs `request` inside the sandbox and returns its exit status, output, and timeout state.
+    fn exec(&self, request: &ShellRequest) -> Result<ShellResult, SandboxError>;
+}
+
 /// What a [`Tool`] call returns to the kernel before the kernel applies its output bound.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -970,14 +1079,15 @@ impl ToolOutput {
     }
 }
 
-/// The context of a tool call: origin-bound read handles and the tool's effective output bound.
-/// It never holds a token value or a sandbox handle.
+/// The context of a tool call: origin-bound handles and the tool's effective output bound.
+/// It never holds a token value.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct ToolCtx {
     repo: Option<Arc<dyn RepoFiles>>,
     history: Option<Arc<dyn RepoHistory>>,
     github_pr: Option<Arc<dyn GitHubPrReader>>,
+    sandbox: Option<Arc<dyn SandboxExec>>,
     output_bound: u64,
 }
 
@@ -987,6 +1097,7 @@ impl ToolCtx {
             repo: None,
             history: None,
             github_pr: None,
+            sandbox: None,
             output_bound,
         }
     }
@@ -1006,6 +1117,11 @@ impl ToolCtx {
         self
     }
 
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxExec>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
     /// The origin-bound repository handle, or `None` when the review runs without `--repo`.
     pub fn repo(&self) -> Option<&dyn RepoFiles> {
         self.repo.as_deref()
@@ -1021,6 +1137,11 @@ impl ToolCtx {
         self.github_pr.as_deref()
     }
 
+    /// The sandbox handle for the built-in `shell` tool, or `None` for every other tool.
+    pub fn sandbox(&self) -> Option<&dyn SandboxExec> {
+        self.sandbox.as_deref()
+    }
+
     /// The tool's effective output bound in bytes.
     pub fn output_bound(&self) -> u64 {
         self.output_bound
@@ -1033,6 +1154,7 @@ impl fmt::Debug for ToolCtx {
             .field("has_repo", &self.repo.is_some())
             .field("has_history", &self.history.is_some())
             .field("has_github_pr", &self.github_pr.is_some())
+            .field("has_sandbox", &self.sandbox.is_some())
             .field("output_bound", &self.output_bound)
             .finish()
     }

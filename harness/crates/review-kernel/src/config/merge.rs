@@ -17,9 +17,13 @@ use std::fmt::Display;
 use super::catalog::Catalog;
 use super::types::{
     BudgetFile, Duration, EnvName, GrantsFile, LoadEntry, ModelId, ModelsFile, PluginId,
-    PluginKind, ProviderEntry, RepoConfigSource, RetryFile, ReviewFile, SettingsFile, Tier,
+    PluginKind, ProviderEntry, RepoConfigSource, RetryFile, ReviewFile, SettingsFile, ShellFile,
+    Tier,
 };
-use super::{ConfigError, DEFAULT_OUTPUT_BOUND, Source};
+use super::{
+    ConfigError, DEFAULT_OUTPUT_BOUND, DEFAULT_SHELL_COMMAND_TIMEOUT,
+    DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, Source,
+};
 
 /// A value and the source that set it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +79,13 @@ pub struct Retry {
     pub retry_after_max: Sourced<Duration>,
 }
 
+/// The merged per-command shell timeout limits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellSettings {
+    pub command_timeout: Sourced<Duration>,
+    pub max_command_timeout: Sourced<Duration>,
+}
+
 /// The merged config.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +97,7 @@ pub struct Config {
     /// The declarative plugins to load, or `None` when no layer sets `plugins.load`.
     pub load: Option<Sourced<Vec<LoadEntry>>>,
     pub run_time: Sourced<Duration>,
+    pub shell: ShellSettings,
     pub output_bounds: BTreeMap<PluginId, Sourced<u64>>,
     pub chains: BTreeMap<Tier, Sourced<Vec<ModelId>>>,
     pub retry: Retry,
@@ -121,6 +133,10 @@ impl Config {
             filter_order: None,
             load: None,
             run_time: Sourced::default(Duration::from_secs(30 * 60)),
+            shell: ShellSettings {
+                command_timeout: Sourced::default(DEFAULT_SHELL_COMMAND_TIMEOUT),
+                max_command_timeout: Sourced::default(DEFAULT_SHELL_MAX_COMMAND_TIMEOUT),
+            },
             output_bounds: BTreeMap::new(),
             chains: BTreeMap::new(),
             retry: Retry {
@@ -239,6 +255,7 @@ pub(crate) fn merge(
     for (source, file) in files {
         if source.is_repo() && !checked_operator_bounds {
             check_output_bounds(&config)?;
+            check_shell_timeouts(&config)?;
             checked_operator_bounds = true;
         }
         apply(&mut config, file, &source, catalog)?;
@@ -246,6 +263,7 @@ pub(crate) fn merge(
     check_required(&config)?;
     check_filter_order(&config)?;
     check_output_bounds(&config)?;
+    check_shell_timeouts(&config)?;
     check_env_allowlist(&config, credential_envs)?;
     Ok(config)
 }
@@ -298,6 +316,7 @@ fn apply(
     }
     if let Some(SettingsFile {
         budget,
+        shell,
         output_bounds,
     }) = file.settings
     {
@@ -308,6 +327,42 @@ fn apply(
                 source,
                 "settings.budget.run-time",
             )?;
+        }
+        if let Some(ShellFile {
+            command_timeout,
+            max_command_timeout,
+        }) = shell
+        {
+            if let Some(timeout) = command_timeout {
+                if timeout == Duration::from_millis(0) {
+                    return Err(ConfigError::at(
+                        source,
+                        "settings.shell.command-timeout",
+                        "the shell command timeout must be greater than 0",
+                    ));
+                }
+                set_limit(
+                    &mut config.shell.command_timeout,
+                    Some(timeout),
+                    source,
+                    "settings.shell.command-timeout",
+                )?;
+            }
+            if let Some(max_timeout) = max_command_timeout {
+                if max_timeout == Duration::from_millis(0) {
+                    return Err(ConfigError::at(
+                        source,
+                        "settings.shell.max-command-timeout",
+                        "the shell max command timeout must be greater than 0",
+                    ));
+                }
+                set_limit(
+                    &mut config.shell.max_command_timeout,
+                    Some(max_timeout),
+                    source,
+                    "settings.shell.max-command-timeout",
+                )?;
+            }
         }
         for (id, bound) in output_bounds.into_iter().flatten() {
             let path = format!("settings.output-bounds.{id}");
@@ -563,6 +618,40 @@ fn check_output_bounds(config: &Config) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+/// The default shell command timeout may not exceed the maximum shell command timeout.
+fn check_shell_timeouts(config: &Config) -> Result<(), ConfigError> {
+    let cmd = &config.shell.command_timeout;
+    let max = &config.shell.max_command_timeout;
+    if cmd.value <= max.value {
+        return Ok(());
+    }
+    let blame_max =
+        matches!(cmd.source, Source::Defaults) || (max.source.is_repo() && !cmd.source.is_repo());
+    if blame_max {
+        Err(ConfigError::at(
+            &max.source,
+            "settings.shell.max-command-timeout",
+            format!(
+                "max-command-timeout ({}) is lower than command-timeout ({}) from the {}; lower both or raise max-command-timeout",
+                max.value,
+                cmd.value,
+                cmd.source.layer()
+            ),
+        ))
+    } else {
+        Err(ConfigError::at(
+            &cmd.source,
+            "settings.shell.command-timeout",
+            format!(
+                "command-timeout ({}) exceeds max-command-timeout ({}) from the {}",
+                cmd.value,
+                max.value,
+                max.source.layer()
+            ),
+        ))
+    }
 }
 
 /// The words of the repo's secret-name rule, `SECRET_ENV_VAR_PATTERN` in `bytemark/common.py`.

@@ -770,7 +770,7 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
             run.stderr()
         );
         if code == 0 {
-            let warnings = lines_with(&run, "bytemark-review: warning: ");
+            let warnings = lines_with(&run, "bytemark-review: warning: grants.");
             assert_eq!(warnings.len(), 2, "{warnings:?}");
             assert!(
                 warnings[0].contains("grants.env-allowlist[0] passes `RUST_LOG`"),
@@ -948,7 +948,7 @@ fn a_reserved_plugin_prints_as_not_built() {
         &[(
             "--operator-config",
             "operator.yaml",
-            "version: 1\nplugins:\n  tools:\n    disable: [shell]\n",
+            "version: 1\nplugins:\n  filters:\n    disable: [in-diff]\n",
         )],
         &[],
     );
@@ -957,13 +957,12 @@ fn a_reserved_plugin_prints_as_not_built() {
     let line = lines_with(&run, "not built into this binary yet");
     assert_eq!(line.len(), 1, "{stderr}");
     let line = &line[0];
-    // Reserved plugins that config leaves on are on the line.
-    for id in ["guards.budget", "filters.in-diff"] {
-        assert!(line.contains(id), "{line}");
-    }
+    // A reserved plugin that config leaves on is on the line.
+    assert!(line.contains("guards.budget"), "{line}");
     // A reserved plugin that config disables is not, and neither are built-in tools, context
     // packs, filters, sinks and observers, which run.
     for id in [
+        "filters.in-diff",
         "tools.shell",
         "tools.read",
         "tools.grep",

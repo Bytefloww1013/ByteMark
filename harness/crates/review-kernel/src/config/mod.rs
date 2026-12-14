@@ -21,10 +21,10 @@ use std::path::{Path, PathBuf};
 use crate::git::{ReadError, Repo, RepoPath};
 
 pub use catalog::Catalog;
-pub use merge::{Config, KindSets, Retry, Sourced};
+pub use merge::{Config, KindSets, Retry, ShellSettings, Sourced};
 pub use types::{
     Chain, Duration, EnvName, FilterSets, LoadEntry, ModelId, Origin, PluginId, PluginKind,
-    PluginSets, PluginsFile, ProviderEntry, RepoConfigSource, ReviewFile, Tier,
+    PluginSets, PluginsFile, ProviderEntry, RepoConfigSource, ReviewFile, ShellFile, Tier,
 };
 pub use yaml::{BUDGET_MAX_ALIASES, BUDGET_MAX_DEPTH, BUDGET_MAX_EVENTS, BUDGET_MAX_NODES};
 
@@ -43,6 +43,12 @@ pub const MAX_FILE_BYTES: u64 = 16 * 1024;
 /// `settings` bounds may only lower it, and only an operator `grants.output-bounds` entry
 /// raises it.
 pub const DEFAULT_OUTPUT_BOUND: u64 = 16 * 1024;
+
+/// Default time limit for one shell command (`120s`).
+pub const DEFAULT_SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum time limit that a shell command may request (`600s`).
+pub const DEFAULT_SHELL_MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Where a value or a file came from.
 #[derive(Clone, Debug, PartialEq, Eq)]

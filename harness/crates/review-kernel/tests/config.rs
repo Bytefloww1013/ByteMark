@@ -221,6 +221,14 @@ fn a_repo_cannot_raise_a_limit() {
             "settings:\n  budget:\n    run-time: 31m\n",
             "settings.budget.run-time",
         ),
+        (
+            "settings:\n  shell:\n    command-timeout: 121s\n",
+            "settings.shell.command-timeout",
+        ),
+        (
+            "settings:\n  shell:\n    max-command-timeout: 601s\n",
+            "settings.shell.max-command-timeout",
+        ),
     ] {
         let repo = format!("version: 1\n{repo}");
         let e = Layers {
@@ -1365,4 +1373,119 @@ fn operator_initial_read_failures_recover_prefix_bindings_and_hide_untrusted_pat
     );
     let err = loaded.config.unwrap_err();
     assert!(!err.to_string().contains(secret), "{err}");
+}
+
+#[test]
+fn shell_timeout_limits_validate_zero_order_and_layer_rules() {
+    // Defaults are 120s and 600s, rendered in config output, and produce no grant warnings.
+    let defaults = Layers::default().ok();
+    assert_eq!(
+        defaults.shell.command_timeout.value,
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        defaults.shell.max_command_timeout.value,
+        Duration::from_secs(600)
+    );
+    assert!(defaults.grants().is_empty());
+    assert!(defaults.warnings().is_empty());
+    let rendered = defaults.render().join("\n");
+    assert!(rendered.contains("settings.shell.command-timeout: 2m  # built-in defaults"));
+    assert!(rendered.contains("settings.shell.max-command-timeout: 10m  # built-in defaults"));
+
+    // Operator may raise or lower both without triggering any grant warning.
+    let raised = Layers {
+        operator: Some(
+            "version: 1\nsettings:\n  shell:\n    command-timeout: 180s\n    max-command-timeout: 900s\n",
+        ),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(raised.shell.command_timeout.value, Duration::from_secs(180));
+    assert_eq!(
+        raised.shell.max_command_timeout.value,
+        Duration::from_secs(900)
+    );
+    assert!(raised.grants().is_empty());
+    assert!(raised.warnings().is_empty());
+
+    // Repo may lower either limit below operator values.
+    let lowered = Layers {
+        operator: Some(
+            "version: 1\nsettings:\n  shell:\n    command-timeout: 180s\n    max-command-timeout: 900s\n",
+        ),
+        repo: Some(
+            "version: 1\nsettings:\n  shell:\n    command-timeout: 60s\n    max-command-timeout: 300s\n",
+        ),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(lowered.shell.command_timeout.value, Duration::from_secs(60));
+    assert_eq!(
+        lowered.shell.max_command_timeout.value,
+        Duration::from_secs(300)
+    );
+
+    // Operator cannot set zero or command-timeout > max-command-timeout.
+    for (yaml, expected_path) in [
+        (
+            "version: 1\nsettings:\n  shell:\n    command-timeout: 0s\n",
+            "settings.shell.command-timeout",
+        ),
+        (
+            "version: 1\nsettings:\n  shell:\n    max-command-timeout: 0s\n",
+            "settings.shell.max-command-timeout",
+        ),
+        (
+            "version: 1\nsettings:\n  shell:\n    max-command-timeout: 60s\n",
+            "settings.shell.max-command-timeout",
+        ),
+        (
+            "version: 1\nsettings:\n  shell:\n    command-timeout: 300s\n    max-command-timeout: 200s\n",
+            "settings.shell.command-timeout",
+        ),
+    ] {
+        let err = Layers {
+            operator: Some(yaml),
+            ..Default::default()
+        }
+        .err();
+        assert_eq!(err.path.as_deref(), Some(expected_path), "{err}");
+    }
+
+    // Repo cannot lower max-command-timeout below the active command-timeout without lowering both.
+    let err = Layers {
+        repo: Some("version: 1\nsettings:\n  shell:\n    max-command-timeout: 60s\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_eq!(
+        err.path.as_deref(),
+        Some("settings.shell.max-command-timeout"),
+        "{err}"
+    );
+    assert_eq!(err.source.layer(), REPO);
+
+    // Repo cannot raise either limit above operator-lowered values.
+    for (repo_yaml, path) in [
+        (
+            "version: 1\nsettings:\n  shell:\n    command-timeout: 45s\n",
+            "settings.shell.command-timeout",
+        ),
+        (
+            "version: 1\nsettings:\n  shell:\n    max-command-timeout: 120s\n",
+            "settings.shell.max-command-timeout",
+        ),
+    ] {
+        let err = Layers {
+            operator: Some(
+                "version: 1\nsettings:\n  shell:\n    command-timeout: 30s\n    max-command-timeout: 90s\n",
+            ),
+            repo: Some(repo_yaml),
+            ..Default::default()
+        }
+        .err();
+        assert_eq!(err.path.as_deref(), Some(path), "{err}");
+        assert!(err.to_string().contains("may only lower"), "{err}");
+    }
 }

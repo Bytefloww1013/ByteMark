@@ -67,6 +67,16 @@ impl Config {
             self.run_time.value.to_string(),
             &self.run_time.source,
         );
+        line(
+            "settings.shell.command-timeout",
+            self.shell.command_timeout.value.to_string(),
+            &self.shell.command_timeout.source,
+        );
+        line(
+            "settings.shell.max-command-timeout",
+            self.shell.max_command_timeout.value.to_string(),
+            &self.shell.max_command_timeout.source,
+        );
         map(
             &mut line,
             "settings.output-bounds",
