@@ -1,5 +1,6 @@
 //! End-to-end binary checks for the built-in `shell` Tool, FF-0003-10, the binary half of
-//! FF-0003-11, and the `grants.env-allowlist` grant.
+//! FF-0003-11, and the `grants.env-allowlist` grant. The probe-failure case of FF-0003-11 runs in
+//! process with the binary's plugins, since the binary's bwrap path is fixed.
 //!
 //! FF-0003-10 runs through the real `bytemark-review` binary and real `/usr/bin/bwrap`. On CI,
 //! `BYTEMARK_REQUIRE_SANDBOX=1` enforces that `/usr/bin/bwrap` is present and usable (never
@@ -11,6 +12,7 @@
 #[path = "../../review-kernel/tests/support/git_fixture.rs"]
 mod git_fixture;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
@@ -19,6 +21,11 @@ use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
 use git_fixture::{commit, git, init};
+use plugin_api::{Form, Request};
+use review_kernel::config::{self, Catalog, Sources};
+use review_kernel::{
+    Host, PluginSlot, Registered, SandboxConfig, Secrets, SetupFailureKind, prepare_shell_sandbox,
+};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_bytemark-review");
@@ -989,6 +996,7 @@ fn ff_0003_11_the_json_file_output_carries_the_kernel_shell_state() {
 
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
+    probe_failure_reaches_the_json_file_as_a_sandbox_denial(&root);
     for case in &cases {
         let name = case.name;
         let on = case.expected["state"] == "on";
@@ -1100,6 +1108,165 @@ fn ff_0003_11_the_json_file_output_carries_the_kernel_shell_state() {
             );
         }
     }
+}
+
+/// The probe-failure case of FF-0003-11's binary half. The binary always runs `/usr/bin/bwrap`,
+/// so this case runs in process with the kernel's fake-bwrap seam and the binary's own plugins:
+/// the scripted fake provider, the real `shell` tool, the schema filter and the real `json-file`
+/// sink, in the binary's order of config filter, sandbox setup, then load. A bwrap that fails
+/// every call fails the probe. The review completes with one warning and no shell dispatch, and
+/// `result.json` carries the sandbox denial beside `schema_version` although the body claims the
+/// shell was on. This needs no real bwrap.
+fn probe_failure_reaches_the_json_file_as_a_sandbox_denial(root: &Path) {
+    let dir = root.join("probe-fails");
+    let repo = dir.join("repo");
+    init(&repo);
+    commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+    let invoke_log = dir.join("bwrap-invocations.log");
+    let bwrap = dir.join("bwrap");
+    fs::write(
+        &bwrap,
+        format!(
+            "#!/bin/bash\necho invoked >> '{}'\necho 'bwrap: simulated probe error' >&2\nexit 1\n",
+            invoke_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let claim = r#"{"state": "on"}"#;
+    let answer = format!(
+        "## Summary\nThe model claims the shell state {claim}.\n\n```opencode-review-result\n{{\"merge_risk\": 1, \"findings\": []}}\n```\n"
+    );
+    let script = json!({
+        "turns": [
+            {"tool_calls": [
+                {"id": "c1", "tool": "shell", "arguments": r#"{"command":"echo ff-0003-11"}"#}
+            ]},
+            {"text": answer}
+        ]
+    });
+    let (_, provider) = plugin_fake_provider::from_script(&script.to_string()).unwrap();
+    let events_path = dir.join("events.jsonl");
+    let registry = vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(plugin_shell::ShellTool::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(
+                plugin_fake_provider::EventRecorder::create(&events_path).unwrap(),
+            )),
+        ),
+    ];
+    let mut catalog = Catalog::default();
+    for entry in &registry {
+        if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
+            catalog.add(kind, id);
+        }
+    }
+    let config = config::load(&Sources::default(), None, &catalog)
+        .config
+        .unwrap();
+
+    let mut registry = review_kernel::active(registry, &config);
+    let host_env = BTreeMap::from([
+        (
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        ),
+        (
+            "HOME".to_string(),
+            dir.join("home").to_string_lossy().into_owned(),
+        ),
+        ("USER".to_string(), "tester".to_string()),
+    ]);
+    let sandbox_config = SandboxConfig::new(&repo, std::iter::empty::<String>())
+        .with_bwrap_path(&bwrap)
+        .with_host_env(host_env);
+    let mut log = Vec::new();
+    let prepared = prepare_shell_sandbox(
+        &mut registry,
+        Some(sandbox_config),
+        &Secrets::default(),
+        &mut log,
+    );
+    let error = prepared.expect_err("the probe must fail");
+    assert_eq!(error.kind, SetupFailureKind::Probe, "{error}");
+
+    let out = dir.join("out");
+    let host = Host::load_with_sandbox(registry, None)
+        .unwrap()
+        .with_shell_config(&config);
+    host.review(plugin_fake_provider::ID, &Request::default(), &out)
+        .unwrap_or_else(|e| panic!("probe-fails: the review must complete: {e}"));
+
+    let log = String::from_utf8(log).unwrap();
+    let warnings: Vec<&str> = log
+        .lines()
+        .filter(|l| l.starts_with("bytemark-review: warning: "))
+        .collect();
+    assert_eq!(warnings.len(), 1, "probe-fails:\n{log}");
+    assert!(
+        warnings[0].contains("the shell tool is off for this run because sandbox setup failed"),
+        "probe-fails: {}",
+        warnings[0]
+    );
+
+    // No shell dispatch: the probe is the one bwrap call, `shell` never loads, and the model's
+    // call gets the unknown-tool error.
+    assert_eq!(
+        fs::read_to_string(&invoke_log).unwrap().lines().count(),
+        1,
+        "probe-fails: only the probe may call bwrap"
+    );
+    let events: Vec<Value> = fs::read_to_string(&events_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["event"] == "plugin_loaded" && e["plugin"] == "shell"),
+        "probe-fails: shell must not load"
+    );
+    let outcome = events
+        .iter()
+        .find(|e| e["event"] == "tool_result" && e["call"] == "c1")
+        .expect("probe-fails: the shell call gets a result");
+    assert_eq!(outcome["status"], "error", "probe-fails: {outcome}");
+    assert!(
+        outcome["result"]
+            .as_str()
+            .unwrap()
+            .contains("no tool named `shell` is available"),
+        "probe-fails: {outcome}"
+    );
+
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    assert_eq!(result["schema_version"], json!(1), "probe-fails: {result}");
+    assert_eq!(
+        result["shell"],
+        json!({"state": "denied", "reason": "sandbox"}),
+        "probe-fails: {result}"
+    );
+    let body = fs::read_to_string(out.join("review-body.md")).unwrap();
+    assert!(
+        body.contains(claim),
+        "probe-fails: the claim must reach the body"
+    );
 }
 
 /// A granted name never reaches a child process of the kernel's git service. A `git` wrapper on

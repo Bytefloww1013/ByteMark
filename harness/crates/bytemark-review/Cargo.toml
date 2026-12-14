@@ -33,6 +33,9 @@ plugin-fake-provider = { workspace = true, optional = true }
 libc = "0.2"
 
 [dev-dependencies]
+# The fake-bwrap seam, for the in-process probe-failure case of FF-0003-11. A dev-dependency
+# feature never reaches a default build; CI checks that with the feature tree.
+review-kernel = { workspace = true, features = ["test-support"] }
 plugin-schema.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
