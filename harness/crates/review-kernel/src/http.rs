@@ -488,6 +488,15 @@ impl KernelHttpTransport {
         Ok(headers)
     }
 
+    fn response_contains_secret(&self, response: &HttpResponse) -> bool {
+        if self.secrets.found_in(&response.body) {
+            return true;
+        }
+        response.headers.iter().any(|(name, value)| {
+            self.secrets.found_in(name.as_bytes()) || self.secrets.found_in(value.as_bytes())
+        })
+    }
+
     fn send_sync(&self, request: HttpRequest) -> Result<HttpResponse, PluginError> {
         let mut url = self.resolve_path(&request.path)?;
         let headers = self.build_headers(&request)?;
@@ -511,6 +520,11 @@ impl KernelHttpTransport {
                     "HTTP response body exceeded the {}-byte limit",
                     self.max_response_bytes
                 )));
+            }
+            if self.response_contains_secret(&response) {
+                return Err(PluginError::Request(
+                    "HTTP response rejected because it echoed a held credential".into(),
+                ));
             }
             if matches!(response.status, 301..=303 | 307 | 308) {
                 if hop == MAX_SAME_ORIGIN_REDIRECTS {
@@ -915,5 +929,71 @@ mod tests {
             .unwrap_err();
         assert!(!err.message().contains(secret), "{err}");
         assert!(err.message().contains(REDACTED), "{err}");
+    }
+
+    #[test]
+    fn rejects_credential_echoes_in_headers_body_and_across_1024_byte_boundary() {
+        let secret = "offline-canary-61-secret-token";
+        let origin = "https://api.example.test/v1";
+        let secrets = Secrets::default().with_origin_credential(origin, secret);
+
+        let boundary_body = format!("{}{secret} trailing", "x".repeat(1015)).into_bytes();
+        let cases = [
+            (
+                "200 body echo",
+                HttpResponse::new(
+                    200,
+                    vec![],
+                    format!("{{\"echo\":\"{secret}\"}}").into_bytes(),
+                ),
+            ),
+            (
+                "200 header value echo",
+                HttpResponse::new(
+                    200,
+                    vec![("x-request-id".into(), secret.into())],
+                    b"{}".to_vec(),
+                ),
+            ),
+            (
+                "200 header name echo",
+                HttpResponse::new(200, vec![(secret.into(), "ok".into())], b"{}".to_vec()),
+            ),
+            (
+                "401 header and body echo",
+                HttpResponse::new(
+                    401,
+                    vec![("request-id".into(), secret.into())],
+                    secret.as_bytes().to_vec(),
+                ),
+            ),
+            (
+                "401 body spanning 1024-byte limit",
+                HttpResponse::new(401, vec![], boundary_body.clone()),
+            ),
+            (
+                "200 body spanning 1024-byte limit",
+                HttpResponse::new(200, vec![], boundary_body),
+            ),
+        ];
+
+        for (label, resp) in cases {
+            let (backend, _) = MockBackend::new(vec![Ok(resp)]);
+            let transport =
+                KernelHttpTransport::with_backend(origin, &secrets, None, Box::new(backend))
+                    .unwrap();
+            let err = block_now(transport.send(
+                HttpRequest::new(HttpMethod::Post, "/messages").with_auth(HttpAuth::XApiKey),
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(err, PluginError::Request(_)),
+                "{label}: expected Request error, got {err:?}"
+            );
+            assert!(
+                !err.message().contains(secret) && !err.message().contains(&secret[..12]),
+                "{label}: error leaked credential: {err}"
+            );
+        }
     }
 }

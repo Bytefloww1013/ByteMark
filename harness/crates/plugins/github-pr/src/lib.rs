@@ -4,7 +4,7 @@
 
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, MAX_GITHUB_PAGES, Manifest, Plugin, PluginError, Tool,
-    ToolCall, ToolCtx, ToolOutput,
+    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -46,6 +46,14 @@ impl Plugin for GitHubPrTool {
 }
 
 impl Tool for GitHubPrTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Read pull request metadata, body, comments, and check runs.",
+            r#"{"type":"object","properties":{"section":{"type":"string","enum":["summary","issue-comments","review-comments","checks"],"description":"Section of PR data to inspect"},"max_pages":{"type":"integer","minimum":1,"maximum":5,"description":"Maximum pages to fetch for list sections"}},"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

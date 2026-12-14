@@ -13,7 +13,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +141,8 @@ pub struct FailureDetail {
     pub request_id: Option<String>,
     pub retry_after: Option<Duration>,
     pub should_retry: Option<bool>,
+    /// True when the provider matched a known built-in or catalog quota/spend code or type.
+    pub known_quota: bool,
 }
 
 impl FailureDetail {
@@ -173,12 +175,18 @@ impl FailureDetail {
         self
     }
 
+    pub fn with_known_quota(mut self, known_quota: bool) -> Self {
+        self.known_quota = known_quota;
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.status.is_none()
             && self.provider_code.is_none()
             && self.request_id.is_none()
             && self.retry_after.is_none()
             && self.should_retry.is_none()
+            && !self.known_quota
     }
 }
 
@@ -1009,6 +1017,160 @@ impl HttpResponse {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+}
+
+/// Parses `x-should-retry` (`true` / `false`, ASCII case-insensitive) from an HTTP response.
+pub fn parse_should_retry(resp: &HttpResponse) -> Option<bool> {
+    let raw = resp.header("x-should-retry")?.trim();
+    if raw.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses `retry-after` (integer seconds, finite non-negative float seconds, or RFC 7231
+/// IMF-fixdate) or `retry-after-ms` from an HTTP response without panicking.
+///
+/// Positive values that overflow [`Duration`] (such as `18446744073709551616`, huge floats, or
+/// far-future dates) saturate to [`Duration::MAX`] so the retry policy treats them as exceeding
+/// the retry-after ceiling. Negative, `NaN`, infinite, or unparseable values are ignored.
+pub fn parse_retry_after(resp: &HttpResponse) -> Option<Duration> {
+    if let Some(raw) = resp.header("retry-after")
+        && let Some(wait) = parse_retry_after_value(raw)
+    {
+        return Some(wait);
+    }
+    if let Some(raw_ms) = resp.header("retry-after-ms") {
+        let trimmed = raw_ms.trim();
+        if let Ok(ms) = trimmed.parse::<u64>() {
+            return Some(Duration::from_millis(ms));
+        }
+        if is_positive_ascii_digits(trimmed) {
+            return Some(Duration::MAX);
+        }
+    }
+    None
+}
+
+/// Parses a single `Retry-After` header value into a [`Duration`] without panicking.
+pub fn parse_retry_after_value(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if is_positive_ascii_digits(trimmed) {
+        return Some(Duration::MAX);
+    }
+    if let Ok(secs_f) = trimmed.parse::<f64>()
+        && secs_f.is_finite()
+        && secs_f >= 0.0
+    {
+        return Some(Duration::try_from_secs_f64(secs_f).unwrap_or(Duration::MAX));
+    }
+    parse_http_date_delta(trimmed)
+}
+
+fn is_positive_ascii_digits(raw: &str) -> bool {
+    let digits = raw.strip_prefix('+').unwrap_or(raw);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses an RFC 7231 IMF-fixdate (e.g. `Wed, 21 Oct 2026 07:28:00 GMT`) into a duration from now
+/// using bounded date fields and checked arithmetic.
+fn parse_http_date_delta(raw: &str) -> Option<Duration> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let time_parts: Vec<&str> = parts[4].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: u64 = time_parts[0].parse().ok()?;
+    let min: u64 = time_parts[1].parse().ok()?;
+    let sec: u64 = time_parts[2].parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let year_raw = parts[3];
+    if year_raw.is_empty() || !year_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = match year_raw.parse::<i64>() {
+        Ok(y) => y,
+        // All ASCII digits but overflows i64: far-future date exceeds any retry ceiling.
+        Err(_) => return Some(Duration::MAX),
+    };
+    if year < 1970 {
+        return Some(Duration::ZERO);
+    }
+    if year > 9999 {
+        return Some(Duration::MAX);
+    }
+
+    // Howard Hinnant's civil-from-days inverse for UTC epoch seconds (bounded to 1970..=9999).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = u64::try_from(y.rem_euclid(400)).ok()?;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era
+        .checked_mul(146_097)?
+        .checked_add(i64::try_from(doe).ok()?)?
+        .checked_sub(719_468)?;
+    if days_since_epoch < 0 {
+        return Some(Duration::ZERO);
+    }
+    let time_secs = hour
+        .checked_mul(3600)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)?;
+    let target_secs = u64::try_from(days_since_epoch)
+        .ok()?
+        .checked_mul(86_400)?
+        .checked_add(time_secs)?;
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(Duration::from_secs(target_secs.saturating_sub(now_secs)))
+}
+
+/// Builds a [`FailureDetail`] carrying the HTTP status, optional request ID, and any parsed
+/// `retry-after` / `x-should-retry` headers from `resp`.
+pub fn failure_detail_from_http(resp: &HttpResponse, request_id: Option<String>) -> FailureDetail {
+    let mut detail = FailureDetail::new().with_status(resp.status);
+    if let Some(id) = request_id {
+        detail = detail.with_request_id(id);
+    }
+    if let Some(wait) = parse_retry_after(resp) {
+        detail = detail.with_retry_after(wait);
+    }
+    if let Some(flag) = parse_should_retry(resp) {
+        detail = detail.with_should_retry(flag);
+    }
+    detail
 }
 
 /// An origin-bound HTTP handle owned by the kernel.
@@ -1956,6 +2118,16 @@ pub trait Sink: Plugin {
 /// Inspects repository or review data for the model. Every built-in tool is read-only, and the
 /// kernel enforces its output bound.
 pub trait Tool: Plugin {
+    /// The tool definition (name, description, and JSON Schema parameters) advertised to live
+    /// model providers.
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            self.manifest().id.clone(),
+            String::new(),
+            r#"{"type":"object","properties":{}}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -2039,5 +2211,91 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, ["file", "id", "severity", "summary", "title"]);
+    }
+
+    #[test]
+    fn parse_retry_after_handles_overflows_floats_invalid_values_and_dates_without_panicking() {
+        assert_eq!(parse_retry_after_value("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after_value("8"), Some(Duration::from_secs(8)));
+        assert_eq!(
+            parse_retry_after_value("1.5"),
+            Some(Duration::from_millis(1500))
+        );
+        // u64::MAX + 1 and huge positive values saturate to Duration::MAX without panicking.
+        assert_eq!(
+            parse_retry_after_value("18446744073709551616"),
+            Some(Duration::MAX)
+        );
+        assert_eq!(
+            parse_retry_after_value("999999999999999999999999999999"),
+            Some(Duration::MAX)
+        );
+        assert_eq!(parse_retry_after_value("1e30"), Some(Duration::MAX));
+        // Negative, NaN, inf, and garbage values are ignored cleanly.
+        for bad in [
+            "-1",
+            "-0.5",
+            "NaN",
+            "inf",
+            "-inf",
+            "infinity",
+            "not-a-delay",
+            "",
+        ] {
+            assert_eq!(parse_retry_after_value(bad), None, "input `{bad}`");
+        }
+        // Out-of-range HTTP dates never panic.
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct 1969 07:28:00 GMT"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct 10000 07:28:00 GMT"),
+            Some(Duration::MAX)
+        );
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct 999999999999999999999999 07:28:00 GMT"),
+            Some(Duration::MAX)
+        );
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct -500 07:28:00 GMT"),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_value("Wed, 99 Oct 2099 07:28:00 GMT"),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct 2099 25:00:00 GMT"),
+            None
+        );
+        assert!(
+            parse_retry_after_value("Wed, 21 Oct 2099 07:28:00 GMT")
+                .is_some_and(|d| d > Duration::from_secs(60))
+        );
+
+        // retry-after-ms overflow also saturates without panicking.
+        let resp = HttpResponse::new(
+            429,
+            vec![("retry-after-ms".into(), "18446744073709551616".into())],
+            vec![],
+        );
+        assert_eq!(parse_retry_after(&resp), Some(Duration::MAX));
+
+        // failure_detail_from_http carries status, request_id, retry_after, and should_retry.
+        let resp = HttpResponse::new(
+            200,
+            vec![
+                ("x-should-retry".into(), "false".into()),
+                ("retry-after".into(), "8".into()),
+            ],
+            vec![],
+        );
+        let detail = failure_detail_from_http(&resp, Some("req-1".into()));
+        assert_eq!(detail.status, Some(200));
+        assert_eq!(detail.request_id.as_deref(), Some("req-1"));
+        assert_eq!(detail.retry_after, Some(Duration::from_secs(8)));
+        assert_eq!(detail.should_retry, Some(false));
+        assert!(!detail.known_quota);
     }
 }

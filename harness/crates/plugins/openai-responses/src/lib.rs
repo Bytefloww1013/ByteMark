@@ -25,12 +25,12 @@
 //! - `xhigh` -> `"xhigh"`
 //! - unrecognized -> `"reasoning"` omitted.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use plugin_api::{
-    API_VERSION, BoxFuture, CatalogRow, Effect, FailureDetail, HttpAuth, HttpMethod, HttpRequest,
-    HttpResponse, Manifest, Plugin, PluginError, Provider, ProviderCtx, Request, Response,
-    SendError, ToolCall, Usage, WireFormat,
+    API_VERSION, BoxFuture, CatalogRow, Effect, HttpAuth, HttpMethod, HttpRequest, HttpResponse,
+    Manifest, Plugin, PluginError, Provider, ProviderCtx, Request, Response, SendError, ToolCall,
+    Usage, WireFormat, failure_detail_from_http, parse_retry_after, parse_should_retry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -322,6 +322,7 @@ struct RawIncompleteDetails {
 struct RawOutputItem {
     #[serde(rename = "type")]
     kind: String,
+    status: Option<String>,
     #[serde(default)]
     content: Vec<RawContentPart>,
     id: Option<String>,
@@ -382,6 +383,13 @@ fn to_usage(raw: &RawUsage) -> Usage {
         )
 }
 
+fn attach_usage(err: SendError, usage: Option<Usage>) -> SendError {
+    match usage {
+        Some(u) => err.with_usage(u),
+        None => err,
+    }
+}
+
 fn parse_http_response(row: &CatalogRow, resp: &HttpResponse) -> Result<Response, SendError> {
     if !(200..300).contains(&resp.status) {
         return Err(classify_error(row, resp));
@@ -389,66 +397,53 @@ fn parse_http_response(row: &CatalogRow, resp: &HttpResponse) -> Result<Response
 
     let request_id = extract_request_id(resp);
     let body_text = std::str::from_utf8(&resp.body).map_err(|_| {
-        let mut detail = FailureDetail::new().with_status(resp.status);
-        if let Some(id) = request_id.clone() {
-            detail = detail.with_request_id(id);
-        }
         SendError::new(PluginError::Transient(
             "OpenAI Responses body was not valid UTF-8".into(),
         ))
-        .with_detail(detail)
+        .with_detail(failure_detail_from_http(resp, request_id.clone()))
     })?;
 
     if body_text.trim().is_empty() {
-        let mut detail = FailureDetail::new().with_status(resp.status);
-        if let Some(id) = request_id {
-            detail = detail.with_request_id(id);
-        }
         return Err(SendError::new(PluginError::Transient(
             "OpenAI Responses returned an empty HTTP 200 body".into(),
         ))
-        .with_detail(detail));
+        .with_detail(failure_detail_from_http(resp, request_id)));
     }
 
     let parsed: RawResponsesBody = serde_json::from_str(body_text).map_err(|e| {
-        let mut detail = FailureDetail::new().with_status(resp.status);
-        if let Some(id) = request_id.clone() {
-            detail = detail.with_request_id(id);
-        }
         SendError::new(PluginError::Transient(bound_message(&format!(
             "OpenAI Responses returned a truncated or malformed JSON body: {e}"
         ))))
-        .with_detail(detail)
+        .with_detail(failure_detail_from_http(resp, request_id.clone()))
     })?;
 
     let usage = parsed.usage.as_ref().map(to_usage);
 
     if parsed.error.is_some() || parsed.status.as_deref() == Some("failed") {
-        let mut err = classify_inline_error(row, resp, parsed.error.as_ref());
-        if let Some(u) = usage {
-            err = err.with_usage(u);
-        }
-        return Err(err);
+        return Err(attach_usage(
+            classify_inline_error(row, resp, parsed.error.as_ref()),
+            usage,
+        ));
     }
 
-    if parsed.status.as_deref() == Some("incomplete") {
-        let reason = parsed
-            .incomplete_details
-            .as_ref()
-            .and_then(|d| d.reason.as_deref())
-            .unwrap_or("unknown");
-        let mut detail = FailureDetail::new().with_status(resp.status);
-        if let Some(id) = request_id {
-            detail = detail.with_request_id(id);
-        }
-        let mut err = SendError::new(PluginError::Transient(format!(
-            "OpenAI Responses returned an incomplete response (reason: {reason})"
-        )))
-        .with_detail(detail);
-        if let Some(u) = usage {
-            err = err.with_usage(u);
-        }
-        return Err(err);
+    if let Some(status) = parsed.status.as_deref()
+        && status != "completed"
+    {
+        let message = if status == "incomplete" {
+            let reason = parsed
+                .incomplete_details
+                .as_ref()
+                .and_then(|d| d.reason.as_deref())
+                .unwrap_or("unknown");
+            format!("OpenAI Responses returned an incomplete response (reason: {reason})")
+        } else {
+            format!("OpenAI Responses returned a non-completed status: {status}")
+        };
+        return Err(attach_usage(
+            SendError::new(PluginError::Transient(message))
+                .with_detail(failure_detail_from_http(resp, request_id)),
+            usage,
+        ));
     }
 
     let mut text_parts = Vec::new();
@@ -466,19 +461,57 @@ fn parse_http_response(row: &CatalogRow, resp: &HttpResponse) -> Result<Response
                 }
             }
             "function_call" => {
+                if let Some(item_status) = item.status.as_deref()
+                    && item_status != "completed"
+                {
+                    return Err(attach_usage(
+                        SendError::new(PluginError::Transient(format!(
+                            "OpenAI Responses function_call item had non-completed status: {item_status}"
+                        )))
+                        .with_detail(failure_detail_from_http(resp, request_id)),
+                        usage,
+                    ));
+                }
                 let Some(id) = item.call_id.or(item.id).filter(|s| !s.is_empty()) else {
-                    return Err(SendError::new(PluginError::Transient(
-                        "OpenAI Responses function_call item lacked a call_id".into(),
-                    ))
-                    .with_detail(FailureDetail::new().with_status(resp.status)));
+                    return Err(attach_usage(
+                        SendError::new(PluginError::Transient(
+                            "OpenAI Responses function_call item lacked a call_id".into(),
+                        ))
+                        .with_detail(failure_detail_from_http(resp, request_id)),
+                        usage,
+                    ));
                 };
                 let Some(name) = item.name.filter(|s| !s.is_empty()) else {
-                    return Err(SendError::new(PluginError::Transient(
-                        "OpenAI Responses function_call item lacked a name".into(),
-                    ))
-                    .with_detail(FailureDetail::new().with_status(resp.status)));
+                    return Err(attach_usage(
+                        SendError::new(PluginError::Transient(
+                            "OpenAI Responses function_call item lacked a name".into(),
+                        ))
+                        .with_detail(failure_detail_from_http(resp, request_id)),
+                        usage,
+                    ));
                 };
-                let arguments = item.arguments.unwrap_or_else(|| "{}".to_string());
+                let Some(arguments) = item.arguments else {
+                    return Err(attach_usage(
+                        SendError::new(PluginError::Transient(
+                            "OpenAI Responses function_call item lacked arguments".into(),
+                        ))
+                        .with_detail(failure_detail_from_http(resp, request_id)),
+                        usage,
+                    ));
+                };
+                if !matches!(
+                    serde_json::from_str::<Value>(&arguments),
+                    Ok(Value::Object(_))
+                ) {
+                    return Err(attach_usage(
+                        SendError::new(PluginError::Transient(
+                            "OpenAI Responses function_call item had incomplete or non-object JSON arguments"
+                                .into(),
+                        ))
+                        .with_detail(failure_detail_from_http(resp, request_id)),
+                        usage,
+                    ));
+                }
                 tool_calls.push(ToolCall::new(id, name, arguments));
             }
             _ => {}
@@ -532,12 +565,12 @@ fn classify_inline_error(
             _ => PluginError::Transient(message),
         }
     };
-    let mut detail = FailureDetail::new().with_status(resp.status);
+    let mut detail = failure_detail_from_http(resp, extract_request_id(resp));
     if let Some(c) = provider_code {
         detail = detail.with_provider_code(c);
     }
-    if let Some(id) = extract_request_id(resp) {
-        detail = detail.with_request_id(id);
+    if is_quota {
+        detail = detail.with_known_quota(true);
     }
     SendError::new(plugin_error).with_detail(detail)
 }
@@ -568,9 +601,9 @@ fn classify_error(row: &CatalogRow, resp: &HttpResponse) -> SendError {
     let is_quota = is_quota_code(row, code) || is_quota_code(row, kind);
     let over_ceiling = retry_after.is_some_and(|d| d > RETRY_AFTER_QUOTA_THRESHOLD);
 
-    let plugin_error = if is_quota && resp.status == 429 {
+    let plugin_error = if is_quota {
         PluginError::Quota(message)
-    } else if should_retry == Some(true) && !is_quota && !over_ceiling {
+    } else if should_retry == Some(true) && !over_ceiling {
         PluginError::Transient(message)
     } else {
         match resp.status {
@@ -578,7 +611,7 @@ fn classify_error(row: &CatalogRow, resp: &HttpResponse) -> SendError {
             401 | 403 => PluginError::Auth(message),
             408 | 409 | 500..=599 => PluginError::Transient(message),
             429 => {
-                if is_quota || over_ceiling {
+                if over_ceiling {
                     PluginError::Quota(message)
                 } else {
                     PluginError::Transient(message)
@@ -588,18 +621,12 @@ fn classify_error(row: &CatalogRow, resp: &HttpResponse) -> SendError {
         }
     };
 
-    let mut detail = FailureDetail::new().with_status(resp.status);
+    let mut detail = failure_detail_from_http(resp, request_id);
     if let Some(c) = provider_code {
         detail = detail.with_provider_code(c);
     }
-    if let Some(id) = request_id {
-        detail = detail.with_request_id(id);
-    }
-    if let Some(wait) = retry_after {
-        detail = detail.with_retry_after(wait);
-    }
-    if let Some(flag) = should_retry {
-        detail = detail.with_should_retry(flag);
+    if is_quota {
+        detail = detail.with_known_quota(true);
     }
     SendError::new(plugin_error).with_detail(detail)
 }
@@ -617,90 +644,6 @@ fn extract_request_id(resp: &HttpResponse) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-}
-
-fn parse_should_retry(resp: &HttpResponse) -> Option<bool> {
-    let raw = resp.header("x-should-retry")?.trim();
-    if raw.eq_ignore_ascii_case("true") {
-        Some(true)
-    } else if raw.eq_ignore_ascii_case("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn parse_retry_after(resp: &HttpResponse) -> Option<Duration> {
-    if let Some(raw) = resp.header("retry-after") {
-        let trimmed = raw.trim();
-        if let Ok(secs) = trimmed.parse::<u64>() {
-            return Some(Duration::from_secs(secs));
-        }
-        if let Ok(secs_f) = trimmed.parse::<f64>()
-            && secs_f.is_finite()
-            && secs_f >= 0.0
-        {
-            return Some(Duration::from_secs_f64(secs_f));
-        }
-        if let Some(wait) = parse_http_date_delta(trimmed) {
-            return Some(wait);
-        }
-    }
-    if let Some(raw_ms) = resp.header("retry-after-ms")
-        && let Ok(ms) = raw_ms.trim().parse::<u64>()
-    {
-        return Some(Duration::from_millis(ms));
-    }
-    None
-}
-
-fn parse_http_date_delta(raw: &str) -> Option<Duration> {
-    let parts: Vec<&str> = raw.split_whitespace().collect();
-    if parts.len() != 6 || parts[5] != "GMT" {
-        return None;
-    }
-    let day: u32 = parts[1].parse().ok()?;
-    let month: u32 = match parts[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parts[3].parse().ok()?;
-    let time_parts: Vec<&str> = parts[4].split(':').collect();
-    if time_parts.len() != 3 {
-        return None;
-    }
-    let hour: u64 = time_parts[0].parse().ok()?;
-    let min: u64 = time_parts[1].parse().ok()?;
-    let sec: u64 = time_parts[2].parse().ok()?;
-    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days_since_epoch = era * 146_097 + (doe as i64) - 719_468;
-    if days_since_epoch < 0 {
-        return Some(Duration::ZERO);
-    }
-    let target_secs = (days_since_epoch as u64)
-        .checked_mul(86_400)?
-        .checked_add(hour * 3600 + min * 60 + sec)?;
-    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    Some(Duration::from_secs(target_secs.saturating_sub(now_secs)))
 }
 
 fn bound_message(raw: &str) -> String {

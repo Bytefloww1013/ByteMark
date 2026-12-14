@@ -4,7 +4,7 @@
 use globset::GlobBuilder;
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoEntryKind, RepoPath, Tool,
-    ToolCall, ToolCtx, ToolOutput,
+    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -49,6 +49,14 @@ impl Plugin for FindTool {
 }
 
 impl Tool for FindTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Find entries in the PR head tree matching a glob pattern.",
+            r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern to match paths"},"path":{"type":"string","description":"Optional repository-relative directory prefix"},"max_results":{"type":"integer","minimum":1,"description":"Maximum matching paths to return"}},"required":["pattern"],"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

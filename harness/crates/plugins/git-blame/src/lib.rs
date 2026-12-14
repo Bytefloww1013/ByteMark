@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
-    ToolCall, ToolCtx, ToolOutput,
+    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -55,6 +55,14 @@ impl Plugin for GitBlameTool {
 }
 
 impl Tool for GitBlameTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Read bounded line history for a regular file at the pinned PR head commit.",
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository-relative file path"},"start_line":{"type":"integer","minimum":1,"description":"1-based inclusive start line"},"end_line":{"type":"integer","minimum":1,"description":"1-based inclusive end line"}},"required":["path"],"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

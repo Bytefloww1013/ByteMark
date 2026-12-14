@@ -3,7 +3,7 @@
 
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, ShellRequest,
-    ShellResult, Tool, ToolCall, ToolCtx, ToolOutput, format_time_limit,
+    ShellResult, Tool, ToolCall, ToolCtx, ToolDefinition, ToolOutput, format_time_limit,
 };
 use serde::Deserialize;
 
@@ -44,6 +44,14 @@ impl Plugin for ShellTool {
 }
 
 impl Tool for ShellTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Run a read-only shell command inside the kernel's sandbox.",
+            r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout_secs":{"type":"integer","minimum":1,"description":"Optional per-command timeout in seconds"},"workdir":{"type":"string","description":"Optional working directory relative to the checkout root"}},"required":["command"],"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

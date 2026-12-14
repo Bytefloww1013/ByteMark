@@ -111,7 +111,8 @@ fn success_parses_text_usage_effort_and_sends_x_api_key_auth() {
     assert!(resp.text.contains("## Summary\nLooks clean."));
     assert!(resp.tool_calls.is_empty());
     let usage = resp.usage.expect("usage present");
-    assert_eq!(usage.input_tokens, Some(1240));
+    // 1240 uncached + 600 cache_read_input_tokens = 1840 total input tokens.
+    assert_eq!(usage.input_tokens, Some(1840));
     assert_eq!(usage.output_tokens, Some(85));
     assert_eq!(usage.cached_input_tokens, Some(600));
 
@@ -397,4 +398,119 @@ fn maps_error_fixtures_headers_quota_codes_and_truncated_body_to_45_classes() {
     ));
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Config(_)), "{err:?}");
+}
+
+#[test]
+fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_counts_cached_tokens() {
+    let provider = AnthropicMessagesProvider::new();
+
+    // 1. stop_reason=max_tokens with a valid first tool_use and incomplete second tool_use -> Transient + preserved usage (10 + 80 + 500 = 590)
+    let body = br#"{"stop_reason":"max_tokens","content":[{"type":"tool_use","id":"c1","name":"read","input":{"path":"a.rs"}},{"type":"tool_use","id":"c2","name":"read"}],"usage":{"input_tokens":10,"output_tokens":3,"cache_creation_input_tokens":80,"cache_read_input_tokens":500}}"#;
+    let transport = MockTransport::new(
+        "https://api.anthropic.com",
+        vec![Ok(HttpResponse::new(
+            200,
+            vec![
+                ("x-should-retry".into(), "false".into()),
+                ("retry-after".into(), "8".into()),
+            ],
+            body.to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row(
+            "anthropic/claude-sonnet-4-5",
+            "https://api.anthropic.com",
+        ))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    let usage = err
+        .usage
+        .as_ref()
+        .expect("usage preserved on truncated response");
+    assert_eq!(usage.input_tokens, Some(590));
+    assert_eq!(usage.output_tokens, Some(3));
+    assert_eq!(usage.cached_input_tokens, Some(500));
+    let detail = err.detail().expect("detail");
+    assert_eq!(detail.should_retry, Some(false));
+    assert_eq!(detail.retry_after, Some(Duration::from_secs(8)));
+
+    // 2. Valid first tool_use followed by incomplete second tool_use (missing input) even with stop_reason=tool_use -> Transient + usage
+    let body = br#"{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"c1","name":"read","input":{"path":"a.rs"}},{"type":"tool_use","id":"c2","name":"read"}],"usage":{"input_tokens":10,"output_tokens":3,"cache_creation_input_tokens":80,"cache_read_input_tokens":500}}"#;
+    let transport = MockTransport::new(
+        "https://api.anthropic.com",
+        vec![Ok(HttpResponse::new(200, vec![], body.to_vec()))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row(
+            "anthropic/claude-sonnet-4-5",
+            "https://api.anthropic.com",
+        ))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    assert_eq!(err.usage.as_ref().and_then(|u| u.input_tokens), Some(590));
+
+    // 3. Inline HTTP 200 error preserves x-should-retry: false and retry-after > 60s
+    let transport = MockTransport::new(
+        "https://api.anthropic.com",
+        vec![Ok(HttpResponse::new(
+            200,
+            vec![
+                ("x-should-retry".into(), "false".into()),
+                ("retry-after".into(), "120".into()),
+            ],
+            br#"{"type":"error","error":{"type":"server_error","message":"busy"}}"#.to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row(
+            "anthropic/claude-sonnet-4-5",
+            "https://api.anthropic.com",
+        ))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    let detail = err.detail().expect("detail");
+    assert_eq!(detail.should_retry, Some(false));
+    assert_eq!(detail.retry_after, Some(Duration::from_secs(120)));
+
+    // 4. Overflowing Retry-After does not panic and saturates above ceiling
+    let transport = MockTransport::new(
+        "https://api.anthropic.com",
+        vec![Ok(HttpResponse::new(
+            429,
+            vec![("retry-after".into(), "18446744073709551616".into())],
+            vec![],
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row(
+            "anthropic/claude-sonnet-4-5",
+            "https://api.anthropic.com",
+        ))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Quota(_)), "{err:?}");
+    assert_eq!(err.detail().unwrap().retry_after, Some(Duration::MAX));
+
+    // 5. Built-in quota code sets known_quota even when x-should-retry: true is present
+    let transport = MockTransport::new(
+        "https://api.anthropic.com",
+        vec![Ok(HttpResponse::new(
+            429,
+            vec![("x-should-retry".into(), "true".into())],
+            br#"{"type":"error","error":{"type":"credit_balance_exhausted","code":"rate_limit","message":"out of credits"}}"#.to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row(
+            "anthropic/claude-sonnet-4-5",
+            "https://api.anthropic.com",
+        ))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Quota(_)), "{err:?}");
+    assert!(err.detail().unwrap().known_quota);
 }

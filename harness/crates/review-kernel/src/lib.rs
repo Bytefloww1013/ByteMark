@@ -908,6 +908,13 @@ impl Host {
         deadline: Option<Instant>,
     ) -> Result<Request, RunError> {
         let mut packed_request = request.clone();
+        if packed_request.tools.is_empty() && !self.tools.is_empty() {
+            packed_request.tools = self
+                .tools
+                .iter()
+                .map(|loaded| loaded.tool.definition())
+                .collect();
+        }
         for pack in &self.context_packs {
             let bound = self
                 .output_bounds
@@ -1515,11 +1522,13 @@ impl review_core::Turns for KernelTurns<'_, '_> {
     }
 
     fn is_quota_code(&self, failure: &SendError) -> bool {
-        let Some(code) = failure
-            .detail
-            .as_ref()
-            .and_then(|d| d.provider_code.as_deref())
-        else {
+        let Some(detail) = failure.detail.as_ref() else {
+            return false;
+        };
+        if detail.known_quota {
+            return true;
+        }
+        let Some(code) = detail.provider_code.as_deref() else {
             return false;
         };
         self.quota_codes.iter().any(|c| c == code)

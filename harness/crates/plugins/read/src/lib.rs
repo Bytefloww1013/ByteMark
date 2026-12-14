@@ -2,7 +2,7 @@
 
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
-    ToolCall, ToolCtx, ToolOutput,
+    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -53,6 +53,14 @@ impl Plugin for ReadTool {
 }
 
 impl Tool for ReadTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Read a regular file from the PR head tree, numbered and paged by line.",
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository-relative file path"},"offset":{"type":"integer","minimum":1,"description":"1-based starting line number"},"limit":{"type":"integer","minimum":1,"maximum":400,"description":"Maximum number of lines to return"}},"required":["path"],"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

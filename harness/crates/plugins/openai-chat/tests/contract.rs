@@ -351,4 +351,103 @@ fn maps_error_fixtures_headers_quota_codes_and_truncated_body_to_45_classes() {
         err.detail().unwrap().provider_code.as_deref(),
         Some("custom_monthly_cap")
     );
+    assert!(err.detail().unwrap().known_quota);
+}
+
+#[test]
+fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_handles_overflow() {
+    let provider = OpenAiChatProvider::new();
+
+    // 1. finish_reason=length with a valid first tool call and incomplete second tool call -> Transient + usage
+    let body = br#"{"choices":[{"finish_reason":"length","message":{"tool_calls":[{"id":"c1","function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}},{"id":"c2","function":{"name":"read","arguments":"{"}}]}}],"usage":{"prompt_tokens":40,"completion_tokens":12}}"#;
+    let transport = MockTransport::new(
+        "https://api.openai.com",
+        vec![Ok(HttpResponse::new(
+            200,
+            vec![
+                ("x-should-retry".into(), "false".into()),
+                ("retry-after".into(), "8".into()),
+            ],
+            body.to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row("openai/gpt-4.1", "https://api.openai.com"))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    let usage = err.usage.as_ref().expect("usage preserved");
+    assert_eq!(usage.input_tokens, Some(40));
+    assert_eq!(usage.output_tokens, Some(12));
+    assert_eq!(err.detail().unwrap().should_retry, Some(false));
+    assert_eq!(
+        err.detail().unwrap().retry_after,
+        Some(Duration::from_secs(8))
+    );
+
+    // 2. finish_reason=tool_calls with valid first call and partial JSON second call -> Transient + usage
+    let body = br#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c1","function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}},{"id":"c2","function":{"name":"read","arguments":"{"}}]}}],"usage":{"prompt_tokens":40,"completion_tokens":12}}"#;
+    let transport = MockTransport::new(
+        "https://api.openai.com",
+        vec![Ok(HttpResponse::new(200, vec![], body.to_vec()))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row("openai/gpt-4.1", "https://api.openai.com"))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    assert_eq!(err.usage.as_ref().and_then(|u| u.input_tokens), Some(40));
+
+    // 3. Inline HTTP 200 error preserves x-should-retry: false and retry-after > 60s
+    let transport = MockTransport::new(
+        "https://api.openai.com",
+        vec![Ok(HttpResponse::new(
+            200,
+            vec![
+                ("x-should-retry".into(), "false".into()),
+                ("retry-after".into(), "120".into()),
+            ],
+            br#"{"error":{"type":"server_error","message":"busy"}}"#.to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row("openai/gpt-4.1", "https://api.openai.com"))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    let detail = err.detail().unwrap();
+    assert_eq!(detail.should_retry, Some(false));
+    assert_eq!(detail.retry_after, Some(Duration::from_secs(120)));
+
+    // 4. Overflowing Retry-After does not panic and saturates above ceiling
+    let transport = MockTransport::new(
+        "https://api.openai.com",
+        vec![Ok(HttpResponse::new(
+            429,
+            vec![("retry-after".into(), "18446744073709551616".into())],
+            vec![],
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row("openai/gpt-4.1", "https://api.openai.com"))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Quota(_)), "{err:?}");
+    assert_eq!(err.detail().unwrap().retry_after, Some(Duration::MAX));
+
+    // 5. Built-in insufficient_quota with x-should-retry: true sets known_quota=true
+    let transport = MockTransport::new(
+        "https://api.openai.com",
+        vec![Ok(HttpResponse::new(
+            429,
+            vec![("x-should-retry".into(), "true".into())],
+            br#"{"error":{"type":"insufficient_quota","code":"rate_limit_exceeded","message":"quota"}}"#.to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row("openai/gpt-4.1", "https://api.openai.com"))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Quota(_)), "{err:?}");
+    assert!(err.detail().unwrap().known_quota);
 }
