@@ -873,6 +873,24 @@ impl PrCheckRun {
     }
 }
 
+/// The check runs of one commit, returned by [`GitHubPrReader::check_runs`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRuns {
+    /// The commit whose check runs these are.
+    pub commit: String,
+    pub runs: PagedList<PrCheckRun>,
+}
+
+impl CheckRuns {
+    pub fn new(commit: impl Into<String>, runs: PagedList<PrCheckRun>) -> Self {
+        CheckRuns {
+            commit: commit.into(),
+            runs,
+        }
+    }
+}
+
 /// One paginated result returned by [`GitHubPrReader`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -899,8 +917,11 @@ pub trait GitHubPrReader: Send + Sync {
     fn issue_comments(&self, max_pages: u32) -> Result<PagedList<PrIssueComment>, PluginError>;
     /// Reads inline diff review comments, up to `max_pages` pages (capped by the kernel).
     fn review_comments(&self, max_pages: u32) -> Result<PagedList<PrReviewComment>, PluginError>;
-    /// Reads check runs on the PR head commit, up to `max_pages` pages (capped by the kernel).
-    fn check_runs(&self, max_pages: u32) -> Result<PagedList<PrCheckRun>, PluginError>;
+    /// Reads check runs, up to `max_pages` pages (capped by the kernel), on one commit: the head
+    /// the kernel resolved for the review when a repository is open, or the PR head the API
+    /// reports when there is none. The result names that commit, because the live PR head can
+    /// move past the reviewed one.
+    fn check_runs(&self, max_pages: u32) -> Result<CheckRuns, PluginError>;
 }
 
 /// What a [`Tool`] call returns to the kernel before the kernel applies its output bound.

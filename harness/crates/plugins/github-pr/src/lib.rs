@@ -182,8 +182,10 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
 
     if matches!(section, Section::All | Section::CheckRuns) {
         match gh.check_runs(max_pages) {
-            Ok(list) => {
-                let mut block = String::from("## Check runs");
+            Ok(checks) => {
+                // The live PR head above can be newer than the commit these checks ran on.
+                let mut block = format!("## Check runs on commit {}", checks.commit);
+                let list = checks.runs;
                 if list.items.is_empty() {
                     block.push_str("\n(none)");
                 } else {
@@ -218,8 +220,8 @@ mod tests {
     use std::sync::Arc;
 
     use plugin_api::{
-        GitHubPrReader, PagedList, PrCheckRun, PrIssueComment, PrReviewComment, PullRequestInfo,
-        ToolStatus,
+        CheckRuns, GitHubPrReader, PagedList, PrCheckRun, PrIssueComment, PrReviewComment,
+        PullRequestInfo, ToolStatus,
     };
 
     use super::*;
@@ -296,7 +298,7 @@ mod tests {
             Ok(PagedList::new(items, false))
         }
 
-        fn check_runs(&self, _max_pages: u32) -> Result<PagedList<PrCheckRun>, PluginError> {
+        fn check_runs(&self, _max_pages: u32) -> Result<CheckRuns, PluginError> {
             let v: serde_json::Value = serde_json::from_str(CHECK_RUNS_JSON).unwrap();
             let items = v["check_runs"]
                 .as_array()
@@ -313,9 +315,12 @@ mod tests {
                     )
                 })
                 .collect();
-            Ok(PagedList::new(items, false))
+            Ok(CheckRuns::new(CHECKED_COMMIT, PagedList::new(items, false)))
         }
     }
+
+    /// A commit that differs from the PR head in the fixture, as when the PR moved on.
+    const CHECKED_COMMIT: &str = "1111111111111111111111111111111111111111";
 
     #[test]
     fn reads_recorded_fixtures_reports_truncation_and_exposes_no_token() {
@@ -350,6 +355,34 @@ mod tests {
         assert!(
             out.text
                 .contains("[issue comments truncated at pagination cap]"),
+            "{}",
+            out.text
+        );
+    }
+
+    #[test]
+    fn names_the_checked_commit_when_the_pr_head_has_moved() {
+        let ctx = ToolCtx::new(16_384).with_github_pr(Arc::new(FixtureReader {
+            truncated_comments: false,
+        }));
+        let api_head = FixtureReader {
+            truncated_comments: false,
+        }
+        .pull_request()
+        .unwrap()
+        .head_sha;
+        assert_ne!(api_head, CHECKED_COMMIT);
+
+        let out = run(&ctx, "{}");
+        assert_eq!(out.status, ToolStatus::Ok);
+        assert!(
+            out.text.contains(&format!("(head {api_head})")),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains(&format!("## Check runs on commit {CHECKED_COMMIT}")),
             "{}",
             out.text
         );

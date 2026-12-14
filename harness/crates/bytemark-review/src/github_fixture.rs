@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use plugin_api::{
-    GitHubPrReader, PagedList, PluginError, PrCheckRun, PrIssueComment, PrReviewComment,
+    CheckRuns, GitHubPrReader, PagedList, PluginError, PrIssueComment, PrReviewComment,
     PullRequestInfo,
 };
 use review_kernel::github::{
@@ -99,7 +99,9 @@ impl GitHubPrReader for FixtureGitHubPr {
         self.read_pages("review_comments", max_pages, parse_review_comments_json)
     }
 
-    fn check_runs(&self, max_pages: u32) -> Result<PagedList<PrCheckRun>, PluginError> {
-        self.read_pages("check_runs", max_pages, parse_check_runs_json)
+    fn check_runs(&self, max_pages: u32) -> Result<CheckRuns, PluginError> {
+        let commit = self.pull_request()?.head_sha;
+        let runs = self.read_pages("check_runs", max_pages, parse_check_runs_json)?;
+        Ok(CheckRuns::new(commit, runs))
     }
 }

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use plugin_api::{
-    GitHubPrReader, PagedList, PluginError, PrCheckRun, PrIssueComment, PrReviewComment,
+    CheckRuns, GitHubPrReader, PagedList, PluginError, PrCheckRun, PrIssueComment, PrReviewComment,
     PullRequestInfo,
 };
 use serde::Deserialize;
@@ -387,7 +387,7 @@ impl GitHubPrReader for GitHubPrHandle {
         self.fetch_pages(url, max_pages, parse_review_comments_json)
     }
 
-    fn check_runs(&self, max_pages: u32) -> Result<PagedList<PrCheckRun>, PluginError> {
+    fn check_runs(&self, max_pages: u32) -> Result<CheckRuns, PluginError> {
         let owned_sha;
         let sha = match &self.reviewed_head {
             Some(pinned) => pinned.as_str(),
@@ -406,7 +406,8 @@ impl GitHubPrReader for GitHubPrHandle {
             ));
         }
         let url = self.endpoint(&format!("/commits/{sha}/check-runs?per_page=100"));
-        self.fetch_pages(url, max_pages, parse_check_runs_json)
+        let runs = self.fetch_pages(url, max_pages, parse_check_runs_json)?;
+        Ok(CheckRuns::new(sha, runs))
     }
 }
 
@@ -911,7 +912,8 @@ mod tests {
         let pr = handle.pull_request().unwrap();
         assert_eq!(pr.head_sha, moved);
         let checks = handle.check_runs(2).unwrap();
-        assert_eq!(checks.items.len(), 1);
+        assert_eq!(checks.runs.items.len(), 1);
+        assert_eq!(checks.commit, reviewed);
         let urls: Vec<String> = reqs.lock().unwrap().iter().map(|r| r.url.clone()).collect();
         assert!(
             urls.iter()

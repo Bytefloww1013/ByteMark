@@ -844,9 +844,7 @@ fn run_bounded(mut command: Command, cap: usize) -> Result<(Vec<u8>, bool), ()> 
 /// `truncated = true`. Standard error is discarded.
 fn run_capped(command: Command, cap: usize) -> Result<BoundedGitOutput, ()> {
     let (bytes, raw_truncated) = run_bounded(command, cap)?;
-    let mut text = bytes_to_bounded_utf8(bytes, raw_truncated);
-    let bytes_cut = crate::secrets::bound_text(&mut text, cap);
-    Ok(BoundedGitOutput::new(text, raw_truncated || bytes_cut > 0))
+    Ok(bounded_utf8_from_bytes(bytes, raw_truncated, cap))
 }
 
 /// Converts raw bytes to a UTF-8 string, trimming any incomplete trailing UTF-8 sequence caused
@@ -861,7 +859,8 @@ fn bytes_to_bounded_utf8(mut bytes: Vec<u8>, truncated: bool) -> String {
     }
 }
 
-#[cfg(test)]
+/// Decodes git's output and bounds the decoded text to `cap` bytes: lossy decoding can grow
+/// the text past the raw cap. Reports either kind of truncation.
 fn bounded_utf8_from_bytes(bytes: Vec<u8>, raw_truncated: bool, cap: usize) -> BoundedGitOutput {
     let mut text = bytes_to_bounded_utf8(bytes, raw_truncated);
     let bytes_cut = crate::secrets::bound_text(&mut text, cap);

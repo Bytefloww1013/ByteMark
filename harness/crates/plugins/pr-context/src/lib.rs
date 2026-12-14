@@ -117,7 +117,7 @@ mod tests {
     use std::sync::Arc;
 
     use plugin_api::{
-        BoundedGitOutput, GitHubPrReader, PagedList, PrCheckRun, PrIssueComment, PrReviewComment,
+        BoundedGitOutput, CheckRuns, GitHubPrReader, PagedList, PrIssueComment, PrReviewComment,
         PullRequestInfo, RepoHistory, RepoPath, RepoReadError,
     };
 
@@ -207,8 +207,11 @@ mod tests {
             Ok(PagedList::new(Vec::new(), false))
         }
 
-        fn check_runs(&self, _max_pages: u32) -> Result<PagedList<PrCheckRun>, PluginError> {
-            Ok(PagedList::new(Vec::new(), false))
+        fn check_runs(&self, _max_pages: u32) -> Result<CheckRuns, PluginError> {
+            Ok(CheckRuns::new(
+                "0".repeat(40),
+                PagedList::new(Vec::new(), false),
+            ))
         }
     }
 
