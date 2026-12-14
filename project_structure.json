@@ -1,0 +1,58 @@
+{
+  "$schema": "./schemas/project_structure.schema.json",
+  "schema_version": 1,
+  "contract_version": "1.1.0",
+  "profile": "minimal",
+  "project": "bytemark",
+  "repo_type": "app",
+  "visibility": "public",
+  "allowed_top_level": [
+    ".byte-stack",
+    ".editorconfig",
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GLOSSARY.md",
+    "LICENSE",
+    "README.md",
+    "action.yml",
+    "agents",
+    "assets",
+    "bytemark",
+    "docs",
+    "harness",
+    "opencode-plugins",
+    "project_structure.json",
+    "schemas",
+    "scripts",
+    "skills",
+    "tests",
+    "workflows"
+  ],
+  "required": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "LICENSE",
+    "README.md",
+    "action.yml",
+    "scripts/verify.sh",
+    "scripts/verify/check_repo.py",
+    ".github/workflows/ci.yml"
+  ],
+  "directories": {
+    "bytemark": "Python package for ByteMark Action routing, scans, engine execution, and review posting",
+    "harness": "Rust Cargo workspace for the review harness",
+    "scripts/verify": "Repo contract and verification scripts",
+    "tests": "Python unittest suite"
+  },
+  "forbidden_globs": [
+    "*.local.json",
+    ".env",
+    ".idea/*",
+    ".vscode/*",
+    "*.log",
+    "artifacts/*"
+  ]
+}

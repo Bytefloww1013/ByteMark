@@ -1,3 +1,7 @@
+---
+description: ADR-0002 deciding the two-product repository layout for the ByteMark Action and Rust harness.
+---
+
 # Harness repo layout: two products in one repo
 
 - Status: Accepted, 2026-12-11. The door is two-way while the conditions under [Why the door stays two-way](#why-the-door-stays-two-way) hold. Amended on 2026-12-11: see [Amendment 2026-12-11: the harness is the goal](#amendment-2026-12-11-the-harness-is-the-goal). Follow-up on 2026-12-12: see [Follow-up 2026-12-12: #23 is a sequencing gate](#follow-up-2026-12-12-23-is-a-sequencing-gate). Second follow-up on 2026-12-12: see [Follow-up 2026-12-12: the harness v1 spec](#follow-up-2026-12-12-the-harness-v1-spec). Third follow-up on 2026-12-12: see [Follow-up 2026-12-12: the maintainer refines the switch condition](#follow-up-2026-12-12-the-maintainer-refines-the-switch-condition). Fourth follow-up on 2026-12-12: see [Follow-up 2026-12-12: the maintainer sets the final switch condition](#follow-up-2026-12-12-the-maintainer-sets-the-final-switch-condition).

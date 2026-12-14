@@ -1,3 +1,7 @@
+---
+description: ADR-0003 deciding the harness kernel-plus-plugins architecture and safety boundaries.
+---
+
 # A small kernel owns the safety rules, and every review feature is a plugin behind one of nine traits
 
 - Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool).

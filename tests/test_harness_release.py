@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -151,9 +152,16 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         attest_uses = str(attest_step.get("uses", ""))
         self.assertRegex(
             attest_uses,
-            r"^actions/attest@v([4-9]|[1-9][0-9]+)$",
-            f"automatic provenance requires actions/attest@v4+, got {attest_uses!r}",
+            r"^actions/attest@([0-9a-f]{40}|v([4-9]|[1-9][0-9]+))$",
+            f"automatic provenance requires actions/attest@v4+ (or full SHA pin), got {attest_uses!r}",
         )
+        if re.fullmatch(r"actions/attest@[0-9a-f]{40}", attest_uses):
+            raw_workflow = WORKFLOW.read_text(encoding="utf-8")
+            self.assertRegex(
+                raw_workflow,
+                rf"uses:\s*{re.escape(attest_uses)}\s+#\s*v([4-9]|[1-9][0-9]+)(\.\d+\.\d+)?\b",
+                f"SHA-pinned {attest_uses!r} must carry a # v4+ version comment",
+            )
         attest_subjects = attest_step["with"]["subject-path"]
         for asset in (
             "bytemark-review-linux-x64",

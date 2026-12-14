@@ -18,11 +18,11 @@ jobs:
       matrix:
         python-version: ["3.10", "3.12"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-tags: true
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -67,8 +67,8 @@ jobs:
           print(f"Validated {len(wf_files)} workflow JSON files, action.yml, and CI YAML.")
           PY
 
-      - name: Run Python test suite
-        run: python -m unittest discover -s tests -t .
+      - name: Run repository verification (scripts/verify.sh)
+        run: bash scripts/verify.sh --python-only
 
   live-opencode:
     # Runs the hardening and shell sandbox tests against the real OpenCode binary at the action's default pin.
@@ -79,9 +79,9 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
 
@@ -126,7 +126,7 @@ jobs:
     # the selector skips the later steps only for a current merge commit with no shared path.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
 

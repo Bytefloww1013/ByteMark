@@ -5,3 +5,7 @@ tmp/
 .opencode-local/
 __pycache__/
 /harness/target/
+.env
+.env.*
+!.env.example
+*.local.json
