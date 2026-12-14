@@ -1413,7 +1413,7 @@ fn harness_private_paths(args: &Args, extra_operator_paths: &[PathBuf]) -> Vec<P
 /// is redacted.
 fn run(
     args: &Args,
-    mut operator: config::Operator,
+    operator: config::UnloadedOperator,
     run_started: Instant,
     log: &mut dyn Write,
     secrets_slot: &mut Arc<Secrets>,
@@ -1423,7 +1423,7 @@ fn run(
     // Load every readable custom catalog and register all discovered credentials before any error
     // or output check can print a path or a diagnostic that holds a custom-catalog credential.
     // The kernel hides operator and catalog error details while that discovery is incomplete.
-    let catalogs = operator.load_catalogs();
+    let config::LoadedOperator { operator, catalogs } = operator.load_catalogs();
     let catalog_paths = catalogs.paths;
     let custom_rows = catalogs.rows;
     // Resolve effective credentials across operator providers and all loaded catalog rows
@@ -2039,8 +2039,7 @@ mod private_path_tests {
         let Ok(Parsed::Run(args)) = parse_args(argv) else {
             panic!("the arguments parse");
         };
-        let mut operator = config::read_operator(&args.config);
-        let catalogs = operator.load_catalogs();
+        let catalogs = config::read_operator(&args.config).load_catalogs().catalogs;
         assert_eq!(catalogs.rows.len(), 1, "the catalog loads");
         let private = harness_private_paths(&args, &catalogs.paths);
         (private, catalogs.paths)

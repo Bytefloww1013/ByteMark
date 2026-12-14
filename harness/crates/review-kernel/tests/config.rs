@@ -2075,11 +2075,12 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
         &format!("{secret}-a.yaml"),
         "version: 1\nno-such-key: true\n",
     );
-    let mut op = config::read_operator(&Sources {
+    let op = config::read_operator(&Sources {
         action_inputs: Some(inputs.clone()),
         operator_file: Some(operator),
-    });
-    op.load_catalogs();
+    })
+    .load_catalogs()
+    .operator;
     let err = op.check().unwrap_err().to_string();
     assert_eq!(
         err,
@@ -2087,11 +2088,12 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
     );
 
     // Without the operator file error, the catalog error shows the layer and no path.
-    let mut op = config::read_operator(&Sources {
+    let op = config::read_operator(&Sources {
         action_inputs: Some(inputs),
         operator_file: None,
-    });
-    op.load_catalogs();
+    })
+    .load_catalogs()
+    .operator;
     let err = op.check().unwrap_err().to_string();
     assert!(
         err.starts_with("<catalog> (operator layer, Action inputs): "),
@@ -2108,11 +2110,15 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
         &format!("{secret}-b.yaml"),
         &format!("{operator_text}no-such-key: true\n"),
     );
-    let mut op = config::read_operator(&Sources {
+    let config::LoadedOperator {
+        operator: op,
+        catalogs,
+    } = config::read_operator(&Sources {
         operator_file: Some(operator),
         ..Default::default()
-    });
-    let rows = op.load_catalogs().rows;
+    })
+    .load_catalogs();
+    let rows = catalogs.rows;
     assert_eq!(rows.len(), 1);
     let names: Vec<String> = op
         .effective_credential_envs(&ModelCatalog::with_all_formats(rows))
@@ -2135,11 +2141,12 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
             )
         ),
     );
-    let mut op = config::read_operator(&Sources {
+    let op = config::read_operator(&Sources {
         operator_file: Some(operator),
         ..Default::default()
-    });
-    op.load_catalogs();
+    })
+    .load_catalogs()
+    .operator;
     let err = op.check().unwrap_err().to_string();
     assert!(
         err.starts_with("<operator-config> (operator layer, operator file): "),
@@ -2154,15 +2161,56 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
         "version: 1\nversion: 1\n".to_string(),
     ] {
         let operator = dir.file(&format!("{secret}-d.yaml"), &text);
-        let mut op = config::read_operator(&Sources {
+        let op = config::read_operator(&Sources {
             operator_file: Some(operator),
             ..Default::default()
-        });
-        op.load_catalogs();
+        })
+        .load_catalogs()
+        .operator;
         let err = op.check().unwrap_err().to_string();
         assert!(err.contains(&format!("{secret}-d.yaml")), "{err}");
         assert!(err.contains("duplicate mapping key"), "{err}");
     }
+}
+
+#[test]
+fn unloaded_operator_debug_hides_paths_and_errors_and_load_enforces_catalog_redaction() {
+    let secret = "dummy-secret-unloaded-debug-87";
+    let dir = Dir::new();
+    dir.file(
+        "broken.yaml",
+        "models:\n  - model: custom/model\n    wire-format: openai-chat\n    origin: https://custom.test\n    credential-env: CUSTOM_KEY\nunknown: true\n",
+    );
+    let operator = dir.file(
+        &format!("{secret}-op.yaml"),
+        "version: 1\nplugins:\n  load:\n    - catalog: broken.yaml\nproviders:\n  - id: explicit\n    origin: https://explicit.test\n    credential-env: EXPLICIT_KEY\nno-such-key: true\n",
+    );
+    let sources = Sources {
+        operator_file: Some(operator),
+        ..Default::default()
+    };
+
+    // Before `load_catalogs`, formatting `UnloadedOperator` with `{:?}` must never leak the file
+    // path, catalog path, or raw parse error.
+    let unloaded = config::read_operator(&sources);
+    let debug_text = format!("{unloaded:?}");
+    for leaked in [secret, "broken.yaml", "no-such-key", "explicit.test"] {
+        assert!(
+            !debug_text.contains(leaked),
+            "UnloadedOperator Debug leaked `{leaked}`: {debug_text}"
+        );
+    }
+    assert!(debug_text.contains("EXPLICIT_KEY"), "{debug_text}");
+
+    // `config::load` transitions through `load_catalogs`, so incomplete catalog discovery hides
+    // operator error details there too.
+    let loaded = config::load(&sources, None, &plugin_ids(), &ModelCatalog::empty());
+    let err = loaded.config.unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "<operator-config> (operator layer, operator file): cannot load the file; details are hidden because not every catalog's credentials could be read"
+    );
+    assert!(!err.contains(secret), "{err}");
 }
 
 /// A `plugins.load` key that the strict parser decodes to `catalog` without spelling it: the
@@ -2185,11 +2233,12 @@ fn load_catalogs_returns_each_declared_catalog_file_resolved_beside_its_operator
             absolute.display()
         ),
     );
-    let mut op = config::read_operator(&Sources {
+    let catalogs = config::read_operator(&Sources {
         operator_file: Some(operator),
         ..Default::default()
-    });
-    let catalogs = op.load_catalogs();
+    })
+    .load_catalogs()
+    .catalogs;
     assert_eq!(catalogs.rows.len(), 1);
     // A catalog that failed to load is still an operator file, so its path comes back too.
     assert_eq!(
@@ -2213,11 +2262,15 @@ fn a_failed_operator_file_with_a_binary_catalog_key_loads_that_catalog_or_hides_
 
     // The valid file loads the catalog through the strict parser.
     let operator = dir.file(&format!("{secret}-valid.yaml"), &operator_text);
-    let mut op = config::read_operator(&Sources {
+    let config::LoadedOperator {
+        operator: op,
+        catalogs,
+    } = config::read_operator(&Sources {
         operator_file: Some(operator),
         ..Default::default()
-    });
-    assert_eq!(op.load_catalogs().rows.len(), 1);
+    })
+    .load_catalogs();
+    assert_eq!(catalogs.rows.len(), 1);
     op.check().unwrap();
 
     // Failed by an unknown field and by a duplicate key, the file still loads the catalog, so its
@@ -2230,11 +2283,15 @@ fn a_failed_operator_file_with_a_binary_catalog_key_loads_that_catalog_or_hides_
             &format!("{secret}-{name}.yaml"),
             &format!("{operator_text}{extra}"),
         );
-        let mut op = config::read_operator(&Sources {
+        let config::LoadedOperator {
+            operator: op,
+            catalogs,
+        } = config::read_operator(&Sources {
             operator_file: Some(operator),
             ..Default::default()
-        });
-        let rows = op.load_catalogs().rows;
+        })
+        .load_catalogs();
+        let rows = catalogs.rows;
         assert_eq!(rows.len(), 1, "{name}");
         let names: Vec<String> = op
             .effective_credential_envs(&ModelCatalog::with_all_formats(rows))
@@ -2253,11 +2310,15 @@ fn a_failed_operator_file_with_a_binary_catalog_key_loads_that_catalog_or_hides_
                 operator_text.replace("custom.yaml", "missing.yaml")
             ),
         );
-        let mut op = config::read_operator(&Sources {
+        let config::LoadedOperator {
+            operator: op,
+            catalogs,
+        } = config::read_operator(&Sources {
             operator_file: Some(operator),
             ..Default::default()
-        });
-        assert!(op.load_catalogs().rows.is_empty(), "{name}");
+        })
+        .load_catalogs();
+        assert!(catalogs.rows.is_empty(), "{name}");
         let err = op.check().unwrap_err().to_string();
         assert!(
             err.starts_with("<operator-config> (operator layer, operator file): "),
