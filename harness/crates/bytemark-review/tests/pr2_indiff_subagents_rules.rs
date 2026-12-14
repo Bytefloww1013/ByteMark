@@ -927,3 +927,142 @@ Fixture findings.
         "{ctrl_high}"
     );
 }
+
+/// Regression test for tricky Git filenames and invalid operator rules paths:
+/// - Renaming `old` to `new b/suffix` keeps findings on `new b/suffix` and drops unchanged `suffix` and `old`.
+/// - Adding `tail ` (trailing space) keeps line 1 on `tail ` and drops unchanged `tail`.
+/// - Invalid operator rules paths (`plain/../rules.yaml` and `rules.yaml/`) exit 2 before dispatch.
+#[test]
+fn in_diff_handles_ambiguous_renames_trailing_spaces_and_rejects_non_dir_operator_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    git_fixture::init(&repo_dir);
+
+    let base = git_fixture::commit(
+        &repo_dir,
+        &[
+            ("old", Some("same content line 1\nsame content line 2\n")),
+            ("suffix", Some("unchanged suffix\n")),
+            ("tail", Some("unchanged tail\n")),
+        ],
+        "base",
+    );
+    let head = git_fixture::commit(
+        &repo_dir,
+        &[
+            ("old", None),
+            (
+                "new b/suffix",
+                Some("same content line 1\nsame content line 2\n"),
+            ),
+            ("tail ", Some("new trailing space file\n")),
+        ],
+        "head",
+    );
+
+    let answer_file = root.join("answer.md");
+    fs::write(
+        &answer_file,
+        r#"## Summary
+Tricky filename findings.
+
+```opencode-review-result
+{
+  "merge_risk": 2,
+  "max_severity": "low",
+  "verdict": "COMMENT",
+  "findings": [
+    {"id": "F-dest", "file": "new b/suffix", "severity": "low", "title": "Rename dest", "summary": "Renamed destination."},
+    {"id": "F-suffix", "file": "suffix", "severity": "low", "title": "Unchanged suffix", "summary": "Unchanged suffix."},
+    {"id": "F-old", "file": "old", "severity": "low", "title": "Old source", "summary": "Old rename source."},
+    {"id": "F-tail-space", "file": "tail ", "line": 1, "severity": "low", "title": "Tail space", "summary": "Trailing space line 1."},
+    {"id": "F-tail", "file": "tail", "line": 1, "severity": "low", "title": "Unchanged tail", "summary": "Unchanged tail line 1."}
+  ]
+}
+```
+"#,
+    )
+    .unwrap();
+
+    let out_dir = root.join("out");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--repo")
+        .arg(&repo_dir)
+        .args(["--base", &base, "--head", &head])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("result.json")).unwrap()).unwrap();
+    let tuples: Vec<(&str, &str, Option<u64>)> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["id"].as_str().unwrap(),
+                f["file"].as_str().unwrap(),
+                f["line"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tuples,
+        vec![
+            ("F-dest", "new b/suffix", None),
+            ("F-tail-space", "tail ", Some(1)),
+        ],
+        "{result}"
+    );
+
+    // Operator rules paths with a non-directory intermediate (`plain/../rules.yaml`) or trailing
+    // slash (`rules.yaml/`) must exit 2 before dispatch.
+    let op_dir = root.join("op");
+    fs::create_dir_all(&op_dir).unwrap();
+    fs::write(op_dir.join("plain"), "regular file\n").unwrap();
+    fs::write(
+        op_dir.join("rules.yaml"),
+        "api: 1\nchecks:\n  - paths: [\"**\"]\n    check: \"SHOULD_NOT_LOAD\"\n",
+    )
+    .unwrap();
+    for (name, bad_path) in [
+        ("non-dir", "plain/../rules.yaml"),
+        ("trailing-slash", "rules.yaml/"),
+    ] {
+        let op_cfg = op_dir.join(format!("op-{name}.yaml"));
+        fs::write(
+            &op_cfg,
+            format!("version: 1\nplugins:\n  load:\n    - rules: {bad_path}\n"),
+        )
+        .unwrap();
+        let req_log = root.join(format!("req-{name}.jsonl"));
+        let out_bad = root.join(format!("out-{name}"));
+        let res = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(&out_bad)
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer_file)
+            .arg("--fake-record")
+            .arg(&req_log)
+            .arg("--repo")
+            .arg(&repo_dir)
+            .args(["--base", &base, "--head", &head])
+            .arg("--operator-config")
+            .arg(&op_cfg)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(2), "{name}: {err}");
+        assert!(
+            !req_log.exists(),
+            "{name}: must not dispatch provider request"
+        );
+    }
+}

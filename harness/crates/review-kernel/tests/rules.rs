@@ -792,6 +792,36 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
         );
     }
 
+    // Non-directory intermediate components (`plain/../org-rules.yaml`) and trailing directory
+    // forms (`org-rules.yaml/`, `org-rules.yaml/.`) must fail closed before reading.
+    let plain_file = op_dir.join("plain");
+    fs::write(&plain_file, "not a directory\n").unwrap();
+    for (label, bad_rel, expect) in [
+        ("non-dir-parent", "plain/../org-rules.yaml", "non-directory"),
+        ("trailing-slash", "org-rules.yaml/", "regular file"),
+        ("trailing-dot", "org-rules.yaml/.", "regular file"),
+    ] {
+        let bad_op = op_dir.join(format!("op-{label}.yaml"));
+        fs::write(
+            &bad_op,
+            format!("version: 1\nplugins:\n  load:\n    - rules: {bad_rel}\n"),
+        )
+        .unwrap();
+        let cfg_bad = config::read_operator(&Sources {
+            operator_file: Some(bad_op),
+            ..Sources::default()
+        })
+        .merge(&default_ids(), &ModelCatalog::empty(), None)
+        .unwrap();
+        let err = cfg_bad
+            .read_rules_entries(Some(&repo), Some(&repo_dir))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(expect),
+            "{label}: expected `{expect}` in:\n{err}"
+        );
+    }
+
     // Checkout canonicalization failure fails closed (refuses to load operator rules).
     let missing_checkout = tmp.path().join("does-not-exist-checkout");
     let cfg_op_only = config::read_operator(&sources)

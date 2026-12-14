@@ -512,6 +512,29 @@ fn resolve_and_validate_operator_path(
         None => None,
     };
 
+    let raw_bytes = resolved.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty()
+        || raw_bytes == b"."
+        || raw_bytes == b".."
+        || raw_bytes.ends_with(b"/")
+        || raw_bytes.ends_with(b"/.")
+        || raw_bytes.ends_with(b"/..")
+        || matches!(
+            resolved.components().next_back(),
+            None | Some(
+                Component::CurDir
+                    | Component::ParentDir
+                    | Component::RootDir
+                    | Component::Prefix(_)
+            )
+        )
+    {
+        return Err(format!(
+            "operator rules path `{}` must name a regular file, not a directory",
+            resolved.display()
+        ));
+    }
+
     let abs_raw = absolutize_raw(resolved)?;
 
     enum Step {
@@ -595,6 +618,13 @@ fn resolve_and_validate_operator_path(
                             cur.pop();
                         }
                         push_front(&mut queue, &target);
+                    }
+                    Ok(meta) if !is_final && !meta.is_dir() => {
+                        return Err(format!(
+                            "operator rules path `{}` traverses non-directory component `{}`",
+                            resolved.display(),
+                            cur.display()
+                        ));
                     }
                     Ok(_) => {}
                     Err(_) if is_final => {

@@ -2525,3 +2525,230 @@ fn profile_slot_enforces_api_version_and_tool_allowlist() {
     assert_eq!(outcomes[1].status, ToolStatus::Refused);
     assert!(outcomes[1].output.contains("denied-tool"));
 }
+
+#[test]
+fn subagent_policy_matches_across_single_and_chain_dispatch() {
+    use plugin_api::{
+        CatalogRow, Door, Guard, PassBudget, PlannedCall, ReviewPass, RunCounters, Usage, Verdict,
+        WireFormat,
+    };
+
+    struct SubagentCaptureProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<Response>>,
+        seen_requests: Arc<Mutex<Vec<Request>>>,
+    }
+
+    impl Plugin for SubagentCaptureProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl Provider for SubagentCaptureProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            request: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.seen_requests.lock().unwrap().push(request.clone());
+            let resp = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted response");
+            Box::pin(async move { Ok(resp) })
+        }
+    }
+
+    struct SubagentTokenGuard(Manifest);
+
+    impl Plugin for SubagentTokenGuard {
+        fn manifest(&self) -> &Manifest {
+            &self.0
+        }
+    }
+
+    impl Guard for SubagentTokenGuard {
+        fn gate(&self, _call: &PlannedCall, counters: &RunCounters) -> Verdict {
+            if let Some(limit) = counters.token_limit
+                && let Some(used) = counters.total_tokens()
+                && used >= limit
+            {
+                return Verdict::refuse("token limit reached");
+            }
+            Verdict::allow()
+        }
+    }
+
+    let primary_body = concat!(
+        "PRIVATE_PRIMARY_REASONING_SENTINEL\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":3,"max_severity":"medium","verdict":"COMMENT","findings":[{"id":"F-1","file":"a.md","line":1,"severity":"medium","title":"Drift","summary":"Structured claim only."}]}"#,
+        "\n```\n",
+    );
+    let sub_body = concat!(
+        "Refuted cleanly.\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":1,"max_severity":"none","verdict":"CLEAN","findings":[]}"#,
+        "\n```\n",
+    );
+
+    let chain_rows = [CatalogRow::new(
+        "custom/subtest",
+        WireFormat::OpenAiChat,
+        "https://sub.test",
+    )];
+
+    for use_chain in [false, true] {
+        // 1. Privacy + tool allowlist/denylist parity across single and chain dispatch.
+        let allowed_hit = Arc::new(Mutex::new(None));
+        let denied_hit = Arc::new(Mutex::new(None));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = SubagentCaptureProvider {
+            manifest: Manifest::new("sub-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([
+                Response::new(primary_body).with_usage(Usage::new(Some(10), Some(5), None)),
+                Response::new("").with_tool_calls(vec![
+                    ToolCall::new("t1", "allowed-tool", "{}"),
+                    ToolCall::new("t2", "denied-tool", "{}"),
+                ]),
+                Response::new(sub_body).with_usage(Usage::new(Some(4), Some(2), None)),
+            ])),
+            seen_requests: Arc::clone(&seen),
+        };
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(EchoTool {
+                    manifest: Manifest::new("allowed-tool", API_VERSION, []),
+                    payload: "allowed-ok".into(),
+                    ask_max_bytes: None,
+                    fail_with_plugin_error: false,
+                    seen_bound: Arc::clone(&allowed_hit),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(EchoTool {
+                    manifest: Manifest::new("denied-tool", API_VERSION, []),
+                    payload: "denied-nope".into(),
+                    ask_max_bytes: None,
+                    fail_with_plugin_error: false,
+                    seen_bound: Arc::clone(&denied_hit),
+                })),
+            ),
+        ])
+        .unwrap();
+
+        let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor)
+            .with_reviewer("docs-refuter")
+            .with_tool_allowlist(vec!["allowed-tool".into(), "denied-tool".into()])
+            .with_tool_denylist(vec!["denied-tool".into()]);
+        let primary_req = Request::new("Primary review.");
+        let result = if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("sub-provider"),
+                &primary_req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap()
+        } else {
+            host.review_with_subagents("sub-provider", &primary_req, &[sub], Path::new("unused"))
+                .unwrap()
+        };
+        assert_eq!(result.verdict.as_deref(), Some("CLEAN"));
+        assert!(result.findings.as_deref().is_some_and(|f| f.is_empty()));
+        assert!(
+            allowed_hit.lock().unwrap().is_some(),
+            "use_chain={use_chain}"
+        );
+        assert!(
+            denied_hit.lock().unwrap().is_none(),
+            "use_chain={use_chain}: denied tool must not execute"
+        );
+        let captured = seen.lock().unwrap();
+        let sub_req = &captured[1];
+        assert!(
+            sub_req.prompt.contains("Structured claim only."),
+            "use_chain={use_chain}: prior structured finding missing"
+        );
+        assert!(
+            !sub_req
+                .prompt
+                .contains("PRIVATE_PRIMARY_REASONING_SENTINEL")
+                && sub_req
+                    .system_prompt
+                    .as_deref()
+                    .is_none_or(|s| !s.contains("PRIVATE_PRIMARY_REASONING_SENTINEL")),
+            "use_chain={use_chain}: primary prose leaked to subagent"
+        );
+        let sub_outcomes = &captured[2].tool_results;
+        assert_eq!(sub_outcomes[0].status, ToolStatus::Ok);
+        assert_eq!(sub_outcomes[1].status, ToolStatus::Refused);
+
+        // 2. Tightened subagent token_limit parity across single and chain dispatch.
+        let seen_budget = Arc::new(Mutex::new(Vec::new()));
+        let provider_budget = SubagentCaptureProvider {
+            manifest: Manifest::new("sub-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([
+                Response::new(primary_body).with_usage(Usage::new(Some(10), Some(5), None)),
+                Response::new(sub_body).with_usage(Usage::new(Some(4), Some(2), None)),
+            ])),
+            seen_requests: Arc::clone(&seen_budget),
+        };
+        let host_budget = Host::load(vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(provider_budget)),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Guard(Box::new(SubagentTokenGuard(Manifest::new(
+                    "budget",
+                    API_VERSION,
+                    [],
+                )))),
+            ),
+        ])
+        .unwrap()
+        .with_token_limit(Some(100));
+        // Primary spends 15 tokens; subagent tightens token_limit to 10 -> must refuse before request 2.
+        let mut sub_budget =
+            ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor);
+        sub_budget.budget = PassBudget::new().with_token_limit(10);
+        let err = if use_chain {
+            host_budget
+                .review_chain_with_subagents(
+                    &chain_rows,
+                    Some("sub-provider"),
+                    &primary_req,
+                    &[sub_budget],
+                    Path::new("unused"),
+                )
+                .unwrap_err()
+        } else {
+            host_budget
+                .review_with_subagents(
+                    "sub-provider",
+                    &primary_req,
+                    &[sub_budget],
+                    Path::new("unused"),
+                )
+                .unwrap_err()
+        };
+        assert!(
+            matches!(err, RunError::BudgetSpent(_)),
+            "use_chain={use_chain}: expected budget error, got {err:?}"
+        );
+        assert_eq!(
+            seen_budget.lock().unwrap().len(),
+            1,
+            "use_chain={use_chain}: subagent request must not dispatch when tightened budget is already spent"
+        );
+    }
+}

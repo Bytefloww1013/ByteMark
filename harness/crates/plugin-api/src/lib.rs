@@ -1765,7 +1765,13 @@ impl DiffLines {
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix("+++ ") {
-                    if rest.trim() == "/dev/null" {
+                    let before_tab = rest
+                        .strip_suffix('\r')
+                        .unwrap_or(rest)
+                        .split('\t')
+                        .next()
+                        .unwrap_or(rest);
+                    if before_tab == "/dev/null" {
                         if let Some(old) = pending_old.take() {
                             files.entry(old).or_default();
                         }
@@ -1836,18 +1842,25 @@ impl DiffLines {
         DiffLines { files, truncated }
     }
 
-    /// Merges NUL-delimited repository-relative changed file paths (as emitted by
-    /// `git diff --name-only -z`) into `self.files`. Paths containing replacement characters from
+    /// Reconciles `self.files` against NUL-delimited repository-relative changed file paths
+    /// (as emitted by `git diff --name-only -z`). Any file not present in this authoritative list
+    /// is removed, and every listed valid UTF-8 file is ensured to exist while preserving line
+    /// ranges already parsed from the unified diff. Paths containing replacement characters from
     /// invalid UTF-8 are ignored rather than falsely matching valid UTF-8 paths.
-    pub fn extend_nul_delimited_paths(&mut self, nul_paths: &str) {
+    pub fn reconcile_nul_delimited_paths(&mut self, nul_paths: &str) {
+        let mut authoritative = std::collections::BTreeSet::new();
         for raw in nul_paths.split('\0') {
             if raw.is_empty() || raw.contains('\u{FFFD}') {
                 continue;
             }
             let normalized = raw.strip_prefix("./").unwrap_or(raw);
             if !normalized.is_empty() {
-                self.files.entry(normalized.to_string()).or_default();
+                authoritative.insert(normalized.to_string());
             }
+        }
+        self.files.retain(|k, _| authoritative.contains(k));
+        for path in authoritative {
+            self.files.entry(path).or_default();
         }
     }
 
@@ -1894,6 +1907,7 @@ fn consume_quoted_token(s: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_diff_git_b_path(rest: &str) -> Option<String> {
+    let rest = rest.strip_suffix('\r').unwrap_or(rest);
     if rest.starts_with('"') {
         let (_a_tok, after_a) = consume_quoted_token(rest)?;
         let b_tok = after_a.strip_prefix(' ')?;
@@ -1913,24 +1927,19 @@ fn parse_diff_git_b_path(rest: &str) -> Option<String> {
             }
         }
     }
-    if let Some(idx) = rest.find(" \"b/") {
-        let b_tok = &rest[idx + 1..];
-        return parse_diff_header_path(b_tok, "b/");
-    }
-    if let Some((_, b_path)) = rest.rsplit_once(" b/")
-        && !b_path.is_empty()
-    {
-        return Some(b_path.to_string());
-    }
+    // Asymmetric unquoted headers (renames/copies) can contain literal ` b/` inside a filename;
+    // rely on the explicit `rename to ` / `copy to ` / `+++ ` headers and the authoritative
+    // NUL-delimited path list instead of guessing.
     None
 }
 
 fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
-    let trimmed = raw.split('\t').next().unwrap_or(raw).trim();
-    if trimmed == "/dev/null" {
+    let no_cr = raw.strip_suffix('\r').unwrap_or(raw);
+    let before_tab = no_cr.split('\t').next().unwrap_or(no_cr);
+    if before_tab == "/dev/null" {
         return None;
     }
-    let unquoted = parse_plain_or_quoted_path(trimmed)?;
+    let unquoted = parse_plain_or_quoted_path(before_tab)?;
     let stripped = unquoted.strip_prefix(prefix).unwrap_or(&unquoted);
     if stripped.is_empty() {
         None
@@ -1940,12 +1949,12 @@ fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
 }
 
 fn parse_plain_or_quoted_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let no_cr = raw.strip_suffix('\r').unwrap_or(raw);
+    if no_cr.is_empty() {
         return None;
     }
-    if trimmed.starts_with('"') {
-        let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    if no_cr.starts_with('"') {
+        let inner = no_cr.strip_prefix('"')?.strip_suffix('"')?;
         let bytes = inner.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
@@ -1999,7 +2008,7 @@ fn parse_plain_or_quoted_path(raw: &str) -> Option<String> {
                         let val = u16::from(esc - b'0') * 64
                             + u16::from(d2 - b'0') * 8
                             + u16::from(d3 - b'0');
-                        if val > 255 {
+                        if val == 0 || val > 255 {
                             return None;
                         }
                         out.push(val as u8);
@@ -2007,6 +2016,8 @@ fn parse_plain_or_quoted_path(raw: &str) -> Option<String> {
                     }
                     _ => return None,
                 }
+            } else if bytes[i] == b'"' {
+                return None;
             } else {
                 out.push(bytes[i]);
                 i += 1;
@@ -2014,7 +2025,7 @@ fn parse_plain_or_quoted_path(raw: &str) -> Option<String> {
         }
         String::from_utf8(out).ok()
     } else {
-        Some(trimmed.to_string())
+        Some(no_cr.to_string())
     }
 }
 
@@ -3180,13 +3191,55 @@ new file mode 100644
             Some("a\tb\"c\\d\r\n".to_string())
         );
         assert_eq!(parse_plain_or_quoted_path(r#""\777""#), None);
+        assert_eq!(parse_plain_or_quoted_path(r#""\000""#), None);
+        assert_eq!(parse_plain_or_quoted_path(r#""a"b""#), None);
         assert_eq!(parse_plain_or_quoted_path(r#""\12""#), None);
         assert_eq!(parse_plain_or_quoted_path(r#""unterminated"#), None);
 
-        // NUL-delimited path merging preserves spaces, quotes, and UTF-8, and ignores FFFD.
-        parsed.extend_nul_delimited_paths("with space.txt\0café.md\0bad\u{FFFD}.txt\0");
+        // Trailing spaces in unquoted paths and ambiguous ` b/` in rename destinations.
+        let tricky = concat!(
+            "diff --git a/old b/new b/suffix\n",
+            "similarity index 100%\n",
+            "rename from old\n",
+            "rename to new b/suffix\n",
+            "diff --git a/tail  b/tail \n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/tail \t\n",
+            "@@ -0,0 +1 @@\n",
+            "+hello\n",
+        );
+        let mut tricky_parsed = DiffLines::parse_unified_diff(tricky, false);
+        assert_eq!(tricky_parsed.files.get("new b/suffix"), Some(&vec![]));
+        assert!(!tricky_parsed.files.contains_key("suffix"));
+        assert!(!tricky_parsed.files.contains_key("old"));
+        assert_eq!(
+            tricky_parsed.files.get("tail "),
+            Some(&vec![LineRange::new(1, 1)])
+        );
+        assert!(!tricky_parsed.files.contains_key("tail"));
+
+        // Authoritative NUL-delimited reconciliation preserves line ranges, adds missing paths,
+        // ignores FFFD, and prunes paths absent from the authoritative set.
+        tricky_parsed
+            .files
+            .insert("spurious.txt".to_string(), vec![]);
+        tricky_parsed.reconcile_nul_delimited_paths(
+            "new b/suffix\0tail \0with space.txt\0bad\u{FFFD}.txt\0",
+        );
+        assert_eq!(tricky_parsed.files.get("with space.txt"), Some(&vec![]));
+        assert_eq!(
+            tricky_parsed.files.get("tail "),
+            Some(&vec![LineRange::new(1, 1)])
+        );
+        assert!(!tricky_parsed.files.contains_key("spurious.txt"));
+        assert!(!tricky_parsed.files.keys().any(|k| k.starts_with("bad")));
+
+        // NUL-delimited reconciliation on original diff keeps listed files and drops unlisted ones.
+        parsed.reconcile_nul_delimited_paths(
+            "with space.txt\0café.md\0empty.txt\0mode.sh\0new.rs\0dst.rs\0bad\u{FFFD}.txt\0",
+        );
         assert_eq!(parsed.files.get("with space.txt"), Some(&vec![]));
-        // Existing line ranges for café.md are preserved.
         assert_eq!(
             parsed.files.get("café.md"),
             Some(&vec![LineRange::new(1, 1)])

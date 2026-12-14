@@ -494,6 +494,17 @@ struct RunClock {
     deadline: Option<Instant>,
 }
 
+/// Prepared request, tool restrictions, and tightened budgets for a subagent pass, shared by
+/// single-provider and model-chain execution.
+struct PreparedSubagentPass {
+    request: Request,
+    allowlist: Option<BTreeSet<String>>,
+    denylist: BTreeSet<String>,
+    clock: RunClock,
+    token_limit: Option<u64>,
+    is_final: bool,
+}
+
 /// The commits that `run_started` names.
 struct Commits {
     base: String,
@@ -1085,10 +1096,46 @@ impl Host {
             if names.truncated {
                 diff_lines.truncated = true;
             } else {
-                diff_lines.extend_nul_delimited_paths(&names.text);
+                diff_lines.reconcile_nul_delimited_paths(&names.text);
             }
         }
         Some(diff_lines)
+    }
+
+    fn prepare_subagent_pass<'a>(
+        &'a self,
+        bus: &mut Bus<'a>,
+        clock: RunClock,
+        sub: &ReviewPass,
+        prior: &Review,
+        pack_texts: &[String],
+        is_final: bool,
+    ) -> Result<PreparedSubagentPass, RunError> {
+        let sub_name = sub.reviewer.as_deref().unwrap_or(sub.profile.as_str());
+        stop_if_expired(
+            clock.deadline,
+            &format!("starting subagent pass `{sub_name}`"),
+        )?;
+        let mut sub_req = sub.to_request();
+        append_prior_pass_context(&mut sub_req, prior);
+        Self::emit_skills(bus, &sub_req);
+        let allowlist: Option<BTreeSet<String>> = sub
+            .tool_allowlist
+            .as_ref()
+            .map(|list| list.iter().cloned().collect());
+        let denylist: BTreeSet<String> = sub.tool_denylist.iter().cloned().collect();
+        let sub_clock = tighten_clock(clock, sub.budget.run_time);
+        let token_limit = tighten_limit(self.token_limit, sub.budget.token_limit);
+        let request =
+            self.prepare_pass_request(&sub_req, pack_texts, allowlist.as_ref(), &denylist);
+        Ok(PreparedSubagentPass {
+            request,
+            allowlist,
+            denylist,
+            clock: sub_clock,
+            token_limit,
+            is_final,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1131,39 +1178,25 @@ impl Host {
         )?;
 
         for (idx, sub) in subagents.iter().enumerate() {
-            let sub_name = sub.reviewer.as_deref().unwrap_or(sub.profile.as_str());
-            stop_if_expired(
-                clock.deadline,
-                &format!("starting subagent pass `{sub_name}`"),
-            )?;
-            let mut sub_req = sub.to_request();
-            append_prior_pass_context(&mut sub_req, &review);
-            Self::emit_skills(bus, &sub_req);
-            let sub_allowlist: Option<BTreeSet<String>> = sub
-                .tool_allowlist
-                .as_ref()
-                .map(|list| list.iter().cloned().collect());
-            let sub_denylist: BTreeSet<String> = sub.tool_denylist.iter().cloned().collect();
-            let sub_clock = tighten_clock(clock, sub.budget.run_time);
-            let sub_token_limit = tighten_limit(self.token_limit, sub.budget.token_limit);
-            let packed_sub = self.prepare_pass_request(
-                &sub_req,
+            let prepared = self.prepare_subagent_pass(
+                bus,
+                clock,
+                sub,
+                &review,
                 &pack_texts,
-                sub_allowlist.as_ref(),
-                &sub_denylist,
-            );
-            let is_final = idx + 1 == subagents.len();
+                idx + 1 == subagents.len(),
+            )?;
             review = self.run_single_pass(
                 bus,
                 tally,
-                sub_clock,
+                prepared.clock,
                 provider,
-                &packed_sub,
-                sub_allowlist.as_ref(),
-                &sub_denylist,
-                sub_token_limit,
+                &prepared.request,
+                prepared.allowlist.as_ref(),
+                &prepared.denylist,
+                prepared.token_limit,
                 diff_lines.as_ref(),
-                is_final,
+                prepared.is_final,
                 &mut requests,
                 &mut rng_state,
             )?;
@@ -1358,40 +1391,26 @@ impl Host {
         )?;
 
         for (idx, sub) in subagents.iter().enumerate() {
-            let sub_name = sub.reviewer.as_deref().unwrap_or(sub.profile.as_str());
-            stop_if_expired(
-                clock.deadline,
-                &format!("starting subagent pass `{sub_name}`"),
-            )?;
-            let mut sub_req = sub.to_request();
-            append_prior_pass_context(&mut sub_req, &review);
-            Self::emit_skills(bus, &sub_req);
-            let sub_allowlist: Option<BTreeSet<String>> = sub
-                .tool_allowlist
-                .as_ref()
-                .map(|list| list.iter().cloned().collect());
-            let sub_denylist: BTreeSet<String> = sub.tool_denylist.iter().cloned().collect();
-            let sub_clock = tighten_clock(clock, sub.budget.run_time);
-            let sub_token_limit = tighten_limit(self.token_limit, sub.budget.token_limit);
-            let packed_sub = self.prepare_pass_request(
-                &sub_req,
+            let prepared = self.prepare_subagent_pass(
+                bus,
+                clock,
+                sub,
+                &review,
                 &pack_texts,
-                sub_allowlist.as_ref(),
-                &sub_denylist,
-            );
-            let is_final = idx + 1 == subagents.len();
+                idx + 1 == subagents.len(),
+            )?;
             review = self.run_chain_pass(
                 bus,
                 tally,
-                sub_clock,
+                prepared.clock,
                 chain,
                 provider_override,
-                &packed_sub,
-                sub_allowlist.as_ref(),
-                &sub_denylist,
-                sub_token_limit,
+                &prepared.request,
+                prepared.allowlist.as_ref(),
+                &prepared.denylist,
+                prepared.token_limit,
                 diff_lines.as_ref(),
-                is_final,
+                prepared.is_final,
                 &session_id,
                 &mut requests,
                 &mut resends_in_run,
