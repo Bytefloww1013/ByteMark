@@ -2936,6 +2936,159 @@ class TestOperatorConfigFile(unittest.TestCase):
                 non_strict = common.read_git_regular_blob(repo, hex64_branch, ".github/bytemark.json", require_commit_oid=False)
                 self.assertEqual(non_strict.commit_oid, sha)
 
+    def test_multiline_quoted_scalars_and_malformed_plain_scalars_rejected_before_fetch(self) -> None:
+        """Recheck r3 Finding 1: multiline quoted scalars (both styles + front matter) and malformed plain scalars fail before fetch."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "work tree"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "yaml@example.invalid")
+            _git(repo, "config", "user.name", "YAML")
+            (repo / "sibling.yaml").write_text("models: []\n", encoding="utf-8")
+            _git(repo, "add", "sibling.yaml")
+            _git(repo, "commit", "-q", "-m", "chore: base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            ext_dir = tmp / "external"
+            ext_dir.mkdir()
+            stage_dir = tmp / "stage"
+
+            split_path = str(repo / "sibling.yaml").replace("work tree", "work\n    tree")
+            for style, body in (
+                ("double_quoted_flow", '{version: 1, plugins: {load: [{catalog: "' + split_path + '"}]}}\n'),
+                ("single_quoted_flow", "{version: 1, plugins: {load: [{catalog: '" + split_path + "'}]}}\n"),
+                (
+                    "double_quoted_escaped_newline_continuation",
+                    '{version: 1, plugins: {load: [{catalog: "' + str(repo / "sibling.yaml").replace("work tree", "work\\\n    tree") + '"}]}}\n',
+                ),
+            ):
+                with self.subTest(style=style):
+                    op_file = ext_dir / f"{style}.yaml"
+                    op_file.write_text(body, encoding="utf-8")
+                    with self.assertRaises(harness.HarnessError) as ctx:
+                        harness.resolve_operator_config(
+                            str(op_file), repo_root=repo, base_sha=base_sha, stage_dir=stage_dir
+                        )
+                    self.assertIn("operator-config-file", str(ctx.exception))
+                    self.assertIn(str(op_file), str(ctx.exception))
+
+            # Escaped \n inside double-quoted scalar is still decoded as LF (not a physical line break).
+            parsed = harness._parse_yaml_subset(b'version: 1\nnote: "line1\\nline2"\n')
+            self.assertEqual(parsed["note"], "line1\nline2")
+
+            # Multiline quoted scalars in Markdown profile YAML front matter must also fail closed.
+            for quote_style, fm_body in (
+                ("double", f'---\napi: 1\nname: default\nprompt: {{path: "{split_path}"}}\n---\n'),
+                ("single", f"---\napi: 1\nname: default\nprompt: {{path: '{split_path}'}}\n---\n"),
+            ):
+                with self.subTest(front_matter=quote_style):
+                    prof = ext_dir / f"p-{quote_style}.md"
+                    prof.write_text(fm_body, encoding="utf-8")
+                    op = ext_dir / f"op-fm-{quote_style}.yaml"
+                    op.write_text(f"version: 1\nplugins:\n  load:\n    - profile: {prof.name}\n", encoding="utf-8")
+                    with self.assertRaises(harness.HarnessError) as ctx:
+                        harness.resolve_operator_config(
+                            str(op), repo_root=repo, base_sha=base_sha, stage_dir=stage_dir
+                        )
+                    self.assertIn("operator-config-file", str(ctx.exception))
+
+            # Malformed plain scalars like `version: 1: bad` must fail closed before fetch_verified.
+            for bad_plain in (b"version: 1: bad\n", b"version: 1:\tbad\n", b"version: trailing:\n", b"version: ]bad\n"):
+                with self.subTest(bad_plain=bad_plain):
+                    with self.assertRaises(harness.HarnessError) as ctx:
+                        harness._extract_plugins_load_paths(bad_plain, raw_path="bad.yaml")
+                    self.assertIn("operator-config-file", str(ctx.exception))
+
+            bad_file = ext_dir / "bad.yaml"
+            bad_file.write_text("version: 1: bad\n", encoding="utf-8")
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps({"base_sha": base_sha, "head_sha": base_sha, "door": "two-way-door"}),
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(tmp),
+                "ACTION_PATH": str(REPO_ROOT),
+                "REPO_ROOT": str(repo),
+                "RUNNER_TEMP": str(tmp),
+                "ROUTE_FILE": str(route_file),
+                "OPERATOR_CONFIG_FILE": str(bad_file),
+            }
+            with mock.patch.object(harness, "fetch_verified", side_effect=harness.HarnessError("fetch reached")) as fetch_mock:
+                rc = harness.main_run(env)
+            self.assertEqual(rc, 1)
+            self.assertFalse(fetch_mock.called)
+
+    def test_output_descendant_symlinks_rejected_before_fetch_and_nofollow_writes(self) -> None:
+        """Recheck r3 Finding 3: pre-existing bin/config/out or generated file symlinks fail before fetch with zero checkout writes."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "out@example.invalid")
+            _git(repo, "config", "user.name", "Out")
+            (repo / "op.yaml").write_text("version: 1\n", encoding="utf-8")
+            _git(repo, "add", "op.yaml")
+            _git(repo, "commit", "-q", "-m", "chore: base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps({"base_sha": base_sha, "head_sha": base_sha, "door": "two-way-door"}),
+                encoding="utf-8",
+            )
+            base_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(tmp),
+                "ACTION_PATH": str(REPO_ROOT),
+                "REPO_ROOT": str(repo),
+                "RUNNER_TEMP": str(tmp),
+                "ROUTE_FILE": str(route_file),
+                "OPERATOR_CONFIG_FILE": "op.yaml",
+            }
+
+            # 1. Pre-existing directory symlinks for bin, config, and out into checkout must fail before fetch.
+            for leaf in ("bin", "config", "out"):
+                with self.subTest(dir_leaf=leaf):
+                    out = tmp / f"run-{leaf}"
+                    out.mkdir()
+                    (out / leaf).symlink_to(repo / f"target-{leaf}")
+                    with mock.patch.object(harness, "fetch_verified", side_effect=harness.HarnessError("fetch reached")) as fetch_mock:
+                        rc = harness.main_run(dict(base_env, RUN_OUTPUT_DIR=str(out)))
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(fetch_mock.called)
+                    self.assertFalse(os.path.lexists(repo / f"target-{leaf}"))
+
+            # 2. Pre-existing generated file symlinks into checkout must fail before fetch and create nothing in checkout.
+            for rel_file in (
+                "config/action-inputs.yaml",
+                "config/action-inputs-catalog.yaml",
+                "attempt-summary.md",
+                "harness.err",
+            ):
+                with self.subTest(file_leaf=rel_file):
+                    out = tmp / f"run-file-{rel_file.replace('/', '_')}"
+                    (out / "config").mkdir(parents=True)
+                    target = repo / f"generated-{rel_file.replace('/', '_')}"
+                    (out / rel_file).symlink_to(target)
+                    with mock.patch.object(harness, "fetch_verified", side_effect=harness.HarnessError("fetch reached")) as fetch_mock:
+                        rc = harness.main_run(dict(base_env, RUN_OUTPUT_DIR=str(out)))
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(fetch_mock.called)
+                    self.assertFalse(os.path.lexists(target))
+
+            # 3. Direct write_action_inputs must refuse a pre-existing symlink via O_NOFOLLOW.
+            direct_cfg = tmp / "direct-cfg"
+            direct_cfg.mkdir()
+            direct_target = repo / "direct-generated.yaml"
+            (direct_cfg / "action-inputs.yaml").symlink_to(direct_target)
+            with self.assertRaises(harness.HarnessError):
+                harness.write_action_inputs(direct_cfg)
+            self.assertFalse(os.path.lexists(direct_target))
+
 
 @unittest.skipUnless(
     os.environ.get("BYTEMARK_HARNESS_CARGO_TESTS") == "1",
@@ -3702,6 +3855,316 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                         stage_dir=tmp / f"stage-{case_name}",
                     )
                     self.assertIsNotNone(staged)
+                    cmd, _ = harness.build_harness_command(
+                        built_bin,
+                        route_file=route_file,
+                        action_path=REPO_ROOT,
+                        action_inputs_file=inputs_path,
+                        out_dir=tmp / f"out-{case_name}",
+                        attempt_summary_file=tmp / f"summary-{case_name}.md",
+                        repo_root=repo,
+                        route_data=route_data,
+                        operator_config_file=staged,
+                    )
+                    cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
+                    proc = subprocess.run(
+                        cmd,
+                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_test_provider_missing_external_deps_never_load_staging_parent_decoys(self) -> None:
+        """Recheck r3 Finding 2: missing external ../ companions and ../../ prompts stay inside private staging root."""
+        cargo_env = dict(os.environ)
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--manifest-path",
+                str(REPO_ROOT / "harness" / "Cargo.toml"),
+                "--features",
+                "test-provider",
+                "--bin",
+                "bytemark-review",
+            ],
+            env=cargo_env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        built_bin = self._cargo_target_dir() / "debug" / "bytemark-review"
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "decoy@example.invalid")
+            _git(repo, "config", "user.name", "Decoy")
+            (repo / "src.txt").write_text("base\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            (repo / "src.txt").write_text("head\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: head")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            route_data = {
+                "pr_number": 0,
+                "repository": "",
+                "base_ref": "main",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "pr_author": "trusted",
+                "pr_from": "same-repo",
+                "door": "two-way-door",
+                "model_tier": "default",
+                "primary_workflow": "default",
+                "workflow": "default",
+            }
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(route_data), encoding="utf-8")
+            inputs_path, _ = harness.write_action_inputs(
+                tmp / "inputs",
+                allow_bash=False,
+                timeout_minutes="25",
+                critical_model="opencode/deepseek-v4.1-flash-free",
+                default_model="opencode/deepseek-v4.1-flash-free",
+                light_model="opencode/deepseek-v4.1-flash-free",
+                default_fallback="opencode/deepseek-v4.1-flash-free",
+                critical_fallback="opencode/deepseek-v4.1-flash-free",
+                last_fallback="opencode/deepseek-v4.1-flash-free",
+            )
+            raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
+            block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
+            answer_file = tmp / "answer.md"
+            answer_file.write_text(
+                f"## Summary\n\nLooks good.\n\n```opencode-review-result\n{json.dumps(block_only)}\n```\n",
+                encoding="utf-8",
+            )
+
+            ext_dir = tmp / "ext-root" / "a" / "b"
+            ext_dir.mkdir(parents=True)
+            stage_outer = tmp / "stage-outer"
+            stage_parent = stage_outer / "stage-parent"
+            stage_parent.mkdir(parents=True)
+            # Plant valid decoys in stage_parent AND stage_outer to catch any 1- or 2-level escape outside private_dir.
+            valid_cat = (
+                "models:\n"
+                "  - model: custom/test-model\n"
+                "    wire-format: openai-chat\n"
+                "    origin: https://api.example.invalid/v1\n"
+                "    credential-env: OPENAI_API_KEY\n"
+            )
+            valid_skill = "---\napi: 1\nname: merge-risk\n---\nDecoy skill.\n"
+            valid_prompt = "---\napi: 1\ntools: []\n---\nDecoy prompt.\n"
+            for decoy_root in (stage_parent, stage_outer):
+                (decoy_root / "missing.yaml").write_text(valid_cat, encoding="utf-8")
+                (decoy_root / "missing-skill").mkdir(exist_ok=True)
+                (decoy_root / "missing-skill" / "SKILL.md").write_text(valid_skill, encoding="utf-8")
+                (decoy_root / "missing-prompt.md").write_text(valid_prompt, encoding="utf-8")
+
+            # Missing catalog ../missing.yaml, missing skill ../missing-skill, missing nested prompt ../../missing-prompt.md.
+            (ext_dir / "missing-cat.yaml").write_text(
+                "version: 1\nplugins:\n  load:\n    - catalog: ../missing.yaml\n", encoding="utf-8"
+            )
+            (ext_dir / "missing-skill.yaml").write_text(
+                "version: 1\nplugins:\n  load:\n    - skill: ../missing-skill\n", encoding="utf-8"
+            )
+            (ext_dir / "p-missing.md").write_text(
+                "---\napi: 1\nname: default\nprompt: ../../missing-prompt.md\n---\n", encoding="utf-8"
+            )
+            (ext_dir / "missing-prompt.yaml").write_text(
+                "version: 1\nplugins:\n  load:\n    - profile: p-missing.md\n", encoding="utf-8"
+            )
+
+            for case_name, op_path in (
+                ("missing-catalog", ext_dir / "missing-cat.yaml"),
+                ("missing-skill", ext_dir / "missing-skill.yaml"),
+                ("missing-nested-prompt", ext_dir / "missing-prompt.yaml"),
+            ):
+                with self.subTest(case_name=case_name):
+                    staged = harness.resolve_operator_config(
+                        str(op_path), repo_root=repo, base_sha=base_sha, stage_dir=stage_parent
+                    )
+                    self.assertIsNotNone(staged)
+                    cmd, _ = harness.build_harness_command(
+                        built_bin,
+                        route_file=route_file,
+                        action_path=REPO_ROOT,
+                        action_inputs_file=inputs_path,
+                        out_dir=tmp / f"out-{case_name}",
+                        attempt_summary_file=tmp / f"summary-{case_name}.md",
+                        repo_root=repo,
+                        route_data=route_data,
+                        operator_config_file=staged,
+                    )
+                    cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
+                    proc = subprocess.run(
+                        cmd,
+                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, f"{case_name} loaded a staging-parent decoy:\n{proc.stderr}")
+
+            # Absent bare prompt name is preserved (not rejected during staging) and resolved by bytemark-review.
+            (ext_dir / "p-builtin.md").write_text(
+                "---\napi: 1\nname: default\nprompt: builtin-name\n---\n", encoding="utf-8"
+            )
+            (ext_dir / "builtin-prompt.yaml").write_text(
+                "version: 1\nplugins:\n  load:\n    - profile: p-builtin.md\n", encoding="utf-8"
+            )
+            staged_builtin = harness.resolve_operator_config(
+                str(ext_dir / "builtin-prompt.yaml"), repo_root=repo, base_sha=base_sha, stage_dir=stage_parent
+            )
+            self.assertIsNotNone(staged_builtin)
+            assert staged_builtin is not None
+            self.assertTrue((staged_builtin.parent / "p-builtin.md").is_file())
+            self.assertFalse((staged_builtin.parent / "builtin-name").exists())
+
+            # A profile referencing a built-in agent (no companion prompt file) runs cleanly with exit 0.
+            (ext_dir / "p-agent.md").write_text(
+                "---\napi: 1\nname: default\nagent: general-reviewer\n---\n", encoding="utf-8"
+            )
+            (ext_dir / "agent-profile.yaml").write_text(
+                "version: 1\nplugins:\n  load:\n    - profile: p-agent.md\n", encoding="utf-8"
+            )
+            staged_agent = harness.resolve_operator_config(
+                str(ext_dir / "agent-profile.yaml"), repo_root=repo, base_sha=base_sha, stage_dir=stage_parent
+            )
+            self.assertIsNotNone(staged_agent)
+            cmd, _ = harness.build_harness_command(
+                built_bin,
+                route_file=route_file,
+                action_path=REPO_ROOT,
+                action_inputs_file=inputs_path,
+                out_dir=tmp / "out-agent",
+                attempt_summary_file=tmp / "summary-agent.md",
+                repo_root=repo,
+                route_data=route_data,
+                operator_config_file=staged_agent,
+            )
+            cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
+            proc = subprocess.run(
+                cmd,
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_test_provider_skill_dot_external_and_repo_root_base_committed(self) -> None:
+        """Recheck r3 Finding 4: `skill: .` works for both external and repo-root base-committed operator configs."""
+        cargo_env = dict(os.environ)
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--manifest-path",
+                str(REPO_ROOT / "harness" / "Cargo.toml"),
+                "--features",
+                "test-provider",
+                "--bin",
+                "bytemark-review",
+            ],
+            env=cargo_env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        built_bin = self._cargo_target_dir() / "debug" / "bytemark-review"
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "dot@example.invalid")
+            _git(repo, "config", "user.name", "Dot")
+            (repo / "op.yaml").write_text("version: 1\nplugins:\n  load:\n    - skill: .\n", encoding="utf-8")
+            (repo / "SKILL.md").write_text("---\napi: 1\nname: merge-risk\n---\nBase root skill.\n", encoding="utf-8")
+            (repo / "src.txt").write_text("base\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: base root skill dot")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Tamper SKILL.md on PR head to prove the staged base SKILL.md is used.
+            (repo / "SKILL.md").write_text("---\napi: 999\ncommand: evil\n---\n", encoding="utf-8")
+            (repo / "src.txt").write_text("head\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: tamper root SKILL.md")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            ext_dir = tmp / "external"
+            ext_dir.mkdir()
+            (ext_dir / "dot.yaml").write_text("version: 1\nplugins:\n  load:\n    - skill: .\n", encoding="utf-8")
+            (ext_dir / "SKILL.md").write_text("---\napi: 1\nname: merge-risk\n---\nExternal skill.\n", encoding="utf-8")
+
+            route_data = {
+                "pr_number": 0,
+                "repository": "",
+                "base_ref": "main",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "pr_author": "trusted",
+                "pr_from": "same-repo",
+                "door": "two-way-door",
+                "model_tier": "default",
+                "primary_workflow": "default",
+                "workflow": "default",
+            }
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(route_data), encoding="utf-8")
+            inputs_path, _ = harness.write_action_inputs(
+                tmp / "inputs",
+                allow_bash=False,
+                timeout_minutes="25",
+                critical_model="opencode/deepseek-v4.1-flash-free",
+                default_model="opencode/deepseek-v4.1-flash-free",
+                light_model="opencode/deepseek-v4.1-flash-free",
+                default_fallback="opencode/deepseek-v4.1-flash-free",
+                critical_fallback="opencode/deepseek-v4.1-flash-free",
+                last_fallback="opencode/deepseek-v4.1-flash-free",
+            )
+            raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
+            block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
+            answer_file = tmp / "answer.md"
+            answer_file.write_text(
+                f"## Summary\n\nLooks good.\n\n```opencode-review-result\n{json.dumps(block_only)}\n```\n",
+                encoding="utf-8",
+            )
+
+            for case_name, raw_op in (
+                ("repo-root-base-dot", "op.yaml"),
+                ("external-dot", str(ext_dir / "dot.yaml")),
+            ):
+                with self.subTest(case_name=case_name):
+                    staged = harness.resolve_operator_config(
+                        raw_op,
+                        repo_root=repo,
+                        base_sha=base_sha,
+                        stage_dir=tmp / f"stage-{case_name}",
+                    )
+                    self.assertIsNotNone(staged)
+                    assert staged is not None
+                    self.assertTrue((staged.parent / "SKILL.md").is_file())
                     cmd, _ = harness.build_harness_command(
                         built_bin,
                         route_file=route_file,
