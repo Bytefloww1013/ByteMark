@@ -1565,3 +1565,139 @@ fn cli_redacts_unicode_escaped_diff_and_porcelain_blame_and_preserves_large_jq_i
         "\"[REDACTED]\""
     );
 }
+
+#[test]
+fn cli_blame_preserves_terminal_newline_semantics_across_bounds_and_padding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+
+    let eof_secret = "BRAVO77\n\nSECOND_TOKEN_456\n";
+    let short_eof_secret = "BRAVO77\nE\n";
+    let padded_with_nl = format!("{}\nBRAVO77\n\nSECOND_TOKEN_456\n", "X".repeat(150_000));
+    let padded_without_nl = format!("{}\nBRAVO77\n\nSECOND_TOKEN_456", "X".repeat(150_000));
+
+    let base = commit(&repo, &[("base.txt", Some("base\n"))], "base");
+    let head = commit(
+        &repo,
+        &[
+            ("eof_nl.txt", Some("BRAVO77\n\nSECOND_TOKEN_456\n")),
+            ("eof_no_nl.txt", Some("BRAVO77\n\nSECOND_TOKEN_456")),
+            ("padded_nl.txt", Some(&padded_with_nl)),
+            ("padded_no_nl.txt", Some(&padded_without_nl)),
+            ("short_nl.txt", Some("BRAVO77\nE\n")),
+            ("short_no_nl.txt", Some("BRAVO77\nE")),
+        ],
+        "head",
+    );
+
+    let answer = "## Summary\nChecked.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n";
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-eof-nl-full", "tool": "git-blame", "arguments": r#"{"path":"eof_nl.txt"}"#},
+                    {"id": "c-eof-nl-l1", "tool": "git-blame", "arguments": r#"{"path":"eof_nl.txt","start_line":1,"end_line":1}"#},
+                    {"id": "c-padded-nl-l2", "tool": "git-blame", "arguments": r#"{"path":"padded_nl.txt","start_line":2,"end_line":2}"#},
+                    {"id": "c-short-nl-full", "tool": "git-blame", "arguments": r#"{"path":"short_nl.txt"}"#},
+                    {"id": "c-short-nl-l1", "tool": "git-blame", "arguments": r#"{"path":"short_nl.txt","start_line":1,"end_line":1}"#},
+                    {"id": "c-eof-no-nl-l1", "tool": "git-blame", "arguments": r#"{"path":"eof_no_nl.txt","start_line":1,"end_line":1}"#},
+                    {"id": "c-padded-no-nl-l2", "tool": "git-blame", "arguments": r#"{"path":"padded_no_nl.txt","start_line":2,"end_line":2}"#},
+                    {"id": "c-short-no-nl-l1", "tool": "git-blame", "arguments": r#"{"path":"short_no_nl.txt","start_line":1,"end_line":1}"#}
+                ]
+            },
+            {"text": answer}
+        ]
+    });
+
+    let fixtures = fixtures_dir();
+    for bound in [128u64, 42u64] {
+        let op_config = root.join(format!("op-{bound}.yaml"));
+        fs::write(
+            &op_config,
+            format!("version: 1\nsettings:\n  output-bounds:\n    git-blame: {bound}\n"),
+        )
+        .unwrap();
+
+        let run = run_script(
+            &root,
+            &format!("blame-eof-{bound}"),
+            &script,
+            &[
+                "--repo",
+                repo.to_str().unwrap(),
+                "--base",
+                &base,
+                "--head",
+                &head,
+                "--github-fixture",
+                fixtures.to_str().unwrap(),
+                "--operator-config",
+                op_config.to_str().unwrap(),
+            ],
+            None,
+            &[("GH_TOKEN", eof_secret), ("GITHUB_TOKEN", short_eof_secret)],
+        );
+        assert_eq!(
+            run.code(),
+            Some(0),
+            "bound={bound} stderr: {}",
+            run.stderr()
+        );
+
+        let provider_tool_results: Vec<&Value> = run
+            .requests
+            .iter()
+            .filter_map(|req| req.get("tool_results").and_then(Value::as_array))
+            .flatten()
+            .collect();
+
+        for call in [
+            "c-eof-nl-full",
+            "c-eof-nl-l1",
+            "c-padded-nl-l2",
+            "c-short-nl-full",
+            "c-short-nl-l1",
+        ] {
+            let ev_text = run.by_call(call)["result"].as_str().unwrap();
+            let prov_text = provider_tool_results
+                .iter()
+                .find(|item| item["call"].as_str() == Some(call))
+                .expect("provider tool_results must record call")["output"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !ev_text.contains("BRAVO"),
+                "bound={bound} event {call} leaked BRAVO: {ev_text}"
+            );
+            assert!(
+                !prov_text.contains("BRAVO"),
+                "bound={bound} provider {call} leaked BRAVO: {prov_text}"
+            );
+            assert!(
+                ev_text.contains("[RE"),
+                "bound={bound} event {call} missing redaction marker: {ev_text}"
+            );
+        }
+
+        // Without the required terminal newline, none of the three non-matching files is redacted.
+        for call in ["c-eof-no-nl-l1", "c-padded-no-nl-l2", "c-short-no-nl-l1"] {
+            let ev_text = run.by_call(call)["result"].as_str().unwrap();
+            let prov_text = provider_tool_results
+                .iter()
+                .find(|item| item["call"].as_str() == Some(call))
+                .expect("provider tool_results must record call")["output"]
+                .as_str()
+                .unwrap();
+            assert!(
+                ev_text.contains("BRAVO"),
+                "bound={bound} event {call} should preserve non-matching text: {ev_text}"
+            );
+            assert!(
+                prov_text.contains("BRAVO"),
+                "bound={bound} provider {call} should preserve non-matching text: {prov_text}"
+            );
+        }
+    }
+}

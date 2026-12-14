@@ -1325,6 +1325,53 @@ fn unicode_escaped_diff_porcelain_blame_and_large_json_numbers_hold_across_bound
         ranged_escaped_fail_closed.text
     );
 
+    // 6b. Terminal newline at EOF is preserved for matching (and absent terminal newline is not
+    //     falsely treated as matching a secret that requires a trailing newline).
+    let eof_secret = "BRAVO77\n\nSECOND_TOKEN_456\n";
+    let short_eof_secret = "BRAVO77\nE\n";
+    let eof_padded_with_nl = format!("{}\nBRAVO77\n\nSECOND_TOKEN_456\n", "X".repeat(150_000));
+    let head3 = commit(
+        &repo_dir,
+        &[
+            ("eof_with_nl.txt", Some("BRAVO77\n\nSECOND_TOKEN_456\n")),
+            ("eof_without_nl.txt", Some("BRAVO77\n\nSECOND_TOKEN_456")),
+            ("eof_padded_with_nl.txt", Some(&eof_padded_with_nl)),
+            ("short_eof.txt", Some("BRAVO77\nE\n")),
+            ("short_no_eof.txt", Some("BRAVO77\nE")),
+        ],
+        "head3",
+    );
+    let pinned3 = repo(&repo_dir, &base, &head3);
+    let history3 = pinned3.history_with_secrets(Secrets::new([
+        eof_secret.to_string(),
+        short_eof_secret.to_string(),
+    ]));
+
+    for (file, range) in [
+        ("eof_with_nl.txt", None),
+        ("eof_with_nl.txt", Some((1, 1))),
+        ("eof_padded_with_nl.txt", Some((2, 2))),
+        ("short_eof.txt", None),
+        ("short_eof.txt", Some((1, 1))),
+    ] {
+        let out = history3.blame(&path(file), range, 8192).unwrap();
+        assert!(
+            !out.text.contains("BRAVO"),
+            "{file} {range:?} leaked BRAVO: {}",
+            out.text
+        );
+        assert!(out.text.contains("\t[REDACTED]"), "{file} {range:?}");
+    }
+    // Without a trailing newline, `BRAVO77\nE` does NOT match `BRAVO77\nE\n`.
+    let no_nl = history3
+        .blame(&path("short_no_eof.txt"), None, 8192)
+        .unwrap();
+    assert!(no_nl.text.contains("\tBRAVO77"), "{}", no_nl.text);
+    let no_nl_long = history3
+        .blame(&path("eof_without_nl.txt"), Some((1, 1)), 8192)
+        .unwrap();
+    assert!(no_nl_long.text.contains("\tBRAVO77"), "{}", no_nl_long.text);
+
     // 7. `read_json_file` preserves exact >u64 integers even when a sibling field is redacted.
     let big_int_bytes = files
         .read_json_file(&path("big_int.json"), 1024)

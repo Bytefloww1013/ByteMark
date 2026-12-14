@@ -561,9 +561,7 @@ impl Git {
                     decoded,
                     effective_decoded_limit,
                     blob_oid,
-                    line_range,
                     cap_bytes,
-                    stream_end,
                     secrets,
                 )
             },
@@ -571,15 +569,12 @@ impl Git {
         Ok(BoundedGitOutput::new(finalized.text, finalized.truncated))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn porcelain_multiline_spans(
         &self,
         decoded: &str,
         effective_decoded_limit: usize,
         blob_oid: &str,
-        line_range: Option<(u32, u32)>,
         cap_bytes: usize,
-        stream_end: StreamEnd,
         secrets: &Secrets,
     ) -> Vec<(usize, usize)> {
         let porcelain_lines = parse_porcelain_source_lines(decoded);
@@ -591,25 +586,12 @@ impl Git {
             return Vec::new();
         }
 
-        // When porcelain contains the entire file without range slicing or capture truncation,
-        // consecutive `\t` source lines reconstruct the full file directly without another git call.
-        if line_range.is_none() && stream_end == StreamEnd::Complete {
-            let (source_text, source_ranges) =
-                reconstruct_source_from_porcelain(decoded, &porcelain_lines);
-            let source_spans = secrets.matches(&source_text);
-            return map_source_spans_to_porcelain(
-                decoded,
-                &visible_lines,
-                &source_ranges,
-                &source_spans,
-            );
-        }
-
-        // Range-sliced (`-L`) or cap-truncated porcelain may omit adjacent lines of a held
-        // multiline secret. Stream the bounded `[min_line - pad ..= max_line + pad]` line window
-        // from the verified blob (giving padding lines their own per-line budget so a huge
-        // surrounding line can never starve visible lines) and fail closed on any visible line
-        // whose surrounding context is unavailable or incomplete.
+        // Porcelain inserts commit headers between source lines, drops the distinction of whether
+        // the blob ends with a terminal newline, and may omit adjacent lines when range-sliced
+        // (`-L`) or cap-truncated. Stream the bounded `[min_line - pad ..= max_line + pad]` window
+        // from the verified blob with exact line endings (giving padding lines their own per-line
+        // budget so a huge surrounding line never starves visible lines) and fail closed on any
+        // visible line whose surrounding context is unavailable or incomplete.
         let min_line = visible_lines
             .iter()
             .map(|l| l.final_line)
@@ -662,9 +644,11 @@ impl Git {
     }
 
     /// Streams lines `spec.window_start..=spec.window_end` (1-based inclusive) of `blob_oid`
-    /// through `git cat-file blob`, skipping earlier lines without buffering them, keeping only a
-    /// bounded tail/head for padding lines outside `visible_start..=visible_end`, and tracking
-    /// exact per-line completeness so callers fail closed whenever context is insufficient.
+    /// through `git cat-file blob`, skipping earlier lines without buffering them, preserving exact
+    /// `\n` line terminators (including whether the blob ends with a trailing newline), keeping
+    /// only a bounded tail/head for padding lines outside `visible_start..=visible_end`, and
+    /// tracking exact per-line completeness so callers fail closed whenever context is
+    /// insufficient.
     fn read_blob_line_window(
         &self,
         blob_oid: &str,
@@ -696,6 +680,7 @@ impl Git {
         let mut truncated = false;
 
         let flush_line = |line_no: u32,
+                          had_newline: bool,
                           buf: &mut Vec<u8>,
                           trimmed: &mut bool,
                           saw_backslash: &mut bool,
@@ -715,12 +700,12 @@ impl Git {
                     incomplete_lines.insert(line_no);
                 }
             }
-            if !ranges.is_empty() {
-                window_text.push('\n');
-            }
             let start = window_text.len();
             window_text.push_str(&String::from_utf8_lossy(buf));
             let end = window_text.len();
+            if had_newline {
+                window_text.push('\n');
+            }
             ranges.push((line_no, start, end));
             buf.clear();
             *trimmed = false;
@@ -763,6 +748,7 @@ impl Git {
                         if nl.is_some() {
                             flush_line(
                                 current_line,
+                                true,
                                 &mut line_buf,
                                 &mut line_trimmed,
                                 &mut line_saw_backslash,
@@ -779,6 +765,7 @@ impl Git {
                             line_trimmed = true;
                             flush_line(
                                 current_line,
+                                false,
                                 &mut line_buf,
                                 &mut line_trimmed,
                                 &mut line_saw_backslash,
@@ -795,6 +782,7 @@ impl Git {
                             visible_bytes_used = visible_bytes_used.saturating_add(line_buf.len());
                             flush_line(
                                 current_line,
+                                true,
                                 &mut line_buf,
                                 &mut line_trimmed,
                                 &mut line_saw_backslash,
@@ -817,6 +805,7 @@ impl Git {
                         if nl.is_some() {
                             flush_line(
                                 current_line,
+                                true,
                                 &mut line_buf,
                                 &mut line_trimmed,
                                 &mut line_saw_backslash,
@@ -850,6 +839,7 @@ impl Git {
         {
             flush_line(
                 current_line,
+                false,
                 &mut line_buf,
                 &mut line_trimmed,
                 &mut line_saw_backslash,
@@ -1653,24 +1643,6 @@ fn parse_porcelain_source_lines(decoded: &str) -> Vec<PorcelainLine> {
         }
     }
     lines
-}
-
-fn reconstruct_source_from_porcelain(
-    decoded: &str,
-    porcelain_lines: &[PorcelainLine],
-) -> (String, Vec<(u32, usize, usize)>) {
-    let mut text = String::new();
-    let mut ranges = Vec::with_capacity(porcelain_lines.len());
-    for (idx, line) in porcelain_lines.iter().enumerate() {
-        if idx > 0 {
-            text.push('\n');
-        }
-        let start = text.len();
-        text.push_str(&decoded[line.start..line.end]);
-        let end = text.len();
-        ranges.push((line.final_line, start, end));
-    }
-    (text, ranges)
 }
 
 fn map_source_spans_to_porcelain(
