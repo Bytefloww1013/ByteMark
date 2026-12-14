@@ -40,6 +40,8 @@ use plugin_api::{
     RepoListing, RepoReadError,
 };
 
+use crate::secrets::{REDACTED, Secrets, StreamEnd};
+
 /// The one environment variable that git inherits from the harness process. Nothing else passes.
 const INHERITED_ENV: &str = "PATH";
 
@@ -325,6 +327,16 @@ impl Git {
         head: &CommitId,
         cap: u64,
     ) -> Result<BoundedGitOutput, GitError> {
+        self.diff_numstat_redacted(base, head, cap, &Secrets::default())
+    }
+
+    fn diff_numstat_redacted(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        cap: u64,
+        secrets: &Secrets,
+    ) -> Result<BoundedGitOutput, GitError> {
         let merge_base = self.merge_base(base, head)?;
         let mut command = self.command();
         command
@@ -333,7 +345,7 @@ impl Git {
             .arg(merge_base.as_str())
             .arg(head.as_str());
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot compute diff statistics for the commit range"))
     }
 
@@ -345,6 +357,16 @@ impl Git {
         head: &CommitId,
         cap: u64,
     ) -> Result<BoundedGitOutput, GitError> {
+        self.diff_name_only_z_redacted(base, head, cap, &Secrets::default())
+    }
+
+    fn diff_name_only_z_redacted(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        cap: u64,
+        secrets: &Secrets,
+    ) -> Result<BoundedGitOutput, GitError> {
         let merge_base = self.merge_base(base, head)?;
         let mut command = self.command();
         command
@@ -353,7 +375,7 @@ impl Git {
             .arg(merge_base.as_str())
             .arg(head.as_str());
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot list changed files for the commit range"))
     }
 
@@ -368,6 +390,18 @@ impl Git {
         context_lines: u32,
         cap: u64,
     ) -> Result<BoundedGitOutput, GitError> {
+        self.diff_redacted(base, head, path, context_lines, cap, &Secrets::default())
+    }
+
+    fn diff_redacted(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        path: Option<&RepoPath>,
+        context_lines: u32,
+        cap: u64,
+        secrets: &Secrets,
+    ) -> Result<BoundedGitOutput, GitError> {
         let merge_base = self.merge_base(base, head)?;
         let context = context_lines.min(MAX_DIFF_CONTEXT_LINES);
         let mut command = self.command();
@@ -380,7 +414,7 @@ impl Git {
             command.arg("--").arg(path.as_str());
         }
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot compute the diff for the commit range"))
     }
 
@@ -392,6 +426,17 @@ impl Git {
         path: Option<&RepoPath>,
         max_count: u32,
         cap: u64,
+    ) -> Result<BoundedGitOutput, GitError> {
+        self.log_redacted(commit, path, max_count, cap, &Secrets::default())
+    }
+
+    fn log_redacted(
+        &self,
+        commit: &CommitId,
+        path: Option<&RepoPath>,
+        max_count: u32,
+        cap: u64,
+        secrets: &Secrets,
     ) -> Result<BoundedGitOutput, GitError> {
         let count = max_count.clamp(1, MAX_LOG_COUNT);
         let mut command = self.command();
@@ -409,7 +454,7 @@ impl Git {
             command.arg("--").arg(path.as_str());
         }
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot read the commit log for the commit"))
     }
 
@@ -457,7 +502,7 @@ impl Git {
                 }
                 ReadError::Git(err) => err,
             })?;
-        self.blame_verified(commit, path, line_range, cap)
+        self.blame_verified(commit, path, line_range, cap, &Secrets::default())
     }
 
     fn blame_verified(
@@ -466,6 +511,7 @@ impl Git {
         path: &RepoPath,
         line_range: Option<(u32, u32)>,
         cap: u64,
+        secrets: &Secrets,
     ) -> Result<BoundedGitOutput, GitError> {
         let mut command = self.command();
         command
@@ -481,7 +527,7 @@ impl Git {
         }
         command.arg(commit.as_str()).arg("--").arg(path.as_str());
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot blame the file at the commit and line range"))
     }
 }
@@ -536,12 +582,30 @@ impl Repo {
 
     /// Returns a private read-only handle restricted to regular files in the pinned PR head tree.
     pub fn head_files(&self) -> Arc<dyn RepoFiles> {
-        Arc::new(HeadTreeHandle { repo: self.clone() })
+        self.head_files_with_secrets(Secrets::default())
+    }
+
+    /// Returns a private read-only handle restricted to regular files in the pinned PR head tree,
+    /// redacting any held secrets from file contents before returning them to callers.
+    pub fn head_files_with_secrets(&self, secrets: Secrets) -> Arc<dyn RepoFiles> {
+        Arc::new(HeadTreeHandle {
+            repo: self.clone(),
+            secrets,
+        })
     }
 
     /// Returns a private read-only git history handle bound to the pinned base and head commits.
     pub fn history(&self) -> Arc<dyn RepoHistory> {
-        Arc::new(HeadHistoryHandle { repo: self.clone() })
+        self.history_with_secrets(Secrets::default())
+    }
+
+    /// Returns a private read-only git history handle bound to the pinned base and head commits,
+    /// redacting held secrets (including secrets straddling the byte cap) before cutting output.
+    pub fn history_with_secrets(&self, secrets: Secrets) -> Arc<dyn RepoHistory> {
+        Arc::new(HeadHistoryHandle {
+            repo: self.clone(),
+            secrets,
+        })
     }
 }
 
@@ -556,6 +620,23 @@ fn map_read_error(error: ReadError) -> RepoReadError {
 /// Private head-tree-only handle issued by the kernel to code-inspection tools.
 struct HeadTreeHandle {
     repo: Repo,
+    secrets: Secrets,
+}
+
+impl HeadTreeHandle {
+    fn redact_file_bytes(&self, bytes: Vec<u8>, cap: u64) -> Result<Vec<u8>, RepoReadError> {
+        if self.secrets.is_empty() {
+            return Ok(bytes);
+        }
+        let redacted = match self.secrets.redact_bytes(&bytes) {
+            std::borrow::Cow::Borrowed(_) => bytes,
+            std::borrow::Cow::Owned(redacted) => redacted,
+        };
+        if redacted.len() as u64 > cap {
+            return Err(RepoReadError::TooLarge { cap });
+        }
+        Ok(redacted)
+    }
 }
 
 impl RepoFiles for HeadTreeHandle {
@@ -575,13 +656,65 @@ impl RepoFiles for HeadTreeHandle {
     }
 
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
-        self.repo.read_head_file(path, cap).map_err(map_read_error)
+        let Some(bytes) = self
+            .repo
+            .read_head_file(path, cap)
+            .map_err(map_read_error)?
+        else {
+            return Ok(None);
+        };
+        self.redact_file_bytes(bytes, cap).map(Some)
+    }
+
+    fn read_json_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+        let Some(bytes) = self
+            .repo
+            .read_head_file(path, cap)
+            .map_err(map_read_error)?
+        else {
+            return Ok(None);
+        };
+        if self.secrets.is_empty() {
+            return Ok(Some(bytes));
+        }
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return self.redact_file_bytes(bytes, cap).map(Some);
+        };
+        let changed = self
+            .secrets
+            .redact_json_value(&mut value)
+            .map_err(RepoReadError::Git)?;
+        let raw_has_secret = self.secrets.found_in(&bytes)
+            || std::str::from_utf8(&bytes).is_ok_and(|s| self.secrets.contains_secret(s));
+        if !changed && !raw_has_secret {
+            return Ok(Some(bytes));
+        }
+        let mut out = serde_json::to_vec(&value)
+            .map_err(|_| RepoReadError::Git("cannot serialize redacted JSON".to_string()))?;
+        let out_has_secret = self.secrets.found_in(&out)
+            || std::str::from_utf8(&out).is_ok_and(|s| self.secrets.contains_secret(s));
+        if out_has_secret {
+            // Fail closed if JSON syntax around redacted values still forms a held secret.
+            let marker = format!("\"{REDACTED}\"");
+            if !self.secrets.contains_secret(&marker) {
+                out = marker.into_bytes();
+            } else if !self.secrets.contains_secret("null") {
+                out = b"null".to_vec();
+            } else {
+                out.clear();
+            }
+        }
+        if out.len() as u64 > cap {
+            return Err(RepoReadError::TooLarge { cap });
+        }
+        Ok(Some(out))
     }
 }
 
 /// Private git history handle issued by the kernel to history tools and context packs.
 struct HeadHistoryHandle {
     repo: Repo,
+    secrets: Secrets,
 }
 
 impl RepoHistory for HeadHistoryHandle {
@@ -604,14 +737,14 @@ impl RepoHistory for HeadHistoryHandle {
     fn diff_numstat(&self, cap: u64) -> Result<BoundedGitOutput, RepoReadError> {
         self.repo
             .git
-            .diff_numstat(&self.repo.base, &self.repo.head, cap)
+            .diff_numstat_redacted(&self.repo.base, &self.repo.head, cap, &self.secrets)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 
     fn diff_name_only_z(&self, cap: u64) -> Result<Option<BoundedGitOutput>, RepoReadError> {
         self.repo
             .git
-            .diff_name_only_z(&self.repo.base, &self.repo.head, cap)
+            .diff_name_only_z_redacted(&self.repo.base, &self.repo.head, cap, &self.secrets)
             .map(Some)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
@@ -624,7 +757,14 @@ impl RepoHistory for HeadHistoryHandle {
     ) -> Result<BoundedGitOutput, RepoReadError> {
         self.repo
             .git
-            .diff(&self.repo.base, &self.repo.head, path, context_lines, cap)
+            .diff_redacted(
+                &self.repo.base,
+                &self.repo.head,
+                path,
+                context_lines,
+                cap,
+                &self.secrets,
+            )
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 
@@ -636,7 +776,7 @@ impl RepoHistory for HeadHistoryHandle {
     ) -> Result<BoundedGitOutput, RepoReadError> {
         self.repo
             .git
-            .log(&self.repo.head, path, max_count, cap)
+            .log_redacted(&self.repo.head, path, max_count, cap, &self.secrets)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 
@@ -652,7 +792,7 @@ impl RepoHistory for HeadHistoryHandle {
             .map_err(map_read_error)?;
         self.repo
             .git
-            .blame_verified(&self.repo.head, path, line_range, cap)
+            .blame_verified(&self.repo.head, path, line_range, cap, &self.secrets)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 }
@@ -973,59 +1113,34 @@ fn run_bounded(mut command: Command, cap: usize) -> Result<(Vec<u8>, bool), ()> 
     }
 }
 
-/// Runs `command` and reads up to `cap + 1` bytes of standard output. On overflow, kills the
-/// child, keeps the first `cap` bytes trimmed to a valid UTF-8 boundary, and reports
-/// `truncated = true`. Standard error is discarded.
-fn run_capped(command: Command, cap: usize) -> Result<BoundedGitOutput, ()> {
-    let (bytes, raw_truncated) = run_bounded(command, cap)?;
-    Ok(bounded_utf8_from_bytes(bytes, raw_truncated, cap))
+/// Runs `command`, reads up to `secrets.capture_read_cap(cap)` bytes so any held secret that
+/// starts before `cap` is fully visible, and finalizes the output through the kernel's unified
+/// bounded redaction policy. Standard error is discarded.
+fn run_capped_redacted(
+    command: Command,
+    cap: usize,
+    secrets: &Secrets,
+) -> Result<BoundedGitOutput, ()> {
+    let read_cap = secrets.capture_read_cap(cap);
+    let (bytes, more_beyond_read_cap) = run_bounded(command, read_cap)?;
+    let stream_end = if more_beyond_read_cap {
+        StreamEnd::Truncated
+    } else {
+        StreamEnd::Complete
+    };
+    let finalized = secrets.finalize_bounded_bytes(&bytes, cap, stream_end);
+    Ok(BoundedGitOutput::new(finalized.text, finalized.truncated))
 }
 
-/// Converts raw bytes to a UTF-8 string, trimming any incomplete trailing UTF-8 sequence caused
-/// by cutting at a byte cap before lossy decoding.
-fn bytes_to_bounded_utf8(mut bytes: Vec<u8>, truncated: bool) -> String {
-    if truncated {
-        trim_incomplete_utf8_tail(&mut bytes);
-    }
-    match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    }
-}
-
-/// Decodes git's output and bounds the decoded text to `cap` bytes: lossy decoding can grow
-/// the text past the raw cap. Reports either kind of truncation.
+#[cfg(test)]
 fn bounded_utf8_from_bytes(bytes: Vec<u8>, raw_truncated: bool, cap: usize) -> BoundedGitOutput {
-    let mut text = bytes_to_bounded_utf8(bytes, raw_truncated);
-    let bytes_cut = crate::secrets::bound_text(&mut text, cap);
-    BoundedGitOutput::new(text, raw_truncated || bytes_cut > 0)
-}
-
-/// Drops at most 3 trailing bytes if they form an incomplete UTF-8 scalar value.
-fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
-    let len = bytes.len();
-    let start = len.saturating_sub(3);
-    for i in (start..len).rev() {
-        let b = bytes[i];
-        if (b & 0b1100_0000) == 0b1000_0000 {
-            continue;
-        }
-        let expected = if b < 0x80 {
-            1
-        } else if (b & 0b1110_0000) == 0b1100_0000 {
-            2
-        } else if (b & 0b1111_0000) == 0b1110_0000 {
-            3
-        } else if (b & 0b1111_1000) == 0b1111_0000 {
-            4
-        } else {
-            return;
-        };
-        if len - i < expected {
-            bytes.truncate(i);
-        }
-        return;
-    }
+    let stream_end = if raw_truncated {
+        StreamEnd::Truncated
+    } else {
+        StreamEnd::Complete
+    };
+    let finalized = Secrets::default().finalize_bounded_bytes(&bytes, cap, stream_end);
+    BoundedGitOutput::new(finalized.text, finalized.truncated)
 }
 
 fn path_from_line(out: &[u8]) -> Option<PathBuf> {

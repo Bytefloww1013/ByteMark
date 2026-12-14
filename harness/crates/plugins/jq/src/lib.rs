@@ -16,8 +16,8 @@ use jaq_core::native::{Fun, bome, run as native_run, unary, v};
 use jaq_core::{Compiler, Ctx, DataT, Error, Exn, ValR, ValT, ValX, Vars, data, path, val};
 use jaq_json::{Num, Val, read, write};
 use plugin_api::{
-    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
-    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
+    API_VERSION, BoxFuture, Effect, Manifest, OutputRedactor, Plugin, PluginError, RepoPath,
+    RepoReadError, Tool, ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -129,7 +129,7 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         ));
     }
 
-    let bytes = match repo.read_file(&path, MAX_BLOB_BYTES) {
+    let bytes = match repo.read_json_file(&path, MAX_BLOB_BYTES) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
             return ToolOutput::error(format!("file `{path}` was not found in the PR head tree"));
@@ -147,7 +147,13 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         Err(err) => return ToolOutput::error(format!("cannot read `{path}`: {err}")),
     };
 
-    match eval_jq(&bytes, &args.filter, max_outputs, ctx.output_bound()) {
+    match eval_jq(
+        &bytes,
+        &args.filter,
+        max_outputs,
+        ctx.output_bound(),
+        ctx.output_redactor(),
+    ) {
         Ok(text) => ToolOutput::ok(text),
         Err(message) => ToolOutput::error(message),
     }
@@ -1209,6 +1215,7 @@ fn eval_jq(
     filter_src: &str,
     max_outputs: usize,
     output_bound: u64,
+    redactor: Option<&dyn OutputRedactor>,
 ) -> Result<String, String> {
     check_no_recursive_user_defs(filter_src)?;
 
@@ -1254,17 +1261,21 @@ fn eval_jq(
         })?;
 
     // Allow slightly more than the kernel bound so the kernel records exact `bytes_cut` when the
-    // formatted result exceeds the bound, while still preventing unbounded memory allocation.
+    // formatted result exceeds the bound, while still preventing unbounded memory allocation. When
+    // the kernel supplies an `OutputRedactor`, add its lookahead margin so secrets straddling
+    // `collect_cap` are redacted before any truncation.
     let collect_cap = usize::try_from(output_bound)
         .unwrap_or(MAX_COLLECT_BYTES_CAP)
         .saturating_add(KERNEL_OVERFLOW_MARGIN)
         .min(MAX_COLLECT_BYTES_CAP);
     let plugin_cap_below_bound = (collect_cap as u64) <= output_bound;
+    let lookahead = redactor.map_or(0, OutputRedactor::lookahead_bytes);
+    let writer_cap = collect_cap.saturating_add(lookahead);
 
     let _guard = BudgetGuard::install(Instant::now() + MAX_EVAL_TIME);
     let ctx = Ctx::<data::JustLut<BoundedVal>>::new(&filter.lut, Vars::new([]));
     let pp = write::Pp::default();
-    let mut writer = BoundedWriter::new(collect_cap);
+    let mut writer = BoundedWriter::new(writer_cap);
     let mut iter = filter.id.run((ctx, BoundedVal(input)));
     let mut count = 0usize;
     let mut reached_limit = false;
@@ -1307,14 +1318,22 @@ fn eval_jq(
     if let Some(err) = budget_exceeded() {
         return Err(err.message());
     }
-    if writer.hit_cap && plugin_cap_below_bound {
+    let (mut out, truncated) = match redactor {
+        Some(redactor) => {
+            let finalized = redactor.finalize_bounded(&writer.buf, collect_cap, writer.hit_cap);
+            (finalized.text, writer.hit_cap || finalized.truncated)
+        }
+        None => (
+            String::from_utf8_lossy(&writer.buf).into_owned(),
+            writer.hit_cap,
+        ),
+    };
+    if truncated && plugin_cap_below_bound {
         return Err(format!(
             "jq output exceeded the {MAX_COLLECT_BYTES_CAP}-byte plugin collection cap"
         ));
     }
-
-    let mut out = String::from_utf8_lossy(&writer.buf).into_owned();
-    if reached_limit && !writer.hit_cap {
+    if reached_limit && !truncated {
         if !out.is_empty() {
             out.push('\n');
         }

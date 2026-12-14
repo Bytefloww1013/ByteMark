@@ -651,3 +651,118 @@ fn run_started_lists_the_grants_that_the_host_was_given() {
         serde_json::json!(["grants.env-allowlist.RUST_LOG"])
     );
 }
+
+#[test]
+fn issue_83_tool_bound_and_event_truncation_redact_before_cutting() {
+    use std::collections::BTreeMap;
+
+    use plugin_api::{Tool, ToolCtx, ToolDefinition, ToolOutput};
+
+    struct PayloadTool {
+        manifest: Manifest,
+        payload: String,
+    }
+    impl Plugin for PayloadTool {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Tool for PayloadTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new("payload", "Returns a fixed payload", "{}")
+        }
+        fn call<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            _call: &'a ToolCall,
+        ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
+            let payload = self.payload.clone();
+            Box::pin(async move { Ok(ToolOutput::ok(payload)) })
+        }
+    }
+
+    let big_secret = format!("planted-{}", "Q".repeat(7_000));
+    let normal_secret = "sk-normal-secret-value-1234567890".to_string();
+
+    for (label, secret) in [("big-7008", big_secret), ("normal", normal_secret)] {
+        // Test both tool output bound truncation (small bound = 128) and event text limit
+        // truncation (EVENT_TEXT_LIMIT_BYTES = 4096) at 1-byte, 8-byte, and half-length offsets.
+        for (mode, cap, tool_bound) in [
+            ("tool-bound", 128usize, 128u64),
+            ("event-limit", EVENT_TEXT_LIMIT_BYTES, 64_000u64),
+        ] {
+            for cut_into in [1usize, 8, secret.len() / 2] {
+                let prefix_len = cap.saturating_sub(cut_into);
+                let payload = format!("{}{secret}-tail", "a".repeat(prefix_len));
+                let (registered, seen) = observer("full", Level::Full, Mode::Record);
+                let reviews = Arc::new(Mutex::new(Vec::new()));
+                let host = Host::load(vec![
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::Provider(Box::new(Scripted {
+                            manifest: Manifest::new("scripted", API_VERSION, []),
+                            turns: Mutex::new(
+                                vec![
+                                    Ok(Response::new("").with_tool_calls(vec![ToolCall::new(
+                                        "c1", "payload", "{}",
+                                    )])),
+                                    Ok(Response::new(answer("Short."))),
+                                ]
+                                .into(),
+                            ),
+                        })),
+                    ),
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::Tool(Box::new(PayloadTool {
+                            manifest: Manifest::new("payload", API_VERSION, []),
+                            payload,
+                        })),
+                    ),
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::Sink(Box::new(Keep(
+                            Arc::clone(&reviews),
+                            Manifest::new("keep", API_VERSION, []),
+                        ))),
+                    ),
+                    registered,
+                ])
+                .unwrap()
+                .with_secrets(Secrets::new([secret.clone()]))
+                .with_output_bounds(BTreeMap::from([("payload".to_string(), tool_bound)]));
+
+                host.review("scripted", &Request::new("review"), Path::new("unused"))
+                    .unwrap();
+
+                let events = json(&seen);
+                let tool_event = events
+                    .iter()
+                    .find(|e| e["event"] == "tool_result" && e["call"] == "c1")
+                    .expect("tool_result event");
+                let text = tool_event["result"].as_str().unwrap();
+                assert_eq!(
+                    &text[..prefix_len],
+                    &"a".repeat(prefix_len),
+                    "{label}/{mode} cut={cut_into}"
+                );
+                let after = &text[prefix_len..];
+                assert!(
+                    !after.starts_with(&secret[..1]),
+                    "{label}/{mode} cut={cut_into}: leaked secret prefix in `{after}`"
+                );
+                if cut_into >= REDACTED.len() {
+                    assert!(
+                        after.starts_with(REDACTED),
+                        "{label}/{mode} cut={cut_into}: expected [REDACTED], got `{after}`"
+                    );
+                } else {
+                    assert!(
+                        after.starts_with(&REDACTED[..cut_into]),
+                        "{label}/{mode} cut={cut_into}: expected REDACTED prefix, got `{after}`"
+                    );
+                }
+            }
+        }
+    }
+}

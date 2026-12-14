@@ -27,6 +27,8 @@ const FINAL_ANSWER: &str = "## Summary\nChecked.\n\n```opencode-review-result\n{
 struct Run {
     output: Output,
     events: Vec<Value>,
+    requests: Vec<Value>,
+    out_dir: PathBuf,
 }
 
 impl Run {
@@ -67,6 +69,7 @@ fn run_script(
     fs::write(&script_path, script.to_string()).unwrap();
     let out = dir.join("out");
     let events_path = dir.join("events.jsonl");
+    let requests_path = dir.join("requests.jsonl");
 
     let mut cmd = Command::new(BIN);
     cmd.arg("--out-dir")
@@ -75,6 +78,8 @@ fn run_script(
         .arg(&script_path)
         .arg("--fake-events")
         .arg(&events_path)
+        .arg("--fake-requests")
+        .arg(&requests_path)
         .args(extra_args)
         .envs(env.iter().copied());
     if let Some(yaml) = operator_yaml {
@@ -88,7 +93,17 @@ fn run_script(
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    Run { output, events }
+    let requests = fs::read_to_string(&requests_path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    Run {
+        output,
+        events,
+        requests,
+        out_dir: out,
+    }
 }
 
 fn fixtures_dir() -> PathBuf {
@@ -696,4 +711,388 @@ fn each_registered_tool_takes_the_shared_ceiling_and_rejects_one_more() {
     // The kernel returned all 20 context lines on each side of line 31.
     let diff = run.by_call("c0")["result"].as_str().unwrap();
     assert!(diff.contains("@@ -11,41 +11,41 @@"), "{diff}");
+}
+
+#[test]
+fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+
+    // 7,008-byte dummy secret (`PLANTED-` + 7,000 `Q`s), matching issue #83 and H2's `\u0050`.
+    let big_key = format!("PLANTED-{}", "Q".repeat(7_000));
+    let big_prefix = "PLANTED-Q";
+    // Long filename-safe secret (171 bytes) so `zzz_{path_key}.txt` straddles `pr-context`'s real
+    // ~16 KiB stats cap cleanly.
+    let path_key = format!("pathsecret-{}", "Z".repeat(160));
+    let path_prefix = "pathsecret-ZZZ";
+    // Multi-line secret to verify H4 (`git diff`) and M1a (`read`/`grep` line boundaries).
+    let multiline_key = "FIRST_TOKEN_123\nSECOND_TOKEN_456";
+    let multiline_first = "FIRST_TOKEN_123";
+    let multiline_second = "SECOND_TOKEN_456";
+
+    let base = commit(
+        &repo,
+        &[
+            ("diff_target.txt", Some("base\n")),
+            ("blame_target.txt", Some("base\n")),
+            ("read_target.txt", Some("base\n")),
+        ],
+        "base",
+    );
+
+    // `git log` lists newest commits first. Put two 7,008-byte copies and ~2,500 bytes of filler
+    // ahead of a third 7,008-byte copy so the third copy straddles `git-log`'s 20,480-byte read
+    // cap (`16,384 + 4,096`). After redaction, the whole output is ~3 KiB, which fits inside the
+    // 4,096-byte event text limit so we can inspect the entire output including the cut tail.
+    commit(&repo, &[("log_1.txt", Some("1\n"))], &big_key);
+    commit(
+        &repo,
+        &[("log_2.txt", Some("2\n"))],
+        &format!("middle-{}", "m".repeat(2_500)),
+    );
+    commit(&repo, &[("log_3.txt", Some("3\n"))], &big_key);
+    commit(&repo, &[("log_4.txt", Some("4\n"))], &big_key);
+
+    // `diff_target.txt`: two 7,008-byte copies plus ~2,500 bytes of filler followed by a third
+    // 7,008-byte copy so the third copy straddles `diff`'s 20,480-byte read cap; redaction
+    // shrinks the output to ~3 KiB so the full output including the cut tail is visible in events.
+    let diff_pad = format!("{}\n", "d".repeat(99)).repeat(25); // 2,500 bytes
+    let diff_body = format!("{big_key}\n{big_key}\n{diff_pad}{big_key}\n");
+
+    // `blame_target.txt`: 19 lines of `big_key` (~7,058 porcelain bytes per line) so line 19
+    // genuinely straddles `git-blame`'s real porcelain cap (`8 * 16_384 = 131_072` bytes), while
+    // post-redaction formatted output (~855 bytes) fits cleanly inside tool and event bounds.
+    let blame_body = format!("{big_key}\n").repeat(19);
+
+    // `read_target.txt`: multiline secret on lines 1-2, `REAL_LINE_3` on line 3, `big_key` on line 4.
+    let read_body = format!("{multiline_key}\nREAL_LINE_3\n{big_key}\n");
+
+    // JSON files for H2 (`\u0050`-escaped, literal, and jq-synthesized `.a + .b`).
+    let escaped_json = format!(r#"{{"key":"\u0050{}"}}"#, &big_key[1..]);
+    let literal_json = format!(r#"{{"key":"{big_key}"}}"#);
+    let parts_json = format!(r#"{{"a":"PLANTED-","b":"{}"}}"#, "Q".repeat(7_000));
+
+    // Calibrate filler filenames for `pr-context` (`stats_cap` ≈ `16_384 - header_bytes`, ~15,960
+    // bytes) so `zzz_{path_key}.txt` genuinely straddles the real `diff --numstat` cap.
+    let mut pr_files: Vec<(String, String)> = Vec::new();
+    for i in 0..197 {
+        pr_files.push((
+            format!("dir_{i:03}_{}/file.txt", "p".repeat(58)),
+            format!("v{i}\n"),
+        ));
+    }
+    pr_files.push((format!("zzz_{path_key}.txt"), "secret-name\n".to_string()));
+
+    let mut head_entries: Vec<(&str, Option<&str>)> = vec![
+        ("diff_target.txt", Some(&diff_body)),
+        ("blame_target.txt", Some(&blame_body)),
+        ("read_target.txt", Some(&read_body)),
+        ("key.json", Some(&escaped_json)),
+        ("literal.json", Some(&literal_json)),
+        ("parts.json", Some(&parts_json)),
+    ];
+    for (name, content) in &pr_files {
+        head_entries.push((name.as_str(), Some(content.as_str())));
+    }
+    let head = commit(&repo, &head_entries, "head with planted secrets");
+
+    // M3 calibration assertions: verify from raw git outputs that secrets actually straddle the
+    // real kernel read caps of `diff` (20,480), `git-log` (20,480), and `git-blame` (131,072).
+    let assert_straddles = |reader: &str, raw: &str, needle: &str, cap: usize| {
+        let mut from = 0;
+        let mut crossed = false;
+        while let Some(found) = raw[from..].find(needle) {
+            let start = from + found;
+            let end = start + needle.len();
+            if start < cap && end > cap {
+                crossed = true;
+                break;
+            }
+            from = start + 1;
+        }
+        assert!(
+            crossed,
+            "{reader} fixture did not straddle real cap {cap} (raw len={})",
+            raw.len()
+        );
+    };
+
+    let raw_diff = git(
+        &repo,
+        &["diff", "-p", "-U3", &base, &head, "--", "diff_target.txt"],
+    );
+    assert_straddles("diff", &raw_diff, &big_key, 16_384 + 4_096);
+
+    let raw_log = git(
+        &repo,
+        &["log", "-n", "10", "--format=%H %aI %an | %s", &head],
+    );
+    assert_straddles("git-log", &raw_log, &big_key, 16_384 + 4_096);
+
+    let raw_blame = git(
+        &repo,
+        &["blame", "--porcelain", &head, "--", "blame_target.txt"],
+    );
+    assert_straddles("git-blame", &raw_blame, &big_key, 16_384 * 8);
+
+    let raw_numstat = git(&repo, &["diff", "--numstat", &base, &head]);
+
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-diff", "tool": "diff", "arguments": r#"{"path":"diff_target.txt"}"#},
+                    {"id": "c-diff-multi", "tool": "diff", "arguments": r#"{"path":"read_target.txt"}"#},
+                    {"id": "c-log", "tool": "git-log", "arguments": r#"{"max_count":10}"#},
+                    {"id": "c-blame", "tool": "git-blame", "arguments": r#"{"path":"blame_target.txt"}"#},
+                    {"id": "c-read-line2", "tool": "read", "arguments": r#"{"path":"read_target.txt","offset":2,"limit":1}"#},
+                    {"id": "c-read-line3", "tool": "read", "arguments": r#"{"path":"read_target.txt","offset":3,"limit":1}"#},
+                    {"id": "c-grep", "tool": "grep", "arguments": r#"{"pattern":"REAL_LINE_3","path":"read_target.txt"}"#},
+                    {"id": "c-jq-escaped", "tool": "jq", "arguments": r#"{"path":"key.json","filter":".key"}"#},
+                    {"id": "c-jq-literal", "tool": "jq", "arguments": r#"{"path":"literal.json","filter":".key"}"#},
+                    {"id": "c-jq-synth", "tool": "jq", "arguments": r#"{"path":"parts.json","filter":".a + .b"}"#}
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+
+    let operator_yaml = "version: 1\nsettings:\n  output-bounds:\n    jq: 128\n";
+
+    let run = run_script(
+        &root,
+        "issue-83-redaction-cap",
+        &script,
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head,
+            "--github-fixture",
+            fixtures_dir().to_str().unwrap(),
+        ],
+        Some(operator_yaml),
+        &[
+            ("BYTEMARK_FAKE_PROVIDER_KEY", &big_key),
+            ("GH_TOKEN", &path_key),
+            ("GITHUB_TOKEN", multiline_key),
+        ],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+
+    // Confirm `pr-context`'s real `stats_cap` was genuinely straddled by `path_key` and inspect
+    // the packed prompt itself in recorded turn-1 request.
+    assert!(
+        run.requests.len() >= 2,
+        "expected prompt + tool-result requests: {:?}",
+        run.requests
+    );
+    let packed_prompt = run.requests[0]["prompt"].as_str().unwrap();
+    let header_end = packed_prompt
+        .find("diff_stats:")
+        .expect("packed prompt must contain pr-context diff_stats");
+    let header_block = &packed_prompt[..header_end];
+    let header_bytes: usize = header_block
+        .lines()
+        .map(|l| l.len() + 1)
+        .sum::<usize>()
+        .saturating_add(64);
+    let actual_stats_cap = 16_384usize.saturating_sub(header_bytes).max(256);
+    assert_straddles("pr-context", &raw_numstat, &path_key, actual_stats_cap);
+    assert!(
+        packed_prompt.contains("[diff_stats truncated at kernel cap]"),
+        "expected pr-context truncation marker in packed prompt"
+    );
+    assert!(
+        packed_prompt.contains("[REDACTED]") || packed_prompt.contains("[RE"),
+        "expected redacted stats tail in packed prompt"
+    );
+
+    // Every serialized event AND every recorded provider request (packed prompt + tool outcomes)
+    // must contain NO prefix of any planted secret.
+    let forbidden = [big_prefix, path_prefix, multiline_first, multiline_second];
+    for event in &run.events {
+        let serialized = event.to_string();
+        for prefix in forbidden {
+            assert!(
+                !serialized.contains(prefix),
+                "leaked secret prefix `{prefix}` in event: {serialized}"
+            );
+        }
+    }
+    for req in &run.requests {
+        let serialized = req.to_string();
+        for prefix in forbidden {
+            assert!(
+                !serialized.contains(prefix),
+                "leaked secret prefix `{prefix}` in request: {serialized}"
+            );
+        }
+    }
+
+    // Positive assertions across every reader including `git-blame`, multiline `diff`, `read`,
+    // `grep`, and `jq` (escaped, literal, synthesized).
+    for call in [
+        "c-diff",
+        "c-diff-multi",
+        "c-log",
+        "c-blame",
+        "c-read-line2",
+        "c-jq-escaped",
+        "c-jq-literal",
+        "c-jq-synth",
+    ] {
+        let result = run.by_call(call);
+        assert_eq!(result["status"], "ok", "{call}: {result}");
+        let text = result["result"].as_str().unwrap();
+        assert!(text.contains("[REDACTED]"), "{call}: {text}");
+    }
+
+    // `git-blame` hit the real porcelain cap and returned redacted lines with truncation marker.
+    let blame_text = run.by_call("c-blame")["result"].as_str().unwrap();
+    assert!(
+        blame_text.contains("[git-blame output truncated at kernel cap]"),
+        "c-blame: {blame_text}"
+    );
+
+    // H4: multiline secret in `diff` redacted both `+` lines cleanly.
+    let diff_multi = run.by_call("c-diff-multi")["result"].as_str().unwrap();
+    assert!(
+        diff_multi.contains("+[REDACTED]\n+[REDACTED]\n+REAL_LINE_3"),
+        "c-diff-multi: {diff_multi}"
+    );
+
+    // M1a: line numbers preserved in `read` and `grep`.
+    assert_eq!(
+        run.by_call("c-read-line2")["result"].as_str().unwrap(),
+        "2: [REDACTED]\n[showing lines 2-2 of 4; next offset: 3]"
+    );
+    assert_eq!(
+        run.by_call("c-read-line3")["result"].as_str().unwrap(),
+        "3: REAL_LINE_3\n[showing lines 3-3 of 4; next offset: 4]"
+    );
+    assert_eq!(
+        run.by_call("c-grep")["result"].as_str().unwrap(),
+        "read_target.txt:3: REAL_LINE_3"
+    );
+
+    // H2: `jq` at 128-byte bound returned exact redacted output, never truncated secret prefixes.
+    for call in ["c-jq-escaped", "c-jq-literal"] {
+        assert_eq!(
+            run.by_call(call)["result"].as_str().unwrap(),
+            "\"[REDACTED]\"",
+            "{call}"
+        );
+    }
+    // Synthesized `.a + .b` (7,010 raw bytes) straddled `jq`'s internal 4,224-byte collection
+    // cap; `OutputRedactor` redacted the straddling secret without admitting lookahead bytes past
+    // `collect_cap`.
+    assert_eq!(
+        run.by_call("c-jq-synth")["result"].as_str().unwrap(),
+        "\"[REDACTED]"
+    );
+}
+
+#[test]
+fn issue_83_in_diff_and_jq_preserve_contracts_when_tokens_match_paths_or_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+
+    let base = commit(&repo, &[("base.txt", Some("base\n"))], "base");
+    let head = commit(
+        &repo,
+        &[
+            ("123456.txt", Some("new line\n")),
+            ("data.json", Some(r#"{"key":123456,"ok":true}"#)),
+        ],
+        "head",
+    );
+
+    let answer_with_finding = "## Summary\nChecked.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": [{\"id\": \"F1\", \"file\": \"123456.txt\", \"line\": 1, \"severity\": \"low\", \"title\": \"In diff\", \"summary\": \"On changed line.\"}]}\n```\n";
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-diff", "tool": "diff", "arguments": r#"{"path":"123456.txt"}"#},
+                    {"id": "c-jq-ok", "tool": "jq", "arguments": r#"{"path":"data.json","filter":".ok"}"#},
+                    {"id": "c-jq-key", "tool": "jq", "arguments": r#"{"path":"data.json","filter":".key"}"#}
+                ]
+            },
+            {"text": answer_with_finding}
+        ]
+    });
+
+    let fixtures = fixtures_dir();
+    let args = [
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--github-fixture",
+        fixtures.to_str().unwrap(),
+    ];
+
+    let matching = run_script(
+        &root,
+        "matching-token",
+        &script,
+        &args,
+        None,
+        &[("GITHUB_TOKEN", "123456")],
+    );
+    assert_eq!(matching.code(), Some(0), "{}", matching.stderr());
+
+    let control = run_script(
+        &root,
+        "control-token",
+        &script,
+        &args,
+        None,
+        &[("GITHUB_TOKEN", "unrelated-control-token")],
+    );
+    assert_eq!(control.code(), Some(0), "{}", control.stderr());
+
+    // H1: `in-diff` keeps the exact same finding on `123456.txt` line 1 with and without a
+    // matching credential.
+    let matching_result: Value =
+        serde_json::from_str(&fs::read_to_string(matching.out_dir.join("result.json")).unwrap())
+            .unwrap();
+    let control_result: Value =
+        serde_json::from_str(&fs::read_to_string(control.out_dir.join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        matching_result["findings"], control_result["findings"],
+        "H1 regression: matching token changed in-diff membership"
+    );
+    assert_eq!(matching_result["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(matching_result["findings"][0]["file"], "123456.txt");
+
+    // Display outputs (`diff`, `pr-context` in packed prompt) still redact `123456`.
+    let diff_out = matching.by_call("c-diff")["result"].as_str().unwrap();
+    assert!(
+        !diff_out.contains("123456"),
+        "diff leaked token: {diff_out}"
+    );
+    assert!(diff_out.contains("[REDACTED]"), "diff: {diff_out}");
+    let prompt = matching.requests[0]["prompt"].as_str().unwrap();
+    assert!(
+        !prompt.contains("123456"),
+        "packed prompt leaked token: {prompt}"
+    );
+    assert!(prompt.contains("[REDACTED]"), "prompt: {prompt}");
+
+    // M1c: `jq` querying `.ok` succeeds on `{"key":123456,"ok":true}` while `.key` is redacted.
+    assert_eq!(matching.by_call("c-jq-ok")["status"], "ok");
+    assert_eq!(matching.by_call("c-jq-ok")["result"], "true");
+    assert_eq!(matching.by_call("c-jq-key")["status"], "ok");
+    assert_eq!(matching.by_call("c-jq-key")["result"], "\"[REDACTED]\"");
+    assert_eq!(control.by_call("c-jq-ok")["result"], "true");
 }

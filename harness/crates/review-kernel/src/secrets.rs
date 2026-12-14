@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use plugin_api::{Finding, Review, ReviewResult};
+use plugin_api::{BoundedGitOutput, Finding, OutputRedactor, Review, ReviewResult};
 
 use crate::config::escape;
 
@@ -19,12 +19,45 @@ const MAX_JSON_DECODE_DEPTH: usize = 16;
 /// Maximum candidate keys tried per suffix family when resolving colliding redacted JSON keys.
 const MAX_KEY_ALLOCATION_ATTEMPTS: usize = 1024;
 
+/// Minimum byte length for registering an individual line component of a multiline secret as a
+/// standalone match value. Shorter lines (or any line that is a substring of [`REDACTED`]) are
+/// matched only as part of the full or decorated multiline sequence so they cannot collide with
+/// `[REDACTED]` or erase unrelated content.
+const MIN_STANDALONE_MULTILINE_LINE_LEN: usize = 8;
+
+/// How a bounded byte stream ended before redaction and UTF-8 finalization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// The producer exited and reached EOF without hitting the capture read cap.
+    Complete,
+    /// The reader stopped at its capture read cap (with lookahead bytes past `raw_cap` when
+    /// available).
+    Truncated,
+    /// The producer terminated abruptly (for example, killed on timeout or signal) before
+    /// reaching EOF, so unwritten bytes that would complete a held secret at the end of the
+    /// buffer may be missing.
+    Incomplete,
+}
+
+/// Redacted, bounded UTF-8 text produced by [`Secrets::finalize_bounded_bytes`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundedRedactedText {
+    pub text: String,
+    /// True when the raw stream exceeded `raw_cap`, hit the capture cap, or post-decode bounding
+    /// cut bytes.
+    pub truncated: bool,
+}
+
 /// The secret values that the kernel holds, such as provider keys and the GitHub token. Only the
 /// kernel holds them: no plugin context carries one.
 #[derive(Clone, Default)]
 pub struct Secrets {
     // Longest first, and without duplicates.
     values: Vec<String>,
+    // Multiline secrets split into line components (preserving blank lines as `""`) for matching
+    // raw and Git-decorated multiline sequences without registering short/marker-colliding lines
+    // standalone.
+    multiline_secrets: Vec<Vec<String>>,
     // One of `values`. The kernel's GitHub reader is built from the store, so it can only send a
     // token that the store also removes from text.
     github: Option<GitHubCredential>,
@@ -86,6 +119,24 @@ impl Secrets {
             if let Some(json_escaped) = json_string_interior(&value) {
                 self.values.push(json_escaped);
             }
+            if value.contains(['\n', '\r']) {
+                let lines = split_secret_lines(&value);
+                if lines.len() >= 2 && lines.iter().any(|l| !l.is_empty()) {
+                    for line in &lines {
+                        if line.len() >= MIN_STANDALONE_MULTILINE_LINE_LEN
+                            && !REDACTED.contains(line.as_str())
+                        {
+                            if let Some(json_escaped) = json_string_interior(line) {
+                                self.values.push(json_escaped);
+                            }
+                            self.values.push(line.clone());
+                        }
+                    }
+                    if !self.multiline_secrets.contains(&lines) {
+                        self.multiline_secrets.push(lines);
+                    }
+                }
+            }
             self.values.push(value);
         }
         self.values.sort_unstable();
@@ -94,11 +145,53 @@ impl Secrets {
         self.values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     }
 
-    /// Whether `bytes` contain any held value, compared byte for byte.
+    /// Whether the store holds no secret values.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// The byte length of the longest held secret, or `0` when the store is empty.
+    pub fn max_secret_len(&self) -> usize {
+        self.values.first().map_or(0, String::len)
+    }
+
+    /// How many raw bytes a bounded reader should capture so any held secret starting before
+    /// `raw_cap` (including secrets formed by lossy UTF-8 replacement characters, Git-decorated
+    /// multiline secrets, or secrets split across a multibyte scalar) is visible in the lookahead
+    /// window.
+    pub fn capture_read_cap(&self, raw_cap: usize) -> usize {
+        if self.values.is_empty() {
+            raw_cap
+        } else {
+            // Every invalid UTF-8 maximal subpart is 1..=3 raw bytes and decodes to 3 UTF-8 bytes
+            // (U+FFFD), so raw length is always <= decoded length. Adding 3 extra bytes covers a
+            // 4-byte UTF-8 scalar split at the far lookahead boundary.
+            let max_len = self
+                .max_secret_len()
+                .max(self.max_multiline_decorated_len());
+            raw_cap.saturating_add(max_len).saturating_add(3)
+        }
+    }
+
+    fn max_multiline_decorated_len(&self) -> usize {
+        self.multiline_secrets
+            .iter()
+            .map(|lines| {
+                let content: usize = lines.iter().map(String::len).sum();
+                // Up to `\r\n` (2 bytes) + 4-space decoration (4 bytes) per line break.
+                content.saturating_add(lines.len().saturating_sub(1).saturating_mul(6))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether `bytes` contain any held value or decorated multiline secret, compared byte for
+    /// byte.
     pub(crate) fn found_in(&self, bytes: &[u8]) -> bool {
         self.values
             .iter()
             .any(|value| contains_bytes(bytes, value.as_bytes()))
+            || !self.find_multiline_spans(bytes).is_empty()
     }
 
     /// Binds a credential value to an operator-configured `https://` origin and registers both the
@@ -133,7 +226,8 @@ impl Secrets {
 
     /// `text` with every secret value replaced by [`REDACTED`].
     ///
-    /// Every match is found in the original text, and overlapping matches become one marker. The
+    /// Every match is found in the original text (literal, Git-decorated multiline, and through
+    /// bounded JSON escape encoding/decoding), and overlapping matches become one marker. The
     /// marker and the text around it can still form a held value, as with a value inside the
     /// marker or a value that ends where another begins. The result is checked, and when it
     /// still holds a value, the whole text is cleared to an empty string.
@@ -156,7 +250,7 @@ impl Secrets {
         Cow::Owned(redacted)
     }
 
-    fn contains_secret(&self, text: &str) -> bool {
+    pub(crate) fn contains_secret(&self, text: &str) -> bool {
         if self.values.is_empty() {
             return false;
         }
@@ -164,6 +258,7 @@ impl Secrets {
             .values
             .iter()
             .any(|value| text.contains(value.as_str()))
+            || !self.find_multiline_spans(text.as_bytes()).is_empty()
         {
             return true;
         }
@@ -276,40 +371,81 @@ impl Secrets {
         }
     }
 
-    fn redact_json_value(&self, value: &mut serde_json::Value) -> Result<(), String> {
+    /// Redacts every held secret inside a parsed JSON document in place while keeping valid JSON
+    /// syntax: strings and object keys are redacted in place (allocating deterministic unique
+    /// secret-free names on key collision rather than overwriting existing entries), and matching
+    /// numbers, booleans, or `null` tokens become JSON strings containing the redacted value.
+    ///
+    /// Returns `Ok(true)` if any key or value changed, or `Err` if colliding redacted object keys
+    /// cannot be assigned unique secret-free names within bounded attempts.
+    pub(crate) fn redact_json_value(&self, value: &mut serde_json::Value) -> Result<bool, String> {
+        if self.values.is_empty() {
+            return Ok(false);
+        }
         match value {
-            serde_json::Value::String(s) => self.redact_string(s),
+            serde_json::Value::String(s) => match self.redact(s) {
+                Cow::Borrowed(_) => Ok(false),
+                Cow::Owned(redacted) => {
+                    *s = redacted;
+                    Ok(true)
+                }
+            },
             serde_json::Value::Number(n) => {
                 let rendered = n.to_string();
                 if let Cow::Owned(redacted) = self.redact(&rendered) {
                     *value = serde_json::Value::String(redacted);
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
             }
             serde_json::Value::Bool(b) => {
                 let rendered = if *b { "true" } else { "false" };
                 if let Cow::Owned(redacted) = self.redact(rendered) {
                     *value = serde_json::Value::String(redacted);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            serde_json::Value::Null => {
+                if let Cow::Owned(redacted) = self.redact("null") {
+                    *value = serde_json::Value::String(redacted);
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
             }
             serde_json::Value::Array(items) => {
+                let mut changed = false;
                 for item in items {
-                    self.redact_json_value(item)?;
+                    if self.redact_json_value(item)? {
+                        changed = true;
+                    }
                 }
+                Ok(changed)
             }
-            serde_json::Value::Object(map) => self.redact_json_map(map)?,
-            serde_json::Value::Null => {}
+            serde_json::Value::Object(map) => self.redact_json_map(map),
         }
-        Ok(())
     }
 
     fn redact_json_map(
         &self,
         map: &mut serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let mut changed_any = false;
         let mut entries = Vec::with_capacity(map.len());
         for (orig_key, mut value) in std::mem::take(map) {
-            let redacted_key = self.redact(&orig_key).into_owned();
-            self.redact_json_value(&mut value)?;
+            let redacted_key = match self.redact(&orig_key) {
+                Cow::Borrowed(_) => orig_key.clone(),
+                Cow::Owned(redacted) => {
+                    changed_any = true;
+                    redacted
+                }
+            };
+            if self.redact_json_value(&mut value)? {
+                changed_any = true;
+            }
             entries.push((orig_key, redacted_key, value));
         }
         let reserved_orig: HashSet<String> = entries.iter().map(|(o, _, _)| o.clone()).collect();
@@ -334,7 +470,7 @@ impl Secrets {
             };
             map.insert(final_key, value);
         }
-        Ok(())
+        Ok(changed_any)
     }
 
     fn allocate_unique_key(
@@ -385,14 +521,15 @@ impl Secrets {
         Err("could not allocate a secret-free key for colliding redacted object keys".to_string())
     }
 
-    /// The byte spans of every match of every value in `text` (both literal and through bounded
-    /// JSON escape decoding), overlapping matches included, sorted and with overlapping spans
-    /// merged.
+    /// The byte spans of every match of every value in `text` (literal, Git-decorated multiline,
+    /// and through bounded JSON escape encoding/decoding), overlapping matches included, sorted
+    /// and with overlapping spans merged.
     fn matches(&self, text: &str) -> Vec<(usize, usize)> {
         if self.values.is_empty() {
             return Vec::new();
         }
         let mut spans = self.find_literal_spans(text);
+        spans.extend(self.find_multiline_spans(text.as_bytes()));
         if needs_json_escaping(text) {
             let (encoded, encoded_spans) = encode_json_interior_with_spans(text);
             for (enc_start, enc_end) in self.find_literal_spans(&encoded) {
@@ -415,7 +552,11 @@ impl Secrets {
                 else {
                     break;
                 };
-                for (dec_start, dec_end) in self.find_literal_spans(&decoded) {
+                for (dec_start, dec_end) in self
+                    .find_literal_spans(&decoded)
+                    .into_iter()
+                    .chain(self.find_multiline_spans(decoded.as_bytes()))
+                {
                     let orig_start = decoded_spans[dec_start].0;
                     let orig_end = decoded_spans[dec_end - 1].1;
                     debug_assert!(
@@ -429,15 +570,161 @@ impl Secrets {
                 current_spans = decoded_spans;
             }
         }
-        spans.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-        for (start, end) in spans {
-            match merged.last_mut() {
-                Some(last) if start < last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
+        merge_spans(spans)
+    }
+
+    /// `bytes` with every secret value replaced by [`REDACTED`], compared byte for byte.
+    ///
+    /// Mirrors [`Secrets::redact`] for raw (possibly non-UTF-8) buffers: overlapping matches
+    /// become one marker, line breaks inside matched spans are preserved, and if the redacted
+    /// output still contains any held value, the whole buffer is cleared.
+    pub fn redact_bytes<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.values.is_empty() || bytes.is_empty() {
+            return Cow::Borrowed(bytes);
+        }
+        let spans = match std::str::from_utf8(bytes) {
+            Ok(text) => self.matches(text),
+            Err(_) => self.match_spans(bytes),
+        };
+        if spans.is_empty() {
+            return Cow::Borrowed(bytes);
+        }
+        Cow::Owned(self.redact_bytes_prefix_spans(bytes, bytes.len(), &spans))
+    }
+
+    /// Finalizes a bounded raw byte capture into redacted UTF-8 text of at most `raw_cap` bytes.
+    ///
+    /// Uses bytes in `bytes[raw_cap..]` strictly as lookahead for both raw UTF-8 and lossy-decoded
+    /// `U+FFFD` secret matching without ever emitting bytes sourced from raw offsets `>= raw_cap`.
+    /// When `stream_end` is [`StreamEnd::Incomplete`] (for example, a timed-out sandbox command),
+    /// any trailing proper prefix of a held secret is also suppressed before bounding while
+    /// preserving unrelated partial output.
+    pub fn finalize_bounded_bytes(
+        &self,
+        bytes: &[u8],
+        raw_cap: usize,
+        stream_end: StreamEnd,
+    ) -> BoundedRedactedText {
+        let raw_truncated = stream_end == StreamEnd::Truncated || bytes.len() > raw_cap;
+        let source = if stream_end == StreamEnd::Truncated {
+            trim_incomplete_utf8_tail_slice(bytes)
+        } else {
+            bytes
+        };
+        let raw_limit = source.len().min(raw_cap);
+
+        if self.values.is_empty() {
+            let (mut text, decoded_limit) =
+                lossy_decode_with_limit(source, raw_limit, raw_truncated);
+            text.truncate(decoded_limit);
+            let bytes_cut = bound_text(&mut text, raw_cap);
+            return BoundedRedactedText {
+                text,
+                truncated: raw_truncated || bytes_cut > 0,
+            };
+        }
+
+        let effective_raw_limit = if stream_end == StreamEnd::Incomplete {
+            let trailing = self.longest_trailing_prefix_len(source);
+            raw_limit.min(source.len().saturating_sub(trailing))
+        } else {
+            raw_limit
+        };
+
+        // Every valid UTF-8 secret occurring in `source` also occurs verbatim in the lossy UTF-8
+        // decode (ill-formed maximal subparts never swallow valid UTF-8 leading bytes), and
+        // decoding with lookahead also catches secrets containing U+FFFD formed by invalid bytes
+        // on either side of `raw_cap`.
+        let (decoded, decoded_limit) =
+            lossy_decode_with_limit(source, effective_raw_limit, raw_truncated);
+
+        let effective_decoded_limit = if stream_end == StreamEnd::Incomplete {
+            let trailing = self.longest_trailing_prefix_len(decoded.as_bytes());
+            let mut prefix_start = decoded.len().saturating_sub(trailing);
+            while !decoded.is_char_boundary(prefix_start) {
+                prefix_start -= 1;
+            }
+            decoded_limit.min(prefix_start)
+        } else {
+            decoded_limit
+        };
+
+        let spans = self.matches(&decoded);
+        let redacted_bytes = if spans.is_empty() || spans[0].0 >= effective_decoded_limit {
+            decoded.as_bytes()[..effective_decoded_limit].to_vec()
+        } else {
+            self.redact_bytes_prefix_spans(decoded.as_bytes(), effective_decoded_limit, &spans)
+        };
+        let mut text = String::from_utf8(redacted_bytes)
+            .expect("redacted UTF-8 prefix must remain valid UTF-8");
+
+        if stream_end == StreamEnd::Incomplete {
+            let post_trailing = self.longest_trailing_prefix_len(text.as_bytes());
+            if post_trailing > 0 {
+                let mut end = text.len().saturating_sub(post_trailing);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
             }
         }
-        merged
+
+        let bytes_cut = bound_text(&mut text, raw_cap);
+        BoundedRedactedText {
+            text,
+            truncated: raw_truncated || bytes_cut > 0,
+        }
+    }
+
+    /// Applies precomputed merged `spans` to `bytes[..limit]`, using spans that start before
+    /// `limit` and extend past it to redact straddling secrets without emitting bytes from
+    /// `>= limit`. Preserves line breaks inside each replaced span and clears the buffer on
+    /// marker collision.
+    fn redact_bytes_prefix_spans(
+        &self,
+        bytes: &[u8],
+        limit: usize,
+        spans: &[(usize, usize)],
+    ) -> Vec<u8> {
+        let mut redacted = Vec::with_capacity(limit);
+        let mut kept_from = 0usize;
+        for &(start, end) in spans {
+            if start >= limit {
+                break;
+            }
+            redacted.extend_from_slice(&bytes[kept_from..start]);
+            push_redacted_span(&bytes[start..end.min(limit)], &mut redacted);
+            kept_from = end;
+            if end >= limit {
+                break;
+            }
+        }
+        if kept_from < limit {
+            redacted.extend_from_slice(&bytes[kept_from..limit]);
+        }
+        let still_leaks = self.found_in(&redacted)
+            || std::str::from_utf8(&redacted).is_ok_and(|s| self.contains_secret(s));
+        if still_leaks {
+            redacted.clear();
+        }
+        redacted
+    }
+
+    /// The byte spans of every match of every held value and decorated multiline secret in
+    /// `bytes`, overlapping matches included, sorted and with overlapping spans merged.
+    fn match_spans(&self, bytes: &[u8]) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        for value in &self.values {
+            let needle = value.as_bytes();
+            let mut from = 0;
+            while let Some(found) = find_bytes(&bytes[from..], needle) {
+                let start = from + found;
+                spans.push((start, start + needle.len()));
+                from = start + 1;
+            }
+        }
+        spans.extend(self.find_multiline_spans(bytes));
+        merge_spans(spans)
     }
 
     fn find_literal_spans(&self, text: &str) -> Vec<(usize, usize)> {
@@ -453,6 +740,92 @@ impl Secrets {
         }
         spans
     }
+
+    /// Matches held multiline secrets across raw line breaks (`\r\n`, `\n`, `\r`) and optional Git
+    /// line decorations (`+`, `-`, `\t`, or 1..=4 spaces for `git diff`, `git blame --porcelain`,
+    /// and `git log`).
+    fn find_multiline_spans(&self, bytes: &[u8]) -> Vec<(usize, usize)> {
+        if self.multiline_secrets.is_empty() || bytes.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        for lines in &self.multiline_secrets {
+            if lines.len() < 2 {
+                continue;
+            }
+            let first = lines[0].as_bytes();
+            if first.is_empty() {
+                if let Some(end) = match_multiline_tail(bytes, 0, &lines[1..]) {
+                    spans.push((0, end));
+                }
+                let mut i = 0;
+                while i < bytes.len() {
+                    if let Some(after_nl) = match_line_break(bytes, i) {
+                        if let Some(end) = match_multiline_tail(bytes, after_nl, &lines[1..]) {
+                            spans.push((after_nl, end));
+                        }
+                        i = after_nl;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                let mut from = 0;
+                while let Some(found) = find_bytes(&bytes[from..], first) {
+                    let start = from + found;
+                    let after_first = start + first.len();
+                    if let Some(end) = match_multiline_tail(bytes, after_first, &lines[1..]) {
+                        spans.push((start, end));
+                    }
+                    from = start + 1;
+                }
+            }
+        }
+        spans
+    }
+
+    /// The byte length of the longest non-empty proper prefix of any held secret that appears as a
+    /// suffix of `bytes`, or `0` when none matches.
+    fn longest_trailing_prefix_len(&self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() || self.values.is_empty() {
+            return 0;
+        }
+        let mut best = 0usize;
+        for value in &self.values {
+            let needle = value.as_bytes();
+            let max_len = bytes.len().min(needle.len().saturating_sub(1));
+            if max_len <= best {
+                continue;
+            }
+            for len in (best + 1..=max_len).rev() {
+                if bytes[bytes.len() - len..] == needle[..len] {
+                    best = len;
+                    break;
+                }
+            }
+        }
+        best
+    }
+}
+
+impl OutputRedactor for Secrets {
+    fn lookahead_bytes(&self) -> usize {
+        self.capture_read_cap(0)
+    }
+
+    fn finalize_bounded(&self, bytes: &[u8], cap: usize, truncated: bool) -> BoundedGitOutput {
+        let stream_end = if truncated {
+            StreamEnd::Truncated
+        } else {
+            StreamEnd::Complete
+        };
+        let finalized = self.finalize_bounded_bytes(bytes, cap, stream_end);
+        BoundedGitOutput::new(finalized.text, finalized.truncated)
+    }
+
+    fn redact_json(&self, value: &mut serde_json::Value) -> Result<(), String> {
+        self.redact_json_value(value).map(|_| ())
+    }
 }
 
 impl fmt::Debug for Secrets {
@@ -462,12 +835,240 @@ impl fmt::Debug for Secrets {
     }
 }
 
+/// Replaces `span` in `out` with [`REDACTED`], preserving `\r\n`, `\n`, and `\r` line breaks so
+/// multiline secrets never shift subsequent line numbers.
+fn push_redacted_span(span: &[u8], out: &mut Vec<u8>) {
+    if !span.iter().any(|&b| b == b'\n' || b == b'\r') {
+        out.extend_from_slice(REDACTED.as_bytes());
+        return;
+    }
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < span.len() {
+        if span[i] == b'\r' || span[i] == b'\n' {
+            if i > seg_start {
+                out.extend_from_slice(REDACTED.as_bytes());
+            }
+            if span[i] == b'\r' && i + 1 < span.len() && span[i + 1] == b'\n' {
+                out.extend_from_slice(b"\r\n");
+                i += 2;
+            } else {
+                out.push(span[i]);
+                i += 1;
+            }
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start < span.len() {
+        out.extend_from_slice(REDACTED.as_bytes());
+    }
+}
+
+fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Splits a secret string on `\r\n`, `\n`, and `\r`, preserving empty lines as `""`.
+fn split_secret_lines(value: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let bytes = value.as_bytes();
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            lines.push(value[seg_start..i].to_string());
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            seg_start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(value[seg_start..i].to_string());
+            i += 1;
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    lines.push(value[seg_start..].to_string());
+    lines
+}
+
+fn match_line_break(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos >= bytes.len() {
+        return None;
+    }
+    if bytes[pos] == b'\r' {
+        if pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+            Some(pos + 2)
+        } else {
+            Some(pos + 1)
+        }
+    } else if bytes[pos] == b'\n' {
+        Some(pos + 1)
+    } else {
+        None
+    }
+}
+
+fn match_multiline_tail(bytes: &[u8], pos: usize, rest: &[String]) -> Option<usize> {
+    let Some((line, tail)) = rest.split_first() else {
+        return Some(pos);
+    };
+    let after_nl = match_line_break(bytes, pos)?;
+    let needle = line.as_bytes();
+
+    let mut candidates = [0usize; 5];
+    let mut count = 0usize;
+    candidates[count] = after_nl;
+    count += 1;
+    if after_nl < bytes.len() {
+        match bytes[after_nl] {
+            b'+' | b'-' | b'\t' => {
+                candidates[count] = after_nl + 1;
+                count += 1;
+            }
+            b' ' => {
+                let mut spaces = 0;
+                while spaces < 4
+                    && after_nl + spaces < bytes.len()
+                    && bytes[after_nl + spaces] == b' '
+                {
+                    spaces += 1;
+                    candidates[count] = after_nl + spaces;
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for &start in &candidates[..count] {
+        if bytes[start..].starts_with(needle) {
+            let after_line = start + needle.len();
+            if tail.is_empty() {
+                return Some(after_line);
+            }
+            if let Some(end) = match_multiline_tail(bytes, after_line, tail) {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+/// Drops at most 3 trailing bytes if they form an incomplete UTF-8 scalar value.
+fn trim_incomplete_utf8_tail_slice(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = bytes[i];
+        if (b & 0b1100_0000) == 0b1000_0000 {
+            continue;
+        }
+        let expected = if b < 0x80 {
+            1
+        } else if (b & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (b & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (b & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            return bytes;
+        };
+        if len - i < expected {
+            return &bytes[..i];
+        }
+        return bytes;
+    }
+    bytes
+}
+
+/// Lossily decodes `bytes` into UTF-8 while tracking the exact UTF-8 byte offset in the decoded
+/// string corresponding to `raw_limit` (`<= bytes.len()`).
+///
+/// If `raw_limit` cuts inside a valid multibyte UTF-8 scalar (or a multibyte ill-formed sequence
+/// when `trim_split_tail` is true), the returned `decoded_limit` backs down to the boundary before
+/// that scalar so partial scalars never turn into spurious U+FFFD characters or admit lookahead
+/// bytes.
+fn lossy_decode_with_limit(
+    bytes: &[u8],
+    raw_limit: usize,
+    trim_split_tail: bool,
+) -> (String, usize) {
+    debug_assert!(raw_limit <= bytes.len());
+    let mut decoded = String::with_capacity(bytes.len());
+    let mut decoded_limit: Option<usize> = (raw_limit == 0).then_some(0);
+    let mut raw_pos = 0usize;
+
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        if !valid.is_empty() {
+            let chunk_start = raw_pos;
+            let chunk_end = raw_pos + valid.len();
+            let decoded_start = decoded.len();
+            decoded.push_str(valid);
+            if decoded_limit.is_none() && raw_limit <= chunk_end {
+                let mut rel = raw_limit - chunk_start;
+                while !valid.is_char_boundary(rel) {
+                    rel -= 1;
+                }
+                decoded_limit = Some(decoded_start + rel);
+            }
+            raw_pos = chunk_end;
+        }
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            let chunk_end = raw_pos + invalid.len();
+            let decoded_start = decoded.len();
+            decoded.push('\u{FFFD}');
+            if decoded_limit.is_none() && raw_limit <= chunk_end {
+                if raw_limit == chunk_end || !trim_split_tail {
+                    decoded_limit = Some(decoded.len());
+                } else {
+                    decoded_limit = Some(decoded_start);
+                }
+            }
+            raw_pos = chunk_end;
+        }
+    }
+
+    let limit = decoded_limit.unwrap_or(decoded.len());
+    (decoded, limit)
+}
+
+/// Returns the first byte offset of non-empty `needle` in `haystack`, if any.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let last_start = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Whether `needle`, which is not empty, occurs in `haystack`.
 pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+    find_bytes(haystack, needle).is_some()
 }
 
 pub(crate) fn normalize_origin(origin: &str) -> String {
@@ -1308,5 +1909,175 @@ mod tests {
             review.result.blast_radius.as_ref().unwrap()["bool_echo"].as_str(),
             Some(REDACTED)
         );
+    }
+
+    #[test]
+    fn max_secret_len_reports_longest_value_or_zero() {
+        assert_eq!(Secrets::default().max_secret_len(), 0);
+        let secrets = Secrets::new(["short".to_string(), "much-longer-secret".to_string()]);
+        assert_eq!(secrets.max_secret_len(), "much-longer-secret".len());
+    }
+
+    #[test]
+    fn redact_bytes_handles_binary_and_overlapping_secrets() {
+        let secrets = Secrets::new(["abcd".to_string(), "cdef".to_string()]);
+        let mut raw = vec![0xff, 0x00];
+        raw.extend_from_slice(b"abcdef");
+        raw.extend_from_slice(&[0xfe, 0x01]);
+        let redacted = secrets.redact_bytes(&raw);
+        let mut expected = vec![0xff, 0x00];
+        expected.extend_from_slice(REDACTED.as_bytes());
+        expected.extend_from_slice(&[0xfe, 0x01]);
+        assert_eq!(redacted.as_ref(), expected.as_slice());
+        assert!(matches!(
+            secrets.redact_bytes(&[0xff, 0x00]),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn finalize_bounded_bytes_redacts_straddling_secret_and_never_pulls_in_lookahead_tail() {
+        let secret = format!("planted-{}", "Q".repeat(7_000));
+        let secrets = Secrets::new([secret.clone()]);
+        assert_eq!(secrets.max_secret_len(), 7_008);
+
+        // 1. Secret straddling `raw_cap` at 1 byte, 8 bytes, and half-length.
+        for visible_prefix in [1usize, 8, secret.len() / 2] {
+            let lead = b"lead-";
+            let raw_cap = lead.len() + visible_prefix;
+            let mut stream = Vec::new();
+            stream.extend_from_slice(lead);
+            stream.extend_from_slice(secret.as_bytes());
+            stream.extend_from_slice(b"-tail");
+            let cap_read = secrets.capture_read_cap(raw_cap);
+            let buf = &stream[..cap_read.min(stream.len())];
+            let stream_end = if stream.len() > cap_read {
+                StreamEnd::Truncated
+            } else {
+                StreamEnd::Complete
+            };
+            let out = secrets.finalize_bounded_bytes(buf, raw_cap, stream_end);
+            assert!(out.truncated, "visible_prefix={visible_prefix}");
+            assert!(out.text.len() <= raw_cap, "visible_prefix={visible_prefix}");
+            assert!(out.text.starts_with("lead-"), "{}", out.text);
+            let tail = &out.text[lead.len()..];
+            assert!(
+                REDACTED.starts_with(tail) && !tail.is_empty(),
+                "visible_prefix={visible_prefix}: leaked `{tail}`"
+            );
+            if visible_prefix >= REDACTED.len() {
+                assert_eq!(out.text, "lead-[REDACTED]");
+            }
+        }
+
+        // 2. Two-secret lookahead-shrinkage edge case:
+        //    First secret inside `0..raw_cap` shrinks the output by 6,998 bytes, while a second
+        //    secret starts past `raw_cap` and is only partially present in the lookahead window.
+        //    Because raw offsets >= `raw_cap` are never emitted, the second secret's prefix must
+        //    never appear in the output.
+        let raw_cap = 10_000usize;
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&vec![b'a'; 1_000]);
+        stream.extend_from_slice(secret.as_bytes()); // 1000..8008
+        stream.extend_from_slice(&vec![b'b'; 2_992]); // 8008..11000 (crosses raw_cap at 10_000)
+        stream.extend_from_slice(secret.as_bytes()); // 11000..18008 (cut in lookahead)
+        let cap_read = secrets.capture_read_cap(raw_cap);
+        let buf = &stream[..cap_read.min(stream.len())];
+        let out = secrets.finalize_bounded_bytes(buf, raw_cap, StreamEnd::Truncated);
+        assert!(!out.text.contains("planted-"));
+        assert!(out.text.contains(REDACTED));
+        assert!(out.truncated);
+    }
+
+    #[test]
+    fn finalize_bounded_bytes_handles_lossy_utf8_lookahead_and_incomplete_streams() {
+        // M2: Secret containing U+FFFD formed by invalid bytes on both sides of the cut.
+        let lossy_secret = "PRELUDE\u{FFFD}tail".to_string();
+        let secrets = Secrets::new([lossy_secret]);
+        let mut raw = vec![b'a'; 122];
+        raw.push(0xff);
+        raw.extend_from_slice(b"PRELUDE");
+        raw.push(0xff);
+        raw.extend_from_slice(b"tail");
+        for cap in [128usize, 129, 133] {
+            let out = secrets.finalize_bounded_bytes(&raw, cap, StreamEnd::Complete);
+            assert!(out.truncated, "cap={cap}");
+            assert!(out.text.len() <= cap, "cap={cap}, len={}", out.text.len());
+            assert!(
+                !out.text.contains("PRELU"),
+                "cap={cap}: leaked prefix in `{}`",
+                out.text
+            );
+        }
+
+        // H3: Incomplete stream suppresses trailing proper prefix while preserving unrelated text.
+        let secrets = Secrets::new(["PLANTED_TOKEN_END".to_string()]);
+        let only_prefix = secrets.finalize_bounded_bytes(b"PLANTED_", 1024, StreamEnd::Incomplete);
+        assert_eq!(only_prefix.text, "");
+
+        let with_lead =
+            secrets.finalize_bounded_bytes(b"ok\nPLANTED_", 1024, StreamEnd::Incomplete);
+        assert_eq!(with_lead.text, "ok\n");
+
+        let unrelated = secrets.finalize_bounded_bytes(
+            b"unrelated partial output\n",
+            1024,
+            StreamEnd::Incomplete,
+        );
+        assert_eq!(unrelated.text, "unrelated partial output\n");
+
+        // H4 + M1a: Multiline secret preserves line breaks in byte/stream redaction.
+        let multi = Secrets::new(["FIRST_TOKEN_123\nSECOND_TOKEN_456".to_string()]);
+        assert_eq!(
+            multi
+                .redact_bytes(b"FIRST_TOKEN_123\nSECOND_TOKEN_456\nREAL_LINE_3\n")
+                .as_ref(),
+            b"[REDACTED]\n[REDACTED]\nREAL_LINE_3\n"
+        );
+        assert_eq!(
+            multi
+                .redact_bytes(b"FIRST_TOKEN_123\r\nSECOND_TOKEN_456\r\nREAL_LINE_3\r\n")
+                .as_ref(),
+            b"[REDACTED]\r\n[REDACTED]\r\nREAL_LINE_3\r\n"
+        );
+        assert_eq!(
+            multi
+                .redact_bytes(b"+FIRST_TOKEN_123\n+SECOND_TOKEN_456\n+REAL_LINE_3\n")
+                .as_ref(),
+            b"+[REDACTED]\n+[REDACTED]\n+REAL_LINE_3\n"
+        );
+
+        // Overlapping full secret and trailing proper prefix on incomplete stream: neither leaks.
+        let overlap = Secrets::new(["abcde".to_string(), "deXYZ".to_string()]);
+        let out = overlap.finalize_bounded_bytes(b"ok\nabcdeXY", 1024, StreamEnd::Incomplete);
+        assert_eq!(out.text, "ok\n[REDACTED]");
+        assert!(!out.text.contains("XY"));
+    }
+
+    #[test]
+    fn output_redactor_and_json_redaction_cover_straddling_and_structured_values() {
+        let big = format!("PLANTED-{}", "Q".repeat(7_000));
+        let secrets = Secrets::new([big.clone(), "123456".to_string()]);
+
+        // OutputRedactor redacts a straddling secret using lookahead before cutting at cap.
+        let mut buf = b"\"lead-".to_vec();
+        buf.extend_from_slice(big.as_bytes());
+        buf.push(b'"');
+        let finalized = OutputRedactor::finalize_bounded(&secrets, &buf, 128, true);
+        assert!(finalized.truncated);
+        assert!(finalized.text.len() <= 128);
+        assert!(!finalized.text.contains("PLANTED-"));
+        assert!(finalized.text.contains(REDACTED));
+
+        // JSON redaction preserves valid syntax for numeric, key, and escaped string values.
+        let escaped = format!(
+            r#"{{"key":"\u0050{}","123456":123456,"ok":true}}"#,
+            &big[1..]
+        );
+        let mut parsed: serde_json::Value = serde_json::from_str(&escaped).unwrap();
+        assert!(secrets.redact_json_value(&mut parsed).unwrap());
+        assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+        assert_eq!(parsed["key"], serde_json::Value::String(REDACTED.into()));
+        assert_eq!(parsed[REDACTED], serde_json::Value::String(REDACTED.into()));
     }
 }
