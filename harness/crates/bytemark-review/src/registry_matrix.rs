@@ -539,6 +539,38 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
     for name in [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE] {
         assert_eq!(case.wrote(name), sink_left, "`{id}` off: {name}");
     }
+    if kind == PluginKind::Filters && id == plugin_in_diff::ID {
+        // When `in-diff` is disabled and a valid rules file declares `filters`, the run still
+        // succeeds and logs a named warning referencing the file, `filters` section, and `in-diff`.
+        let warn_case = Case::new();
+        warn_case.file(
+            "rules.yaml",
+            "api: 1\nfilters:\n  - id: drop-low\n    paths: [\"vendor/**\"]\n",
+        );
+        let op = warn_case.file(
+            "operator.yaml",
+            "version: 1\nplugins:\n  filters:\n    disable: [in-diff]\n  load:\n    - rules: rules.yaml\n",
+        );
+        let warn_args = warn_case.args(Sources {
+            operator_file: Some(op),
+            ..Sources::default()
+        });
+        let mut warn_log = Vec::new();
+        let mut warn_secrets = Arc::new(Secrets::default());
+        run(
+            &warn_args,
+            config::read_operator(&warn_args.config),
+            Instant::now(),
+            &mut warn_log,
+            &mut warn_secrets,
+            false,
+        )
+        .expect("in-diff disabled with valid filter rules should succeed with warning");
+        let warn_text = String::from_utf8(warn_log).unwrap();
+        assert!(warn_text.contains("rules.yaml"), "{warn_text}");
+        assert!(warn_text.contains("filters"), "{warn_text}");
+        assert!(warn_text.contains("in-diff"), "{warn_text}");
+    }
 }
 
 /// A disable of a required plugin fails from each source, and the run writes nothing.

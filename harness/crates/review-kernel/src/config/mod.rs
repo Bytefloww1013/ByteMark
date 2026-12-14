@@ -11,6 +11,7 @@
 mod catalog;
 mod merge;
 mod render;
+mod rules;
 mod types;
 mod yaml;
 
@@ -24,6 +25,10 @@ use crate::git::{ReadError, Repo, RepoPath};
 
 pub use catalog::PluginIds;
 pub use merge::{Config, KindSets, Retry, ShellSettings, Sourced};
+pub use rules::{
+    LoadedRulesResult, MAX_CHECK_BYTES, MAX_CHECKS_PER_FILE, MAX_FILTERS_PER_FILE, MAX_GLOB_BYTES,
+    MAX_GLOBS_PER_RULE, MAX_ID_BYTES, MAX_RULES_FILES,
+};
 pub use types::{
     Chain, Duration, EnvName, FilterSets, LoadEntry, ModelId, Origin, PluginId, PluginKind,
     PluginSets, PluginsFile, ProviderEntry, RepoConfigSource, ReviewFile, ShellFile, Tier,
@@ -873,7 +878,7 @@ impl Config {
     /// - Repo-layer entries load ONLY from the pinned base commit through [`Repo::read_base_file`],
     ///   never from the PR head or the local working tree, even under `repo-config-source: head`.
     /// - Operator-layer entries resolve relative to the operator config file that declared them.
-    /// - `LoadEntry::Rules` is refused with a named load error (deferred to the rules reader).
+    /// - `LoadEntry::Rules` entries are skipped here and loaded by [`Config::read_rules_entries`].
     /// - `LoadEntry::Catalog` entries are skipped here because [`Operator::load_catalogs`] loads
     ///   them before config merge (and repo config forbids them).
     pub fn read_declarative_entries(
@@ -887,16 +892,7 @@ impl Config {
         for (i, entry) in load.value.iter().enumerate() {
             let key_path = format!("plugins.load[{i}].{}", entry.kind());
             let kind = match entry {
-                LoadEntry::Catalog(_) => continue,
-                LoadEntry::Rules(path) => {
-                    return Err(ConfigError::at(
-                        &load.source,
-                        key_path,
-                        format!(
-                            "`rules` ({path}) is not supported yet; declarative structural rules and finding-filter rules are deferred, so remove this entry"
-                        ),
-                    ));
-                }
+                LoadEntry::Catalog(_) | LoadEntry::Rules(_) => continue,
                 LoadEntry::Profile(_) => DeclarativeKind::Profile,
                 LoadEntry::Skill(_) => DeclarativeKind::Skill,
             };
@@ -937,6 +933,19 @@ impl Config {
             }
         }
         Ok(out)
+    }
+
+    /// Reads and validates every `- rules: <path>` entry in the merged `plugins.load` list.
+    ///
+    /// Repo-layer rules load strictly from the pinned base commit (`Repo::read_base_file`, never
+    /// PR head). Operator-layer rules resolve from the operator file's directory with non-blocking
+    /// no-follow checks and checkout-overlap protection against `repo_dir`.
+    pub fn read_rules_entries(
+        &self,
+        repo: Option<&Repo>,
+        repo_dir: Option<&Path>,
+    ) -> Result<LoadedRulesResult, ConfigError> {
+        rules::read_rules_entries(self, repo, repo_dir)
     }
 }
 

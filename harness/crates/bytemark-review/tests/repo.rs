@@ -676,6 +676,147 @@ fn ff_0003_5_the_binary_reviews_under_the_base_config() {
         assert_eq!(out.status.code(), Some(2), "{stderr}");
         assert!(stderr.contains("symlink"), "{stderr}");
     }
+
+    // FF-0003-5 declarative rules extension (#66 PR 2): PR-head edits to a repo rules file do not
+    // apply under either `base` or `repo-config-source: head`, while trusted same-repo head config
+    // may select another existing base rules file or clear `plugins.load: []` and rejects
+    // head-only rules files.
+    let rules_repo = prof_root.join("rules-repo");
+    git_fixture::init(&rules_repo);
+    let r_base = git_fixture::commit(
+        &rules_repo,
+        &[
+            (
+                "review.yaml",
+                Some("version: 1\nplugins:\n  load:\n    - rules: .github/rules.yaml\n"),
+            ),
+            (
+                ".github/rules.yaml",
+                Some(
+                    "api: 1\nchecks:\n  - id: base-check\n    paths: [\"src/**\"]\n    check: \"BASE-RULES-CHECK\"\n",
+                ),
+            ),
+            (
+                ".github/rules-alt.yaml",
+                Some(
+                    "api: 1\nchecks:\n  - id: alt-check\n    paths: [\"src/**\"]\n    check: \"ALT-BASE-RULES-CHECK\"\n",
+                ),
+            ),
+            ("src/app.rs", Some("fn a() {}\n")),
+        ],
+        "base rules",
+    );
+    let r_head_edit = git_fixture::commit(
+        &rules_repo,
+        &[
+            (
+                ".github/rules.yaml",
+                Some(
+                    "api: 1\nchecks:\n  - id: head-check\n    paths: [\"src/**\"]\n    check: \"HEAD-RULES-CHECK\"\nfilters:\n  - paths: [\"**\"]\n",
+                ),
+            ),
+            ("src/app.rs", Some("fn a() {}\nfn b() {}\n")),
+        ],
+        "head edits rules",
+    );
+    let finding_answer = prof_root.join("rules-finding-answer.md");
+    fs::write(
+        &finding_answer,
+        "## Summary\nOne note.\n\n```opencode-review-result\n{\"merge_risk\": 2, \"findings\": [{\"id\": \"F1\", \"file\": \"src/app.rs\", \"line\": 2, \"severity\": \"low\", \"title\": \"Note\", \"summary\": \"Low note.\"}]}\n```\n",
+    )
+    .unwrap();
+
+    for (label, op) in [("rules-base", None), ("rules-head", Some(&head_op_file))] {
+        let case_dir = prof_root.join(label);
+        fs::create_dir_all(&case_dir).unwrap();
+        let reqs_file = case_dir.join("requests.jsonl");
+        let out_dir = case_dir.join("out");
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--out-dir")
+            .arg(&out_dir)
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&finding_answer)
+            .arg("--fake-requests")
+            .arg(&reqs_file)
+            .arg("--route")
+            .arg(&route_file)
+            .arg("--bundle-dir")
+            .arg(&bundle_dir)
+            .arg("--repo")
+            .arg(&rules_repo)
+            .args([
+                "--base",
+                &r_base,
+                "--head",
+                &r_head_edit,
+                "--repo-config",
+                "review.yaml",
+            ])
+            .args(TRUSTED);
+        if let Some(op) = op {
+            cmd.arg("--operator-config").arg(op);
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{label}: {stderr}");
+
+        let reqs: Vec<Value> = fs::read_to_string(&reqs_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let prompt = reqs[0]["prompt"].as_str().unwrap();
+        assert!(prompt.contains("BASE-RULES-CHECK"), "{label}: {prompt}");
+        assert!(!prompt.contains("HEAD-RULES-CHECK"), "{label}: {prompt}");
+        // The PR-head wildcard drop rule MUST NOT have applied: `F1` stays in `result.json`!
+        let result: Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("result.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            result["findings"].as_array().unwrap().len(),
+            1,
+            "{label}: head drop rule must not apply: {result}"
+        );
+    }
+
+    // Trusted same-repo head config pointing at a head-only rules file fails with exit 2.
+    let r_head_only = git_fixture::commit(
+        &rules_repo,
+        &[
+            (
+                "review.yaml",
+                Some("version: 1\nplugins:\n  load:\n    - rules: .github/head-only.yaml\n"),
+            ),
+            (
+                ".github/head-only.yaml",
+                Some("api: 1\nchecks:\n  - paths: [\"**\"]\n    check: \"ONLY-AT-HEAD\"\n"),
+            ),
+        ],
+        "head-only rules",
+    );
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(prof_root.join("rules-head-only-out"))
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&finding_answer)
+        .arg("--operator-config")
+        .arg(&head_op_file)
+        .arg("--repo")
+        .arg(&rules_repo)
+        .args([
+            "--base",
+            &r_base,
+            "--head",
+            &r_head_only,
+            "--repo-config",
+            "review.yaml",
+        ])
+        .args(TRUSTED)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("not in the base commit"), "{stderr}");
 }
 
 #[test]

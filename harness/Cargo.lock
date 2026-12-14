@@ -166,6 +166,7 @@ dependencies = [
  "plugin-git-log",
  "plugin-github-pr",
  "plugin-grep",
+ "plugin-in-diff",
  "plugin-jq",
  "plugin-json-file",
  "plugin-markdown",
@@ -919,6 +920,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-in-diff"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "plugin-jq"
 version = "0.1.0"
 dependencies = [
@@ -1153,6 +1164,7 @@ dependencies = [
 name = "review-kernel"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "jsonschema",
  "libc",
  "plugin-api",
