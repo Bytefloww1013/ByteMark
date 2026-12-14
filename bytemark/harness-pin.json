@@ -1,14 +1,14 @@
 {
-  "version": "0.1.0",
-  "tag": "harness-v0.1.0",
+  "version": "0.1.1",
+  "tag": "harness-v0.1.1",
   "targets": {
     "linux-x64": {
       "asset": "bytemark-review-linux-x64",
-      "sha256": "c386c5861a2a8d703db0749d2e1e44760e5df269df2499ae7978a765b4732acb"
+      "sha256": "c9741d63e57178d587cccea7ccfe312aed2251617a5a76d3bbf4aa5be30bf02e"
     },
     "linux-arm64": {
       "asset": "bytemark-review-linux-arm64",
-      "sha256": "147c08a267e6fab00ee900058144b54da7a8394097f01826c5803a2caadd9bf2"
+      "sha256": "ad58ca95be317602df60a1f8ca6431bf6332ed641438e33a52d131f54f79b67d"
     }
   }
 }
