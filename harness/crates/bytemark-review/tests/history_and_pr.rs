@@ -1374,6 +1374,17 @@ fn cli_redacts_unicode_escaped_diff_and_porcelain_blame_and_preserves_large_jq_i
                 "blame.txt",
                 Some("BRAVO77\n\nSECOND_TOKEN_456\nREAL_LINE_3\n"),
             ),
+            (
+                "blame_padded.txt",
+                Some(&format!(
+                    "{}\nBRAVO77\n\nSECOND_TOKEN_456\nREAL_LINE_3\n",
+                    "X".repeat(150_000)
+                )),
+            ),
+            (
+                "blame_padded_unrelated.txt",
+                Some(&format!("{}\nBRAVO77\nREAL_LINE_2\n", "X".repeat(150_000))),
+            ),
             ("unrelated.txt", Some("BRAVO77\nREAL_LINE_2\n")),
             (
                 "number.json",
@@ -1399,6 +1410,8 @@ fn cli_redacts_unicode_escaped_diff_and_porcelain_blame_and_preserves_large_jq_i
                     {"id": "c-read-enc", "tool": "read", "arguments": r#"{"path":"encoded.txt"}"#},
                     {"id": "c-blame-capped", "tool": "git-blame", "arguments": r#"{"path":"blame.txt"}"#},
                     {"id": "c-blame-range", "tool": "git-blame", "arguments": r#"{"path":"blame.txt","start_line":1,"end_line":1}"#},
+                    {"id": "c-blame-padded", "tool": "git-blame", "arguments": r#"{"path":"blame_padded.txt","start_line":2,"end_line":2}"#},
+                    {"id": "c-blame-padded-unrel", "tool": "git-blame", "arguments": r#"{"path":"blame_padded_unrelated.txt","start_line":2,"end_line":2}"#},
                     {"id": "c-blame-unrel", "tool": "git-blame", "arguments": r#"{"path":"unrelated.txt","start_line":1,"end_line":2}"#},
                     {"id": "c-jq-id", "tool": "jq", "arguments": r#"{"path":"number.json","filter":".id"}"#},
                     {"id": "c-jq-id-str", "tool": "jq", "arguments": r#"{"path":"number.json","filter":".id | tostring"}"#},
@@ -1441,6 +1454,8 @@ fn cli_redacts_unicode_escaped_diff_and_porcelain_blame_and_preserves_large_jq_i
         "c-read-enc",
         "c-blame-capped",
         "c-blame-range",
+        "c-blame-padded",
+        "c-blame-padded-unrel",
         "c-blame-unrel",
         "c-jq-id",
         "c-jq-id-str",
@@ -1463,12 +1478,13 @@ fn cli_redacts_unicode_escaped_diff_and_porcelain_blame_and_preserves_large_jq_i
     }
 
     // Check BOTH events.jsonl AND provider tool_results for zero leaked prefixes on the encoded
-    // diff and blame calls.
+    // diff and blame calls (including ranged blame after a 150 KiB preceding line).
     for (call, forbidden) in [
         ("c-diff-enc", &["PLANTED-", "QQQQQQQQ"][..]),
         ("c-read-enc", &["PLANTED-", "QQQQQQQQ"][..]),
         ("c-blame-capped", &["BRAVO", "SECOND_TOKEN_456"][..]),
         ("c-blame-range", &["BRAVO", "SECOND_TOKEN_456"][..]),
+        ("c-blame-padded", &["BRAVO", "SECOND_TOKEN_456"][..]),
         ("c-jq-sec", &["xyzxyz"][..]),
     ] {
         let ev = run.by_call(call);
@@ -1511,6 +1527,18 @@ fn cli_redacts_unicode_escaped_diff_and_porcelain_blame_and_preserves_large_jq_i
             .as_str()
             .unwrap()
             .contains("L1: [RE")
+    );
+    assert!(
+        run.by_call("c-blame-padded")["result"]
+            .as_str()
+            .unwrap()
+            .contains("L2: [RE")
+    );
+    assert!(
+        run.by_call("c-blame-padded-unrel")["result"]
+            .as_str()
+            .unwrap()
+            .contains("L2: BRAVO")
     );
     assert!(
         run.by_call("c-blame-unrel")["result"]

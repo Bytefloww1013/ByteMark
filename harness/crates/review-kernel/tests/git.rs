@@ -1267,7 +1267,65 @@ fn unicode_escaped_diff_porcelain_blame_and_large_json_numbers_hold_across_bound
         unrelated_blame.text
     );
 
-    // 6. `read_json_file` preserves exact >u64 integers even when a sibling field is redacted.
+    // 6. Ranged blame after a 150 KiB preceding line still redacts `BRAVO77` on line 2 while
+    //    keeping an unrelated `BRAVO77` line after 150 KiB of `X`s intact, and fails closed if a
+    //    giant preceding line contains escape backslashes that cannot be bounded safely.
+    let padded_secret_file = format!(
+        "{}\nBRAVO77\n\nSECOND_TOKEN_456\nREAL_LINE_3\n",
+        "X".repeat(150_000)
+    );
+    let padded_unrelated_file = format!("{}\nBRAVO77\nOTHER_LINE\n", "X".repeat(150_000));
+    let padded_escaped_file = format!("{}\nBRAVO77\nOTHER_LINE\n", r"\u0058".repeat(50_000));
+    let head2 = commit(
+        &repo_dir,
+        &[
+            ("padded_secret.txt", Some(&padded_secret_file)),
+            ("padded_unrelated.txt", Some(&padded_unrelated_file)),
+            ("padded_escaped.txt", Some(&padded_escaped_file)),
+        ],
+        "head2",
+    );
+    let pinned2 = repo(&repo_dir, &base, &head2);
+    let history2 = pinned2.history_with_secrets(Secrets::new([short_first_secret.to_string()]));
+
+    let ranged_padded = history2
+        .blame(&path("padded_secret.txt"), Some((2, 2)), 8192)
+        .unwrap();
+    assert!(
+        !ranged_padded.text.contains("BRAVO"),
+        "ranged blame after 150 KiB line leaked: {}",
+        ranged_padded.text
+    );
+    assert!(
+        ranged_padded.text.contains("\t[REDACTED]"),
+        "{}",
+        ranged_padded.text
+    );
+
+    let ranged_unrelated = history2
+        .blame(&path("padded_unrelated.txt"), Some((2, 2)), 8192)
+        .unwrap();
+    assert!(
+        ranged_unrelated.text.contains("\tBRAVO77"),
+        "unrelated line after 150 KiB plain padding should stay intact: {}",
+        ranged_unrelated.text
+    );
+
+    let ranged_escaped_fail_closed = history2
+        .blame(&path("padded_escaped.txt"), Some((2, 2)), 8192)
+        .unwrap();
+    assert!(
+        !ranged_escaped_fail_closed.text.contains("BRAVO"),
+        "giant escaped preceding padding line must fail closed: {}",
+        ranged_escaped_fail_closed.text
+    );
+    assert!(
+        ranged_escaped_fail_closed.text.contains("\t[REDACTED]"),
+        "{}",
+        ranged_escaped_fail_closed.text
+    );
+
+    // 7. `read_json_file` preserves exact >u64 integers even when a sibling field is redacted.
     let big_int_bytes = files
         .read_json_file(&path("big_int.json"), 1024)
         .unwrap()

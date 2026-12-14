@@ -27,6 +27,7 @@
 //! [`plugin_api::RepoHistory`] handles for code-inspection tools and context packs. Those handles
 //! never feed config, profiles, prompts or repo plugins.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read};
@@ -605,8 +606,10 @@ impl Git {
         }
 
         // Range-sliced (`-L`) or cap-truncated porcelain may omit adjacent lines of a held
-        // multiline secret. Stream only the bounded `[min_line - pad ..= max_line + pad]` line
-        // window from the verified blob and map matches back onto the visible porcelain lines.
+        // multiline secret. Stream the bounded `[min_line - pad ..= max_line + pad]` line window
+        // from the verified blob (giving padding lines their own per-line budget so a huge
+        // surrounding line can never starve visible lines) and fail closed on any visible line
+        // whose surrounding context is unavailable or incomplete.
         let min_line = visible_lines
             .iter()
             .map(|l| l.final_line)
@@ -619,46 +622,53 @@ impl Git {
             .unwrap_or(min_line);
         let pad =
             u32::try_from(secrets.max_multiline_lines().saturating_sub(1)).unwrap_or(u32::MAX);
-        let window_start = min_line.saturating_sub(pad).max(1);
-        let window_end = max_line.saturating_add(pad);
-        let max_window_bytes = cap_bytes
-            .max(64 * 1024)
-            .saturating_add(secrets.capture_read_cap(0))
-            .min(4 * 1024 * 1024);
+        let secret_lookahead = secrets.capture_read_cap(0);
+        let spec = BlobWindowSpec {
+            window_start: min_line.saturating_sub(pad).max(1),
+            visible_start: min_line,
+            visible_end: max_line,
+            window_end: max_line.saturating_add(pad),
+            max_visible_bytes: cap_bytes
+                .max(64 * 1024)
+                .saturating_add(secret_lookahead)
+                .min(4 * 1024 * 1024),
+            pad_line_budget: secret_lookahead.clamp(4 * 1024, 256 * 1024),
+            secret_lookahead,
+        };
 
-        if let Ok(window) =
-            self.read_blob_line_window(blob_oid, window_start, window_end, max_window_bytes)
+        let Ok(window) = self.read_blob_line_window(blob_oid, &spec) else {
+            return visible_lines
+                .iter()
+                .filter(|pl| pl.start < pl.end)
+                .map(|pl| (pl.start, pl.end))
+                .collect();
+        };
+
+        let mut source_spans = secrets.matches(&window.text);
+        if window.truncated
+            && let Some(orig_start) =
+                secrets.trailing_unresolved_prefix_start(&window.text, window.text.len())
         {
-            let mut source_spans = secrets.matches(&window.text);
-            if window.truncated
-                && let Some(orig_start) =
-                    secrets.trailing_unresolved_prefix_start(&window.text, window.text.len())
-            {
-                source_spans.push((orig_start, window.text.len()));
-            }
-            return map_source_spans_to_porcelain(
-                decoded,
-                &visible_lines,
-                &window.ranges,
-                &source_spans,
-            );
+            source_spans.push((orig_start, window.text.len()));
         }
-
-        let (source_text, source_ranges) =
-            reconstruct_source_from_porcelain(decoded, &porcelain_lines);
-        let source_spans = secrets.matches(&source_text);
-        map_source_spans_to_porcelain(decoded, &visible_lines, &source_ranges, &source_spans)
+        let mut mapped =
+            map_source_spans_to_porcelain(decoded, &visible_lines, &window.ranges, &source_spans);
+        for pl in &visible_lines {
+            if pl.start < pl.end && !line_has_complete_context(&window, pl.final_line, pad) {
+                mapped.push((pl.start, pl.end));
+            }
+        }
+        mapped
     }
 
-    /// Streams lines `window_start..=window_end` (1-based inclusive) of `blob_oid` through
-    /// `git cat-file blob`, skipping earlier lines without buffering them and capping the stored
-    /// window at `max_window_bytes`.
+    /// Streams lines `spec.window_start..=spec.window_end` (1-based inclusive) of `blob_oid`
+    /// through `git cat-file blob`, skipping earlier lines without buffering them, keeping only a
+    /// bounded tail/head for padding lines outside `visible_start..=visible_end`, and tracking
+    /// exact per-line completeness so callers fail closed whenever context is insufficient.
     fn read_blob_line_window(
         &self,
         blob_oid: &str,
-        window_start: u32,
-        window_end: u32,
-        max_window_bytes: usize,
+        spec: &BlobWindowSpec,
     ) -> Result<BlobLineWindow, ()> {
         let mut command = self.command();
         command
@@ -677,14 +687,34 @@ impl Git {
         let mut current_line = 1u32;
         let mut window_text = String::new();
         let mut ranges: Vec<(u32, usize, usize)> = Vec::new();
+        let mut incomplete_lines: HashSet<u32> = HashSet::new();
         let mut line_buf: Vec<u8> = Vec::new();
+        let mut line_trimmed = false;
+        let mut line_saw_backslash = false;
+        let mut visible_bytes_used = 0usize;
         let mut stopped_early = false;
         let mut truncated = false;
 
         let flush_line = |line_no: u32,
                           buf: &mut Vec<u8>,
+                          trimmed: &mut bool,
+                          saw_backslash: &mut bool,
                           window_text: &mut String,
-                          ranges: &mut Vec<(u32, usize, usize)>| {
+                          ranges: &mut Vec<(u32, usize, usize)>,
+                          incomplete_lines: &mut HashSet<u32>| {
+            if *trimmed {
+                if line_no < spec.visible_start {
+                    trim_leading_utf8_continuations(buf);
+                } else if line_no > spec.visible_end {
+                    trim_trailing_incomplete_utf8(buf);
+                }
+                if (line_no >= spec.visible_start && line_no <= spec.visible_end)
+                    || *saw_backslash
+                    || spec.secret_lookahead > spec.pad_line_budget
+                {
+                    incomplete_lines.insert(line_no);
+                }
+            }
             if !ranges.is_empty() {
                 window_text.push('\n');
             }
@@ -693,6 +723,8 @@ impl Git {
             let end = window_text.len();
             ranges.push((line_no, start, end));
             buf.clear();
+            *trimmed = false;
+            *saw_backslash = false;
         };
 
         loop {
@@ -707,7 +739,7 @@ impl Git {
             };
             let mut consumed = 0usize;
             while consumed < chunk.len() {
-                if current_line > window_end {
+                if current_line > spec.window_end {
                     stopped_early = true;
                     break;
                 }
@@ -717,19 +749,82 @@ impl Git {
                     Some(idx) => &rest[..idx],
                     None => rest,
                 };
-                if current_line >= window_start {
-                    let used = window_text.len().saturating_add(line_buf.len());
-                    let remaining = max_window_bytes.saturating_sub(used);
-                    if seg.len() > remaining {
-                        line_buf.extend_from_slice(&seg[..remaining]);
-                        flush_line(current_line, &mut line_buf, &mut window_text, &mut ranges);
-                        truncated = true;
-                        stopped_early = true;
-                        break;
-                    }
-                    line_buf.extend_from_slice(seg);
-                    if nl.is_some() {
-                        flush_line(current_line, &mut line_buf, &mut window_text, &mut ranges);
+                if current_line >= spec.window_start {
+                    if current_line < spec.visible_start {
+                        if !line_saw_backslash && seg.contains(&b'\\') {
+                            line_saw_backslash = true;
+                        }
+                        push_tail_bounded(
+                            &mut line_buf,
+                            seg,
+                            spec.pad_line_budget,
+                            &mut line_trimmed,
+                        );
+                        if nl.is_some() {
+                            flush_line(
+                                current_line,
+                                &mut line_buf,
+                                &mut line_trimmed,
+                                &mut line_saw_backslash,
+                                &mut window_text,
+                                &mut ranges,
+                                &mut incomplete_lines,
+                            );
+                        }
+                    } else if current_line <= spec.visible_end {
+                        let used = visible_bytes_used.saturating_add(line_buf.len());
+                        let remaining = spec.max_visible_bytes.saturating_sub(used);
+                        if seg.len() > remaining {
+                            line_buf.extend_from_slice(&seg[..remaining]);
+                            line_trimmed = true;
+                            flush_line(
+                                current_line,
+                                &mut line_buf,
+                                &mut line_trimmed,
+                                &mut line_saw_backslash,
+                                &mut window_text,
+                                &mut ranges,
+                                &mut incomplete_lines,
+                            );
+                            truncated = true;
+                            stopped_early = true;
+                            break;
+                        }
+                        line_buf.extend_from_slice(seg);
+                        if nl.is_some() {
+                            visible_bytes_used = visible_bytes_used.saturating_add(line_buf.len());
+                            flush_line(
+                                current_line,
+                                &mut line_buf,
+                                &mut line_trimmed,
+                                &mut line_saw_backslash,
+                                &mut window_text,
+                                &mut ranges,
+                                &mut incomplete_lines,
+                            );
+                        }
+                    } else {
+                        if !line_saw_backslash && seg.contains(&b'\\') {
+                            line_saw_backslash = true;
+                        }
+                        let remaining = spec.pad_line_budget.saturating_sub(line_buf.len());
+                        if seg.len() > remaining {
+                            line_buf.extend_from_slice(&seg[..remaining]);
+                            line_trimmed = true;
+                        } else {
+                            line_buf.extend_from_slice(seg);
+                        }
+                        if nl.is_some() {
+                            flush_line(
+                                current_line,
+                                &mut line_buf,
+                                &mut line_trimmed,
+                                &mut line_saw_backslash,
+                                &mut window_text,
+                                &mut ranges,
+                                &mut incomplete_lines,
+                            );
+                        }
                     }
                 }
                 match nl {
@@ -749,19 +844,31 @@ impl Git {
         }
 
         if !stopped_early
-            && !line_buf.is_empty()
-            && current_line >= window_start
-            && current_line <= window_end
+            && (!line_buf.is_empty() || line_trimmed)
+            && current_line >= spec.window_start
+            && current_line <= spec.window_end
         {
-            flush_line(current_line, &mut line_buf, &mut window_text, &mut ranges);
+            flush_line(
+                current_line,
+                &mut line_buf,
+                &mut line_trimmed,
+                &mut line_saw_backslash,
+                &mut window_text,
+                &mut ranges,
+                &mut incomplete_lines,
+            );
         }
 
+        let last_seen_line = ranges.last().map_or(0, |&(n, _, _)| n);
         if stopped_early {
             let _ = child.kill();
             let _ = child.wait();
             Ok(BlobLineWindow {
                 text: window_text,
                 ranges,
+                incomplete_lines,
+                last_seen_line,
+                reached_eof: false,
                 truncated,
             })
         } else {
@@ -770,6 +877,9 @@ impl Git {
                 Ok(BlobLineWindow {
                     text: window_text,
                     ranges,
+                    incomplete_lines,
+                    last_seen_line,
+                    reached_eof: true,
                     truncated: false,
                 })
             } else {
@@ -1390,10 +1500,106 @@ fn run_capped_redacted(
     Ok(BoundedGitOutput::new(finalized.text, finalized.truncated))
 }
 
+struct BlobWindowSpec {
+    window_start: u32,
+    visible_start: u32,
+    visible_end: u32,
+    window_end: u32,
+    max_visible_bytes: usize,
+    pad_line_budget: usize,
+    secret_lookahead: usize,
+}
+
 struct BlobLineWindow {
     text: String,
     ranges: Vec<(u32, usize, usize)>,
+    incomplete_lines: HashSet<u32>,
+    last_seen_line: u32,
+    reached_eof: bool,
     truncated: bool,
+}
+
+fn push_tail_bounded(buf: &mut Vec<u8>, data: &[u8], cap: usize, trimmed: &mut bool) {
+    if cap == 0 {
+        if !data.is_empty() {
+            *trimmed = true;
+        }
+        return;
+    }
+    if data.len() >= cap {
+        if !buf.is_empty() || data.len() > cap {
+            *trimmed = true;
+        }
+        buf.clear();
+        buf.extend_from_slice(&data[data.len() - cap..]);
+    } else {
+        let total = buf.len() + data.len();
+        if total > cap {
+            *trimmed = true;
+            let drop = total - cap;
+            buf.drain(..drop);
+        }
+        buf.extend_from_slice(data);
+    }
+}
+
+fn trim_leading_utf8_continuations(buf: &mut Vec<u8>) {
+    let drop = buf
+        .iter()
+        .take(3)
+        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+        .count();
+    if drop > 0 {
+        buf.drain(..drop);
+    }
+}
+
+fn trim_trailing_incomplete_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = buf[i];
+        if (b & 0b1100_0000) == 0b1000_0000 {
+            continue;
+        }
+        let expected = if b < 0x80 {
+            1
+        } else if (b & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (b & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (b & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            return;
+        };
+        if len - i < expected {
+            buf.truncate(i);
+        }
+        return;
+    }
+}
+
+fn line_has_complete_context(window: &BlobLineWindow, line: u32, pad: u32) -> bool {
+    let need_start = line.saturating_sub(pad).max(1);
+    let need_end = line.saturating_add(pad);
+    for needed in need_start..=need_end {
+        if window.incomplete_lines.contains(&needed) {
+            return false;
+        }
+        if window
+            .ranges
+            .binary_search_by_key(&needed, |&(n, _, _)| n)
+            .is_ok()
+        {
+            continue;
+        }
+        if window.reached_eof && needed > window.last_seen_line {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 struct PorcelainLine {
