@@ -4,7 +4,7 @@ description: ADR-0003 deciding the harness kernel-plus-plugins architecture and 
 
 # A small kernel owns the safety rules, and every review feature is a plugin behind one of nine traits
 
-- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool).
+- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool).
 - Decides: [Accept the kernel-plus-plugins shape?](https://github.com/Bytefloww1013/ByteMark/issues/20), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Decision type: Type 1
 - Deciders: the ByteMark maintainer delegated this decision to the 2026-12-12 review run, which took it following the [recommendation on #20](https://github.com/Bytefloww1013/ByteMark/issues/20#issuecomment-7637957369); agent-drafted: yes
@@ -74,6 +74,7 @@ The resolution of #13 listed two more v1 grants. Under the maintainer's delegati
 | 11 | Rust config types → published JSON Schema | Value | across repos (users' editors) | 1 schema | Fix | Generate the schema from the types in CI and fail on drift |
 | 12 | kernel `sandboxed-exec` check → the built-in `shell` plugin | Identity | across crates | 1 plugin | Fix | The binary crate's registry gives each plugin its form. The kernel accepts `sandboxed-exec` only from form built-in with id `shell`, and the `shell` plugin reaches the sandbox only through a handle in its `ToolCtx`, whose trait lives in `plugin-api`. FF-0003-12 checks both halves |
 | 13 | kernel shell state (on, or denied by the operator, by repo config or by a sandbox setup failure) → sinks | Value | across modules | every sink | Watch | The kernel records the state once per run and passes it to sinks. No sink reads it from model output. Under the #49 decision, the `json-file` sink writes it beside `schema_version`, and the build ticket names the key (FF-0003-11) |
+| 14 | kernel hardened `rg` search handle → the built-in `grep` tool | Identity | across crates | 1 plugin | Fix | The binary crate's registry gives each plugin its form. The kernel accepts no new effect for `grep`: it injects the typed `TextSearch` handle into `ToolCtx` only for form built-in with id `grep`. A host test checks both halves (amendment 2026-12-14) |
 
 Identity: tokens have one owner, the kernel's secret store, and plugins get origin-bound handles, not the token value. No shared mutable singletons cross a boundary.
 
@@ -124,7 +125,7 @@ Type 1. The plugin API, the manifest, the config format and the trust boundary b
 
 | ID | Invariant | Check | Runs in |
 |---|---|---|---|
-| FF-0003-1 | No built-in tool declares `write`. No built-in tool declares `exec` or `net` without a named operator grant, and no v1 grant allows them. Only the built-in `shell` tool declares `sandboxed-exec` | `const` assertion over the built-in tool table, plus a `cargo test` that loads every built-in manifest | CI |
+| FF-0003-1 | No built-in tool declares `write`. No built-in tool declares `exec` or `net` without a named operator grant, and no v1 grant allows them. Only the built-in `shell` tool declares `sandboxed-exec`, and only the built-in `grep` tool receives the kernel-owned ripgrep search handle | `const` assertion over the built-in tool table, plus a `cargo test` that loads every built-in manifest and a host test asserting only built-in `grep` receives the search handle | CI |
 | FF-0003-2 | Plugin crates never depend on `review-kernel`; `review-kernel` never depends on a plugin crate | `cargo metadata --format-version 1` read by a test script that walks the dependency graph and fails on a forbidden edge | CI |
 | FF-0003-3 | The loop core has no HTTP or git crate in its dependency tree | Same script: fail if `review-core` depends on `reqwest`, `gix`, `git2` or `octocrab` | CI |
 | FF-0003-4 | Applies once the later process form ships. A process plugin's environment holds only allowlisted names and no token | Integration test with a fixture MCP server that reports its environment | CI |
@@ -190,10 +191,46 @@ A review run chose the mechanism below. It compared it with a named operator gra
 
 The amendment changes the Status line, the last two sentences of invariant 1, invariant 6, the test-step bullet under Decision, connascence row 3, Information hiding, Dependency direction, the positive item on repo owners and the S4 item under Consequences, Reversibility, FF-0003-1, FF-0003-6 and Revisit when. It adds connascence rows 12 and 13, four costs under Consequences, FF-0003-10 to FF-0003-12 and the placement sentence below the fitness functions table. It also qualifies the chosen option's Pros cell and the repo-supplied code item under Consequences. Invariants 2 to 5 and 7 to 9, the rest of the options table, and FF-0003-2 to FF-0003-5 and FF-0003-7 to FF-0003-9 do not change. The maintainer decided the shell and its defaults, and the floor for a run where repo config turned the shell off. The review run chose the mechanism.
 
+## Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool
+
+On 2026-12-14, [#108](https://github.com/Bytefloww1013/ByteMark/issues/108) changed the built-in `grep` tool from an in-process `grep-searcher`/`grep-regex` loop to the `rg` (ripgrep) binary so reviews use ripgrep's native walker, ignore handling, and CLI flags. This amendment records the kernel boundary for that change. It changes no safety default, adds no operator grant, and adds no effect to any manifest.
+
+### Why `grep` runs a kernel-owned `rg` process
+
+The `grep` Tool stays a plugin behind the `Tool` trait. It validates model arguments and formats results, and it never spawns a process: `plugin-grep` still depends on `plugin-api` only and declares no effect (`EFFECTS` stays empty). `FF-0003-2` and `FF-0003-3` are unchanged. The process spawn lives in `review-kernel`'s hardened search service, `HeadSearch`, exposed to plugins through a new typed `plugin_api::TextSearch` handle on `ToolCtx`, in the same shape as `RepoFiles`, `RepoHistory` and `SandboxExec`.
+
+The kernel injects the search handle only into the `ToolCtx` of the built-in plugin with id `grep`. Every other built-in tool, and a declarative plugin that reuses the id, gets `None`. This follows connascence row 14 and the same identity check as `shell` in connascence row 12.
+
+### Why this is not an `Effect::Exec` declaration
+
+Invariant 6 refuses `Effect::Exec` for every plugin in v1 and no v1 grant allows it. Declaring `exec` for `grep` would either refuse the tool at load or need a new blanket grant, and it would misdescribe the capability: `grep` chooses none of the program, arguments, environment, working directory, target tree, or limits. The `TextSearch` capability is strictly narrower than `exec`:
+
+- the program is resolved once by the kernel from an absolute `PATH` directory outside the repository, mirroring `find_git` in `review-kernel`: empty or relative entries and entries or symlinks that enter the repository are dropped, so a repository cannot plant or redirect `rg`;
+- the plugin passes only typed fields (`pattern`, validated `path`, validated `glob`, `case_insensitive`, `fixed_strings`, `max_matches`, output cap); it cannot pass raw flags;
+- the kernel runs `rg` over a private temp snapshot of the pinned PR head tree built through the hardened `RepoFiles` handle: regular files only, so symbolic links, submodules, binary files and oversized blobs are skipped, and the working tree, repository config, hooks and filters are never read;
+- the kernel always passes the fixed read-only flags `--no-config`, `--no-follow`, `--no-pre`, `--no-search-zip`, `--no-binary`, `--color=never`, `--no-heading`, `--with-filename`, `--line-number`, `--null`, `--hidden`, `--no-ignore`, `--sort=path`, then only validated `--fixed-strings`, `--ignore-case` and `--glob=<value>` when requested, and always `--` before the pattern and path; no raw, `--pre`, `--search-zip`, or `--unrestricted` flag can be passed;
+- the child starts with `env_clear()`, a sanitized `PATH` outside the repository, `LC_ALL=C`, `RIPGREP_CONFIG_PATH=/dev/null`, and no held secret; `--no-config` also stops any `.ripgreprc` or `RIPGREP_CONFIG_PATH` preprocessor, and `--no-follow` plus the snapshot block symlink escapes;
+- a missing `rg` binary is an explicit structured `grep` tool error (`SearchError::Unavailable`), and the review continues; nothing falls back to per-file in-process search or to any repo-supplied binary.
+
+`FF-0003-1` keeps its rule: no built-in tool declares `write`, `exec` or `net`, no v1 grant allows `exec` or `net`, and only the built-in `shell` tool declares `sandboxed-exec`. Only the built-in `grep` tool receives the kernel search handle, and `grep` itself declares no effect. No other built-in tool gains `Exec`, `Write` or `Net`.
+
+### Bounds and redaction
+
+The kernel enforces the match cap (default 50, maximum 200), an output-byte cap clamped to the smaller of the tool's effective bound and the kernel ceiling, and a 10-second timeout that kills the process group. Standard output and standard error are read with `Secrets::capture_read_cap` and finalized with `Secrets::finalize_bounded_bytes`, including the #83 lookahead rule for a secret cut by a byte cap and the incomplete-stream rule on timeout, before any result or error reaches the plugin. The snapshot is built through the secret-redacting `RepoFiles` handle, so file contents are redacted before `rg` sees them, and path names and error text are redacted by the output finalization.
+
+### What changes
+
+This amendment adds the `TextSearch` handle to `plugin-api`, the `HeadSearch` service in `review-kernel`, and the search handle wiring for built-in `grep`. It changes the `FF-0003-1` row to mention the grep handle check, adds connascence row 14, and updates `docs/harness-v1-spec.md`, `README.md`, `action.yml`, `AGENTS.md` and CI to document or provide `rg`. The earlier invariants, the shell amendment, and `FF-0003-2`, `FF-0003-3`, `FF-0003-6` and `FF-0003-10` to `FF-0003-12` stay unchanged.
+
+### Remaining limit
+
+`rg` runs as a direct kernel child process rather than inside bwrap. It is an allowlisted runner binary outside the repository, runs with a clean secret-free environment, reads only a redacted pinned-HEAD snapshot, cannot spawn a preprocessor or other command, and receives no model-chosen flags. The threat model trusts runner-installed binaries such as `git` and `rg`; a repository cannot replace or configure them.
+
 ## Implementation status
 
 This section tracks which fitness functions run. It changes no decision above.
 
 - **FF-0003-2 and FF-0003-3** run since #57 in the `harness` job through `harness/scripts/check_crate_graph.py`, which reads `cargo metadata`. `tests/test_harness_crate_graph.py` plants each forbidden edge in a copy of the workspace.
 - **FF-0003-12** has its manifest half since #57. `harness/crates/review-kernel/tests/host.rs` loads a declarative fixture plugin that declares `sandboxed-exec` and checks that the error names the effect. No sandbox service exists yet, so the kernel refuses every `sandboxed-exec` declaration. The `ToolCtx` half starts with the `shell` Tool.
+- **FF-0003-1 grep handle check** runs since #108: `harness/crates/review-kernel/tests/host.rs` asserts that only the built-in `grep` tool receives `ctx.search()`, while every other built-in tool and any declarative plugin named `"grep"` receive `None`. `harness/crates/review-kernel/tests/search.rs` and `harness/crates/bytemark-review/tests/tools.rs` cover the hardened `rg` boundary.
 - The other checks start with the code they guard.

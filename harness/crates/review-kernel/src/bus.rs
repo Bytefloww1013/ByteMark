@@ -295,6 +295,7 @@ mod tests {
                 history: None,
                 github_pr: None,
                 sandbox: None,
+                search: None,
                 model: None,
                 wire_format: None,
                 next_model: None,

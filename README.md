@@ -159,6 +159,7 @@ Use the `engine` input to choose which review engine runs:
 - **No silent fallback:** A SHA-256 mismatch, an unpinned or empty digest, or a missing release or asset fails the job immediately without executing the binary and without falling back to OpenCode. A failed harness run writes no result and posts no review.
 - **Base-commit routing:** Under `engine: harness`, ByteMark reads `.github/bytemark.json` (or `repo-config-path`) from the pull request's base commit so routing and the harness evaluate the same commit.
 - **Sandbox provisioning:** When `allow-bash` is `"true"`, ByteMark provisions `bubblewrap` before starting the harness binary even if `allow-unsandboxed-bash` is `"true"`.
+- **Ripgrep runner:** Under `engine: harness`, the `grep` tool invokes the `rg` (ripgrep) binary through the kernel's hardened search runner. ByteMark resolves `rg` from an absolute `PATH` directory outside the reviewed repository, runs it with fixed read-only flags and a secret-free environment over a private snapshot of the pinned PR head tree, and redacts and bounds its output. GitHub-hosted Ubuntu runners include `ripgrep`; on self-hosted runners, install `ripgrep` before the review. If `rg` is not installed, the `grep` tool returns a structured error and the review continues.
 
 ### Operator config file (`operator-config-file`)
 
