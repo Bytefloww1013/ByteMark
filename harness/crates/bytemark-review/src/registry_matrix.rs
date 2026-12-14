@@ -283,7 +283,7 @@ fn check_provider_rows() {
         args.config.operator_file = Some(operator_file);
 
         let model_catalog = build_model_catalog(&args, &setup_out.registry);
-        let (operator, _) = config::read_operator(&args.config).load_catalogs();
+        let operator = config::read_operator(&args.config).load_catalogs().operator;
         let config = operator
             .merge(&plugin_ids(&setup_out.registry), &model_catalog, None)
             .unwrap_or_else(|e| panic!("with provider `{removed_id}` removed: {e}"));
@@ -402,7 +402,7 @@ fn check_catalog_rows() {
         args.config.operator_file = Some(operator_file);
 
         let model_catalog = build_model_catalog(&args, &setup_out.registry);
-        let (operator, _) = config::read_operator(&args.config).load_catalogs();
+        let operator = config::read_operator(&args.config).load_catalogs().operator;
         let config = operator
             .merge(&plugin_ids(&setup_out.registry), &model_catalog, None)
             .unwrap_or_else(|e| panic!("with catalog `{removed_id}` removed: {e}"));

@@ -42,7 +42,7 @@ fn load_repo_rules(
         operator_file: op_path,
         ..Sources::default()
     };
-    let (operator, _) = config::read_operator(&sources).load_catalogs();
+    let operator = config::read_operator(&sources).load_catalogs().operator;
     let git = Git::open(repo_dir).unwrap();
     let repo = Repo::resolve(git, base, head).unwrap();
     let layer = operator.read_repo(&repo, &RepoPath::new("review.yaml").unwrap(), pr)?;
@@ -543,7 +543,7 @@ fn structural_block_exact_8kib_fit_passes_and_8193_bytes_fails_without_truncatio
         ..Sources::default()
     })
     .load_catalogs()
-    .0
+    .operator
     .merge(&default_ids(), &ModelCatalog::empty(), None)
     .unwrap();
     let base_loaded = cfg.read_rules_entries(None, None).unwrap();
@@ -609,7 +609,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
         operator_file: Some(op_cfg.clone()),
         ..Sources::default()
     };
-    let (operator, _) = config::read_operator(&sources).load_catalogs();
+    let operator = config::read_operator(&sources).load_catalogs().operator;
     let layer = operator
         .read_repo(
             &repo,
@@ -645,7 +645,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
     );
     let git = Git::open(&repo_dir).unwrap();
     let repo = Repo::resolve(git, &base_replace, &base_replace).unwrap();
-    let (operator, _) = config::read_operator(&sources).load_catalogs();
+    let operator = config::read_operator(&sources).load_catalogs().operator;
     let layer = operator
         .read_repo(
             &repo,
@@ -672,7 +672,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
     );
     let git = Git::open(&repo_dir).unwrap();
     let repo = Repo::resolve(git, &base_clear, &base_clear).unwrap();
-    let (operator, _) = config::read_operator(&sources).load_catalogs();
+    let operator = config::read_operator(&sources).load_catalogs().operator;
     let layer = operator
         .read_repo(
             &repo,
@@ -709,7 +709,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
         ..Sources::default()
     })
     .load_catalogs()
-    .0
+    .operator
     .merge(&default_ids(), &ModelCatalog::empty(), None)
     .unwrap();
     let err = cfg_overlap
@@ -739,7 +739,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
             ..Sources::default()
         })
         .load_catalogs()
-        .0
+        .operator
         .merge(&default_ids(), &ModelCatalog::empty(), None)
         .unwrap();
         let err = cfg_sym.read_rules_entries(None, None).unwrap_err();
@@ -759,7 +759,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
             ..Sources::default()
         })
         .load_catalogs()
-        .0
+        .operator
         .merge(&default_ids(), &ModelCatalog::empty(), None)
         .unwrap();
         let err = cfg_sym_dir
@@ -789,7 +789,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
             ..Sources::default()
         })
         .load_catalogs()
-        .0
+        .operator
         .merge(&default_ids(), &ModelCatalog::empty(), None)
         .unwrap();
         let err = cfg_sym_parent
@@ -822,7 +822,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
             ..Sources::default()
         })
         .load_catalogs()
-        .0
+        .operator
         .merge(&default_ids(), &ModelCatalog::empty(), None)
         .unwrap();
         let err = cfg_bad
@@ -838,7 +838,7 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
     let missing_checkout = tmp.path().join("does-not-exist-checkout");
     let cfg_op_only = config::read_operator(&sources)
         .load_catalogs()
-        .0
+        .operator
         .merge(&default_ids(), &ModelCatalog::empty(), None)
         .unwrap();
     let err = cfg_op_only

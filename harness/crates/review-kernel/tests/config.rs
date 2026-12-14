@@ -2075,11 +2075,12 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
         &format!("{secret}-a.yaml"),
         "version: 1\nno-such-key: true\n",
     );
-    let (op, _) = config::read_operator(&Sources {
+    let op = config::read_operator(&Sources {
         action_inputs: Some(inputs.clone()),
         operator_file: Some(operator),
     })
-    .load_catalogs();
+    .load_catalogs()
+    .operator;
     let err = op.check().unwrap_err().to_string();
     assert_eq!(
         err,
@@ -2087,11 +2088,12 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
     );
 
     // Without the operator file error, the catalog error shows the layer and no path.
-    let (op, _) = config::read_operator(&Sources {
+    let op = config::read_operator(&Sources {
         action_inputs: Some(inputs),
         operator_file: None,
     })
-    .load_catalogs();
+    .load_catalogs()
+    .operator;
     let err = op.check().unwrap_err().to_string();
     assert!(
         err.starts_with("<catalog> (operator layer, Action inputs): "),
@@ -2108,7 +2110,10 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
         &format!("{secret}-b.yaml"),
         &format!("{operator_text}no-such-key: true\n"),
     );
-    let (op, catalogs) = config::read_operator(&Sources {
+    let config::LoadedOperator {
+        operator: op,
+        catalogs,
+    } = config::read_operator(&Sources {
         operator_file: Some(operator),
         ..Default::default()
     })
@@ -2136,11 +2141,12 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
             )
         ),
     );
-    let (op, _) = config::read_operator(&Sources {
+    let op = config::read_operator(&Sources {
         operator_file: Some(operator),
         ..Default::default()
     })
-    .load_catalogs();
+    .load_catalogs()
+    .operator;
     let err = op.check().unwrap_err().to_string();
     assert!(
         err.starts_with("<operator-config> (operator layer, operator file): "),
@@ -2155,11 +2161,12 @@ fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
         "version: 1\nversion: 1\n".to_string(),
     ] {
         let operator = dir.file(&format!("{secret}-d.yaml"), &text);
-        let (op, _) = config::read_operator(&Sources {
+        let op = config::read_operator(&Sources {
             operator_file: Some(operator),
             ..Default::default()
         })
-        .load_catalogs();
+        .load_catalogs()
+        .operator;
         let err = op.check().unwrap_err().to_string();
         assert!(err.contains(&format!("{secret}-d.yaml")), "{err}");
         assert!(err.contains("duplicate mapping key"), "{err}");
@@ -2226,11 +2233,12 @@ fn load_catalogs_returns_each_declared_catalog_file_resolved_beside_its_operator
             absolute.display()
         ),
     );
-    let (_op, catalogs) = config::read_operator(&Sources {
+    let catalogs = config::read_operator(&Sources {
         operator_file: Some(operator),
         ..Default::default()
     })
-    .load_catalogs();
+    .load_catalogs()
+    .catalogs;
     assert_eq!(catalogs.rows.len(), 1);
     // A catalog that failed to load is still an operator file, so its path comes back too.
     assert_eq!(
@@ -2254,7 +2262,10 @@ fn a_failed_operator_file_with_a_binary_catalog_key_loads_that_catalog_or_hides_
 
     // The valid file loads the catalog through the strict parser.
     let operator = dir.file(&format!("{secret}-valid.yaml"), &operator_text);
-    let (op, catalogs) = config::read_operator(&Sources {
+    let config::LoadedOperator {
+        operator: op,
+        catalogs,
+    } = config::read_operator(&Sources {
         operator_file: Some(operator),
         ..Default::default()
     })
@@ -2272,7 +2283,10 @@ fn a_failed_operator_file_with_a_binary_catalog_key_loads_that_catalog_or_hides_
             &format!("{secret}-{name}.yaml"),
             &format!("{operator_text}{extra}"),
         );
-        let (op, catalogs) = config::read_operator(&Sources {
+        let config::LoadedOperator {
+            operator: op,
+            catalogs,
+        } = config::read_operator(&Sources {
             operator_file: Some(operator),
             ..Default::default()
         })
@@ -2296,7 +2310,10 @@ fn a_failed_operator_file_with_a_binary_catalog_key_loads_that_catalog_or_hides_
                 operator_text.replace("custom.yaml", "missing.yaml")
             ),
         );
-        let (op, catalogs) = config::read_operator(&Sources {
+        let config::LoadedOperator {
+            operator: op,
+            catalogs,
+        } = config::read_operator(&Sources {
             operator_file: Some(operator),
             ..Default::default()
         })

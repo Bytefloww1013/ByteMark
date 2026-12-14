@@ -339,6 +339,15 @@ pub struct LoadedCatalogs {
     pub paths: Vec<PathBuf>,
 }
 
+/// The operator layer and custom catalogs returned by [`UnloadedOperator::load_catalogs`].
+#[derive(Debug)]
+pub struct LoadedOperator {
+    /// The operator layer after custom-catalog discovery has run.
+    pub operator: Operator,
+    /// The custom catalogs and resolved paths declared by the operator layer.
+    pub catalogs: LoadedCatalogs,
+}
+
 /// What [`load`] found.
 #[derive(Debug)]
 pub struct Loaded {
@@ -358,7 +367,7 @@ pub fn load(
     plugin_ids: &PluginIds,
     models: &ModelCatalog,
 ) -> Loaded {
-    let (operator, _) = read_operator(sources).load_catalogs();
+    let operator = read_operator(sources).load_catalogs().operator;
     Loaded {
         credential_envs: operator.effective_credential_envs(models),
         config: operator.merge(plugin_ids, models, repo),
@@ -373,10 +382,11 @@ pub fn load(
 /// diagnostic before custom-catalog credentials are discovered (issue #61, #87).
 ///
 /// ```
-/// use review_kernel::config::{self, Sources};
+/// use review_kernel::config::{self, LoadedOperator, Sources};
 ///
-/// let (operator, _catalogs) = config::read_operator(&Sources::default()).load_catalogs();
-/// operator.check().unwrap();
+/// let loaded: LoadedOperator = config::read_operator(&Sources::default()).load_catalogs();
+/// assert!(loaded.catalogs.rows.is_empty());
+/// loaded.operator.check().unwrap();
 /// ```
 ///
 /// Checking or formatting operator errors before `load_catalogs` does not compile:
@@ -638,7 +648,7 @@ impl UnloadedOperator {
     /// list cannot be read. Every operator-layer error then hides its path and raw diagnostic, the
     /// same way a catalog error always does.
     #[must_use]
-    pub fn load_catalogs(mut self) -> (Operator, LoadedCatalogs) {
+    pub fn load_catalogs(mut self) -> LoadedOperator {
         let mut loaded = LoadedCatalogs::default();
         let mut complete = !self.unlisted_catalogs;
         let mut catalog_error = None;
@@ -678,7 +688,10 @@ impl UnloadedOperator {
             files: self.files,
             catalog_error,
         };
-        (operator, loaded)
+        LoadedOperator {
+            operator,
+            catalogs: loaded,
+        }
     }
 
     /// Any `plugins.load` catalog paths declared in the effective operator layer (the operator
