@@ -412,13 +412,22 @@ class KernelReviewWorkflowTests(unittest.TestCase):
         self.assertIn('refs/pull/${PR_NUMBER}/head', runs)
         self.assertIn('git cat-file -e "${PR_HEAD_SHA}^{commit}"', runs)
         self.assertIn("harness/scripts/check_kernel_review_label.py", runs)
+        self.assertIn('--repo "$PR_REPO"', runs)
         self.assertIn('--base "$PR_BASE_SHA"', runs)
         self.assertIn('--head "$PR_HEAD_SHA"', runs)
 
         check_step = next(s for s in steps if "check_kernel_review_label.py" in s.get("run", ""))
         self.assertIn("GH_TOKEN", check_step["env"])
-        self.assertIn("GITHUB_REPOSITORY", check_step["env"])
+        self.assertEqual(check_step["env"]["PR_REPO"], "${{ github.repository }}")
         self.assertEqual(check_step["env"]["PR_HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
+
+        # GitHub Actions rejects reserved `GITHUB_*` env keys at workflow startup (`startup_failure`).
+        for scope_env in [wf.get("env") or {}, job.get("env") or {}, *(s.get("env") or {} for s in steps)]:
+            for key in scope_env:
+                self.assertFalse(
+                    str(key).startswith("GITHUB_"),
+                    f"workflow env key {key!r} starts with reserved GITHUB_ prefix",
+                )
 
         # FF-0003-9 must live in its own workflow file, never in ci.yml.
         ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
