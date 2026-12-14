@@ -75,6 +75,10 @@ inputs:
     description: Optional JSON file with custom OpenCode provider definitions merged under review-mode restrictions.
     required: false
     default: ""
+  operator-config-file:
+    description: Optional path to an operator review.yaml file for engine "harness" (ignored with a warning under "opencode"). Repo-relative paths are read from the pull request base commit; absolute paths must point to a readable regular file outside the repository workspace.
+    required: false
+    default: ""
   repo-config-path:
     description: Optional repository-relative path for per-repo workflow overrides.
     required: false
@@ -314,6 +318,7 @@ runs:
         INPUT_ALLOW_UNSANDBOXED_BASH: ${{ inputs.allow-unsandboxed-bash }}
         INPUT_ALLOW_WEB_TOOLS: ${{ inputs.allow-web-tools }}
         INPUT_TRUST_PR_OPENCODE_CONFIG: ${{ inputs.trust-pr-opencode-config }}
+        INPUT_OPERATOR_CONFIG_FILE: ${{ inputs.operator-config-file }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" harness-warnings
 
     - name: Resolve OpenCode version
@@ -417,6 +422,7 @@ runs:
         GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         ALLOW_BASH: ${{ inputs.allow-bash }}
         TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        OPERATOR_CONFIG_FILE: ${{ inputs.operator-config-file }}
         MODEL_OVERRIDE: ${{ inputs.model }}
         DEFAULT_MODEL: ${{ inputs.default-model }}
         CRITICAL_MODEL: ${{ inputs.critical-model }}

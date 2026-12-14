@@ -33,6 +33,7 @@ DOWNLOAD_CHUNK_BYTES = 1 << 16
 DOWNLOAD_TIMEOUT_SECONDS = 120
 MAX_DOWNLOAD_REDIRECTS = 5
 MAX_HARNESS_BINARY_BYTES = 128 * 1024 * 1024
+MAX_OPERATOR_CONFIG_BYTES = 1024 * 1024
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 TRUSTED_RELEASE_HOSTS: frozenset[str] = frozenset(
     {
@@ -123,8 +124,10 @@ OPENCODE_ONLY_INPUTS: dict[str, tuple[str, str]] = {
     "trust-pr-opencode-config": ("INPUT_TRUST_PR_OPENCODE_CONFIG", "false"),
 }
 
-# Harness-only inputs (class c): empty in #68; populated when operator-config-file lands (#69).
-HARNESS_ONLY_INPUTS: dict[str, tuple[str, str]] = {}
+# Harness-only inputs (class c): input name -> (env var name, action.yml default).
+HARNESS_ONLY_INPUTS: dict[str, tuple[str, str]] = {
+    "operator-config-file": ("INPUT_OPERATOR_CONFIG_FILE", ""),
+}
 
 # Provider origins for action-inputs model chains.
 # Built-in opencode/opencode-go entries omit credential-env so free opencode rows stay keyless
@@ -768,6 +771,209 @@ def _harness_subprocess_env(source: Mapping[str, str], *, pass_github_token: boo
     return sub_env
 
 
+def _sanitize_git_rel_path(rel_path: str) -> str | None:
+    """Validate a repo-relative path for `git show <rev>:<path>`; return POSIX path or None."""
+    if not rel_path or "\x00" in rel_path or rel_path.startswith(("/", "-", ":")):
+        return None
+    if os.path.isabs(rel_path):
+        return None
+    posix = rel_path.replace("\\", "/")
+    parts = [seg for seg in posix.split("/") if seg != "."]
+    if not parts or any(seg in ("", "..") for seg in parts):
+        return None
+    return "/".join(parts)
+
+
+def _path_within(candidate: str, root: str) -> str | None:
+    """If `candidate` is equal to or inside `root`, return the relative path, else None."""
+    if candidate == root:
+        return "."
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    if candidate.startswith(prefix):
+        return candidate[len(prefix) :]
+    return None
+
+
+def _stage_operator_config_from_base(
+    raw_path: str,
+    rel_path: str,
+    *,
+    repo_root: str | Path,
+    base_sha: str,
+    stage_dir: str | Path,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Read `rel_path` strictly from `base_sha` via git and stage it under `stage_dir`."""
+    posix_path = _sanitize_git_rel_path(rel_path)
+    if not posix_path:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': path must be a relative file inside the repository "
+            "without '..', leading '-', or leading ':'."
+        )
+    repo_str = str(repo_root)
+    if not base_sha or base_sha.startswith("-") or not os.path.exists(os.path.join(repo_str, ".git")):
+        raise HarnessError(
+            f"Cannot read operator-config-file '{raw_path}' from base commit: "
+            "base SHA or git repository is unavailable."
+        )
+    source = os.environ if env is None else env
+    git_env = common.trusted_git_env(source)
+
+    try:
+        verify = subprocess.run(
+            ["git", "-C", repo_str, "rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise HarnessError(
+            f"Failed to read operator-config-file '{raw_path}': could not verify base commit '{base_sha}': {exc}"
+        ) from exc
+    if verify.returncode != 0:
+        raise HarnessError(
+            f"Failed to read operator-config-file '{raw_path}': base commit '{base_sha}' is not available in git."
+        )
+
+    try:
+        ls_proc = subprocess.run(
+            ["git", "-C", repo_str, "ls-tree", base_sha, "--", posix_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise HarnessError(
+            f"Failed to inspect operator-config-file '{raw_path}' at base commit '{base_sha}': {exc}"
+        ) from exc
+    if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
+        raise HarnessError(
+            f"Missing operator-config-file '{raw_path}': file not found at base commit '{base_sha}'."
+        )
+    first_line = ls_proc.stdout.splitlines()[0]
+    mode = first_line.split(" ", 1)[0]
+    if mode not in ("100644", "100755"):
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': expected a regular file at base commit '{base_sha}', "
+            f"found git mode {mode}."
+        )
+
+    try:
+        show_proc = subprocess.run(
+            ["git", "-C", repo_str, "show", f"{base_sha}:{posix_path}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            check=False,
+        )
+    except OSError as exc:
+        raise HarnessError(
+            f"Unreadable operator-config-file '{raw_path}' at base commit '{base_sha}': {exc}"
+        ) from exc
+    if show_proc.returncode != 0:
+        detail = common.format_stderr_detail(show_proc.stderr)
+        raise HarnessError(
+            f"Unreadable operator-config-file '{raw_path}' at base commit '{base_sha}'{detail}."
+        )
+    if len(show_proc.stdout) > MAX_OPERATOR_CONFIG_BYTES:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': file exceeds {MAX_OPERATOR_CONFIG_BYTES} bytes."
+        )
+
+    out_dir = Path(stage_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staged_path = out_dir / "operator-review.yaml"
+    if staged_path.exists() or staged_path.is_symlink():
+        staged_path.unlink()
+    staged_path.write_bytes(show_proc.stdout)
+    os.chmod(staged_path, stat.S_IRUSR | stat.S_IWUSR)
+    return staged_path
+
+
+def resolve_operator_config(
+    raw_path: str,
+    *,
+    repo_root: str | Path,
+    base_sha: str,
+    stage_dir: str | Path,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve and validate `operator-config-file` under the harness trust boundary.
+
+    Repo-relative paths (and absolute paths inside `repo_root`) are read strictly from `base_sha`
+    via git and staged outside `repo_root`. Absolute paths strictly outside `repo_root` are
+    verified not to symlink into `repo_root` and to be readable regular files via non-blocking
+    `O_NOFOLLOW` open + `fstat`. Returns `None` when `raw_path` is empty.
+    """
+    if not raw_path:
+        return None
+    if "\x00" in raw_path or not raw_path.strip():
+        raise HarnessError(f"Invalid operator-config-file {raw_path!r}: path must be a non-empty file path.")
+
+    repo_abs = os.path.abspath(str(repo_root))
+    repo_real = os.path.realpath(repo_abs)
+
+    if not os.path.isabs(raw_path):
+        return _stage_operator_config_from_base(
+            raw_path,
+            raw_path,
+            repo_root=repo_root,
+            base_sha=base_sha,
+            stage_dir=stage_dir,
+            env=env,
+        )
+
+    norm_abs = os.path.normpath(raw_path)
+    rel_in_repo = _path_within(norm_abs, repo_real) or _path_within(norm_abs, repo_abs)
+    if rel_in_repo is not None:
+        return _stage_operator_config_from_base(
+            raw_path,
+            rel_in_repo,
+            repo_root=repo_root,
+            base_sha=base_sha,
+            stage_dir=stage_dir,
+            env=env,
+        )
+
+    resolved_real = os.path.realpath(raw_path)
+    if _path_within(resolved_real, repo_real) is not None:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': path resolves inside repository workspace '{repo_root}'. "
+            "Pass a repo-relative path to read from the pinned base commit, or a regular file outside the workspace."
+        )
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(raw_path, flags)
+    except FileNotFoundError as exc:
+        raise HarnessError(f"Missing operator-config-file '{raw_path}': file does not exist.") from exc
+    except PermissionError as exc:
+        raise HarnessError(f"Unreadable operator-config-file '{raw_path}': {exc}") from exc
+    except OSError as exc:
+        raise HarnessError(
+            f"Invalid or unreadable operator-config-file '{raw_path}': {exc}"
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(f"Invalid operator-config-file '{raw_path}': expected a regular file.")
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and (st.st_mode & 0o444) == 0:
+            raise HarnessError(f"Unreadable operator-config-file '{raw_path}': file has no read permissions.")
+        if st.st_size > MAX_OPERATOR_CONFIG_BYTES:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': file exceeds {MAX_OPERATOR_CONFIG_BYTES} bytes."
+            )
+    finally:
+        os.close(fd)
+
+    return Path(raw_path)
+
+
 def build_harness_command(
     binary_path: str | Path,
     *,
@@ -778,6 +984,7 @@ def build_harness_command(
     attempt_summary_file: str | Path,
     repo_root: str | Path,
     route_data: Mapping[str, Any],
+    operator_config_file: str | Path | None = None,
 ) -> tuple[list[str], bool]:
     """Assemble the CLI argument vector for `bytemark-review`; returns `(argv, pass_github_token)`."""
     tier = str(route_data.get("model_tier") or "default").strip()
@@ -796,23 +1003,29 @@ def build_harness_command(
         str(action_path),
         "--tier",
         tier,
-        "--action-inputs",
-        str(action_inputs_file),
-        "--out-dir",
-        str(out_dir),
-        "--attempt-summary",
-        str(attempt_summary_file),
-        "--repo",
-        str(repo_root),
-        "--base",
-        base_rev,
-        "--head",
-        head_sha,
-        "--pr-author",
-        pr_author,
-        "--pr-from",
-        pr_from,
     ]
+    if operator_config_file is not None and str(operator_config_file):
+        cmd.extend(["--operator-config", str(operator_config_file)])
+    cmd.extend(
+        [
+            "--action-inputs",
+            str(action_inputs_file),
+            "--out-dir",
+            str(out_dir),
+            "--attempt-summary",
+            str(attempt_summary_file),
+            "--repo",
+            str(repo_root),
+            "--base",
+            base_rev,
+            "--head",
+            head_sha,
+            "--pr-author",
+            pr_author,
+            "--pr-from",
+            pr_from,
+        ]
+    )
 
     pr_number = route_data.get("pr_number")
     github_repo = str(route_data.get("repository") or "").strip()
@@ -856,18 +1069,31 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     common.set_output("run-output-dir", run_output_dir, env=source)
 
     try:
-        binary_path = fetch_verified(action_path, Path(run_output_dir) / "bin", env=source)
-    except HarnessError as exc:
-        common.error(str(exc))
-        return 1
-
-    try:
         route_data = common.read_json_file(route_file)
     except (OSError, json.JSONDecodeError) as exc:
         common.error(f"Failed to read route file '{route_file}': {exc}")
         return 1
     if not isinstance(route_data, Mapping):
         common.error(f"Route file '{route_file}' must contain a JSON object.")
+        return 1
+
+    raw_operator_config = common.env_str(source, "OPERATOR_CONFIG_FILE", "")
+    try:
+        operator_config_path = resolve_operator_config(
+            raw_operator_config,
+            repo_root=repo_root,
+            base_sha=str(route_data.get("base_sha") or "").strip(),
+            stage_dir=Path(run_output_dir) / "config",
+            env=source,
+        )
+    except HarnessError as exc:
+        common.error(str(exc))
+        return 1
+
+    try:
+        binary_path = fetch_verified(action_path, Path(run_output_dir) / "bin", env=source)
+    except HarnessError as exc:
+        common.error(str(exc))
         return 1
 
     try:
@@ -900,6 +1126,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         attempt_summary_file=attempt_summary_path,
         repo_root=repo_root,
         route_data=route_data,
+        operator_config_file=operator_config_path,
     )
     sub_env = _harness_subprocess_env(source, pass_github_token=pass_github_token)
 
