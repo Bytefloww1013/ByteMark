@@ -3089,6 +3089,128 @@ class TestOperatorConfigFile(unittest.TestCase):
                 harness.write_action_inputs(direct_cfg)
             self.assertFalse(os.path.lexists(direct_target))
 
+    def test_hard_linked_and_fifo_output_files_and_malformed_flow_yaml_fail_before_fetch(self) -> None:
+        """Recheck r4 regressions:
+        1. Hard-linked destination under RUN_OUTPUT_DIR fails before fetch and preserves tracked bytes.
+        2. FIFO destination fails immediately in both main_run and _write_text_nofollow without blocking.
+        3. Flow YAML with leading `|` / `>` or raw control chars fails before fetch.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Test")
+            (repo / "tracked.txt").write_text("ORIGINAL_TRACKED_BYTES\n", encoding="utf-8")
+            (repo / "op.yaml").write_text("version: 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps(
+                    {
+                        "primary_workflow": "feature",
+                        "door": "two-way-door",
+                        "model_tier": "default",
+                        "base_sha": base_sha,
+                        "head_sha": base_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1a. Hard-linked generated output file fails before fetch and never modifies tracked file.
+            out_hardlink = tmp / "out-hardlink"
+            (out_hardlink / "config").mkdir(parents=True)
+            os.link(repo / "tracked.txt", out_hardlink / "config" / "action-inputs.yaml")
+            fetch_called = False
+
+            def _fail_if_fetched(*_args: object, **_kwargs: object) -> Path:
+                nonlocal fetch_called
+                fetch_called = True
+                return tmp / "absent-bin"
+
+            env_hl = {
+                "ACTION_PATH": str(REPO_ROOT),
+                "REPO_ROOT": str(repo),
+                "ROUTE_FILE": str(route_file),
+                "RUN_OUTPUT_DIR": str(out_hardlink),
+                "RUNNER_TEMP": str(tmp / "rt-hl"),
+                "OPERATOR_CONFIG_FILE": "op.yaml",
+                "ALLOW_BASH": "false",
+            }
+            with mock.patch.object(harness, "fetch_verified", side_effect=_fail_if_fetched):
+                stderr_buf = io.StringIO()
+                with redirect_stderr(stderr_buf):
+                    rc = harness.main_run(env=env_hl)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(fetch_called, "hard-linked output file must fail before fetch")
+            self.assertIn("multiply linked", stderr_buf.getvalue())
+            self.assertEqual(
+                (repo / "tracked.txt").read_text(encoding="utf-8"),
+                "ORIGINAL_TRACKED_BYTES\n",
+            )
+            # Direct writer also refuses hard links without modifying target inode.
+            with self.assertRaises(harness.HarnessError) as ctx_hl:
+                harness._write_text_nofollow(out_hardlink / "config" / "action-inputs.yaml", "OVERWRITE\n")
+            self.assertIn("multiply linked", str(ctx_hl.exception))
+            self.assertEqual(
+                (repo / "tracked.txt").read_text(encoding="utf-8"),
+                "ORIGINAL_TRACKED_BYTES\n",
+            )
+
+            # 1b. FIFO at output destination fails immediately without blocking.
+            if hasattr(os, "mkfifo"):
+                out_fifo = tmp / "out-fifo"
+                (out_fifo / "config").mkdir(parents=True)
+                fifo_path = out_fifo / "config" / "action-inputs.yaml"
+                os.mkfifo(fifo_path)
+                with self.assertRaises(harness.HarnessError) as ctx_fifo:
+                    harness._write_text_nofollow(fifo_path, "NO_BLOCK\n")
+                self.assertIn("non-regular", str(ctx_fifo.exception))
+
+                env_fifo = dict(env_hl, RUN_OUTPUT_DIR=str(out_fifo))
+                fetch_called = False
+                with mock.patch.object(harness, "fetch_verified", side_effect=_fail_if_fetched):
+                    stderr_buf = io.StringIO()
+                    with redirect_stderr(stderr_buf):
+                        rc = harness.main_run(env=env_fifo)
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(fetch_called, "FIFO output destination must fail before fetch")
+                self.assertIn("not a regular file", stderr_buf.getvalue())
+
+            # 2. Malformed flow YAML (leading `|`/`>` and raw control chars) fails before fetch.
+            for label, bad_yaml in (
+                ("flow-pipe-word", "{version: |bad}\n"),
+                ("flow-gt-word", "{version: >bad}\n"),
+                ("flow-pipe-only", "{version: |}\n"),
+                ("flow-gt-only", "{version: >}\n"),
+                ("raw-ctrl-char", "version: 1\nsettings:\n  note: a\x01b\n"),
+            ):
+                with self.subTest(label=label):
+                    bad_file = tmp / f"{label}.yaml"
+                    bad_file.write_text(bad_yaml, encoding="utf-8")
+                    env_bad = {
+                        "ACTION_PATH": str(REPO_ROOT),
+                        "REPO_ROOT": str(repo),
+                        "ROUTE_FILE": str(route_file),
+                        "RUN_OUTPUT_DIR": str(tmp / f"out-{label}"),
+                        "RUNNER_TEMP": str(tmp / f"rt-{label}"),
+                        "OPERATOR_CONFIG_FILE": str(bad_file),
+                        "ALLOW_BASH": "false",
+                    }
+                    fetch_called = False
+                    with mock.patch.object(harness, "fetch_verified", side_effect=_fail_if_fetched):
+                        stderr_buf = io.StringIO()
+                        with redirect_stderr(stderr_buf):
+                            rc = harness.main_run(env=env_bad)
+                    self.assertNotEqual(rc, 0, f"{label} must fail preflight")
+                    self.assertFalse(fetch_called, f"{label} must fail before fetch")
+                    self.assertIn("operator-config-file", stderr_buf.getvalue())
+
 
 @unittest.skipUnless(
     os.environ.get("BYTEMARK_HARNESS_CARGO_TESTS") == "1",

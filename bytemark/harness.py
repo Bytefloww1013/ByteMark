@@ -9,6 +9,7 @@ import os
 import platform
 import posixpath
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -563,22 +564,39 @@ def _strip_effort(model_id: str) -> str:
 
 
 def _write_text_nofollow(path: Path, text: str, *, mode: int = 0o600) -> None:
-    """Write UTF-8 `text` to `path` without following a symlink at the final path component."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    """Write UTF-8 `text` to `path` safely, refusing symlinks, FIFOs/non-regular files, and hard links."""
     try:
-        fd = os.open(str(path), flags, mode)
+        st = os.lstat(str(path))
+    except FileNotFoundError:  # quiet-ok: absent target file is safe to create freshly
+        st = None
     except OSError as exc:
         raise HarnessError(f"Refusing to write '{path}': {exc}") from exc
-    try:
-        st = os.fstat(fd)
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise HarnessError(f"Refusing to write symlink '{path}'.")
         if not stat.S_ISREG(st.st_mode):
             raise HarnessError(f"Refusing to write non-regular file '{path}'.")
+        if st.st_nlink > 1:
+            raise HarnessError(f"Refusing to write multiply linked file '{path}'.")
+
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(str(tmp_path), flags, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fd = -1
             fh.write(text)
+        os.replace(str(tmp_path), str(path))
+    except OSError as exc:
+        raise HarnessError(f"Refusing to write '{path}': {exc}") from exc
     finally:
         if fd >= 0:
             os.close(fd)
+        try:
+            os.unlink(str(tmp_path))
+        except FileNotFoundError:  # quiet-ok: temp file was already moved into place by os.replace
+            pass
 
 
 def write_action_inputs(
@@ -1012,13 +1030,29 @@ def _validate_run_output_tree(
         (validated_root / "out" / "review-body.md", "harness review body file"),
     )
     for file_path, label in file_specs:
-        _resolve_outside_repo(
+        resolved_file = _resolve_outside_repo(
             file_path,
             repo_root=repo_root,
             raw_path=raw_path,
             label=label,
             allow_final_symlink=False,
         )
+        try:
+            st = os.lstat(str(resolved_file))
+        except FileNotFoundError:  # quiet-ok: absent output destination is safe
+            continue
+        except OSError as exc:
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': cannot inspect '{file_path}': {exc}"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': '{file_path}' is not a regular file."
+            )
+        if st.st_nlink > 1:
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': '{file_path}' is multiply linked."
+            )
     return validated_root, validated_stage
 
 
@@ -1282,8 +1316,8 @@ class _YamlSubsetParser:
         if not plain:
             return None
         self._check_forbidden_prefix(plain, line_no)
-        if plain[0] in (",", "]", "}"):
-            raise _YamlSubsetError(f"Unexpected flow indicator '{plain[0]}' in plain scalar at line {line_no}.")
+        if plain[0] in (",", "]", "}", "|", ">"):
+            raise _YamlSubsetError(f"Unexpected YAML indicator '{plain[0]}' in plain scalar at line {line_no}.")
         if plain == "-" or plain.startswith(("- ", "-\t")):
             raise _YamlSubsetError(f"Invalid plain scalar starting with '-' at line {line_no}.")
         if ": " in plain or ":\t" in plain or plain.endswith(":"):
@@ -1424,7 +1458,7 @@ class _YamlSubsetParser:
                 self._bump_node()
                 val, end = self._decode_single_quoted_at(buf, offset, line_no)
                 return val, end
-            if ch in ("&", "*", "!", "%", "@", "`"):
+            if ch in ("&", "*", "!", "%", "@", "`", "|", ">"):
                 raise _YamlSubsetError(f"Unsupported YAML syntax '{ch}' in flow collection at line {line_no}.")
             if ch == "?" and (offset + 1 == n or buf[offset + 1] in (" ", "\t", "\n", ",", "}", "]")):
                 raise _YamlSubsetError(f"Unsupported complex YAML key '?' in flow collection at line {line_no}.")
@@ -1760,6 +1794,10 @@ def _parse_yaml_subset(yaml_bytes: bytes) -> Any:
         raise _YamlSubsetError(f"file is not valid UTF-8: {exc}") from exc
     if text.startswith("\ufeff"):
         text = text[1:]
+    for ch in text:
+        code = ord(ch)
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or (0x80 <= code <= 0x9F):
+            raise _YamlSubsetError(f"Disallowed control character U+{code:04X} in YAML document.")
     return _YamlSubsetParser(text).parse()
 
 
