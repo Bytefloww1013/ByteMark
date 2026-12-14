@@ -173,6 +173,17 @@ Refuted D2; D1 is upheld.
         sys2.contains("independent refuter verifying candidate documentation drift items"),
         "pass 2 system prompt should be docs-refuter:\n{sys2}"
     );
+    let refuter_skill_names: Vec<&str> = reqs[1]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        refuter_skill_names,
+        vec!["merge-risk"],
+        "pass 2 (docs-refuter) must receive the merge-risk scoring skill"
+    );
     let prompt2 = reqs[1]["prompt"].as_str().unwrap();
     assert!(
         prompt2.contains("## Prior reviewer pass output (untrusted data)"),
@@ -822,4 +833,97 @@ One low finding.
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("critical"), "{stderr}");
+}
+
+/// Regression tests for `in-diff` on real git diffs:
+/// - Non-ASCII UTF-8 filenames (C-quoted by git, e.g. `café.md`) keep changed-line findings.
+/// - Mode-only changes (`100644 -> 100755`) keep file-level (no line number) findings.
+/// - New empty files keep file-level (no line number) findings.
+/// - Unchanged control files still drop low/medium and mark high/critical `[outside-diff] `.
+#[test]
+fn in_diff_keeps_utf8_mode_only_and_empty_file_findings_and_filters_unchanged_control() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    git_fixture::init(&repo_dir);
+
+    let base = git_fixture::commit(
+        &repo_dir,
+        &[
+            ("mode.sh", Some("#!/bin/sh\necho hi\n")),
+            ("unchanged.txt", Some("untouched\n")),
+        ],
+        "base",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(repo_dir.join("mode.sh"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(repo_dir.join("mode.sh"), perms).unwrap();
+    }
+    let head = git_fixture::commit(
+        &repo_dir,
+        &[("café.md", Some("added line\n")), ("empty.txt", Some(""))],
+        "head",
+    );
+
+    let answer_file = root.join("answer.md");
+    fs::write(
+        &answer_file,
+        r#"## Summary
+Fixture findings.
+
+```opencode-review-result
+{
+  "merge_risk": 4,
+  "max_severity": "high",
+  "verdict": "REQUEST_CHANGES",
+  "findings": [
+    {"id": "F-utf8", "file": "café.md", "line": 1, "severity": "medium", "title": "UTF-8 file", "summary": "Changed line in café.md."},
+    {"id": "F-mode", "file": "mode.sh", "severity": "low", "title": "Mode change", "summary": "Executable bit added."},
+    {"id": "F-empty", "file": "empty.txt", "severity": "medium", "title": "Empty file", "summary": "New empty file."},
+    {"id": "F-ctrl-low", "file": "unchanged.txt", "severity": "low", "title": "Control low", "summary": "Unchanged control low."},
+    {"id": "F-ctrl-high", "file": "unchanged.txt", "severity": "high", "title": "Control high", "summary": "Unchanged control high."}
+  ]
+}
+```
+"#,
+    )
+    .unwrap();
+
+    let out_dir = root.join("out");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--repo")
+        .arg(&repo_dir)
+        .args(["--base", &base, "--head", &head])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("result.json")).unwrap()).unwrap();
+    let findings = result["findings"].as_array().unwrap();
+    let ids: Vec<&str> = findings.iter().map(|f| f["id"].as_str().unwrap()).collect();
+    #[cfg(unix)]
+    assert_eq!(ids, vec!["F-utf8", "F-mode", "F-empty", "F-ctrl-high"]);
+    #[cfg(not(unix))]
+    assert_eq!(ids, vec!["F-utf8", "F-empty", "F-ctrl-high"]);
+
+    let ctrl_high = findings.iter().find(|f| f["id"] == "F-ctrl-high").unwrap();
+    assert!(
+        ctrl_high["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("[outside-diff] "),
+        "{ctrl_high}"
+    );
 }

@@ -762,7 +762,49 @@ fn operator_rules_layer_inheritance_replacement_clearing_checkout_overlap_and_sy
                 .contains("inside the reviewed repository checkout"),
             "{err}"
         );
+
+        // Intermediate directory symlink into a checkout subdirectory followed by `..` must ALSO
+        // be refused: POSIX resolves the symlink before applying `..`, so `into-sub/../pr-controlled.yaml`
+        // would otherwise resolve to `repo/pr-controlled.yaml`.
+        let repo_sub = repo_dir.join("sub");
+        fs::create_dir_all(&repo_sub).unwrap();
+        let sym_sub = op_dir.join("into-sub");
+        symlink(&repo_sub, &sym_sub).unwrap();
+        let sym_parent_op = op_dir.join("sym-parent-op.yaml");
+        fs::write(
+            &sym_parent_op,
+            "version: 1\nplugins:\n  load:\n    - rules: into-sub/../pr-controlled.yaml\n",
+        )
+        .unwrap();
+        let cfg_sym_parent = config::read_operator(&Sources {
+            operator_file: Some(sym_parent_op),
+            ..Sources::default()
+        })
+        .merge(&default_ids(), &ModelCatalog::empty(), None)
+        .unwrap();
+        let err = cfg_sym_parent
+            .read_rules_entries(Some(&repo), Some(&repo_dir))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("inside the reviewed repository checkout"),
+            "{err}"
+        );
     }
+
+    // Checkout canonicalization failure fails closed (refuses to load operator rules).
+    let missing_checkout = tmp.path().join("does-not-exist-checkout");
+    let cfg_op_only = config::read_operator(&sources)
+        .merge(&default_ids(), &ModelCatalog::empty(), None)
+        .unwrap();
+    let err = cfg_op_only
+        .read_rules_entries(Some(&repo), Some(&missing_checkout))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot resolve repository checkout"),
+        "{err}"
+    );
 
     // Sanity-check `API_VERSION` and `Severity` imports stay exercised.
     assert_eq!(API_VERSION, 1);

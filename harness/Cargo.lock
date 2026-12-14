@@ -925,8 +925,6 @@ version = "0.1.0"
 dependencies = [
  "globset",
  "plugin-api",
- "serde",
- "serde_json",
 ]
 
 [[package]]

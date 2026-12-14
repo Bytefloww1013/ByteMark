@@ -634,6 +634,8 @@ impl Profile for MarkdownProfile {
             route.model_tier.clone()
         };
 
+        let merge_risk_skill = skills.iter().find(|s| s.name == MERGE_RISK_SKILL).cloned();
+
         let mut subagent_passes = Vec::with_capacity(profile.subagents.len());
         for sub_name in &profile.subagents {
             let sub_reviewer = self.bundle.reviewers.get(sub_name).ok_or_else(|| {
@@ -662,6 +664,9 @@ impl Profile for MarkdownProfile {
                 route.door,
             )
             .with_reviewer(&sub_reviewer.name);
+            if let Some(skill) = &merge_risk_skill {
+                sub_pass = sub_pass.with_skills(vec![skill.clone()]);
+            }
             let sub_restrictions = profile
                 .tool_restrictions
                 .intersect(&sub_reviewer.tool_restrictions);

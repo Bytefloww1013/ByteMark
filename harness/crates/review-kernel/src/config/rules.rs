@@ -208,7 +208,9 @@ pub(crate) fn read_rules_entries(
             out.rules.filter.extend(filters);
         } else {
             let resolved = resolve_catalog_path(Path::new(raw_path), &load.source);
-            let dedup_key = normalize_lexical(&resolved).display().to_string();
+            let validated_path = resolve_and_validate_operator_path(&resolved, repo_dir)
+                .map_err(|reason| ConfigError::at(&load.source, &key_path, reason))?;
+            let dedup_key = validated_path.display().to_string();
             if !seen_keys.insert(dedup_key) {
                 return Err(ConfigError::at(
                     &load.source,
@@ -216,18 +218,14 @@ pub(crate) fn read_rules_entries(
                     format!("`{raw_path}` is loaded twice"),
                 ));
             }
-            if let Some(checkout_dir) = repo_dir {
-                ensure_outside_checkout(&resolved, checkout_dir)
-                    .map_err(|reason| ConfigError::at(&load.source, &key_path, reason))?;
-            }
-            out.operator_paths.push(resolved.clone());
+            out.operator_paths.push(validated_path.clone());
             let file_source = match &load.source {
-                Source::ActionInputs(_) => Source::ActionInputs(resolved.clone()),
-                _ => Source::OperatorFile(resolved.clone()),
+                Source::ActionInputs(_) => Source::ActionInputs(validated_path.clone()),
+                _ => Source::OperatorFile(validated_path.clone()),
             };
-            let text = read_local_rules_file(&resolved)
+            let text = read_local_rules_file(&validated_path)
                 .map_err(|reason| ConfigError::file(&file_source, reason))?;
-            let display_path = resolved.display().to_string();
+            let display_path = validated_path.display().to_string();
             let (checks, filters) = parse_and_validate_rules_file(
                 &text,
                 &file_source,
@@ -484,46 +482,38 @@ fn validate_paths(paths: &[String], source: &Source, key_path: &str) -> Result<(
     Ok(())
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
+fn absolutize_raw(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
     } else {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut out = PathBuf::new();
-    for component in abs.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
+            .map_err(|e| format!("cannot read current directory: {e}"))
     }
-    out
 }
 
-/// Refuses any operator rules path that lexically or via intermediate symlinks resolves inside
-/// (or equals) the reviewed PR checkout directory.
-fn ensure_outside_checkout(resolved: &Path, checkout_dir: &Path) -> Result<(), String> {
-    let norm_resolved = normalize_lexical(resolved);
-    let norm_checkout = normalize_lexical(checkout_dir);
-    if norm_resolved.starts_with(&norm_checkout) {
-        return Err(format!(
-            "operator rules path `{}` resolves inside the reviewed repository checkout; operator rules must live outside the checkout",
-            resolved.display()
-        ));
-    }
-
-    let Ok(canon_checkout) = fs::canonicalize(checkout_dir) else {
-        return Ok(());
+/// Resolves an operator rules path in true POSIX component order (resolving each intermediate
+/// symlink BEFORE applying any subsequent `..` component), refuses any intermediate or final
+/// resolution that enters or equals the canonicalized checkout directory, fails closed if checkout
+/// canonicalization fails, and refuses a symlink at the final component.
+///
+/// Returns the validated resolved path so the subsequent open/read is bound to the exact same path.
+fn resolve_and_validate_operator_path(
+    resolved: &Path,
+    checkout_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let canon_checkout = match checkout_dir {
+        Some(dir) => Some(fs::canonicalize(dir).map_err(|e| {
+            format!(
+                "cannot resolve repository checkout `{}`: {e}",
+                dir.display()
+            )
+        })?),
+        None => None,
     };
 
-    // Walk components one hop at a time (resolving directory symlinks up to MAX_SYMLINK_HOPS)
-    // so an intermediate symlink pointing into `canon_checkout` is caught immediately without
-    // reading any file inside the PR checkout.
+    let abs_raw = absolutize_raw(resolved)?;
+
     enum Step {
         Root(OsString),
         Parent,
@@ -547,58 +537,84 @@ fn ensure_outside_checkout(resolved: &Path, checkout_dir: &Path) -> Result<(), S
     };
 
     let mut queue = VecDeque::new();
-    push_front(&mut queue, &norm_resolved);
+    push_front(&mut queue, &abs_raw);
     let mut cur = PathBuf::new();
     let mut hops = 0usize;
 
+    let check_checkout = |cur: &Path| -> Result<(), String> {
+        if let Some(canon) = canon_checkout.as_ref()
+            && (cur == canon || cur.starts_with(canon))
+        {
+            return Err(format!(
+                "operator rules path `{}` resolves inside the reviewed repository checkout; operator rules must live outside the checkout",
+                resolved.display()
+            ));
+        }
+        Ok(())
+    };
+
     while let Some(step) = queue.pop_front() {
         match step {
-            Step::Root(root) => cur.push(root),
+            Step::Root(root) => {
+                cur.push(root);
+                check_checkout(&cur)?;
+            }
             Step::Parent => {
                 cur.pop();
+                check_checkout(&cur)?;
             }
             Step::Normal(seg) => {
                 cur.push(&seg);
-                if cur == canon_checkout || cur.starts_with(&canon_checkout) {
-                    return Err(format!(
-                        "operator rules path `{}` resolves inside the reviewed repository checkout; operator rules must live outside the checkout",
-                        resolved.display()
-                    ));
-                }
-                if let Ok(meta) = fs::symlink_metadata(&cur)
-                    && meta.file_type().is_symlink()
-                {
-                    hops += 1;
-                    if hops > MAX_SYMLINK_HOPS {
+                check_checkout(&cur)?;
+
+                let is_final = queue.is_empty();
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if is_final {
+                            return Err(format!(
+                                "refusing to follow symlink at operator rules path `{}`",
+                                resolved.display()
+                            ));
+                        }
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(format!(
+                                "operator rules path `{}` exceeded symlink hop limit",
+                                resolved.display()
+                            ));
+                        }
+                        let target = fs::read_link(&cur).map_err(|e| {
+                            format!(
+                                "cannot read symlink in operator rules path `{}`: {e}",
+                                resolved.display()
+                            )
+                        })?;
+                        if target.is_absolute() {
+                            cur.clear();
+                        } else {
+                            cur.pop();
+                        }
+                        push_front(&mut queue, &target);
+                    }
+                    Ok(_) => {}
+                    Err(_) if is_final => {
+                        // Let `read_local_rules_file` report the standard missing/unreadable error
+                        // (after duplicate-load checks complete).
+                    }
+                    Err(e) => {
                         return Err(format!(
-                            "operator rules path `{}` exceeded symlink hop limit",
-                            resolved.display()
+                            "cannot inspect operator rules path `{}`: {}",
+                            resolved.display(),
+                            e.kind()
                         ));
                     }
-                    let target = fs::read_link(&cur).map_err(|e| {
-                        format!(
-                            "cannot read symlink in operator rules path `{}`: {e}",
-                            resolved.display()
-                        )
-                    })?;
-                    if target.is_absolute() {
-                        cur.clear();
-                    } else {
-                        cur.pop();
-                    }
-                    push_front(&mut queue, &target);
                 }
             }
         }
     }
 
-    if cur == canon_checkout || cur.starts_with(&canon_checkout) {
-        return Err(format!(
-            "operator rules path `{}` resolves inside the reviewed repository checkout; operator rules must live outside the checkout",
-            resolved.display()
-        ));
-    }
-    Ok(())
+    check_checkout(&cur)?;
+    Ok(cur)
 }
 
 /// Reads a local operator rules file safely: refuses symlinks and non-regular files (including

@@ -1074,17 +1074,21 @@ impl Host {
         packed_request
     }
 
-    /// Computes changed files and line ranges for `FindingFilter`s from `RepoHistory::diff`.
+    /// Computes changed files and line ranges for `FindingFilter`s from `RepoHistory::diff` and
+    /// `RepoHistory::diff_name_only_z`.
     /// Returns `None` when no repository is open or the diff cannot be computed.
     fn compute_diff_lines(&self) -> Option<DiffLines> {
         let history = self.history.as_ref()?;
-        match history.diff(None, 0, IN_DIFF_MAX_BYTES) {
-            Ok(output) => Some(DiffLines::parse_unified_diff(
-                &output.text,
-                output.truncated,
-            )),
-            Err(_) => None,
+        let output = history.diff(None, 0, IN_DIFF_MAX_BYTES).ok()?;
+        let mut diff_lines = DiffLines::parse_unified_diff(&output.text, output.truncated);
+        if let Ok(Some(names)) = history.diff_name_only_z(IN_DIFF_MAX_BYTES) {
+            if names.truncated {
+                diff_lines.truncated = true;
+            } else {
+                diff_lines.extend_nul_delimited_paths(&names.text);
+            }
         }
+        Some(diff_lines)
     }
 
     #[allow(clippy::too_many_arguments)]

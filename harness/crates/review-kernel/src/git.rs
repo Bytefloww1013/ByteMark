@@ -337,6 +337,26 @@ impl Git {
             .map_err(|_| GitError::new("git cannot compute diff statistics for the commit range"))
     }
 
+    /// Returns `git diff --name-only -z` between `merge_base(base, head)` and `head`, capped at
+    /// `cap` bytes.
+    pub fn diff_name_only_z(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, GitError> {
+        let merge_base = self.merge_base(base, head)?;
+        let mut command = self.command();
+        command
+            .args(["diff", "--name-only", "-z", "--no-color"])
+            .args(NO_REPO_CODE_FLAGS)
+            .arg(merge_base.as_str())
+            .arg(head.as_str());
+        let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
+        run_capped(command, cap_bytes)
+            .map_err(|_| GitError::new("git cannot list changed files for the commit range"))
+    }
+
     /// Returns a unified diff between `merge_base(base, head)` and `head`, optionally narrowed to
     /// `path`, with `context_lines` clamped to `0..=MAX_DIFF_CONTEXT_LINES`, capped at `cap`
     /// bytes.
@@ -585,6 +605,14 @@ impl RepoHistory for HeadHistoryHandle {
         self.repo
             .git
             .diff_numstat(&self.repo.base, &self.repo.head, cap)
+            .map_err(|e| RepoReadError::Git(e.to_string()))
+    }
+
+    fn diff_name_only_z(&self, cap: u64) -> Result<Option<BoundedGitOutput>, RepoReadError> {
+        self.repo
+            .git
+            .diff_name_only_z(&self.repo.base, &self.repo.head, cap)
+            .map(Some)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 

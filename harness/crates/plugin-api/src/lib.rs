@@ -1750,10 +1750,13 @@ impl DiffLines {
         let mut next_new_line: u64 = 0;
 
         for line in diff.lines() {
-            if line.starts_with("diff --git ") {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
                 in_hunk = false;
                 current_file = None;
                 pending_old = None;
+                if let Some(path) = parse_diff_git_b_path(rest) {
+                    files.entry(path).or_default();
+                }
                 continue;
             }
             if !in_hunk {
@@ -1773,7 +1776,10 @@ impl DiffLines {
                     }
                     continue;
                 }
-                if let Some(rest) = line.strip_prefix("rename to ") {
+                if let Some(rest) = line
+                    .strip_prefix("rename to ")
+                    .or_else(|| line.strip_prefix("copy to "))
+                {
                     if let Some(path) = parse_plain_or_quoted_path(rest) {
                         files.entry(path.clone()).or_default();
                         current_file = Some(path);
@@ -1830,6 +1836,21 @@ impl DiffLines {
         DiffLines { files, truncated }
     }
 
+    /// Merges NUL-delimited repository-relative changed file paths (as emitted by
+    /// `git diff --name-only -z`) into `self.files`. Paths containing replacement characters from
+    /// invalid UTF-8 are ignored rather than falsely matching valid UTF-8 paths.
+    pub fn extend_nul_delimited_paths(&mut self, nul_paths: &str) {
+        for raw in nul_paths.split('\0') {
+            if raw.is_empty() || raw.contains('\u{FFFD}') {
+                continue;
+            }
+            let normalized = raw.strip_prefix("./").unwrap_or(raw);
+            if !normalized.is_empty() {
+                self.files.entry(normalized.to_string()).or_default();
+            }
+        }
+    }
+
     /// Returns `None` when the diff is truncated (membership unknown), `Some(true)` when `finding`
     /// falls inside the diff, or `Some(false)` when it falls outside the diff.
     pub fn contains_finding(&self, finding: &Finding) -> Option<bool> {
@@ -1848,6 +1869,60 @@ impl DiffLines {
             }
         }
     }
+}
+
+fn consume_quoted_token(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'"' => {
+                return Some((&s[..=i], &s[i + 1..]));
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn parse_diff_git_b_path(rest: &str) -> Option<String> {
+    if rest.starts_with('"') {
+        let (_a_tok, after_a) = consume_quoted_token(rest)?;
+        let b_tok = after_a.strip_prefix(' ')?;
+        return parse_diff_header_path(b_tok, "b/");
+    }
+    if rest.len() % 2 == 1 {
+        let mid = rest.len() / 2;
+        if rest.as_bytes()[mid] == b' ' {
+            let a_part = &rest[..mid];
+            let b_part = &rest[mid + 1..];
+            if let (Some(a_path), Some(b_path)) =
+                (a_part.strip_prefix("a/"), b_part.strip_prefix("b/"))
+                && a_path == b_path
+                && !b_path.is_empty()
+            {
+                return Some(b_path.to_string());
+            }
+        }
+    }
+    if let Some(idx) = rest.find(" \"b/") {
+        let b_tok = &rest[idx + 1..];
+        return parse_diff_header_path(b_tok, "b/");
+    }
+    if let Some((_, b_path)) = rest.rsplit_once(" b/")
+        && !b_path.is_empty()
+    {
+        return Some(b_path.to_string());
+    }
+    None
 }
 
 fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
@@ -1869,27 +1944,75 @@ fn parse_plain_or_quoted_path(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('t') => out.push('\t'),
-                    Some('n') => out.push('\n'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
+    if trimmed.starts_with('"') {
+        let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+        let bytes = inner.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'a' => {
+                        out.push(0x07);
+                        i += 1;
                     }
-                    None => out.push('\\'),
+                    b'b' => {
+                        out.push(0x08);
+                        i += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        i += 1;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        i += 1;
+                    }
+                    b'v' => {
+                        out.push(0x0b);
+                        i += 1;
+                    }
+                    b'f' => {
+                        out.push(0x0c);
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        i += 1;
+                    }
+                    b'\\' => {
+                        out.push(b'\\');
+                        i += 1;
+                    }
+                    b'"' => {
+                        out.push(b'"');
+                        i += 1;
+                    }
+                    b'0'..=b'7' => {
+                        let d2 = *bytes.get(i + 1)?;
+                        let d3 = *bytes.get(i + 2)?;
+                        if !(b'0'..=b'7').contains(&d2) || !(b'0'..=b'7').contains(&d3) {
+                            return None;
+                        }
+                        let val = u16::from(esc - b'0') * 64
+                            + u16::from(d2 - b'0') * 8
+                            + u16::from(d3 - b'0');
+                        if val > 255 {
+                            return None;
+                        }
+                        out.push(val as u8);
+                        i += 3;
+                    }
+                    _ => return None,
                 }
             } else {
-                out.push(c);
+                out.push(bytes[i]);
+                i += 1;
             }
         }
-        Some(out)
+        String::from_utf8(out).ok()
     } else {
         Some(trimmed.to_string())
     }
@@ -2137,6 +2260,12 @@ pub trait RepoHistory: Send + Sync {
     /// Returns `git diff --numstat` between `merge_base(base, head)` and `head`, bounded to `cap`
     /// bytes.
     fn diff_numstat(&self, cap: u64) -> Result<BoundedGitOutput, RepoReadError>;
+    /// Returns `git diff --name-only -z` between `merge_base(base, head)` and `head`, bounded to
+    /// `cap` bytes. Default returns `Ok(None)` for test histories that do not supply NUL-delimited
+    /// changed-file lists.
+    fn diff_name_only_z(&self, _cap: u64) -> Result<Option<BoundedGitOutput>, RepoReadError> {
+        Ok(None)
+    }
     /// Returns a unified diff between `merge_base(base, head)` and `head`, optionally narrowed to
     /// `path`, with `context_lines` lines of hunk context, bounded to `cap` bytes.
     fn diff(
@@ -2998,5 +3127,70 @@ mod tests {
         assert_eq!(detail.retry_after, Some(Duration::from_secs(8)));
         assert_eq!(detail.should_retry, Some(false));
         assert!(!detail.known_quota);
+    }
+
+    #[test]
+    fn diff_lines_decodes_git_c_quoted_utf8_and_handles_hunkless_changes() {
+        let diff = "\
+diff --git \"a/caf\\303\\251.md\" \"b/caf\\303\\251.md\"
+new file mode 100644
+index 0000000..1234567
+--- /dev/null
++++ \"b/caf\\303\\251.md\"
+@@ -0,0 +1 @@
++hello
+diff --git a/mode.sh b/mode.sh
+old mode 100644
+new mode 100755
+diff --git a/empty.txt b/empty.txt
+new file mode 100644
+index 0000000..e69de29
+diff --git a/old.rs b/new.rs
+similarity index 100%
+rename from old.rs
+rename to new.rs
+diff --git a/src.rs b/dst.rs
+similarity index 100%
+copy from src.rs
+copy to dst.rs
+diff --git \"a/bad\\377.md\" \"b/bad\\377.md\"
+new file mode 100644
+--- /dev/null
++++ \"b/bad\\377.md\"
+@@ -0,0 +1 @@
++invalid utf8
+";
+        let mut parsed = DiffLines::parse_unified_diff(diff, false);
+        assert_eq!(
+            parsed.files.get("café.md"),
+            Some(&vec![LineRange::new(1, 1)])
+        );
+        assert_eq!(parsed.files.get("mode.sh"), Some(&vec![]));
+        assert_eq!(parsed.files.get("empty.txt"), Some(&vec![]));
+        assert_eq!(parsed.files.get("new.rs"), Some(&vec![]));
+        assert!(!parsed.files.contains_key("old.rs"));
+        assert_eq!(parsed.files.get("dst.rs"), Some(&vec![]));
+        assert!(!parsed.files.contains_key("src.rs"));
+        // Invalid UTF-8 octal escape must be ignored as unknown, not falsely matched.
+        assert!(!parsed.files.keys().any(|k| k.starts_with("bad")));
+
+        // Standard C escapes and malformed quotes.
+        assert_eq!(
+            parse_plain_or_quoted_path(r#""a\tb\"c\\d\r\n""#),
+            Some("a\tb\"c\\d\r\n".to_string())
+        );
+        assert_eq!(parse_plain_or_quoted_path(r#""\777""#), None);
+        assert_eq!(parse_plain_or_quoted_path(r#""\12""#), None);
+        assert_eq!(parse_plain_or_quoted_path(r#""unterminated"#), None);
+
+        // NUL-delimited path merging preserves spaces, quotes, and UTF-8, and ignores FFFD.
+        parsed.extend_nul_delimited_paths("with space.txt\0café.md\0bad\u{FFFD}.txt\0");
+        assert_eq!(parsed.files.get("with space.txt"), Some(&vec![]));
+        // Existing line ranges for café.md are preserved.
+        assert_eq!(
+            parsed.files.get("café.md"),
+            Some(&vec![LineRange::new(1, 1)])
+        );
+        assert!(!parsed.files.keys().any(|k| k.starts_with("bad")));
     }
 }
