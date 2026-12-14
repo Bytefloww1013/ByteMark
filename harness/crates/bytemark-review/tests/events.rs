@@ -259,6 +259,7 @@ fn a_scripted_review_emits_the_nine_events_in_seq_order() {
             "opencode-go",
             "custom",
             "schema",
+            "in-diff",
             "json-file",
             "usage-log",
             "fake",
@@ -282,7 +283,10 @@ fn a_scripted_review_emits_the_nine_events_in_seq_order() {
     assert_eq!(finished["output_tokens"], 380);
     assert_eq!(finished["cost"], 0.0042);
     assert_eq!(finished["findings_kept"], 1);
-    assert_eq!(finished["findings_dropped"], json!({"schema": 0}));
+    assert_eq!(
+        finished["findings_dropped"],
+        json!({"schema": 0, "in-diff": 0})
+    );
 }
 
 #[test]

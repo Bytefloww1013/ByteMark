@@ -30,7 +30,8 @@ use std::time::Instant;
 
 use plugin_api::{
     Catalog, CatalogRow, Door, EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Profile,
-    Request, RouteInput, SandboxExec, Skill, Source,
+    Request, ReviewPass, RouteInput, STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, SandboxExec, Skill,
+    Source, render_structural_rules_block,
 };
 use review_kernel::config::{
     self, Config, DeclarativeKind, EnvName, ModelCatalog, Origin, PluginIds, PluginKind,
@@ -471,6 +472,10 @@ fn setup(args: &Args, secrets: &Secrets, custom_rows: Vec<CatalogRow>) -> Result
         ),
         Registered::new(
             Form::BuiltIn,
+            PluginSlot::FindingFilter(Box::new(plugin_in_diff::InDiffFilter::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
             PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
         ),
     ]);
@@ -683,7 +688,7 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
 
 /// The v1 plugins that this binary does not build yet, from the spec's "Every v1 plugin" table.
 /// Config may name them, and they do nothing. When one joins the registry, remove it here.
-const RESERVED: &[(PluginKind, &[&str])] = &[(PluginKind::Filters, &["in-diff"])];
+const RESERVED: &[(PluginKind, &[&str])] = &[];
 
 /// The plugins that the built-in defaults require. Nothing can disable them.
 const REQUIRED: &[(PluginKind, &str)] = &[
@@ -1483,8 +1488,12 @@ fn run(
     print_config(log, secrets_slot, &config, &setup.registry);
 
     let repo_ref = repo.as_ref().map(|(r, _)| r);
+    let repo_dir_ref = args.repo.as_ref().map(|r| r.dir.as_path());
     let declarative = config
         .read_declarative_entries(repo_ref)
+        .map_err(|e| invalid(format!("invalid config: {e}")))?;
+    let loaded_rules = config
+        .read_rules_entries(repo_ref, repo_dir_ref)
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
     let mut private_operator_paths = catalog_paths;
     for entry in &declarative {
@@ -1492,8 +1501,20 @@ fn run(
             private_operator_paths.push(local.clone());
         }
     }
+    private_operator_paths.extend(loaded_rules.operator_paths);
+    if !config.is_active(PluginKind::Filters, plugin_in_diff::ID) {
+        for file in loaded_rules.rules.filter_rule_files() {
+            say(
+                log,
+                secrets_slot,
+                "bytemark-review: warning: ",
+                &format!(
+                    "rules file `{file}`: the `filters` section is not applied because the `in-diff` filter is disabled; structural `checks` remain active and the review continues without dropping findings"
+                ),
+            );
+        }
+    }
 
-    let repo_dir_ref = args.repo.as_ref().map(|r| r.dir.as_path());
     let mut bundle = match &args.bundle_dir {
         Some(dir) => load_bundle_for_run(dir, repo_ref.zip(repo_dir_ref))
             .map_err(|e| invalid(format!("invalid bundle: {e}")))?,
@@ -1542,8 +1563,11 @@ fn run(
     } else {
         Vec::new()
     };
+    let structural_rules = loaded_rules.rules.structural;
+    let filter_rules = loaded_rules.rules.filter;
     let markdown_profile =
         plugin_markdown::MarkdownProfile::new(bundle, plugin_schema::SCHEMA_TEXT)
+            .and_then(|profile| profile.with_structural_rules(structural_rules.clone()))
             .map_err(|e| invalid(format!("invalid profile: {e}")))?;
     setup.registry.push(Registered::new(
         Form::BuiltIn,
@@ -1594,6 +1618,7 @@ fn run(
         .with_grants(config.grants())
         .with_shell_config(&config)
         .with_output_bounds(effective_bounds)
+        .with_filter_rules(filter_rules)
         .with_retry_limits(config.retry_limits())
         .with_run_time(config.run_time.value.as_std());
     if let Some(deadline) = run_deadline {
@@ -1612,56 +1637,74 @@ fn run(
         host = host.with_github_pr(github_pr);
     }
 
-    let (request, selected_tier): (Request, Option<String>) = if let Some(route) = &route {
-        let pass = host
-            .profile_pass(plugin_markdown::ID, route)
-            .map_err(|e| invalid(format!("invalid profile or route: {e}")))?;
-        if let Some(allowlist) = pass.tool_allowlist.clone() {
-            host = host.with_tool_allowlist(Some(allowlist));
-        }
-        if !pass.tool_denylist.is_empty() {
-            host = host.with_tool_denylist(pass.tool_denylist.clone());
-        }
-        if let Some(pass_run_time) = pass.budget.run_time {
-            let tighter = config.run_time.value.as_std().min(pass_run_time);
-            host = host.with_run_time(tighter);
-            if let Some(tighter_deadline) = run_started.checked_add(tighter) {
-                host = host.with_run_deadline(tighter_deadline);
+    let (request, subagent_passes, selected_tier): (Request, Vec<ReviewPass>, Option<String>) =
+        if let Some(route) = &route {
+            let pass = host
+                .profile_pass(plugin_markdown::ID, route)
+                .map_err(|e| invalid(format!("invalid profile or route: {e}")))?;
+            if let Some(allowlist) = pass.tool_allowlist.clone() {
+                host = host.with_tool_allowlist(Some(allowlist));
             }
-        }
-        if let Some(token_limit) = pass.budget.token_limit {
-            host = host.with_token_limit(Some(token_limit));
-        }
-        let tier = if let Some(cli_tier) = &args.tier {
-            Some(cli_tier.clone())
-        } else if !pass.model_tier.is_empty()
-            && pass.model_tier != "none"
-            && (!config.chains.is_empty() || args.provider.is_none())
-        {
-            Some(pass.model_tier.clone())
-        } else if args.provider.is_none() {
-            return Err(invalid(
-                "invalid route: route lacks a usable `model_tier` and neither `--tier` nor `--provider` was set"
-                    .to_string(),
-            ));
+            if !pass.tool_denylist.is_empty() {
+                host = host.with_tool_denylist(pass.tool_denylist.clone());
+            }
+            if let Some(pass_run_time) = pass.budget.run_time {
+                let tighter = config.run_time.value.as_std().min(pass_run_time);
+                host = host.with_run_time(tighter);
+                if let Some(tighter_deadline) = run_started.checked_add(tighter) {
+                    host = host.with_run_deadline(tighter_deadline);
+                }
+            }
+            if let Some(token_limit) = pass.budget.token_limit {
+                host = host.with_token_limit(Some(token_limit));
+            }
+            let tier = if let Some(cli_tier) = &args.tier {
+                Some(cli_tier.clone())
+            } else if !pass.model_tier.is_empty()
+                && pass.model_tier != "none"
+                && (!config.chains.is_empty() || args.provider.is_none())
+            {
+                Some(pass.model_tier.clone())
+            } else if args.provider.is_none() {
+                return Err(invalid(
+                    "invalid route: route lacks a usable `model_tier` and neither `--tier` nor `--provider` was set"
+                        .to_string(),
+                ));
+            } else {
+                None
+            };
+            let req = pass.to_request();
+            (req, pass.subagent_passes, tier)
         } else {
-            None
+            let mut req = setup.request;
+            if !loaded_extra_skills.is_empty() {
+                req.skills.extend(loaded_extra_skills);
+            }
+            if !structural_rules.is_empty() {
+                let block = render_structural_rules_block(&structural_rules)
+                    .map_err(|e| invalid(format!("invalid config: {e}")))?;
+                if let Some(block) = block {
+                    let mut sys = req.system_prompt.unwrap_or_default();
+                    sys.push_str(STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS);
+                    req.system_prompt = Some(sys);
+                    if !req.prompt.is_empty() {
+                        if !req.prompt.ends_with('\n') {
+                            req.prompt.push('\n');
+                        }
+                        req.prompt.push('\n');
+                    }
+                    req.prompt.push_str(&block);
+                }
+            }
+            let tier = args.tier.clone().or_else(|| {
+                config
+                    .chains
+                    .keys()
+                    .any(|t| t.as_str() == "default")
+                    .then(|| "default".to_string())
+            });
+            (req, Vec::new(), tier)
         };
-        (pass.to_request(), tier)
-    } else {
-        let mut req = setup.request;
-        if !loaded_extra_skills.is_empty() {
-            req.skills.extend(loaded_extra_skills);
-        }
-        let tier = args.tier.clone().or_else(|| {
-            config
-                .chains
-                .keys()
-                .any(|t| t.as_str() == "default")
-                .then(|| "default".to_string())
-        });
-        (req, tier)
-    };
 
     let resolved_chain = if let Some(tier) = selected_tier.as_deref() {
         let (chain, warnings) = config
@@ -1678,13 +1721,19 @@ fn run(
     };
 
     let outcome = if let Some(chain) = &resolved_chain {
-        host.review_chain(chain, args.provider.as_deref(), &request, &args.out_dir)
+        host.review_chain_with_subagents(
+            chain,
+            args.provider.as_deref(),
+            &request,
+            &subagent_passes,
+            &args.out_dir,
+        )
     } else {
         let provider = args
             .provider
             .as_deref()
             .expect("parse_args requires --provider, --tier or --route");
-        host.review(provider, &request, &args.out_dir)
+        host.review_with_subagents(provider, &request, &subagent_passes, &args.out_dir)
     };
     let summary_target = args.attempt_summary.clone().or_else(|| {
         std::env::var_os("GITHUB_STEP_SUMMARY")

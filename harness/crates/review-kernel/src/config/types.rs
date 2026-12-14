@@ -254,7 +254,7 @@ impl LoadEntry {
 }
 
 /// Keys that would load code. Config is data only, so each is refused with its own message.
-fn code_kind(key: &str) -> Option<&'static str> {
+pub(crate) fn code_kind(key: &str) -> Option<&'static str> {
     match key {
         "process" => Some("names a process plugin"),
         "library" => Some("names a dynamic library"),

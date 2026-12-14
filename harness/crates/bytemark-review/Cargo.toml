@@ -35,6 +35,7 @@ plugin-github-pr.workspace = true
 plugin-pr-context.workspace = true
 plugin-shell.workspace = true
 plugin-markdown.workspace = true
+plugin-in-diff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
@@ -80,4 +81,8 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "route"
+required-features = ["test-provider"]
+
+[[test]]
+name = "pr2_indiff_subagents_rules"
 required-features = ["test-provider"]

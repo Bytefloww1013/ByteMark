@@ -2335,34 +2335,14 @@ fn the_catalog_loader_reads_yaml_and_json_and_refuses_bad_rows() {
 }
 
 #[test]
-fn declarative_rules_entries_fail_with_a_named_error() {
-    for (label, layers) in [
-        (
-            "operator",
-            Layers {
-                operator: Some("version: 1\nplugins:\n  load:\n    - rules: org-rules.yaml\n"),
-                ..Default::default()
-            },
-        ),
-        (
-            "repo",
-            Layers {
-                repo: Some("version: 1\nplugins:\n  load:\n    - rules: repo-rules.yaml\n"),
-                ..Default::default()
-            },
-        ),
-    ] {
-        let config = layers.ok();
-        let err = config.read_declarative_entries(None).unwrap_err();
-        assert_eq!(
-            err.path.as_deref(),
-            Some("plugins.load[0].rules"),
-            "{label}: {err}"
-        );
-        assert!(
-            err.message
-                .contains("declarative structural rules and finding-filter rules"),
-            "{label}: {err}"
-        );
+fn declarative_rules_entries_skip_profile_loader_and_require_repo_for_repo_layer() {
+    let config = Layers {
+        repo: Some("version: 1\nplugins:\n  load:\n    - rules: repo-rules.yaml\n"),
+        ..Default::default()
     }
+    .ok();
+    assert!(config.read_declarative_entries(None).unwrap().is_empty());
+    let err = config.read_rules_entries(None, None).unwrap_err();
+    assert_eq!(err.path.as_deref(), Some("plugins.load[0].rules"), "{err}");
+    assert!(err.message.contains("--repo"), "{err}");
 }

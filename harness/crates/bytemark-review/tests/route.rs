@@ -142,6 +142,25 @@ fn ff_0002_6_loads_every_bundled_profile_reviewer_and_skill() {
         stderr.contains("arch-reviewer"),
         "error should name missing reviewer:\n{stderr}"
     );
+
+    // 4. `workflows/docs.json` references `docs-refuter` as a subagent: removing `docs-refuter.md`
+    // fails bundle validation and names `docs-refuter`.
+    let tmp_sub = tempfile::tempdir().unwrap();
+    let sub_bundle = tmp_sub.path().join("missing-subagent");
+    copy_bundle(&sub_bundle);
+    fs::remove_file(sub_bundle.join("agents/docs-refuter.md")).unwrap();
+    let out = Command::new(BIN)
+        .arg("--check-bundle")
+        .arg("--bundle-dir")
+        .arg(&sub_bundle)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("docs-refuter"),
+        "error should name missing subagent reviewer:\n{stderr}"
+    );
 }
 
 /// 66.D1 + M2: `--route` runs the named profile's reviewer pass on the fake provider, writes one
@@ -249,7 +268,20 @@ fn d2_route_model_tier_selects_chain_and_door_selects_guidance() {
     let answer = root.join("answer.md");
     fs::write(&answer, GOOD_ANSWER).unwrap();
 
-    for (case, workflow, tier, door, expected_model, expected_door_heading) in [
+    let script_two = root.join("two-pass-script.json");
+    fs::write(
+        &script_two,
+        json!({
+            "turns": [
+                {"text": GOOD_ANSWER},
+                {"text": GOOD_ANSWER}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (case, workflow, tier, door, expected_model, expected_door_heading, expected_passes) in [
         (
             "critical-owd",
             "architecture",
@@ -257,6 +289,7 @@ fn d2_route_model_tier_selects_chain_and_door_selects_guidance() {
             "one-way-door",
             "custom/critical-model",
             "## Door classification: ONE-WAY-DOOR",
+            1usize,
         ),
         (
             "default-twd",
@@ -265,6 +298,7 @@ fn d2_route_model_tier_selects_chain_and_door_selects_guidance() {
             "two-way-door",
             "custom/default-model",
             "## Door classification: TWO-WAY-DOOR",
+            1usize,
         ),
         (
             "light-unspec",
@@ -273,6 +307,7 @@ fn d2_route_model_tier_selects_chain_and_door_selects_guidance() {
             "unspecified",
             "custom/light-model",
             "## Door classification: unspecified",
+            2usize,
         ),
     ] {
         let case_dir = root.join(case);
@@ -293,11 +328,16 @@ fn d2_route_model_tier_selects_chain_and_door_selects_guidance() {
         let events = case_dir.join("events.jsonl");
         let requests = case_dir.join("requests.jsonl");
 
-        let out = Command::new(BIN)
-            .arg("--out-dir")
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--out-dir")
             .arg(&out_dir)
-            .args(["--provider", "fake", "--fake-answer"])
-            .arg(&answer)
+            .args(["--provider", "fake"]);
+        if expected_passes > 1 {
+            cmd.arg("--fake-script").arg(&script_two);
+        } else {
+            cmd.arg("--fake-answer").arg(&answer);
+        }
+        let out = cmd
             .arg("--fake-events")
             .arg(&events)
             .arg("--fake-requests")
@@ -314,17 +354,19 @@ fn d2_route_model_tier_selects_chain_and_door_selects_guidance() {
         assert_eq!(out.status.code(), Some(0), "{case}: {stderr}");
 
         let reqs = read_jsonl(&requests);
-        assert_eq!(reqs.len(), 1, "{case}");
-        assert_eq!(
-            reqs[0]["model"].as_str(),
-            Some(expected_model),
-            "{case}: wrong model selected"
-        );
-        let prompt = reqs[0]["prompt"].as_str().unwrap();
-        assert!(
-            prompt.contains(expected_door_heading),
-            "{case}: missing `{expected_door_heading}` in:\n{prompt}"
-        );
+        assert_eq!(reqs.len(), expected_passes, "{case}");
+        for req in &reqs {
+            assert_eq!(
+                req["model"].as_str(),
+                Some(expected_model),
+                "{case}: wrong model selected"
+            );
+            let prompt = req["prompt"].as_str().unwrap();
+            assert!(
+                prompt.contains(expected_door_heading),
+                "{case}: missing `{expected_door_heading}` in:\n{prompt}"
+            );
+        }
     }
 }
 
@@ -538,11 +580,10 @@ fn d7_skill_with_inert_scans_directory_loads_and_runs_nothing() {
     );
 }
 
-/// 66.D8 + M4: Executable declarations (`process`, `library`, `command`) fail with named errors
-/// under both base and `repo-config-source: head`, and `LoadEntry::Rules` fails with a named error
-/// in PR 1.
+/// 66.D8: Executable declarations (`process`, `library`, `command`) fail with named errors
+/// under both base and `repo-config-source: head`, including inside declarative skills and rules.
 #[test]
-fn d8_executable_declarations_and_deferred_rules_fail_under_base_and_head() {
+fn d8_executable_declarations_fail_under_base_and_head() {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let answer = root.join("answer.md");
@@ -568,12 +609,6 @@ fn d8_executable_declarations_and_deferred_rules_fail_under_base_and_head() {
             "command",
             "- command: sh -c id",
             "registers or runs a command",
-        ),
-        (
-            "rules",
-            "rules",
-            "- rules: custom-rules.yaml",
-            "declarative structural rules and finding-filter rules",
         ),
     ] {
         // Test both under base commit (default) and under PR head (`repo-config-source: head`).

@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_saphyr::options::DuplicateKeyPolicy;
 
+use super::types::code_kind;
 use super::{
     ConfigError, EnvName, MAX_FILE_BYTES, ModelId, Origin, ReviewFile, SUPPORTED_VERSIONS, Source,
 };
@@ -55,7 +56,7 @@ pub(crate) struct ParseError {
 }
 
 impl ParseError {
-    fn into_config_error(self, source: &Source) -> ConfigError {
+    pub(crate) fn into_config_error(self, source: &Source) -> ConfigError {
         ConfigError {
             source: source.clone(),
             path: Some(self.path),
@@ -757,6 +758,158 @@ fn supported_versions() -> String {
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Strict YAML options for declarative rules files: disables anchors, aliases, merge keys,
+/// unsupported tags, duplicate keys, multi-document streams, and snippets.
+fn rules_options() -> serde_saphyr::Options {
+    let mut opts = options();
+    if let Some(budget) = opts.budget.as_mut() {
+        budget.max_aliases = 0;
+        budget.max_anchors = 0;
+        budget.max_merge_keys = 0;
+        budget.max_recorded_anchor_events = 0;
+        budget.max_recorded_anchor_bytes = 0;
+    }
+    opts.reject_unsupported_tags = true;
+    opts.alias_limits.max_total_replayed_events = 0;
+    opts
+}
+
+/// Parses a declarative rules YAML file into `T` under strict rules options, rejecting YAML tags,
+/// anchors, aliases, merge keys, and executable keys (`command`, `process`, `library`) in any
+/// spelling (plain, quoted, or escaped) before deserializing into `T`.
+pub(crate) fn parse_rules_yaml<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
+    parse_rules_with_options::<RulesSafetyProbe>(text)?;
+    parse_rules_with_options(text)
+}
+
+/// Probes `api` in a declarative rules YAML file after rejecting tags, anchors, aliases, merge
+/// keys, and executable keys so an unsupported or missing `api` fails before unknown-field errors.
+pub(crate) fn probe_rules_api(text: &str) -> Result<Option<u64>, ParseError> {
+    parse_rules_with_options::<RulesSafetyProbe>(text)?;
+    let probe: RulesApiProbe = parse_rules_with_options(text)?;
+    Ok(probe.api)
+}
+
+fn parse_rules_with_options<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
+    let mut track = serde_path_to_error::Track::new();
+    let result =
+        serde_saphyr::with_deserializer_from_str_with_options(text, rules_options(), |de| {
+            T::deserialize(serde_path_to_error::Deserializer::new(de, &mut track))
+        });
+    result.map_err(|error| ParseError {
+        path: error_path(&track.path(), &error),
+        location: error
+            .location()
+            .filter(|l| l.line() > 0)
+            .map(|l| (l.line(), l.column())),
+        message: safe_message(&error.without_snippet().to_string()),
+    })
+}
+
+/// Recursive probe that rejects any explicit YAML tag (`!!str`, `!!binary`, `!custom`, etc.) on
+/// any node and rejects executable keys (`command`, `process`, `library`) at any nesting depth
+/// after YAML string decoding (catching quoted and escape-encoded spellings too).
+struct RulesSafetyProbe;
+
+impl<'de> Deserialize<'de> for RulesSafetyProbe {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let tagged = serde_saphyr::Tagged::<RulesNode>::deserialize(deserializer)?;
+        if tagged.1.is_some() {
+            return Err(serde::de::Error::custom(
+                "YAML tags are not allowed in rules files",
+            ));
+        }
+        Ok(RulesSafetyProbe)
+    }
+}
+
+#[derive(Default)]
+struct RulesNode;
+
+impl<'de> Deserialize<'de> for RulesNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RulesNodeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RulesNodeVisitor {
+            type Value = RulesNode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a YAML data node without tags or executable keys")
+            }
+
+            skip_scalars!(
+                visit_bool(bool),
+                visit_i64(i64),
+                visit_u64(u64),
+                visit_i128(i128),
+                visit_u128(u128),
+                visit_f64(f64),
+                visit_str(&str),
+                visit_bytes(&[u8])
+            );
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RulesNode)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RulesNode)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+                let _ = RulesSafetyProbe::deserialize(de)?;
+                Ok(RulesNode)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<RulesSafetyProbe>()?.is_some() {}
+                Ok(RulesNode)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while let Some(tagged_key) = map.next_key::<serde_saphyr::Tagged<String>>()? {
+                    if tagged_key.1.is_some() {
+                        return Err(serde::de::Error::custom(
+                            "YAML tags are not allowed in rules files",
+                        ));
+                    }
+                    if let Some(what) = code_kind(&tagged_key.0) {
+                        return Err(serde::de::Error::custom(format!(
+                            "`{}` {what}; rules files are data only",
+                            tagged_key.0
+                        )));
+                    }
+                    let _ = map.next_value::<RulesSafetyProbe>()?;
+                }
+                Ok(RulesNode)
+            }
+        }
+
+        deserializer.deserialize_any(RulesNodeVisitor)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RulesApiProbe {
+    #[serde(default, deserialize_with = "rules_api_number")]
+    api: Option<u64>,
+}
+
+fn rules_api_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Option::<u64>::deserialize(deserializer).map_err(|_: D::Error| {
+        serde::de::Error::custom(format!(
+            "`api` must be a whole number; this harness reads declarative api {}",
+            plugin_api::API_VERSION
+        ))
+    })
 }
 
 /// Checks `version` first, so a file from a newer harness gets a version error, not an unknown
