@@ -162,6 +162,11 @@ def read_git_regular_blob(
     commit_oid = verify.stdout.strip() if verify.returncode == 0 else ""
     if not commit_oid or not GIT_OID_HEX_RE.match(commit_oid):
         raise GitBlobError("unverified_commit", f"base commit '{rev}' is not available in git.")
+    if require_commit_oid and commit_oid.lower() != rev.lower():
+        raise GitBlobError(
+            "invalid_commit_oid",
+            f"base commit '{rev}' resolved to commit '{commit_oid}' rather than matching the exact commit OID.",
+        )
 
     try:
         ls_proc = subprocess.run(
