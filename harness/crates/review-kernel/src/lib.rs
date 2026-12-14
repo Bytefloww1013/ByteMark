@@ -13,6 +13,8 @@ mod bus;
 pub mod config;
 pub mod git;
 pub mod github;
+#[cfg(any(test, feature = "github-fixture"))]
+mod github_fixture;
 pub mod http;
 pub mod sandbox;
 mod secrets;
@@ -46,7 +48,9 @@ use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 use bus::Bus;
 pub use bus::{log_warning, log_warning_to, panic_message};
 pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
-pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo};
+pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrConfig, GitHubPrHandle, GitHubRepo};
+#[cfg(any(test, feature = "github-fixture"))]
+pub use github_fixture::GitHubPrFixture;
 pub use http::KernelHttpTransport;
 pub use sandbox::{Sandbox, SandboxConfig, SetupError, SetupFailureKind};
 pub use secrets::{BoundedRedactedText, REDACTED, Secrets, StreamEnd, bound_text, clean_text};
@@ -453,7 +457,32 @@ pub const DEFAULT_RUN_TIME: Duration = Duration::from_secs(30 * 60);
 /// Maximum unified diff bytes read by the kernel when building [`DiffLines`] for `FindingFilter`s.
 pub const IN_DIFF_MAX_BYTES: u64 = 1024 * 1024;
 
+/// How the host obtains a [`GitHubPrReader`] when a review starts.
+enum GitHubPrSource {
+    /// Live origin-bound handle built from [`Host::secrets`] on every review run.
+    Live(GitHubPrConfig),
+    /// Inert recorded data for the binary's `--github-fixture` test mode. It holds no credential
+    /// and no caller-supplied reader.
+    #[cfg(any(test, feature = "github-fixture"))]
+    Fixture(Arc<GitHubPrFixture>),
+}
+
 /// The loaded plugins and the secret values that the kernel holds.
+///
+/// A caller cannot supply an arbitrary [`GitHubPrReader`]. The host either builds a live handle
+/// from its own [`Secrets`] store or serves inert recorded fixture data in a test build, so a
+/// reader that carries one review's credential cannot be reused in another:
+///
+/// ```compile_fail,E0599
+/// use std::sync::Arc;
+///
+/// use plugin_api::GitHubPrReader;
+/// use review_kernel::Host;
+///
+/// fn reuse_reader(host: Host, reader: Arc<dyn GitHubPrReader>) -> Host {
+///     host.with_github_pr_reader(reader)
+/// }
+/// ```
 pub struct Host {
     providers: Vec<LoadedProvider>,
     catalog_rows: Vec<CatalogRow>,
@@ -476,7 +505,7 @@ pub struct Host {
     repo_source: Option<Repo>,
     repo: Option<Arc<dyn RepoFiles>>,
     history: Option<Arc<dyn RepoHistory>>,
-    github_pr: Option<Arc<dyn GitHubPrReader>>,
+    github_pr: Option<GitHubPrSource>,
     http_transport: Option<Arc<dyn HttpTransport>>,
     default_model: Option<CatalogRow>,
     sandbox: Option<Arc<dyn SandboxExec>>,
@@ -803,10 +832,65 @@ impl Host {
         self
     }
 
-    /// Gives the kernel the origin-bound GET-only GitHub PR handle for tools and context packs.
-    pub fn with_github_pr(mut self, github_pr: Arc<dyn GitHubPrReader>) -> Self {
-        self.github_pr = Some(github_pr);
+    /// Configures live origin-bound GET-only GitHub PR access for tools and context packs.
+    ///
+    /// The host builds [`GitHubPrHandle`] from its own [`Secrets`] store when a review starts, so
+    /// the call order relative to [`Host::with_secrets`] does not matter and no caller can bind
+    /// the live handle to a second secret store:
+    ///
+    /// ```
+    /// use review_kernel::config::Origin;
+    /// use review_kernel::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrConfig, GitHubRepo, Host, Secrets};
+    ///
+    /// let origin = Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string()).unwrap();
+    /// let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
+    /// let config = GitHubPrConfig::new(origin, repo, 42).unwrap();
+    /// let secrets = Secrets::default().with_github_tokens([Some("ghp_example".to_string())]);
+    /// let _host = Host::load(Vec::new())
+    ///     .unwrap()
+    ///     .with_github_pr(config)
+    ///     .with_secrets(secrets);
+    /// ```
+    ///
+    /// Passing a second [`Secrets`] store here does not compile:
+    ///
+    /// ```compile_fail,E0061
+    /// use review_kernel::config::Origin;
+    /// use review_kernel::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrConfig, GitHubRepo, Host, Secrets};
+    ///
+    /// let origin = Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string()).unwrap();
+    /// let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
+    /// let config = GitHubPrConfig::new(origin, repo, 42).unwrap();
+    /// let second_store = Secrets::default().with_github_tokens([Some("ghp_second".to_string())]);
+    /// let host = Host::load(Vec::new()).unwrap();
+    /// let _host = host.with_github_pr(config, &second_store);
+    /// ```
+    pub fn with_github_pr(mut self, config: GitHubPrConfig) -> Self {
+        self.github_pr = Some(GitHubPrSource::Live(config));
         self
+    }
+
+    /// Serves recorded GitHub PR data to tools and context packs during a review (for the
+    /// binary's `--github-fixture` test mode). The fixture holds no credential, secret store or
+    /// caller-supplied reader, so it cannot carry an authenticated reader from another review.
+    /// Live GitHub API access uses [`Host::with_github_pr`], which builds its handle from the
+    /// host's own [`Secrets`] store when the review starts.
+    #[cfg(any(test, feature = "github-fixture"))]
+    pub fn with_github_pr_fixture(mut self, fixture: GitHubPrFixture) -> Self {
+        self.github_pr = Some(GitHubPrSource::Fixture(Arc::new(fixture)));
+        self
+    }
+
+    /// Resolves the GitHub PR reader for one review run, building a live [`GitHubPrHandle`] from
+    /// this host's own [`Secrets`] store when configured via [`Host::with_github_pr`].
+    fn build_github_pr(&self) -> Option<Arc<dyn GitHubPrReader>> {
+        match self.github_pr.as_ref()? {
+            GitHubPrSource::Live(config) => {
+                Some(Arc::new(GitHubPrHandle::new(config, &self.secrets)) as Arc<dyn GitHubPrReader>)
+            }
+            #[cfg(any(test, feature = "github-fixture"))]
+            GitHubPrSource::Fixture(fixture) => Some(github_fixture::reader(Arc::clone(fixture))),
+        }
     }
 
     /// Overrides the HTTP transport handed to providers in [`ProviderCtx`] (for tests). When
@@ -1016,7 +1100,11 @@ impl Host {
 
     /// Collects the redacted, bounded text of every active context pack once per review run.
     /// A pack that is still collecting at `deadline` stops the run as a spent budget.
-    fn collect_context_packs(&self, deadline: Option<Instant>) -> Result<Vec<String>, RunError> {
+    fn collect_context_packs(
+        &self,
+        github_pr: Option<&Arc<dyn GitHubPrReader>>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<String>, RunError> {
         let mut texts = Vec::new();
         for pack in &self.context_packs {
             let bound = self
@@ -1031,7 +1119,7 @@ impl Host {
             if let Some(history) = &self.history {
                 ctx = ctx.with_history(Arc::clone(history));
             }
-            if let Some(github_pr) = &self.github_pr {
+            if let Some(github_pr) = github_pr {
                 ctx = ctx.with_github_pr(Arc::clone(github_pr));
             }
             let Some(raw) = block_on_until(pack.pack.collect(&ctx), deadline) else {
@@ -1164,8 +1252,9 @@ impl Host {
         let provider = self.find_provider(provider_id)?;
         let mut requests = 0u64;
         let mut rng_state = seed_rng();
+        let github_pr = self.build_github_pr();
         stop_if_expired(clock.deadline, "collecting context")?;
-        let pack_texts = self.collect_context_packs(clock.deadline)?;
+        let pack_texts = self.collect_context_packs(github_pr.as_ref(), clock.deadline)?;
         let diff_lines = self.compute_diff_lines();
         let packed_request = self.prepare_pass_request(
             request,
@@ -1183,6 +1272,7 @@ impl Host {
             &self.tool_denylist,
             self.token_limit,
             diff_lines.as_ref(),
+            github_pr.as_ref(),
             subagents.is_empty(),
             &mut requests,
             &mut rng_state,
@@ -1207,6 +1297,7 @@ impl Host {
                 &prepared.denylist,
                 prepared.token_limit,
                 diff_lines.as_ref(),
+                github_pr.as_ref(),
                 prepared.is_final,
                 &mut requests,
                 &mut rng_state,
@@ -1228,6 +1319,7 @@ impl Host {
         tool_denylist: &BTreeSet<String>,
         token_limit: Option<u64>,
         diff_lines: Option<&DiffLines>,
+        github_pr: Option<&Arc<dyn GitHubPrReader>>,
         run_all_filters: bool,
         requests: &mut u64,
         rng_state: &mut u64,
@@ -1275,7 +1367,7 @@ impl Host {
             output_bounds: &self.output_bounds,
             repo: self.repo.as_ref(),
             history: self.history.as_ref(),
-            github_pr: self.github_pr.as_ref(),
+            github_pr,
             sandbox: self.sandbox.as_ref(),
             model: None,
             wire_format: None,
@@ -1372,8 +1464,9 @@ impl Host {
         Self::emit_skills(bus, request);
         let mut requests = 0u64;
         let mut resends_in_run = 0u32;
+        let github_pr = self.build_github_pr();
         stop_if_expired(clock.deadline, "collecting context")?;
-        let pack_texts = self.collect_context_packs(clock.deadline)?;
+        let pack_texts = self.collect_context_packs(github_pr.as_ref(), clock.deadline)?;
         let diff_lines = self.compute_diff_lines();
         let mut rng_state = seed_rng();
         let session_id = make_session_id();
@@ -1395,6 +1488,7 @@ impl Host {
             &self.tool_denylist,
             self.token_limit,
             diff_lines.as_ref(),
+            github_pr.as_ref(),
             subagents.is_empty(),
             &session_id,
             &mut requests,
@@ -1422,6 +1516,7 @@ impl Host {
                 &prepared.denylist,
                 prepared.token_limit,
                 diff_lines.as_ref(),
+                github_pr.as_ref(),
                 prepared.is_final,
                 &session_id,
                 &mut requests,
@@ -1446,6 +1541,7 @@ impl Host {
         tool_denylist: &BTreeSet<String>,
         token_limit: Option<u64>,
         diff_lines: Option<&DiffLines>,
+        github_pr: Option<&Arc<dyn GitHubPrReader>>,
         run_all_filters: bool,
         session_id: &str,
         requests: &mut u64,
@@ -1499,7 +1595,7 @@ impl Host {
                 output_bounds: &self.output_bounds,
                 repo: self.repo.as_ref(),
                 history: self.history.as_ref(),
-                github_pr: self.github_pr.as_ref(),
+                github_pr,
                 sandbox: self.sandbox.as_ref(),
                 model: Some(&row.model),
                 wire_format: Some(wire_format),
@@ -1799,7 +1895,7 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) output_bounds: &'h BTreeMap<String, u64>,
     pub(crate) repo: Option<&'h Arc<dyn RepoFiles>>,
     pub(crate) history: Option<&'h Arc<dyn RepoHistory>>,
-    pub(crate) github_pr: Option<&'h Arc<dyn GitHubPrReader>>,
+    pub(crate) github_pr: Option<&'a Arc<dyn GitHubPrReader>>,
     pub(crate) sandbox: Option<&'h Arc<dyn SandboxExec>>,
     pub(crate) model: Option<&'a str>,
     pub(crate) wire_format: Option<&'a str>,

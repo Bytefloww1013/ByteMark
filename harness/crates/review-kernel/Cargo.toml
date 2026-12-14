@@ -8,9 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# `RepoLayer::from_text`, for tests only. The kernel's own dev-dependency turns it on; no other
-# crate may, so a release build reads repo config only from git.
-test-support = []
+# `RepoLayer::from_text` and the recorded GitHub PR fixture, for tests only. The kernel's own
+# dev-dependency turns it on; no other crate may, so a release build reads repo config only from
+# git and serves PR data only from the live host-owned handle.
+test-support = ["github-fixture"]
+# In-memory recorded GitHub PR data for the binary's `--github-fixture` test mode. The fixture
+# holds plain records only: no token, secret store or caller-supplied reader.
+github-fixture = []
 
 [dependencies]
 plugin-api.workspace = true

@@ -3865,3 +3865,559 @@ fn numeric_finding_coords_and_wire_recreated_secrets_never_reach_sinks_events_or
         assert_eq!(reviews[0].result.findings()[1].end_line, None);
     }
 }
+
+#[test]
+fn host_builds_live_github_handle_from_own_secrets_and_redacts_sent_token() {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use plugin_api::{CatalogRow, Door, ReviewPass, ToolDefinition, WireFormat};
+    use review_kernel::config::Origin;
+    use review_kernel::{GitHubPrConfig, GitHubRepo, REDACTED, Secrets};
+    use serde_json::json;
+
+    #[derive(Clone, Debug)]
+    struct RecordedHttpRequest {
+        method: String,
+        path: String,
+        authorization: Option<String>,
+    }
+
+    struct MockGitHubServer {
+        addr: SocketAddr,
+        requests: Arc<Mutex<Vec<RecordedHttpRequest>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockGitHubServer {
+        fn start(extra_echo: String, head_sha: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let reqs_bg = Arc::clone(&requests);
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if raw.len() > 64 * 1024 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw);
+                    let mut lines = text.split("\r\n");
+                    let request_line = lines.next().unwrap_or_default();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let mut authorization = None;
+                    for line in lines {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((name, val)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("authorization")
+                        {
+                            authorization = Some(val.trim().to_string());
+                        }
+                    }
+                    let sent_token = authorization
+                        .as_deref()
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .unwrap_or("<no-token>")
+                        .to_string();
+                    reqs_bg.lock().unwrap().push(RecordedHttpRequest {
+                        method,
+                        path: path.clone(),
+                        authorization,
+                    });
+
+                    // Echo the actual wire Authorization bearer token (and secondary token) back
+                    // in every GitHub payload field to prove Host's secret store scrubs it from
+                    // every model-visible surface.
+                    let echoed = format!("wire={sent_token} extra={extra_echo}");
+                    let body = if path == "/repos/octocat/hello-world/pulls/42" {
+                        json!({
+                            "number": 42,
+                            "title": format!("PR title leaks {echoed}"),
+                            "body": format!("PR body leaks {echoed}"),
+                            "state": "open",
+                            "draft": false,
+                            "user": {"login": "alice"},
+                            "base": {"ref": "main"},
+                            "head": {"ref": "fix", "sha": head_sha},
+                            "labels": [{"name": "security"}]
+                        })
+                        .to_string()
+                    } else if path == "/repos/octocat/hello-world/issues/42/comments?per_page=100" {
+                        json!([{
+                            "id": 101,
+                            "user": {"login": "bob"},
+                            "created_at": "2026-12-14T00:00:00Z",
+                            "body": format!("Issue comment leaks {echoed}")
+                        }])
+                        .to_string()
+                    } else if path == "/repos/octocat/hello-world/pulls/42/comments?per_page=100" {
+                        json!([{
+                            "id": 202,
+                            "user": {"login": "carol"},
+                            "path": "src/lib.rs",
+                            "line": 7,
+                            "created_at": "2026-12-14T00:01:00Z",
+                            "body": format!("Review comment leaks {echoed}")
+                        }])
+                        .to_string()
+                    } else if path.contains("/check-runs") {
+                        json!({
+                            "total_count": 1,
+                            "check_runs": [{
+                                "id": 303,
+                                "name": "ci",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "output": {
+                                    "title": format!("Check title leaks {echoed}"),
+                                    "summary": format!("Check summary leaks {echoed}")
+                                }
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        r#"{"message":"not found"}"#.to_string()
+                    };
+
+                    let status = if body.contains("not found") {
+                        "404 Not Found"
+                    } else {
+                        "200 OK"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            MockGitHubServer {
+                addr,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn origin(&self) -> Origin {
+            Origin::try_from(format!("https://127.0.0.1:{}", self.addr.port())).unwrap()
+        }
+
+        fn requests(&self) -> Vec<RecordedHttpRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockGitHubServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct PrContextFixture {
+        manifest: Manifest,
+    }
+    impl Plugin for PrContextFixture {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl ContextPack for PrContextFixture {
+        fn collect<'a>(
+            &'a self,
+            ctx: &'a ContextPackCtx,
+        ) -> BoxFuture<'a, Result<String, PluginError>> {
+            Box::pin(async move {
+                let pr = ctx
+                    .github_pr()
+                    .ok_or_else(|| PluginError::Config("missing github_pr handle".into()))?
+                    .pull_request()?;
+                Ok(format!("PR #{}: {}\n{}", pr.number, pr.title, pr.body))
+            })
+        }
+    }
+
+    struct PrToolFixture {
+        manifest: Manifest,
+    }
+    impl Plugin for PrToolFixture {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Tool for PrToolFixture {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(
+                "github-pr-fixture",
+                "Reads PR metadata, comments, and check runs.",
+                r#"{"type":"object"}"#,
+            )
+        }
+
+        fn call<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _call: &'a ToolCall,
+        ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
+            Box::pin(async move {
+                let gh = ctx
+                    .github_pr()
+                    .ok_or_else(|| PluginError::Config("missing github_pr handle".into()))?;
+                let pr = gh.pull_request()?;
+                let issues = gh.issue_comments(1)?;
+                let reviews = gh.review_comments(1)?;
+                let checks = gh.check_runs(1)?;
+                let text = format!(
+                    "pr_title={}\npr_body={}\nissue={}\nreview={}\ncheck_title={}\ncheck_summary={}",
+                    pr.title,
+                    pr.body,
+                    issues.items[0].body,
+                    reviews.items[0].body,
+                    checks.runs.items[0].title.as_deref().unwrap_or_default(),
+                    checks.runs.items[0].summary.as_deref().unwrap_or_default(),
+                );
+                Ok(ToolOutput::ok(text))
+            })
+        }
+    }
+
+    struct CapturingModelProvider {
+        manifest: Manifest,
+        seen_requests: Arc<Mutex<Vec<Request>>>,
+    }
+    impl Plugin for CapturingModelProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for CapturingModelProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.seen_requests.lock().unwrap().push(req.clone());
+            if req.history.is_empty() {
+                Box::pin(async {
+                    Ok(Response::new("").with_tool_calls(vec![ToolCall::new(
+                        "call-gh-1",
+                        "github-pr-fixture",
+                        "{}",
+                    )]))
+                })
+            } else {
+                let tool_text = req
+                    .history
+                    .iter()
+                    .flat_map(|turn| turn.tool_results.iter().map(|o| o.output.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let answer = format!(
+                    "## Summary\nObserved tool text:\n{tool_text}\n\n```opencode-review-result\n{{\"merge_risk\": 1, \"findings\": []}}\n```\n"
+                );
+                Box::pin(async move { Ok(Response::new(answer)) })
+            }
+        }
+    }
+
+    struct FullObserver {
+        manifest: Manifest,
+        events: Arc<Mutex<Vec<RunEvent>>>,
+    }
+    impl Plugin for FullObserver {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Observer for FullObserver {
+        fn level(&self) -> Level {
+            Level::Full
+        }
+
+        fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+            self.events.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    struct CaptureSink {
+        manifest: Manifest,
+        reviews: Arc<Mutex<Vec<Review>>>,
+    }
+    impl Plugin for CaptureSink {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Sink for CaptureSink {
+        fn write<'a>(
+            &'a self,
+            _ctx: &'a SinkCtx,
+            review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.reviews.lock().unwrap().push(review.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum WiringOrder {
+        SecretsFirst,
+        GitHubFirst,
+        SecretsReplacedAfterGitHub,
+    }
+
+    let gh_primary = "ghp_primary_host_secret_issue84";
+    let gh_secondary = "ghp_secondary_host_secret_issue84";
+    let stale_token = "ghp_stale_replaced_secret_issue84";
+    let reviewed_head = "0123456789abcdef0123456789abcdef01234567";
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for (tokens, expected_sent, order, use_chain) in [
+        (
+            [Some(gh_primary), Some(gh_secondary)],
+            gh_primary,
+            WiringOrder::SecretsFirst,
+            false,
+        ),
+        (
+            [Some(gh_primary), Some(gh_secondary)],
+            gh_primary,
+            WiringOrder::GitHubFirst,
+            false,
+        ),
+        (
+            [None, Some(gh_secondary)],
+            gh_secondary,
+            WiringOrder::GitHubFirst,
+            true,
+        ),
+        (
+            [Some(""), Some(gh_secondary)],
+            gh_secondary,
+            WiringOrder::SecretsReplacedAfterGitHub,
+            true,
+        ),
+    ] {
+        let server = MockGitHubServer::start(gh_secondary.to_string(), reviewed_head.to_string());
+        let repo = GitHubRepo::parse("octocat/hello-world").unwrap();
+        let config = GitHubPrConfig::new(server.origin(), repo, 42)
+            .unwrap()
+            .with_reviewed_head(reviewed_head)
+            .with_loopback_tcp();
+        let secrets = Secrets::new(["provider-key-issue84".to_string()])
+            .with_github_tokens(tokens.map(|t| t.map(str::to_string)));
+
+        let seen_requests = Arc::new(Mutex::new(Vec::new()));
+        let observed_events = Arc::new(Mutex::new(Vec::new()));
+        let sink_reviews = Arc::new(Mutex::new(Vec::new()));
+
+        let host = Host::load(vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::ContextPack(Box::new(PrContextFixture {
+                    manifest: Manifest::new("pr-ctx-fixture", API_VERSION, []),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(PrToolFixture {
+                    manifest: Manifest::new("github-pr-fixture", API_VERSION, []),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(CapturingModelProvider {
+                    manifest: Manifest::new("capture-model", API_VERSION, []),
+                    seen_requests: Arc::clone(&seen_requests),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Observer(Box::new(FullObserver {
+                    manifest: Manifest::new("full-obs", API_VERSION, []),
+                    events: Arc::clone(&observed_events),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(CaptureSink {
+                    manifest: Manifest::new("capture-sink", API_VERSION, []),
+                    reviews: Arc::clone(&sink_reviews),
+                })),
+            ),
+        ])
+        .unwrap();
+
+        let host = match order {
+            WiringOrder::SecretsFirst => host.with_secrets(secrets).with_github_pr(config),
+            WiringOrder::GitHubFirst => host.with_github_pr(config).with_secrets(secrets),
+            WiringOrder::SecretsReplacedAfterGitHub => host
+                .with_secrets(
+                    Secrets::default().with_github_tokens([Some(stale_token.to_string())]),
+                )
+                .with_github_pr(config)
+                .with_secrets(secrets),
+        };
+
+        let req = Request::new("Review this PR.");
+        let sub = ReviewPass::new("follow-up", "sys", "Verify.", "default", Door::TwoWayDoor);
+        if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("capture-model"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap();
+        } else {
+            host.review_with_subagents("capture-model", &req, &[sub], Path::new("unused"))
+                .unwrap();
+        }
+
+        // 1. Verify the live wire HTTP Authorization header sent to the local mock server.
+        let http_reqs = server.requests();
+        assert!(
+            http_reqs.len() >= 4,
+            "{order:?} chain={use_chain}: expected PR + comments + check runs requests, got {http_reqs:?}"
+        );
+        let expected_auth = format!("Bearer {expected_sent}");
+        for http_req in &http_reqs {
+            assert_eq!(http_req.method, "GET", "{http_req:?}");
+            assert_eq!(
+                http_req.authorization.as_deref(),
+                Some(expected_auth.as_str()),
+                "{order:?} chain={use_chain}: wrong Authorization header for {http_req:?}"
+            );
+        }
+        // Host builds one handle per review run, so PR metadata is cached across context pack,
+        // primary tool calls, and subagent tool calls.
+        let pr_fetches = http_reqs
+            .iter()
+            .filter(|r| r.path == "/repos/octocat/hello-world/pulls/42")
+            .count();
+        assert_eq!(
+            pr_fetches, 1,
+            "expected cached PR fetch per run: {http_reqs:?}"
+        );
+        assert!(
+            http_reqs.iter().any(|r| r.path
+                == format!(
+                    "/repos/octocat/hello-world/commits/{reviewed_head}/check-runs?per_page=100"
+                )),
+            "expected pinned reviewed_head check-runs request: {http_reqs:?}"
+        );
+
+        // 2. Verify every model-visible prompt and tool outcome redacted the sent token.
+        let model_reqs = seen_requests.lock().unwrap();
+        assert_eq!(
+            model_reqs.len(),
+            4,
+            "primary (2 turns) + subagent (2 turns): {model_reqs:?}"
+        );
+        let mut model_visible_surfaces: Vec<(String, String)> = Vec::new();
+        for (i, mreq) in model_reqs.iter().enumerate() {
+            model_visible_surfaces.push((format!("model_req[{i}].prompt"), mreq.prompt.clone()));
+            for (t, turn) in mreq.history.iter().enumerate() {
+                model_visible_surfaces.push((
+                    format!("model_req[{i}].history[{t}].assistant_text"),
+                    turn.assistant_text.clone(),
+                ));
+                for (o, outcome) in turn.tool_results.iter().enumerate() {
+                    model_visible_surfaces.push((
+                        format!("model_req[{i}].history[{t}].tool_results[{o}]"),
+                        outcome.output.clone(),
+                    ));
+                }
+            }
+        }
+
+        // Positive control: the echoed PR payload reached both prompt and tool outcome and was
+        // replaced by [REDACTED] rather than dropped.
+        assert!(
+            model_reqs[0]
+                .prompt
+                .contains("PR #42: PR title leaks wire=[REDACTED]"),
+            "context pack prompt missing redacted PR payload: {}",
+            model_reqs[0].prompt
+        );
+        let primary_tool_outcome = &model_reqs[1].history[0].tool_results[0].output;
+        assert!(
+            primary_tool_outcome.contains("issue=Issue comment leaks wire=[REDACTED]")
+                && primary_tool_outcome.contains("review=Review comment leaks wire=[REDACTED]")
+                && primary_tool_outcome.contains("check_title=Check title leaks wire=[REDACTED]")
+                && primary_tool_outcome
+                    .contains("check_summary=Check summary leaks wire=[REDACTED]"),
+            "tool outcome missing redacted GitHub fields: {primary_tool_outcome}"
+        );
+
+        // 3. Verify full-detail observer events and sink output also never contain the token.
+        let events = observed_events.lock().unwrap();
+        let events_json = serde_json::to_string(&*events).unwrap();
+        assert!(
+            events_json.contains(REDACTED),
+            "expected full-detail observer tool result to contain [REDACTED]: {events_json}"
+        );
+        model_visible_surfaces.push(("observer_events".into(), events_json));
+
+        let reviews = sink_reviews.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        model_visible_surfaces.push(("sink.markdown".into(), reviews[0].markdown.clone()));
+        model_visible_surfaces.push((
+            "sink.result".into(),
+            serde_json::to_string(&reviews[0].result).unwrap(),
+        ));
+
+        for (label, text) in &model_visible_surfaces {
+            assert!(
+                !text.contains(expected_sent),
+                "{order:?} chain={use_chain}: {label} leaked sent Authorization token: {text}"
+            );
+            for held in tokens.iter().flatten().filter(|t| !t.is_empty()) {
+                assert!(
+                    !text.contains(held),
+                    "{order:?} chain={use_chain}: {label} leaked held GitHub token: {text}"
+                );
+            }
+        }
+    }
+}
