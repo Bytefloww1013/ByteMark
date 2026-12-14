@@ -12,6 +12,7 @@
 mod bus;
 pub mod config;
 pub mod git;
+pub mod github;
 mod secrets;
 mod totals;
 
@@ -28,15 +29,16 @@ use std::time::Instant;
 
 use config::{Config, PluginKind};
 use plugin_api::{
-    API_VERSION, Answer, ConfigSource, Effect, Event, EventError, FilterCtx, FindingFilter, Form,
-    Manifest, Observer, PluginError, Point, Provider, ProviderCtx, RepoFiles, Request, Response,
-    Review, ReviewResult, RunStatus, SendError, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx,
-    ToolOutcome, ToolOutput,
+    API_VERSION, Answer, ConfigSource, ContextPack, ContextPackCtx, Effect, Event, EventError,
+    FilterCtx, FindingFilter, Form, GitHubPrReader, Manifest, Observer, PluginError, Point,
+    Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewResult,
+    RunStatus, SendError, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
 };
 
 use bus::Bus;
 pub use bus::{log_warning, panic_message};
-pub use git::{CommitId, Git, GitError, Repo};
+pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
+pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo};
 pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
 use totals::{UsageTotals, attempt_usage};
 
@@ -44,6 +46,7 @@ use totals::{UsageTotals, attempt_usage};
 pub enum PluginSlot {
     Provider(Box<dyn Provider>),
     Tool(Box<dyn Tool>),
+    ContextPack(Box<dyn ContextPack>),
     FindingFilter(Box<dyn FindingFilter>),
     Sink(Box<dyn Sink>),
     Observer(Box<dyn Observer>),
@@ -57,6 +60,7 @@ impl PluginSlot {
         match self {
             PluginSlot::Provider(p) => Some(p.manifest().clone()),
             PluginSlot::Tool(t) => Some(t.manifest().clone()),
+            PluginSlot::ContextPack(c) => Some(c.manifest().clone()),
             PluginSlot::FindingFilter(f) => Some(f.manifest().clone()),
             PluginSlot::Sink(s) => Some(s.manifest().clone()),
             PluginSlot::Observer(o) => {
@@ -69,6 +73,7 @@ impl PluginSlot {
         match self {
             PluginSlot::Provider(_) => Point::Provider,
             PluginSlot::Tool(_) => Point::Tool,
+            PluginSlot::ContextPack(_) => Point::ContextPack,
             PluginSlot::FindingFilter(_) => Point::FindingFilter,
             PluginSlot::Sink(_) => Point::Sink,
             PluginSlot::Observer(_) => Point::Observer,
@@ -82,6 +87,7 @@ impl PluginSlot {
         match self {
             PluginSlot::Provider(_) => None,
             PluginSlot::Tool(_) => Some(PluginKind::Tools),
+            PluginSlot::ContextPack(_) => Some(PluginKind::ContextPacks),
             PluginSlot::FindingFilter(_) => Some(PluginKind::Filters),
             PluginSlot::Sink(_) => Some(PluginKind::Sinks),
             PluginSlot::Observer(_) => Some(PluginKind::Observers),
@@ -282,6 +288,7 @@ pub fn check_manifest(manifest: &Manifest, _form: Form) -> Result<(), LoadError>
 pub struct Host {
     providers: Vec<LoadedPlugin<Box<dyn Provider>>>,
     tools: Vec<LoadedTool>,
+    context_packs: Vec<LoadedPlugin<Box<dyn ContextPack>>>,
     filters: Vec<LoadedPlugin<Box<dyn FindingFilter>>>,
     sinks: Vec<LoadedPlugin<Box<dyn Sink>>>,
     observers: Vec<LoadedObserver>,
@@ -291,6 +298,8 @@ pub struct Host {
     output_bounds: BTreeMap<String, u64>,
     commits: Option<Commits>,
     repo: Option<Arc<dyn RepoFiles>>,
+    history: Option<Arc<dyn RepoHistory>>,
+    github_pr: Option<Arc<dyn GitHubPrReader>>,
 }
 
 /// The commits that `run_started` names.
@@ -339,6 +348,7 @@ impl Host {
         let mut host = Host {
             providers: Vec::new(),
             tools: Vec::new(),
+            context_packs: Vec::new(),
             filters: Vec::new(),
             sinks: Vec::new(),
             observers: Vec::new(),
@@ -348,6 +358,8 @@ impl Host {
             output_bounds: BTreeMap::new(),
             commits: None,
             repo: None,
+            history: None,
+            github_pr: None,
         };
         for (manifest, entry) in checked {
             host.loaded.push(Loaded {
@@ -365,6 +377,10 @@ impl Host {
                 PluginSlot::Tool(tool) => host.tools.push(LoadedTool {
                     id: manifest.id,
                     tool,
+                }),
+                PluginSlot::ContextPack(plugin) => host.context_packs.push(LoadedPlugin {
+                    id: manifest.id,
+                    plugin,
                 }),
                 PluginSlot::FindingFilter(plugin) => host.filters.push(LoadedPlugin {
                     id: manifest.id,
@@ -403,8 +419,9 @@ impl Host {
         self
     }
 
-    /// Gives the kernel the repository's resolved commits, the read-only repository handle for
-    /// code-inspection tools, and the commit that repo config came from.
+    /// Gives the kernel the repository's resolved commits, the read-only repository file and
+    /// history handles for code-inspection tools and context packs, and the commit that repo
+    /// config came from.
     pub fn with_repo(mut self, repo: &Repo, config_source: config::RepoConfigSource) -> Self {
         self.commits = Some(Commits {
             base: repo.base().to_string(),
@@ -415,6 +432,13 @@ impl Host {
             },
         });
         self.repo = Some(repo.head_files());
+        self.history = Some(repo.history());
+        self
+    }
+
+    /// Gives the kernel the origin-bound GET-only GitHub PR handle for tools and context packs.
+    pub fn with_github_pr(mut self, github_pr: Arc<dyn GitHubPrReader>) -> Self {
+        self.github_pr = Some(github_pr);
         self
     }
 
@@ -497,20 +521,67 @@ impl Host {
             .find(|p| p.id == provider_id)
             .ok_or_else(|| RunError::UnknownProvider(provider_id.to_string()))?;
 
+        let mut packed_request = request.clone();
+        for pack in &self.context_packs {
+            let bound = self
+                .output_bounds
+                .get(&pack.id)
+                .copied()
+                .unwrap_or(config::DEFAULT_OUTPUT_BOUND);
+            let mut ctx = ContextPackCtx::new(bound);
+            if let Some(commits) = &self.commits {
+                ctx = ctx.with_commits(commits.base.clone(), commits.head.clone());
+            }
+            if let Some(history) = &self.history {
+                ctx = ctx.with_history(Arc::clone(history));
+            }
+            if let Some(github_pr) = &self.github_pr {
+                ctx = ctx.with_github_pr(Arc::clone(github_pr));
+            }
+            let raw = block_on(pack.plugin.collect(&ctx)).map_err(|error| RunError::Plugin {
+                plugin: pack.id.clone(),
+                error,
+            })?;
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let limit_bytes = usize::try_from(bound).unwrap_or(usize::MAX);
+            let (mut text, bytes_cut) = clean_text(&self.secrets, &raw, limit_bytes);
+            if bytes_cut > 0 {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!(
+                    "[context pack `{}` truncated at the {bound}-byte bound; {bytes_cut} bytes omitted]",
+                    pack.id
+                ));
+            }
+            if !packed_request.prompt.is_empty() {
+                if !packed_request.prompt.ends_with('\n') {
+                    packed_request.prompt.push('\n');
+                }
+                packed_request.prompt.push('\n');
+            }
+            packed_request.prompt.push_str(&text);
+        }
+
         let mut turns = KernelTurns {
             bus,
             usage: &mut tally.usage,
             provider: provider_id,
             tools: &self.tools,
+            secrets: &self.secrets,
             output_bounds: &self.output_bounds,
             repo: self.repo.as_ref(),
+            history: self.history.as_ref(),
+            github_pr: self.github_pr.as_ref(),
             requests: 0,
             started: None,
         };
         let text = block_on(review_core::run(
             provider.plugin.as_ref(),
             &ProviderCtx::new(),
-            request,
+            &packed_request,
             &mut turns,
         ))
         .map_err(|error| RunError::Plugin {
@@ -579,8 +650,11 @@ struct KernelTurns<'a, 'h> {
     usage: &'a mut UsageTotals,
     provider: &'a str,
     tools: &'h [LoadedTool],
+    secrets: &'h Secrets,
     output_bounds: &'h BTreeMap<String, u64>,
     repo: Option<&'h Arc<dyn RepoFiles>>,
+    history: Option<&'h Arc<dyn RepoHistory>>,
+    github_pr: Option<&'h Arc<dyn GitHubPrReader>>,
     requests: u64,
     started: Option<Instant>,
 }
@@ -633,6 +707,12 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 if let Some(repo) = self.repo {
                     ctx = ctx.with_repo(Arc::clone(repo));
                 }
+                if let Some(history) = self.history {
+                    ctx = ctx.with_history(Arc::clone(history));
+                }
+                if let Some(github_pr) = self.github_pr {
+                    ctx = ctx.with_github_pr(Arc::clone(github_pr));
+                }
                 let output = match block_on(loaded.tool.call(&ctx, call)) {
                     Ok(output) => output,
                     Err(error) => ToolOutput::error(error.to_string()),
@@ -652,8 +732,9 @@ impl review_core::Turns for KernelTurns<'_, '_> {
 
         let limit = effective_bound.min(output.max_bytes.unwrap_or(effective_bound));
         let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-        let mut text = output.text;
-        let bytes = text.len() as u64;
+        let redacted = self.secrets.redact(&output.text);
+        let bytes = redacted.len() as u64;
+        let mut text = redacted.into_owned();
         let bytes_cut = bound_text(&mut text, limit_bytes);
         if bytes_cut > 0 {
             if !text.is_empty() && !text.ends_with('\n') {

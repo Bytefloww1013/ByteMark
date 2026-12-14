@@ -44,11 +44,13 @@ impl Case {
             provider: plugin_fake_provider::ID.to_string(),
             config,
             repo: None,
+            github: None,
             fake: FakeArgs {
                 answer: Some(self.answer.clone()),
                 script: None,
                 events: None,
                 observers: None,
+                github_fixture: None,
             },
         }
     }

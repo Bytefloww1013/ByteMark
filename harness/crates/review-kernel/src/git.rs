@@ -1,10 +1,14 @@
-//! The kernel's git service: it reads files at a commit and runs no repository code.
+//! The kernel's git service: it reads files and history at pinned commits and runs no repository
+//! code.
 //!
-//! ADR-0003 invariant 7 and FF-0003-6. The service runs only object-database plumbing
-//! (`rev-parse`, `ls-tree` and `cat-file blob`), never a command that reads the index or the
-//! work tree, and never `--filters` or `--textconv`. So no hook, no filter driver and no
-//! `core.fsmonitor` runs, whatever the repository's own config says. The command line also turns
-//! the hooks and `core.fsmonitor` off and allows no transport.
+//! ADR-0003 invariant 7 and FF-0003-6. The service runs only allowlisted read-only commands
+//! (`rev-parse`, `ls-tree`, `cat-file blob`, `merge-base`, `diff` with two commit ids, `log` with
+//! an explicit commit id, and `blame` with an explicit commit id after verifying a regular file in
+//! that tree), never a command that reads the index or the work tree. Every `diff`, `log`, and
+//! `blame` call passes `--no-textconv --no-ext-diff --no-show-signature` (and `log` passes
+//! `--no-mailmap`). So no hook, no filter driver, no textconv driver, no external diff, no gpg
+//! program, and no `core.fsmonitor` runs, whatever the repository's own config says. The command
+//! line also turns the hooks and `core.fsmonitor` off and allows no transport.
 //!
 //! Git gets an environment built from an allowlist: the absolute `PATH` entries, outside the repository, of the harness
 //! process and fixed values. No provider credential, operator grant or stray `GIT_*` variable
@@ -17,10 +21,11 @@
 //! file system root and passes `-C`, and every later command starts in the git directory.
 //!
 //! The kernel resolves the base and head commits once, in [`Repo::resolve`]. Repo config,
-//! profiles, prompts and repo plugins read the base commit through [`Repo::read_base_file`]. Only
-//! the config loader (under the operator's `repo-config-source: head`) and [`Repo`]'s read-only
-//! [`plugin_api::RepoFiles`] handle for code-inspection file tools read the PR head tree, always
-//! through this hardened service.
+//! profiles, prompts and repo plugins read the base commit through [`Repo::read_base_file`]. Head
+//! tree and history reads go only through this hardened service: the config loader (under the
+//! operator's `repo-config-source: head`) and [`Repo`]'s read-only [`plugin_api::RepoFiles`] and
+//! [`plugin_api::RepoHistory`] handles for code-inspection tools and context packs. Those handles
+//! never feed config, profiles, prompts or repo plugins.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -29,8 +34,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-pub use plugin_api::RepoPath;
-use plugin_api::{RepoEntry, RepoEntryKind, RepoFiles, RepoListing, RepoReadError};
+pub use plugin_api::{BoundedGitOutput, RepoPath};
+use plugin_api::{
+    MAX_DIFF_CONTEXT_LINES, MAX_LOG_COUNT, RepoEntry, RepoEntryKind, RepoFiles, RepoHistory,
+    RepoListing, RepoReadError,
+};
 
 /// The one environment variable that git inherits from the harness process. Nothing else passes.
 const INHERITED_ENV: &str = "PATH";
@@ -64,6 +72,10 @@ const LIST_OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
 /// The most entries a single recursive tree listing returns.
 const MAX_LIST_ENTRIES: usize = 50_000;
+
+/// Safety flags passed to every `diff`, `log`, and `blame` call so repository config or
+/// attributes cannot execute textconv, external diff, or gpg programs.
+const NO_REPO_CODE_FLAGS: &[&str] = &["--no-textconv", "--no-ext-diff", "--no-show-signature"];
 
 /// A failure of the git service. The message is the service's own, never git's output, so it
 /// cannot quote repository text.
@@ -278,6 +290,180 @@ impl Git {
             .map_err(|_| GitError::new("git cannot list the tree in the commit"))?;
         parse_listing(&listing, truncated, prefix)
     }
+
+    /// Computes the merge base of two resolved commits. Returns an error if the commits share no
+    /// common ancestor or cannot be resolved (for example in an unrelated or shallow history).
+    pub fn merge_base(&self, base: &CommitId, head: &CommitId) -> Result<CommitId, GitError> {
+        let mut command = self.command();
+        command
+            .arg("merge-base")
+            .arg(base.as_str())
+            .arg(head.as_str());
+        let fail = || {
+            GitError::new(
+                "git cannot find a merge base for the base and head commits (the histories may be unrelated or shallow)",
+            )
+        };
+        let out = run(command, SMALL_OUTPUT).map_err(|_| fail())?;
+        let id = std::str::from_utf8(&out)
+            .map(str::trim_end)
+            .map_err(|_| fail())?;
+        let hex = id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        if !hex || !(id.len() == 40 || id.len() == 64) {
+            return Err(fail());
+        }
+        Ok(CommitId(id.to_string()))
+    }
+
+    /// Returns `git diff --numstat` between `merge_base(base, head)` and `head`, capped at `cap`
+    /// bytes.
+    pub fn diff_numstat(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, GitError> {
+        let merge_base = self.merge_base(base, head)?;
+        let mut command = self.command();
+        command
+            .args(["diff", "--numstat", "--no-color"])
+            .args(NO_REPO_CODE_FLAGS)
+            .arg(merge_base.as_str())
+            .arg(head.as_str());
+        let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
+        run_capped(command, cap_bytes)
+            .map_err(|_| GitError::new("git cannot compute diff statistics for the commit range"))
+    }
+
+    /// Returns a unified diff between `merge_base(base, head)` and `head`, optionally narrowed to
+    /// `path`, with `context_lines` clamped to `0..=MAX_DIFF_CONTEXT_LINES`, capped at `cap`
+    /// bytes.
+    pub fn diff(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        path: Option<&RepoPath>,
+        context_lines: u32,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, GitError> {
+        let merge_base = self.merge_base(base, head)?;
+        let context = context_lines.min(MAX_DIFF_CONTEXT_LINES);
+        let mut command = self.command();
+        command
+            .args(["diff", "-p", &format!("-U{context}"), "--no-color"])
+            .args(NO_REPO_CODE_FLAGS)
+            .arg(merge_base.as_str())
+            .arg(head.as_str());
+        if let Some(path) = path {
+            command.arg("--").arg(path.as_str());
+        }
+        let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
+        run_capped(command, cap_bytes)
+            .map_err(|_| GitError::new("git cannot compute the diff for the commit range"))
+    }
+
+    /// Returns bounded commit history starting at explicit `commit`, optionally narrowed to
+    /// `path`, with `max_count` clamped to `1..=MAX_LOG_COUNT`, capped at `cap` bytes.
+    pub fn log(
+        &self,
+        commit: &CommitId,
+        path: Option<&RepoPath>,
+        max_count: u32,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, GitError> {
+        let count = max_count.clamp(1, MAX_LOG_COUNT);
+        let mut command = self.command();
+        command
+            .args(["log", "--no-color"])
+            .args(NO_REPO_CODE_FLAGS)
+            .args([
+                "--no-mailmap",
+                "-n",
+                &count.to_string(),
+                "--format=%H %aI %an | %s",
+            ])
+            .arg(commit.as_str());
+        if let Some(path) = path {
+            command.arg("--").arg(path.as_str());
+        }
+        let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
+        run_capped(command, cap_bytes)
+            .map_err(|_| GitError::new("git cannot read the commit log for the commit"))
+    }
+
+    /// Verifies that `path` exists and is a regular file in `commit`'s tree, rejecting missing
+    /// paths, symlinks, directories, and submodules before running `blame`.
+    fn verify_regular_file(&self, commit: &CommitId, path: &RepoPath) -> Result<(), ReadError> {
+        let mut command = self.command();
+        command
+            .args(["ls-tree", "-l", "-z", "--full-tree"])
+            .arg(commit.as_str())
+            .arg("--")
+            .arg(path.as_str());
+        let listing = run(command, SMALL_OUTPUT)
+            .map_err(|_| GitError::new("git cannot list the file in the commit"))?;
+        let Some(entry) = parse_entry(&listing, path)? else {
+            return Err(ReadError::Git(GitError::new(
+                "file was not found in the commit",
+            )));
+        };
+        match (entry.mode.as_str(), entry.kind.as_str()) {
+            ("100644" | "100755", "blob") => Ok(()),
+            ("120000", _) => Err(ReadError::NotAFile("a symbolic link")),
+            (_, "tree") => Err(ReadError::NotAFile("a directory")),
+            (_, "commit") => Err(ReadError::NotAFile("a submodule")),
+            _ => Err(ReadError::NotAFile("an unknown kind of entry")),
+        }
+    }
+
+    /// Returns bounded porcelain blame for a regular file at `path` in `commit`, optionally
+    /// narrowed to an inclusive 1-based `(start_line, end_line)` range, capped at `cap` bytes.
+    pub fn blame(
+        &self,
+        commit: &CommitId,
+        path: &RepoPath,
+        line_range: Option<(u32, u32)>,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, GitError> {
+        self.verify_regular_file(commit, path)
+            .map_err(|e| match e {
+                ReadError::NotAFile(what) => {
+                    GitError::new(format!("cannot blame: it is {what}, not a regular file"))
+                }
+                ReadError::TooLarge { cap } => {
+                    GitError::new(format!("the file is larger than the {cap}-byte cap"))
+                }
+                ReadError::Git(err) => err,
+            })?;
+        self.blame_verified(commit, path, line_range, cap)
+    }
+
+    fn blame_verified(
+        &self,
+        commit: &CommitId,
+        path: &RepoPath,
+        line_range: Option<(u32, u32)>,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, GitError> {
+        let mut command = self.command();
+        command
+            .args(["blame", "--porcelain"])
+            .args(NO_REPO_CODE_FLAGS);
+        if let Some((start, end)) = line_range {
+            if start == 0 || end < start {
+                return Err(GitError::new(
+                    "invalid blame line range: start_line must be at least 1 and end_line must be at least start_line",
+                ));
+            }
+            command.args(["-L", &format!("{start},{end}")]);
+        }
+        command.arg(commit.as_str()).arg("--").arg(path.as_str());
+        let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
+        run_capped(command, cap_bytes)
+            .map_err(|_| GitError::new("git cannot blame the file at the commit and line range"))
+    }
 }
 
 /// The repository under review, bound to the base and head commits that the kernel resolved
@@ -327,6 +513,11 @@ impl Repo {
     pub fn head_files(&self) -> Arc<dyn RepoFiles> {
         Arc::new(HeadTreeHandle { repo: self.clone() })
     }
+
+    /// Returns a private read-only git history handle bound to the pinned base and head commits.
+    pub fn history(&self) -> Arc<dyn RepoHistory> {
+        Arc::new(HeadHistoryHandle { repo: self.clone() })
+    }
 }
 
 fn map_read_error(error: ReadError) -> RepoReadError {
@@ -360,6 +551,76 @@ impl RepoFiles for HeadTreeHandle {
 
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
         self.repo.read_head_file(path, cap).map_err(map_read_error)
+    }
+}
+
+/// Private git history handle issued by the kernel to history tools and context packs.
+struct HeadHistoryHandle {
+    repo: Repo,
+}
+
+impl RepoHistory for HeadHistoryHandle {
+    fn base_sha(&self) -> &str {
+        self.repo.base.as_str()
+    }
+
+    fn head_sha(&self) -> &str {
+        self.repo.head.as_str()
+    }
+
+    fn merge_base(&self) -> Result<String, RepoReadError> {
+        self.repo
+            .git
+            .merge_base(&self.repo.base, &self.repo.head)
+            .map(|id| id.as_str().to_string())
+            .map_err(|e| RepoReadError::Git(e.to_string()))
+    }
+
+    fn diff_numstat(&self, cap: u64) -> Result<BoundedGitOutput, RepoReadError> {
+        self.repo
+            .git
+            .diff_numstat(&self.repo.base, &self.repo.head, cap)
+            .map_err(|e| RepoReadError::Git(e.to_string()))
+    }
+
+    fn diff(
+        &self,
+        path: Option<&RepoPath>,
+        context_lines: u32,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, RepoReadError> {
+        self.repo
+            .git
+            .diff(&self.repo.base, &self.repo.head, path, context_lines, cap)
+            .map_err(|e| RepoReadError::Git(e.to_string()))
+    }
+
+    fn log(
+        &self,
+        path: Option<&RepoPath>,
+        max_count: u32,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, RepoReadError> {
+        self.repo
+            .git
+            .log(&self.repo.head, path, max_count, cap)
+            .map_err(|e| RepoReadError::Git(e.to_string()))
+    }
+
+    fn blame(
+        &self,
+        path: &RepoPath,
+        line_range: Option<(u32, u32)>,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, RepoReadError> {
+        self.repo
+            .git
+            .verify_regular_file(&self.repo.head, path)
+            .map_err(map_read_error)?;
+        self.repo
+            .git
+            .blame_verified(&self.repo.head, path, line_range, cap)
+            .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 }
 
@@ -572,6 +833,61 @@ fn run_bounded(mut command: Command, cap: usize) -> Result<(Vec<u8>, bool), ()> 
     match read {
         Some(Ok(_)) if status.success() => Ok((out, false)),
         _ => Err(()),
+    }
+}
+
+/// Runs `command` and reads up to `cap + 1` bytes of standard output. On overflow, kills the
+/// child, keeps the first `cap` bytes trimmed to a valid UTF-8 boundary, and reports
+/// `truncated = true`. Standard error is discarded.
+fn run_capped(command: Command, cap: usize) -> Result<BoundedGitOutput, ()> {
+    let (bytes, raw_truncated) = run_bounded(command, cap)?;
+    Ok(bounded_utf8_from_bytes(bytes, raw_truncated, cap))
+}
+
+/// Converts raw bytes to a UTF-8 string, trimming any incomplete trailing UTF-8 sequence caused
+/// by cutting at a byte cap before lossy decoding.
+fn bytes_to_bounded_utf8(mut bytes: Vec<u8>, truncated: bool) -> String {
+    if truncated {
+        trim_incomplete_utf8_tail(&mut bytes);
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+/// Decodes git's output and bounds the decoded text to `cap` bytes: lossy decoding can grow
+/// the text past the raw cap. Reports either kind of truncation.
+fn bounded_utf8_from_bytes(bytes: Vec<u8>, raw_truncated: bool, cap: usize) -> BoundedGitOutput {
+    let mut text = bytes_to_bounded_utf8(bytes, raw_truncated);
+    let bytes_cut = crate::secrets::bound_text(&mut text, cap);
+    BoundedGitOutput::new(text, raw_truncated || bytes_cut > 0)
+}
+
+/// Drops at most 3 trailing bytes if they form an incomplete UTF-8 scalar value.
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
+    let len = bytes.len();
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = bytes[i];
+        if (b & 0b1100_0000) == 0b1000_0000 {
+            continue;
+        }
+        let expected = if b < 0x80 {
+            1
+        } else if (b & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (b & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (b & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            return;
+        };
+        if len - i < expected {
+            bytes.truncate(i);
+        }
+        return;
     }
 }
 
@@ -929,5 +1245,21 @@ mod tests {
         for name in &names {
             assert!(allowed.contains(&name.as_str()), "{name}");
         }
+    }
+
+    #[test]
+    fn lossy_utf8_expansion_stays_within_byte_cap_and_sets_truncated() {
+        // 150 invalid bytes expand to 450 UTF-8 replacement bytes without post-decode bounding.
+        let invalid = vec![0xffu8; 150];
+        let out = bounded_utf8_from_bytes(invalid, false, 256);
+        assert!(out.text.len() <= 256, "len={}", out.text.len());
+        assert!(out.truncated);
+        // Valid UTF-8 split at a multibyte character boundary still drops the incomplete tail
+        // without introducing replacement characters.
+        let mut split = "hello ".as_bytes().to_vec();
+        split.extend_from_slice(&"é".as_bytes()[..1]);
+        let clean = bounded_utf8_from_bytes(split, true, 16);
+        assert_eq!(clean.text, "hello ");
+        assert!(clean.truncated);
     }
 }

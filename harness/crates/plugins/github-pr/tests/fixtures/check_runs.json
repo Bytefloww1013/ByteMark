@@ -1,0 +1,25 @@
+{
+  "total_count": 2,
+  "check_runs": [
+    {
+      "id": 3001,
+      "name": "harness",
+      "status": "completed",
+      "conclusion": "success",
+      "output": {
+        "title": "All harness checks passed",
+        "summary": "fmt, clippy, tests, and fitness functions passed"
+      }
+    },
+    {
+      "id": 3002,
+      "name": "verify",
+      "status": "completed",
+      "conclusion": "success",
+      "output": {
+        "title": "Python tests passed",
+        "summary": "All unit tests green"
+      }
+    }
+  ]
+}

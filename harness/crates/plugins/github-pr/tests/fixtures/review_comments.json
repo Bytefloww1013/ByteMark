@@ -1,0 +1,12 @@
+[
+  {
+    "id": 2001,
+    "user": {
+      "login": "reviewer-b"
+    },
+    "path": "src/git.rs",
+    "line": 42,
+    "created_at": "2026-12-13T10:05:00Z",
+    "body": "Ensure --no-textconv is always passed."
+  }
+]

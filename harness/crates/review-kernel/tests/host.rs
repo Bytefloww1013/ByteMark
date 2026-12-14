@@ -6,10 +6,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use plugin_api::{
-    API_VERSION, Answer, BoxFuture, Effect, Event, FilterCtx, Finding, FindingFilter, Form, Level,
-    Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx, Request, Response, Review,
-    RunEvent, SendError, Severity, Sink, SinkCtx, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
-    ToolStatus,
+    API_VERSION, Answer, BoxFuture, ContextPack, ContextPackCtx, Effect, Event, FilterCtx, Finding,
+    FindingFilter, Form, Level, Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx,
+    Request, Response, Review, RunEvent, SendError, Severity, Sink, SinkCtx, Tool, ToolCall,
+    ToolCtx, ToolOutcome, ToolOutput, ToolStatus,
 };
 use review_kernel::config::{self, Catalog, Sources};
 use review_kernel::{Host, LoadError, PluginSlot, Registered, RunError};
@@ -871,4 +871,115 @@ fn unavailable_tool_errors_obey_kernel_output_bounds() {
     assert!(disabled_event.0 > 20);
     assert_eq!(disabled_event.1, disabled_event.0 - 20);
     assert_eq!(disabled_event.2, ToolStatus::Error);
+}
+
+#[test]
+fn context_packs_run_before_first_request_scrub_secrets_and_bound_prompt_text() {
+    struct CapturingProvider {
+        manifest: Manifest,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Plugin for CapturingProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl Provider for CapturingProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.prompts.lock().unwrap().push(req.prompt.clone());
+            Box::pin(async {
+                Ok(Response::new(
+                    "## Summary\nOk.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n",
+                ))
+            })
+        }
+    }
+
+    struct StubPack {
+        manifest: Manifest,
+        text: String,
+    }
+
+    impl Plugin for StubPack {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl ContextPack for StubPack {
+        fn collect<'a>(
+            &'a self,
+            _ctx: &'a ContextPackCtx,
+        ) -> BoxFuture<'a, Result<String, PluginError>> {
+            let text = self.text.clone();
+            Box::pin(async move { Ok(text) })
+        }
+    }
+
+    // 1. Active pack scrubs secrets, cuts to effective bound, and appends a truncation note.
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let secret = "ghp_context_pack_secret_value";
+    let pack_text = format!("diff_stats: {secret} {}", "x".repeat(200));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(CapturingProvider {
+                manifest: Manifest::new("cap", API_VERSION, []),
+                prompts: Arc::clone(&prompts),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::ContextPack(Box::new(StubPack {
+                manifest: Manifest::new("pr-context", API_VERSION, []),
+                text: pack_text,
+            })),
+        ),
+    ])
+    .unwrap()
+    .with_secrets(review_kernel::Secrets::new([secret.to_string()]))
+    .with_output_bounds(BTreeMap::from([("pr-context".to_string(), 64)]));
+
+    let req = Request::new("Review this PR.");
+    host.review("cap", &req, Path::new("/unused")).unwrap();
+    let captured = prompts.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    let prompt = &captured[0];
+    assert!(
+        prompt.starts_with("Review this PR.\n\ndiff_stats: [REDACTED] "),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(secret), "{prompt}");
+    assert!(
+        prompt.contains("[context pack `pr-context` truncated at the 64-byte bound;"),
+        "{prompt}"
+    );
+
+    // 2. Empty pack or non-pack run leaves Request.prompt unchanged.
+    let prompts2 = Arc::new(Mutex::new(Vec::new()));
+    let host2 = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(CapturingProvider {
+                manifest: Manifest::new("cap", API_VERSION, []),
+                prompts: Arc::clone(&prompts2),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::ContextPack(Box::new(StubPack {
+                manifest: Manifest::new("empty-pack", API_VERSION, []),
+                text: String::new(),
+            })),
+        ),
+    ])
+    .unwrap();
+    host2.review("cap", &req, Path::new("/unused")).unwrap();
+    assert_eq!(prompts2.lock().unwrap().as_slice(), &["Review this PR."]);
 }

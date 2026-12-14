@@ -20,6 +20,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_path_to_error.workspace = true
 schemars.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 review-kernel = { workspace = true, features = ["test-support"] }

@@ -28,6 +28,11 @@ plugin-read = { path = "crates/plugins/read" }
 plugin-grep = { path = "crates/plugins/grep" }
 plugin-find = { path = "crates/plugins/find" }
 plugin-jq = { path = "crates/plugins/jq" }
+plugin-diff = { path = "crates/plugins/diff" }
+plugin-git-log = { path = "crates/plugins/git-log" }
+plugin-git-blame = { path = "crates/plugins/git-blame" }
+plugin-github-pr = { path = "crates/plugins/github-pr" }
+plugin-pr-context = { path = "crates/plugins/pr-context" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 grep-searcher = "0.1"
@@ -44,3 +49,5 @@ tempfile = { version = "3", default-features = false }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 serde_path_to_error = "0.1"
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+# Synchronous HTTPS client for review-kernel only (never in review-core or plugin crates).
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }

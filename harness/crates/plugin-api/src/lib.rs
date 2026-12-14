@@ -1,10 +1,10 @@
 //! The contract between the review kernel and its plugins.
 //!
 //! Every plugin implements [`Plugin`] and one of the review traits. This crate holds the
-//! `Provider`, `Tool`, `FindingFilter`, `Sink` and `Observer` traits, and the run-event types
-//! beside `Observer`. The other four traits arrive with their first plugin, under the same shape
-//! rules: dyn compatible, a [`BoxFuture`] for async work, a context argument that never holds a
-//! token value, and `#[non_exhaustive]` on every public type.
+//! `Provider`, `Tool`, `ContextPack`, `FindingFilter`, `Sink` and `Observer` traits, and the
+//! run-event types beside `Observer`. The remaining three traits arrive with their first plugin,
+//! under the same shape rules: dyn compatible, a [`BoxFuture`] for async work, a context argument
+//! that never holds a token value, and `#[non_exhaustive]` on every public type.
 
 use std::fmt;
 use std::future::Future;
@@ -680,6 +680,262 @@ pub trait RepoFiles: Send + Sync {
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError>;
 }
 
+/// Bounded UTF-8 text returned by a read-only git history command.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundedGitOutput {
+    pub text: String,
+    /// True when the kernel stopped reading git output at the requested byte cap.
+    pub truncated: bool,
+}
+
+impl BoundedGitOutput {
+    pub fn new(text: impl Into<String>, truncated: bool) -> Self {
+        BoundedGitOutput {
+            text: text.into(),
+            truncated,
+        }
+    }
+}
+
+/// The most lines of hunk context that [`RepoHistory::diff`] returns. A tool can reject a larger
+/// request; the kernel clamps one to this ceiling.
+pub const MAX_DIFF_CONTEXT_LINES: u32 = 20;
+
+/// The most commits that [`RepoHistory::log`] returns. A tool can reject a larger request; the
+/// kernel clamps one to this ceiling.
+pub const MAX_LOG_COUNT: u32 = 100;
+
+/// Origin-bound read-only handle to the repository's commit history and diffs.
+///
+/// History tools and context packs read diffs, commit logs, and blame through this handle. The
+/// kernel implements it on top of the hardened git service using pinned commit ids, so plugins
+/// never pass raw git flags, never read refs or the working tree, and never run repository code.
+pub trait RepoHistory: Send + Sync {
+    /// The resolved base commit id (full hex SHA).
+    fn base_sha(&self) -> &str;
+    /// The resolved PR head commit id (full hex SHA).
+    fn head_sha(&self) -> &str;
+    /// The merge base commit id of `base_sha` and `head_sha` (full hex SHA).
+    fn merge_base(&self) -> Result<String, RepoReadError>;
+    /// Returns `git diff --numstat` between `merge_base(base, head)` and `head`, bounded to `cap`
+    /// bytes.
+    fn diff_numstat(&self, cap: u64) -> Result<BoundedGitOutput, RepoReadError>;
+    /// Returns a unified diff between `merge_base(base, head)` and `head`, optionally narrowed to
+    /// `path`, with `context_lines` lines of hunk context, bounded to `cap` bytes.
+    fn diff(
+        &self,
+        path: Option<&RepoPath>,
+        context_lines: u32,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, RepoReadError>;
+    /// Returns bounded commit history pinned to `head`, optionally narrowed to `path`.
+    fn log(
+        &self,
+        path: Option<&RepoPath>,
+        max_count: u32,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, RepoReadError>;
+    /// Returns bounded porcelain blame pinned to `head` for a regular file at `path`, optionally
+    /// narrowed to an inclusive 1-based `(start_line, end_line)` range.
+    fn blame(
+        &self,
+        path: &RepoPath,
+        line_range: Option<(u32, u32)>,
+        cap: u64,
+    ) -> Result<BoundedGitOutput, RepoReadError>;
+}
+
+/// Metadata for one pull request returned by [`GitHubPrReader::pull_request`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestInfo {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub draft: bool,
+    pub author: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub labels: Vec<String>,
+}
+
+impl PullRequestInfo {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        number: u64,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        state: impl Into<String>,
+        draft: bool,
+        author: impl Into<String>,
+        base_ref: impl Into<String>,
+        head_ref: impl Into<String>,
+        head_sha: impl Into<String>,
+        labels: Vec<String>,
+    ) -> Self {
+        PullRequestInfo {
+            number,
+            title: title.into(),
+            body: body.into(),
+            state: state.into(),
+            draft,
+            author: author.into(),
+            base_ref: base_ref.into(),
+            head_ref: head_ref.into(),
+            head_sha: head_sha.into(),
+            labels,
+        }
+    }
+}
+
+/// One issue-level comment on a pull request.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrIssueComment {
+    pub id: u64,
+    pub author: String,
+    pub created_at: String,
+    pub body: String,
+}
+
+impl PrIssueComment {
+    pub fn new(
+        id: u64,
+        author: impl Into<String>,
+        created_at: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        PrIssueComment {
+            id,
+            author: author.into(),
+            created_at: created_at.into(),
+            body: body.into(),
+        }
+    }
+}
+
+/// One inline review comment on a pull request diff.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewComment {
+    pub id: u64,
+    pub author: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub created_at: String,
+    pub body: String,
+}
+
+impl PrReviewComment {
+    pub fn new(
+        id: u64,
+        author: impl Into<String>,
+        path: impl Into<String>,
+        line: Option<u64>,
+        created_at: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        PrReviewComment {
+            id,
+            author: author.into(),
+            path: path.into(),
+            line,
+            created_at: created_at.into(),
+            body: body.into(),
+        }
+    }
+}
+
+/// One check run on the pull request head commit.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCheckRun {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+}
+
+impl PrCheckRun {
+    pub fn new(
+        id: u64,
+        name: impl Into<String>,
+        status: impl Into<String>,
+        conclusion: Option<String>,
+        title: Option<String>,
+        summary: Option<String>,
+    ) -> Self {
+        PrCheckRun {
+            id,
+            name: name.into(),
+            status: status.into(),
+            conclusion,
+            title,
+            summary,
+        }
+    }
+}
+
+/// The check runs of one commit, returned by [`GitHubPrReader::check_runs`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRuns {
+    /// The commit whose check runs these are.
+    pub commit: String,
+    pub runs: PagedList<PrCheckRun>,
+}
+
+impl CheckRuns {
+    pub fn new(commit: impl Into<String>, runs: PagedList<PrCheckRun>) -> Self {
+        CheckRuns {
+            commit: commit.into(),
+            runs,
+        }
+    }
+}
+
+/// One paginated result returned by [`GitHubPrReader`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagedList<T> {
+    pub items: Vec<T>,
+    /// True when more pages existed past the requested or kernel pagination cap.
+    pub truncated: bool,
+}
+
+impl<T> PagedList<T> {
+    pub fn new(items: Vec<T>, truncated: bool) -> Self {
+        PagedList { items, truncated }
+    }
+}
+
+/// The most pages that one [`GitHubPrReader`] list call reads. A tool can reject a larger request;
+/// the kernel clamps one to this ceiling.
+pub const MAX_GITHUB_PAGES: u32 = 5;
+
+/// Typed GET-only origin-bound handle to one pull request on GitHub.
+///
+/// Plugins never see a token value, never choose a URL or HTTP method, and cannot write to GitHub
+/// through this handle.
+pub trait GitHubPrReader: Send + Sync {
+    /// Reads the pull request metadata, body, and labels.
+    fn pull_request(&self) -> Result<PullRequestInfo, PluginError>;
+    /// Reads issue-level conversation comments, up to `max_pages` pages (capped by the kernel).
+    fn issue_comments(&self, max_pages: u32) -> Result<PagedList<PrIssueComment>, PluginError>;
+    /// Reads inline diff review comments, up to `max_pages` pages (capped by the kernel).
+    fn review_comments(&self, max_pages: u32) -> Result<PagedList<PrReviewComment>, PluginError>;
+    /// Reads check runs, up to `max_pages` pages (capped by the kernel), on one commit: the head
+    /// the kernel resolved for the review when a repository is open, or the PR head the API
+    /// reports when there is none. The result names that commit, because the live PR head can
+    /// move past the reviewed one.
+    fn check_runs(&self, max_pages: u32) -> Result<CheckRuns, PluginError>;
+}
+
 /// What a [`Tool`] call returns to the kernel before the kernel applies its output bound.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -715,11 +971,13 @@ impl ToolOutput {
 }
 
 /// The context of a tool call: origin-bound read handles and the tool's effective output bound.
-/// It never holds a token value.
+/// It never holds a token value or a sandbox handle.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct ToolCtx {
     repo: Option<Arc<dyn RepoFiles>>,
+    history: Option<Arc<dyn RepoHistory>>,
+    github_pr: Option<Arc<dyn GitHubPrReader>>,
     output_bound: u64,
 }
 
@@ -727,6 +985,8 @@ impl ToolCtx {
     pub fn new(output_bound: u64) -> Self {
         ToolCtx {
             repo: None,
+            history: None,
+            github_pr: None,
             output_bound,
         }
     }
@@ -736,9 +996,29 @@ impl ToolCtx {
         self
     }
 
+    pub fn with_history(mut self, history: Arc<dyn RepoHistory>) -> Self {
+        self.history = Some(history);
+        self
+    }
+
+    pub fn with_github_pr(mut self, github_pr: Arc<dyn GitHubPrReader>) -> Self {
+        self.github_pr = Some(github_pr);
+        self
+    }
+
     /// The origin-bound repository handle, or `None` when the review runs without `--repo`.
     pub fn repo(&self) -> Option<&dyn RepoFiles> {
         self.repo.as_deref()
+    }
+
+    /// The origin-bound git history handle, or `None` when the review runs without `--repo`.
+    pub fn history(&self) -> Option<&dyn RepoHistory> {
+        self.history.as_deref()
+    }
+
+    /// The origin-bound GET-only GitHub PR handle, or `None` when no PR context was given.
+    pub fn github_pr(&self) -> Option<&dyn GitHubPrReader> {
+        self.github_pr.as_deref()
     }
 
     /// The tool's effective output bound in bytes.
@@ -751,6 +1031,90 @@ impl fmt::Debug for ToolCtx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolCtx")
             .field("has_repo", &self.repo.is_some())
+            .field("has_history", &self.history.is_some())
+            .field("has_github_pr", &self.github_pr.is_some())
+            .field("output_bound", &self.output_bound)
+            .finish()
+    }
+}
+
+/// The context of a [`ContextPack`] call: resolved commits, origin-bound read handles, and the
+/// pack's output bound. It never holds a token value.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct ContextPackCtx {
+    base_sha: Option<String>,
+    head_sha: Option<String>,
+    history: Option<Arc<dyn RepoHistory>>,
+    github_pr: Option<Arc<dyn GitHubPrReader>>,
+    output_bound: u64,
+}
+
+impl ContextPackCtx {
+    pub fn new(output_bound: u64) -> Self {
+        ContextPackCtx {
+            base_sha: None,
+            head_sha: None,
+            history: None,
+            github_pr: None,
+            output_bound,
+        }
+    }
+
+    pub fn with_commits(
+        mut self,
+        base_sha: impl Into<String>,
+        head_sha: impl Into<String>,
+    ) -> Self {
+        self.base_sha = Some(base_sha.into());
+        self.head_sha = Some(head_sha.into());
+        self
+    }
+
+    pub fn with_history(mut self, history: Arc<dyn RepoHistory>) -> Self {
+        if self.base_sha.is_none() {
+            self.base_sha = Some(history.base_sha().to_string());
+        }
+        if self.head_sha.is_none() {
+            self.head_sha = Some(history.head_sha().to_string());
+        }
+        self.history = Some(history);
+        self
+    }
+
+    pub fn with_github_pr(mut self, github_pr: Arc<dyn GitHubPrReader>) -> Self {
+        self.github_pr = Some(github_pr);
+        self
+    }
+
+    pub fn base_sha(&self) -> Option<&str> {
+        self.base_sha.as_deref()
+    }
+
+    pub fn head_sha(&self) -> Option<&str> {
+        self.head_sha.as_deref()
+    }
+
+    pub fn history(&self) -> Option<&dyn RepoHistory> {
+        self.history.as_deref()
+    }
+
+    pub fn github_pr(&self) -> Option<&dyn GitHubPrReader> {
+        self.github_pr.as_deref()
+    }
+
+    pub fn output_bound(&self) -> u64 {
+        self.output_bound
+    }
+}
+
+impl fmt::Debug for ContextPackCtx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextPackCtx")
+            .field("base_sha", &self.base_sha)
+            .field("head_sha", &self.head_sha)
+            .field("has_history", &self.history.is_some())
+            .field("has_github_pr", &self.github_pr.is_some())
             .field("output_bound", &self.output_bound)
             .finish()
     }
@@ -819,6 +1183,12 @@ pub trait Tool: Plugin {
     ) -> BoxFuture<'a, Result<ToolOutput, PluginError>>;
 }
 
+/// Builds bounded prompt context before the first model request.
+pub trait ContextPack: Plugin {
+    fn collect<'a>(&'a self, ctx: &'a ContextPackCtx)
+    -> BoxFuture<'a, Result<String, PluginError>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,13 +1210,19 @@ mod tests {
     fn traits_are_dyn_compatible() {
         fn provider(_: Option<Box<dyn Provider>>) {}
         fn tool(_: Option<Box<dyn Tool>>) {}
+        fn context_pack(_: Option<Box<dyn ContextPack>>) {}
         fn repo_files(_: Option<Arc<dyn RepoFiles>>) {}
+        fn repo_history(_: Option<Arc<dyn RepoHistory>>) {}
+        fn github_pr(_: Option<Arc<dyn GitHubPrReader>>) {}
         fn filter(_: Option<Box<dyn FindingFilter>>) {}
         fn sink(_: Option<Box<dyn Sink>>) {}
         fn observer(_: Option<Box<dyn Observer>>) {}
         provider(None);
         tool(None);
+        context_pack(None);
         repo_files(None);
+        repo_history(None);
+        github_pr(None);
         filter(None);
         sink(None);
         observer(None);

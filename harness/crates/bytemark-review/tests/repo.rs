@@ -227,7 +227,7 @@ fn ff_0003_6_the_git_service_runs_no_repository_code() {
     let fixture = Fixture::new(dir.path());
     fixture.arm();
 
-    // The binary reads `review.yaml`, which the filter driver covers, at both commits.
+    // The binary reads `review.yaml`, which the filter and textconv drivers cover, at both commits.
     let commits = ["--base", "main", "--head", fixture.head.as_str()];
     for (name, operator) in [("default", None), ("head", Some(HEAD_MODE))] {
         let run = review(
@@ -240,6 +240,69 @@ fn ff_0003_6_the_git_service_runs_no_repository_code() {
         assert_eq!(run.code(), Some(0), "{name}: {}", run.stderr());
         assert_eq!(fixture.activity(), "", "{name}: a trap ran");
     }
+
+    // Scripted review calling `diff`, `git-log`, and `git-blame` against the signed head commit
+    // (where `review.yaml` matches the filter and textconv drivers and carries a `gpgsig` header).
+    let tool_dir = fixture.root.join("history-tools");
+    fs::create_dir_all(&tool_dir).unwrap();
+    let script_path = tool_dir.join("script.json");
+    let script = serde_json::json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "t-diff", "tool": "diff", "arguments": r#"{"path":"review.yaml","context":3}"#},
+                    {"id": "t-log", "tool": "git-log", "arguments": r#"{"path":"review.yaml","max_count":5}"#},
+                    {"id": "t-blame", "tool": "git-blame", "arguments": r#"{"path":"review.yaml","start_line":1,"end_line":2}"#}
+                ]
+            },
+            {"text": ANSWER}
+        ]
+    });
+    fs::write(&script_path, script.to_string()).unwrap();
+    let events_path = tool_dir.join("events.jsonl");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(tool_dir.join("out"))
+        .args(["--provider", "fake", "--fake-script"])
+        .arg(&script_path)
+        .arg("--fake-events")
+        .arg(&events_path)
+        .arg("--repo")
+        .arg(&fixture.repo)
+        .args([
+            "--base",
+            "main",
+            "--head",
+            fixture.signed.as_str(),
+            "--repo-config",
+            "review.yaml",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "history-tools: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let events: Vec<Value> = fs::read_to_string(&events_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let tool_results: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"] == "tool_result")
+        .collect();
+    assert_eq!(tool_results.len(), 3, "{tool_results:?}");
+    for res in &tool_results {
+        assert_eq!(res["status"], "ok", "{res}");
+    }
+    assert_eq!(
+        fixture.activity(),
+        "",
+        "history-tools: a repository trap ran during diff, git-log, or git-blame"
+    );
 
     // Positive control: plain git in the same repository runs each trap.
     let control = |args: &[&str], want: &dyn Fn(&str) -> bool, what: &str| {
@@ -271,6 +334,59 @@ fn ff_0003_6_the_git_service_runs_no_repository_code() {
         &["hook", "run", "post-checkout"],
         &|line| line.ends_with("/hooks/post-checkout "),
         "hook",
+    );
+    control(
+        &[
+            "diff",
+            "-p",
+            fixture.base.as_str(),
+            fixture.signed.as_str(),
+            "--",
+            "review.yaml",
+        ],
+        &|line| line.starts_with("ext-diff "),
+        "diff.external",
+    );
+    control(
+        &[
+            "diff",
+            "-p",
+            "--no-ext-diff",
+            fixture.base.as_str(),
+            fixture.signed.as_str(),
+            "--",
+            "review.yaml",
+        ],
+        &|line| line.starts_with("textconv "),
+        "diff.record.textconv in diff -p",
+    );
+    control(
+        &[
+            "blame",
+            "--porcelain",
+            fixture.signed.as_str(),
+            "--",
+            "review.yaml",
+        ],
+        &|line| line.starts_with("textconv "),
+        "diff.record.textconv in blame",
+    );
+    control(
+        &[
+            "log",
+            "-p",
+            "-n1",
+            fixture.signed.as_str(),
+            "--",
+            "review.yaml",
+        ],
+        &|line| line.starts_with("textconv "),
+        "diff.record.textconv in log -p",
+    );
+    control(
+        &["log", "-n1", "--format=%H", fixture.signed.as_str()],
+        &|line| line.starts_with("gpg "),
+        "gpg.program via log.showSignature",
     );
 }
 

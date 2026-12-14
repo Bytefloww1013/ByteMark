@@ -957,16 +957,23 @@ fn a_reserved_plugin_prints_as_not_built() {
     let line = lines_with(&run, "not built into this binary yet");
     assert_eq!(line.len(), 1, "{stderr}");
     let line = &line[0];
-    for id in ["tools.diff", "guards.budget", "filters.in-diff"] {
+    // Reserved plugins that config leaves on are on the line.
+    for id in ["guards.budget", "filters.in-diff"] {
         assert!(line.contains(id), "{line}");
     }
-    // Built-in tools, filters, sinks and observers run and are not on the line.
+    // A reserved plugin that config disables is not, and neither are built-in tools, context
+    // packs, filters, sinks and observers, which run.
     for id in [
+        "tools.shell",
         "tools.read",
         "tools.grep",
         "tools.find",
         "tools.jq",
-        "tools.shell",
+        "tools.diff",
+        "tools.git-log",
+        "tools.git-blame",
+        "tools.github-pr",
+        "context-packs.pr-context",
         "filters.schema",
         "sinks.json-file",
         "observers.usage-log",

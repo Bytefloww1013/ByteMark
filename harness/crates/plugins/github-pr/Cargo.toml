@@ -1,0 +1,13 @@
+[package]
+name = "plugin-github-pr"
+description = "The github-pr Tool: reads PR body, comments and check runs through an origin-bound GET-only handle."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
