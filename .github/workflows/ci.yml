@@ -19,6 +19,8 @@ jobs:
         python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
 
       - uses: actions/setup-python@v7
         with:
@@ -32,6 +34,9 @@ jobs:
 
       - name: Check the repo layout (FF-0002-1, FF-0002-2)
         run: python .github/scripts/check_layout.py
+
+      - name: Check all repository release tag shapes (FF-0002-3)
+        run: git tag --list | python harness/scripts/check_release_tag.py --mode all-tags
 
       - name: Validate workflow JSON definitions and action YAML
         run: |

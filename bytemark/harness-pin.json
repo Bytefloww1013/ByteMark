@@ -1,0 +1,14 @@
+{
+  "version": "0.1.0",
+  "tag": "harness-v0.1.0",
+  "targets": {
+    "linux-x64": {
+      "asset": "bytemark-review-linux-x64",
+      "sha256": ""
+    },
+    "linux-arm64": {
+      "asset": "bytemark-review-linux-arm64",
+      "sha256": ""
+    }
+  }
+}

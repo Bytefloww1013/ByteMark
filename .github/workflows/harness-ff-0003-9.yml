@@ -1,0 +1,24 @@
+name: Harness Kernel Review Gate (FF-0003-9)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  kernel-review-label:
+    name: Require kernel-reviewed label for new plugin + kernel changes (FF-0003-9)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          fetch-tags: true
+
+      - name: Check FF-0003-9 kernel review label gate
+        env:
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
+        run: python3 harness/scripts/check_kernel_review_label.py
