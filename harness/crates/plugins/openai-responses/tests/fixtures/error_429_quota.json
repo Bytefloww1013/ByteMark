@@ -1,0 +1,7 @@
+{
+  "error": {
+    "message": "You exceeded your current quota, please check your plan and billing details.",
+    "type": "insufficient_quota",
+    "code": "credit_balance_exhausted"
+  }
+}

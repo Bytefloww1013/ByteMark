@@ -3,7 +3,7 @@
 
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, MAX_DIFF_CONTEXT_LINES, Manifest, Plugin, PluginError,
-    RepoPath, Tool, ToolCall, ToolCtx, ToolOutput,
+    RepoPath, Tool, ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -54,6 +54,14 @@ impl Plugin for DiffTool {
 }
 
 impl Tool for DiffTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Return unified diffs between the PR merge base and head.",
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Optional repository-relative path filter"},"context":{"type":"integer","minimum":0,"maximum":20,"description":"Number of context lines per hunk"}},"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

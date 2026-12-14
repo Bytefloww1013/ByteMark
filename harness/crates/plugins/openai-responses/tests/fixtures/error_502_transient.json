@@ -1,0 +1,7 @@
+{
+  "error": {
+    "message": "Upstream service temporarily unavailable.",
+    "type": "server_error",
+    "code": "server_error"
+  }
+}

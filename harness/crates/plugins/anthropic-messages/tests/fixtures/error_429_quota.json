@@ -1,0 +1,9 @@
+{
+  "type": "error",
+  "error": {
+    "type": "rate_limit_error",
+    "code": "enforced_spend_limit_reached",
+    "message": "Your workspace has reached its enforced spend limit."
+  },
+  "request_id": "req_01SpendCap"
+}

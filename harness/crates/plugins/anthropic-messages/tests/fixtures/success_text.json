@@ -1,0 +1,24 @@
+{
+  "id": "msg_01XFDUDYJgAACzvnptvVoYEL",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5-20250929",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "Checking the diff for error handling issues."
+    },
+    {
+      "type": "text",
+      "text": "## Summary\nLooks clean.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 1240,
+    "output_tokens": 85,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 600
+  }
+}

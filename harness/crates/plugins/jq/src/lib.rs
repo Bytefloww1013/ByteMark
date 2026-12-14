@@ -17,7 +17,7 @@ use jaq_core::{Compiler, Ctx, DataT, Error, Exn, ValR, ValT, ValX, Vars, data, p
 use jaq_json::{Num, Val, read, write};
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
-    ToolCall, ToolCtx, ToolOutput,
+    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -85,6 +85,14 @@ impl Plugin for JqTool {
 }
 
 impl Tool for JqTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Query a JSON file in the PR head tree with a jq filter.",
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository-relative JSON file path"},"filter":{"type":"string","description":"jq filter expression"},"max_outputs":{"type":"integer","minimum":1,"description":"Maximum output items to return"}},"required":["path","filter"],"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

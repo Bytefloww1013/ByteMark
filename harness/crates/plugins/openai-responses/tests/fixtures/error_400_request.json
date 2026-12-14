@@ -1,0 +1,7 @@
+{
+  "error": {
+    "message": "Model is unavailable.",
+    "type": "invalid_request_error",
+    "code": "model_not_found"
+  }
+}

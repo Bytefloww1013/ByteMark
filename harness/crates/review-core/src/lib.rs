@@ -466,7 +466,8 @@ pub async fn run(
                 repair_used,
                 retry_after: failure.detail().and_then(|d| d.retry_after),
                 should_retry: failure.detail().and_then(|d| d.should_retry),
-                is_quota_code: turns.is_quota_code(&failure),
+                is_quota_code: turns.is_quota_code(&failure)
+                    || failure.detail().is_some_and(|d| d.known_quota),
                 remaining_budget: turns.remaining_budget(),
                 jitter: turns.next_jitter(),
                 has_next_model,

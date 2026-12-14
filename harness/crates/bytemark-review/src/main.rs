@@ -396,6 +396,22 @@ fn setup(args: &Args, secrets: &Secrets, custom_rows: Vec<CatalogRow>) -> Result
     registry.extend([
         Registered::new(
             Form::BuiltIn,
+            PluginSlot::Provider(Box::new(
+                plugin_anthropic_messages::AnthropicMessagesProvider::new(),
+            )),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(plugin_openai_chat::OpenAiChatProvider::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(
+                plugin_openai_responses::OpenAiResponsesProvider::new(),
+            )),
+        ),
+        Registered::new(
+            Form::BuiltIn,
             PluginSlot::ContextPack(Box::new(plugin_pr_context::PrContextPack::new())),
         ),
         Registered::new(
@@ -1398,5 +1414,662 @@ mod private_path_tests {
         assert_eq!(catalogs, [root.join("operator/models.yaml")]);
         assert!(private.contains(&summary_outside), "{private:?}");
         workspace_check(&checkout, &private).expect("no private file in the checkout");
+    }
+}
+
+#[cfg(test)]
+mod provider_dispatch_tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use plugin_api::{BoxFuture, HttpAuth, HttpRequest, HttpResponse, HttpTransport, WireFormat};
+
+    use super::*;
+
+    struct ScriptedTransport {
+        origin: String,
+        responses: Mutex<VecDeque<Result<HttpResponse, PluginError>>>,
+        recorded: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(
+            origin: &str,
+            responses: Vec<Result<HttpResponse, PluginError>>,
+        ) -> (Arc<Self>, Arc<Mutex<Vec<HttpRequest>>>) {
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let transport = Arc::new(ScriptedTransport {
+                origin: origin.to_string(),
+                responses: Mutex::new(VecDeque::from(responses)),
+                recorded: Arc::clone(&recorded),
+            });
+            (transport, recorded)
+        }
+    }
+
+    impl HttpTransport for ScriptedTransport {
+        fn origin(&self) -> &str {
+            &self.origin
+        }
+
+        fn send<'a>(
+            &'a self,
+            request: HttpRequest,
+        ) -> BoxFuture<'a, Result<HttpResponse, PluginError>> {
+            self.recorded.lock().unwrap().push(request);
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(PluginError::Transient("unexpected extra request".into())));
+            Box::pin(async move { next })
+        }
+    }
+
+    #[test]
+    fn host_review_chain_dispatches_all_three_wire_formats_with_no_fake_override() {
+        let registry = vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(
+                    plugin_anthropic_messages::AnthropicMessagesProvider::new(),
+                )),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(plugin_openai_chat::OpenAiChatProvider::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(
+                    plugin_openai_responses::OpenAiResponsesProvider::new(),
+                )),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Guard(Box::new(plugin_budget::BudgetGuard::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+            ),
+        ];
+
+        let formats = review_kernel::supported_wire_formats(&registry);
+        for wf in WireFormat::ALL {
+            assert!(formats.contains(&wf), "missing {wf}");
+        }
+
+        let (transport, recorded) = ScriptedTransport::new(
+            "https://opencode.ai/inference",
+            vec![
+                Ok(HttpResponse::new(
+                    401,
+                    vec![],
+                    br#"{"type":"error","error":{"type":"authentication_error","message":"bad key"}}"#
+                        .to_vec(),
+                )),
+                Ok(HttpResponse::new(
+                    429,
+                    vec![("retry-after".into(), "73574".into())],
+                    br#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"limit"}}"#
+                        .to_vec(),
+                )),
+                Ok(HttpResponse::new(
+                    200,
+                    vec![],
+                    br###"{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Summary\nGood.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"}]}],"usage":{"input_tokens":100,"output_tokens":20}}"###
+                        .to_vec(),
+                )),
+            ],
+        );
+
+        let chain = vec![
+            CatalogRow::new(
+                "opencode/claude-sonnet-4-5#high",
+                WireFormat::AnthropicMessages,
+                "https://opencode.ai/inference",
+            ),
+            CatalogRow::new(
+                "opencode/big-pickle",
+                WireFormat::OpenAiChat,
+                "https://opencode.ai/inference",
+            )
+            .with_quota_codes(["FreeUsageLimitError"]),
+            CatalogRow::new(
+                "opencode/gpt-5#medium",
+                WireFormat::OpenAiResponses,
+                "https://opencode.ai/inference",
+            ),
+        ];
+
+        let out = tempfile::tempdir().unwrap();
+        let out_dir = out.path().join("review");
+        let host = Host::load(registry).unwrap().with_http_transport(transport);
+        let result = host
+            .review_chain(&chain, None, &Request::new("Review this PR."), &out_dir)
+            .unwrap();
+        assert_eq!(result.merge_risk, 1);
+        assert!(out_dir.join(plugin_json_file::RESULT_FILE).is_file());
+        assert!(out_dir.join(plugin_json_file::BODY_FILE).is_file());
+
+        let sent = recorded.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].path, "/anthropic/v1/messages");
+        assert_eq!(sent[0].auth, HttpAuth::XApiKey);
+        assert_eq!(sent[1].path, "/openai/v1/chat/completions");
+        assert_eq!(sent[1].auth, HttpAuth::Bearer);
+        assert_eq!(sent[2].path, "/openai/v1/responses");
+        assert_eq!(sent[2].auth, HttpAuth::Bearer);
+
+        let attempts = host.last_attempts();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].outcome, "auth");
+        assert_eq!(attempts[1].outcome, "quota");
+        assert_eq!(attempts[2].outcome, "ok");
+    }
+
+    #[test]
+    fn host_review_chain_builds_kernel_transport_and_rejects_plain_http_origin() {
+        let registry = vec![Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(plugin_openai_chat::OpenAiChatProvider::new())),
+        )];
+        let chain = vec![CatalogRow::new(
+            "custom/insecure",
+            WireFormat::OpenAiChat,
+            "http://insecure.example.test",
+        )];
+        let out = tempfile::tempdir().unwrap();
+        let host = Host::load(registry).unwrap();
+        let err = host
+            .review_chain(&chain, None, &Request::new("hi"), &out.path().join("out"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RunError::Plugin {
+                    error: PluginError::Config(_),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn known_builtin_and_catalog_quota_codes_move_immediately_even_with_should_retry_true() {
+        let registry = || {
+            vec![
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Provider(Box::new(plugin_openai_chat::OpenAiChatProvider::new())),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Provider(Box::new(
+                        plugin_openai_responses::OpenAiResponsesProvider::new(),
+                    )),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Guard(Box::new(plugin_budget::BudgetGuard::new())),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+                ),
+            ]
+        };
+
+        let ok_resp = br###"{"id":"resp_ok","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Summary\nGood.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"}]}],"usage":{"input_tokens":50,"output_tokens":10}}"###;
+
+        // 1. Built-in insufficient_quota (NOT listed in row.quota_codes) with x-should-retry: true & retry-after: 0
+        let (transport, recorded) = ScriptedTransport::new(
+            "https://opencode.ai/inference",
+            vec![
+                Ok(HttpResponse::new(
+                    429,
+                    vec![
+                        ("x-should-retry".into(), "true".into()),
+                        ("retry-after".into(), "0".into()),
+                    ],
+                    br#"{"error":{"type":"insufficient_quota","code":"rate_limit_exceeded","message":"quota exceeded"}}"#
+                        .to_vec(),
+                )),
+                Ok(HttpResponse::new(200, vec![], ok_resp.to_vec())),
+            ],
+        );
+        let chain = vec![
+            CatalogRow::new(
+                "opencode/big-pickle",
+                WireFormat::OpenAiChat,
+                "https://opencode.ai/inference",
+            ),
+            CatalogRow::new(
+                "opencode/gpt-5",
+                WireFormat::OpenAiResponses,
+                "https://opencode.ai/inference",
+            ),
+        ];
+        let out = tempfile::tempdir().unwrap();
+        let host = Host::load(registry())
+            .unwrap()
+            .with_http_transport(transport);
+        let result = host
+            .review_chain(
+                &chain,
+                None,
+                &Request::new("Review"),
+                &out.path().join("r1"),
+            )
+            .unwrap();
+        assert_eq!(result.merge_risk, 1);
+        let sent = recorded.lock().unwrap();
+        assert_eq!(sent.len(), 2, "must move immediately without resending");
+        assert_eq!(sent[0].path, "/openai/v1/chat/completions");
+        assert_eq!(sent[1].path, "/openai/v1/responses");
+        let attempts = host.last_attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].outcome, "quota");
+        assert_eq!(attempts[0].moved_to.as_deref(), Some("opencode/gpt-5"));
+
+        // 2. Catalog quota code (FreeUsageLimitError) with x-should-retry: true & retry-after: 0
+        let (transport, recorded) = ScriptedTransport::new(
+            "https://opencode.ai/inference",
+            vec![
+                Ok(HttpResponse::new(
+                    429,
+                    vec![
+                        ("x-should-retry".into(), "true".into()),
+                        ("retry-after".into(), "0".into()),
+                    ],
+                    br#"{"error":{"type":"FreeUsageLimitError","message":"limit reached"}}"#
+                        .to_vec(),
+                )),
+                Ok(HttpResponse::new(200, vec![], ok_resp.to_vec())),
+            ],
+        );
+        let chain = vec![
+            CatalogRow::new(
+                "opencode/big-pickle",
+                WireFormat::OpenAiChat,
+                "https://opencode.ai/inference",
+            )
+            .with_quota_codes(["FreeUsageLimitError"]),
+            CatalogRow::new(
+                "opencode/gpt-5",
+                WireFormat::OpenAiResponses,
+                "https://opencode.ai/inference",
+            ),
+        ];
+        let host = Host::load(registry())
+            .unwrap()
+            .with_http_transport(transport);
+        let result = host
+            .review_chain(
+                &chain,
+                None,
+                &Request::new("Review"),
+                &out.path().join("r2"),
+            )
+            .unwrap();
+        assert_eq!(result.merge_risk, 1);
+        let sent = recorded.lock().unwrap();
+        assert_eq!(sent.len(), 2, "catalog quota code must not resend");
+        assert_eq!(host.last_attempts()[0].outcome, "quota");
+    }
+
+    #[test]
+    fn inline_http_200_errors_honor_should_retry_false_and_retry_after_over_ceiling() {
+        let ok_resp = br###"{"id":"resp_ok","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Summary\nGood.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"}]}],"usage":{"input_tokens":10,"output_tokens":5}}"###;
+
+        let formats = [
+            (
+                "anthropic-messages",
+                WireFormat::AnthropicMessages,
+                br#"{"type":"error","error":{"type":"server_error","message":"busy"}}"#.as_slice(),
+            ),
+            (
+                "openai-chat",
+                WireFormat::OpenAiChat,
+                br#"{"error":{"type":"server_error","message":"busy"}}"#.as_slice(),
+            ),
+            (
+                "openai-responses",
+                WireFormat::OpenAiResponses,
+                br#"{"error":{"type":"server_error","message":"busy"}}"#.as_slice(),
+            ),
+        ];
+
+        for (label, wf, inline_err) in formats {
+            for (hdr_label, headers) in [
+                (
+                    "x-should-retry: false",
+                    vec![("x-should-retry".into(), "false".into())],
+                ),
+                (
+                    "retry-after: 120",
+                    vec![("retry-after".into(), "120".into())],
+                ),
+            ] {
+                let registry = vec![
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::Provider(Box::new(
+                            plugin_anthropic_messages::AnthropicMessagesProvider::new(),
+                        )),
+                    ),
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::Provider(Box::new(
+                            plugin_openai_chat::OpenAiChatProvider::new(),
+                        )),
+                    ),
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::Provider(Box::new(
+                            plugin_openai_responses::OpenAiResponsesProvider::new(),
+                        )),
+                    ),
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::Guard(Box::new(plugin_budget::BudgetGuard::new())),
+                    ),
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+                    ),
+                    Registered::new(
+                        Form::BuiltIn,
+                        PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+                    ),
+                ];
+                let (transport, recorded) = ScriptedTransport::new(
+                    "https://opencode.ai/inference",
+                    vec![
+                        Ok(HttpResponse::new(200, headers, inline_err.to_vec())),
+                        Ok(HttpResponse::new(200, vec![], ok_resp.to_vec())),
+                    ],
+                );
+                let chain = vec![
+                    CatalogRow::new("opencode/m1", wf, "https://opencode.ai/inference"),
+                    CatalogRow::new(
+                        "opencode/m2",
+                        WireFormat::OpenAiResponses,
+                        "https://opencode.ai/inference",
+                    ),
+                ];
+                let out = tempfile::tempdir().unwrap();
+                let host = Host::load(registry).unwrap().with_http_transport(transport);
+                host.review_chain(
+                    &chain,
+                    None,
+                    &Request::new("Review"),
+                    &out.path().join("out"),
+                )
+                .unwrap_or_else(|e| panic!("{label} + {hdr_label}: {e}"));
+                assert_eq!(
+                    recorded.lock().unwrap().len(),
+                    2,
+                    "{label} + {hdr_label}: expected immediate move without resend"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_tool_calls_dispatch_zero_tools_across_all_three_formats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingTool {
+            manifest: plugin_api::Manifest,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl plugin_api::Plugin for CountingTool {
+            fn manifest(&self) -> &plugin_api::Manifest {
+                &self.manifest
+            }
+        }
+
+        impl plugin_api::Tool for CountingTool {
+            fn call<'a>(
+                &'a self,
+                _ctx: &'a plugin_api::ToolCtx,
+                _call: &'a plugin_api::ToolCall,
+            ) -> BoxFuture<'a, Result<plugin_api::ToolOutput, PluginError>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(plugin_api::ToolOutput::ok("ran")) })
+            }
+        }
+
+        let cases = [
+            (
+                "anthropic-messages",
+                WireFormat::AnthropicMessages,
+                br#"{"stop_reason":"max_tokens","content":[{"type":"tool_use","id":"c1","name":"read","input":{"path":"a.rs"}},{"type":"tool_use","id":"c2","name":"read"}],"usage":{"input_tokens":10,"output_tokens":3}}"#.as_slice(),
+            ),
+            (
+                "openai-chat",
+                WireFormat::OpenAiChat,
+                br#"{"choices":[{"finish_reason":"length","message":{"tool_calls":[{"id":"c1","function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}},{"id":"c2","function":{"name":"read","arguments":"{"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#.as_slice(),
+            ),
+            (
+                "openai-responses",
+                WireFormat::OpenAiResponses,
+                br#"{"status":"in_progress","output":[{"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a.rs\"}"},{"type":"function_call","call_id":"c2","name":"read","arguments":"{"}],"usage":{"input_tokens":10,"output_tokens":3}}"#.as_slice(),
+            ),
+        ];
+
+        for (label, wf, body) in cases {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let registry = vec![
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Tool(Box::new(CountingTool {
+                        manifest: plugin_api::Manifest::new("read", plugin_api::API_VERSION, []),
+                        calls: Arc::clone(&calls),
+                    })),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Provider(Box::new(
+                        plugin_anthropic_messages::AnthropicMessagesProvider::new(),
+                    )),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Provider(Box::new(plugin_openai_chat::OpenAiChatProvider::new())),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Provider(Box::new(
+                        plugin_openai_responses::OpenAiResponsesProvider::new(),
+                    )),
+                ),
+            ];
+            let (transport, _) = ScriptedTransport::new(
+                "https://api.example.test",
+                vec![Ok(HttpResponse::new(
+                    200,
+                    vec![("x-should-retry".into(), "false".into())],
+                    body.to_vec(),
+                ))],
+            );
+            let chain = vec![CatalogRow::new("custom/m", wf, "https://api.example.test")];
+            let out = tempfile::tempdir().unwrap();
+            let host = Host::load(registry).unwrap().with_http_transport(transport);
+            let err = host
+                .review_chain(
+                    &chain,
+                    None,
+                    &Request::new("Review"),
+                    &out.path().join("out"),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, RunError::AllModelsFailed { tried: 1, .. }),
+                "{label}: expected AllModelsFailed, got {err:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{label}: incomplete turn must dispatch zero tools"
+            );
+            let attempts = host.last_attempts();
+            assert_eq!(attempts[0].outcome, "transient", "{label}");
+            assert_eq!(attempts[0].input_tokens, Some(10), "{label}");
+            assert_eq!(attempts[0].output_tokens, Some(3), "{label}");
+        }
+    }
+
+    #[test]
+    fn anthropic_cached_input_tokens_trip_budget_guard_before_next_turn() {
+        let registry = vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(plugin_read::ReadTool::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(
+                    plugin_anthropic_messages::AnthropicMessagesProvider::new(),
+                )),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Guard(Box::new(plugin_budget::BudgetGuard::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+            ),
+        ];
+
+        // Turn 1 uses 10 uncached + 80 cache_creation + 500 cache_read = 590 input tokens (+ 3 output = 593 total).
+        // With a token_limit of 200 (between 10 and 590), BudgetGuard MUST refuse Turn 2.
+        let turn1 = br#"{"id":"msg_1","type":"message","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"read","input":{"path":"README.md"}}],"usage":{"input_tokens":10,"output_tokens":3,"cache_creation_input_tokens":80,"cache_read_input_tokens":500}}"#;
+        let (transport, recorded) = ScriptedTransport::new(
+            "https://api.anthropic.com",
+            vec![Ok(HttpResponse::new(200, vec![], turn1.to_vec()))],
+        );
+        let chain = vec![CatalogRow::new(
+            "anthropic/claude-sonnet-4-5",
+            WireFormat::AnthropicMessages,
+            "https://api.anthropic.com",
+        )];
+        let out = tempfile::tempdir().unwrap();
+        let host = Host::load(registry)
+            .unwrap()
+            .with_token_limit(Some(200))
+            .with_http_transport(transport);
+        let err = host
+            .review_chain(
+                &chain,
+                None,
+                &Request::new("Review"),
+                &out.path().join("out"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, RunError::BudgetSpent(ref reason) if reason.contains("token")),
+            "expected token budget refusal on turn 2, got {err:?}"
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn real_setup_passes_enabled_tool_schemas_and_omits_disabled_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let operator = dir.path().join("operator.yaml");
+        fs::write(
+            &operator,
+            "version: 1\nplugins:\n  tools:\n    disable: [grep]\n",
+        )
+        .unwrap();
+        let args = Args {
+            out_dir: dir.path().join("out"),
+            provider: None,
+            tier: Some("default".to_string()),
+            attempt_summary: None,
+            config: Sources {
+                operator_file: Some(operator),
+                ..Sources::default()
+            },
+            repo: None,
+            github: None,
+            #[cfg(feature = "test-provider")]
+            fake: FakeArgs {
+                answer: None,
+                script: None,
+                events: None,
+                observers: Some("none".to_string()),
+                github_fixture: None,
+            },
+        };
+        let setup_out = setup(&args, &Secrets::default(), vec![]).unwrap();
+        let model_catalog = build_model_catalog(&args, &setup_out.registry);
+        let config = config::load(
+            &args.config,
+            None,
+            &plugin_ids(&setup_out.registry),
+            &model_catalog,
+        )
+        .config
+        .unwrap();
+        let mut registry = review_kernel::active(setup_out.registry, &config);
+        review_kernel::prepare_shell_sandbox(
+            &mut registry,
+            None,
+            &Secrets::default(),
+            &mut io::sink(),
+        )
+        .unwrap();
+
+        let ok_resp = br###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## Summary\nGood.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"###;
+        let (transport, recorded) = ScriptedTransport::new(
+            "https://api.openai.com",
+            vec![Ok(HttpResponse::new(200, vec![], ok_resp.to_vec()))],
+        );
+        let chain = vec![CatalogRow::new(
+            "openai/gpt-4.1",
+            WireFormat::OpenAiChat,
+            "https://api.openai.com",
+        )];
+        let host = Host::load(registry).unwrap().with_http_transport(transport);
+        host.review_chain(&chain, None, &setup_out.request, &args.out_dir)
+            .unwrap();
+
+        let sent = recorded.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        let tools = body["tools"].as_array().expect("tools array in request");
+        let read_tool = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "read")
+            .expect("enabled `read` tool must appear in live provider request");
+        assert_eq!(read_tool["function"]["parameters"]["type"], "object");
+        assert!(
+            read_tool["function"]["parameters"]["properties"]["path"].is_object(),
+            "read tool schema must carry `path` property: {read_tool}"
+        );
+        assert!(
+            !tools.iter().any(|t| t["function"]["name"] == "grep"),
+            "disabled `grep` tool must be absent from live provider request"
+        );
     }
 }

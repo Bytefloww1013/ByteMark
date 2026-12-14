@@ -1,0 +1,7 @@
+{
+  "error": {
+    "message": "OpenCode Go requires an API key.",
+    "type": "AuthError",
+    "code": "invalid_api_key"
+  }
+}

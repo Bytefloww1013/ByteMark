@@ -1,0 +1,7 @@
+{
+  "type": "error",
+  "error": {
+    "type": "FreeUsageLimitError",
+    "message": "Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going."
+  }
+}

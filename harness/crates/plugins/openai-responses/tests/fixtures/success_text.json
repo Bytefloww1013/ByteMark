@@ -1,0 +1,37 @@
+{
+  "id": "resp_01SuccessExample",
+  "object": "response",
+  "created_at": 1796960010,
+  "status": "completed",
+  "model": "gpt-5:2026",
+  "output": [
+    {
+      "id": "rs_01",
+      "type": "reasoning",
+      "summary": []
+    },
+    {
+      "id": "msg_01",
+      "type": "message",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "## Summary\nClean patch.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 1400,
+    "output_tokens": 110,
+    "total_tokens": 1510,
+    "input_tokens_details": {
+      "cached_tokens": 500
+    },
+    "output_tokens_details": {
+      "reasoning_tokens": 45
+    }
+  }
+}

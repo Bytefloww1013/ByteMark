@@ -13,8 +13,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use plugin_api::{CatalogRow, Point, WireFormat};
+use plugin_api::{
+    BoxFuture, CatalogRow, HttpRequest, HttpResponse, HttpTransport, PluginError, Point, WireFormat,
+};
 use review_kernel::config::{Config, ModelCatalog, PluginKind};
 
 use super::*;
@@ -153,6 +156,188 @@ fn ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review() {
         }
     }
     check_catalog_rows();
+    check_provider_rows();
+}
+
+struct OfflineProviderTransport {
+    origin: String,
+    response_body: Vec<u8>,
+}
+
+impl HttpTransport for OfflineProviderTransport {
+    fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn send<'a>(
+        &'a self,
+        _request: HttpRequest,
+    ) -> BoxFuture<'a, Result<HttpResponse, PluginError>> {
+        let body = self.response_body.clone();
+        Box::pin(async move { Ok(HttpResponse::new(200, vec![], body)) })
+    }
+}
+
+fn offline_ok_body(wire_format: WireFormat) -> Vec<u8> {
+    match wire_format {
+        WireFormat::AnthropicMessages => serde_json::json!({
+            "id": "msg_matrix",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": ANSWER}],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })
+        .to_string()
+        .into_bytes(),
+        WireFormat::OpenAiChat => serde_json::json!({
+            "id": "chatcmpl_matrix",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": ANSWER}
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        })
+        .to_string()
+        .into_bytes(),
+        WireFormat::OpenAiResponses => serde_json::json!({
+            "id": "resp_matrix",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": ANSWER}]
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })
+        .to_string()
+        .into_bytes(),
+        _ => panic!("unexpected wire format {wire_format:?}"),
+    }
+}
+
+/// Discovers every built-in live `Provider` plugin from `setup()`, removes each one in turn, and
+/// confirms an independent remaining provider format still completes an offline review while the
+/// removed provider never loads.
+fn check_provider_rows() {
+    let probe = Case::new();
+    let base_registry = setup(&probe.args(Sources::default()), &Secrets::default(), vec![])
+        .unwrap()
+        .registry;
+    let provider_ids: Vec<String> = base_registry
+        .iter()
+        .filter(|e| e.point() == Point::Provider && e.id() != Some(plugin_fake_provider::ID))
+        .map(|e| e.id().expect("built-in provider has an id").to_string())
+        .collect();
+    assert_eq!(
+        provider_ids.len(),
+        WireFormat::ALL.len(),
+        "expected all three live providers in setup(), found {provider_ids:?}"
+    );
+
+    for removed_id in &provider_ids {
+        let case = Case::new();
+        let events = case.dir.path().join("events.jsonl");
+        let mut args = case.args(Sources::default());
+        args.provider = None;
+        args.tier = Some("default".to_string());
+        args.fake.events = Some(events.clone());
+
+        let origin = "https://matrix.example.test";
+        let chosen_format = WireFormat::ALL
+            .into_iter()
+            .find(|wf| wf.as_str() != removed_id.as_str())
+            .unwrap_or_else(|| {
+                panic!("no remaining provider format after removing `{removed_id}`")
+            });
+        let chosen_row = CatalogRow::new(
+            format!("custom/matrix-{}", chosen_format.as_str()),
+            chosen_format,
+            origin,
+        );
+
+        let mut setup_out = setup(&args, &Secrets::default(), vec![chosen_row.clone()]).unwrap();
+        let before = setup_out.registry.len();
+        setup_out
+            .registry
+            .retain(|e| !(e.point() == Point::Provider && e.id() == Some(removed_id.as_str())));
+        assert_eq!(
+            setup_out.registry.len() + 1,
+            before,
+            "provider `{removed_id}` was not removed from the registry"
+        );
+        assert!(
+            review_kernel::supported_wire_formats(&setup_out.registry).contains(&chosen_format),
+            "remaining registry must support `{chosen_format}`"
+        );
+
+        let operator_yaml = format!(
+            "version: 1\nproviders:\n  - id: matrix\n    origin: {origin}\nmodels:\n  chains:\n    default: [{}]\n",
+            chosen_row.model
+        );
+        let operator_file = case.file("operator.yaml", &operator_yaml);
+        args.config.operator_file = Some(operator_file);
+
+        let model_catalog = build_model_catalog(&args, &setup_out.registry);
+        let config = config::read_operator(&args.config)
+            .merge(&plugin_ids(&setup_out.registry), &model_catalog, None)
+            .unwrap_or_else(|e| panic!("with provider `{removed_id}` removed: {e}"));
+        let (chain, _warnings) = config
+            .resolve_chain("default", &model_catalog, |_| true)
+            .unwrap_or_else(|e| panic!("with provider `{removed_id}` removed: {e}"));
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].wire_format, chosen_format);
+
+        let mut registry = review_kernel::active(setup_out.registry, &config);
+        review_kernel::prepare_shell_sandbox(
+            &mut registry,
+            None,
+            &Secrets::default(),
+            &mut io::sink(),
+        )
+        .unwrap();
+        let transport = Arc::new(OfflineProviderTransport {
+            origin: origin.to_string(),
+            response_body: offline_ok_body(chosen_format),
+        });
+        let host = Host::load(registry)
+            .unwrap()
+            .with_http_transport(transport)
+            .with_retry_limits(config.retry_limits())
+            .with_run_time(config.run_time.value.as_std());
+        host.review_chain(&chain, None, &setup_out.request, &case.out())
+            .unwrap_or_else(|e| panic!("with provider `{removed_id}` removed, review failed: {e}"));
+
+        for name in [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE] {
+            assert!(case.wrote(name), "provider `{removed_id}` removed: {name}");
+        }
+        let parsed: Vec<serde_json::Value> = fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let loaded_providers: BTreeSet<String> = parsed
+            .iter()
+            .filter(|e| e["event"] == "plugin_loaded" && e["point"] == "provider")
+            .map(|e| e["plugin"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            !loaded_providers.contains(removed_id),
+            "removed provider `{removed_id}` still loaded: {loaded_providers:?}"
+        );
+        assert!(
+            loaded_providers.contains(chosen_format.as_str()),
+            "remaining provider `{}` missing when `{removed_id}` removed: {loaded_providers:?}",
+            chosen_format.as_str()
+        );
+        assert!(
+            parsed.iter().any(|e| {
+                e["event"] == "request_sent" && e["provider"] == chosen_format.as_str()
+            }),
+            "request did not dispatch to remaining provider `{}`",
+            chosen_format.as_str()
+        );
+    }
 }
 
 /// Discovers every built-in `Catalog` plugin from `setup()`, removes each one in turn, and

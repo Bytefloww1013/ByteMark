@@ -13,6 +13,7 @@ mod bus;
 pub mod config;
 pub mod git;
 pub mod github;
+pub mod http;
 pub mod sandbox;
 mod secrets;
 mod summary;
@@ -33,11 +34,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Catalog, CatalogRow, ConfigSource, ContextPack, ContextPackCtx, Effect,
-    Event, EventError, FilterCtx, FindingFilter, Form, GitHubPrReader, Guard, Manifest, Observer,
-    PlannedCall, PluginError, Point, Provider, ProviderCtx, RepoFiles, RepoHistory, Request,
-    Response, Review, ReviewResult, RunCounters, RunStatus, SandboxExec, SendError, ShellDenial,
-    ShellState, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
-    ToolStatus, Verdict, WireFormat,
+    Event, EventError, FilterCtx, FindingFilter, Form, GitHubPrReader, Guard, HttpTransport,
+    Manifest, Observer, PlannedCall, PluginError, Point, Provider, ProviderCtx, RepoFiles,
+    RepoHistory, Request, Response, Review, ReviewResult, RunCounters, RunStatus, SandboxExec,
+    SendError, ShellDenial, ShellState, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx,
+    ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
@@ -45,6 +46,7 @@ use bus::Bus;
 pub use bus::{log_warning, log_warning_to, panic_message};
 pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
 pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo};
+pub use http::KernelHttpTransport;
 pub use sandbox::{Sandbox, SandboxConfig, SetupError, SetupFailureKind};
 pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
 pub use summary::{AttemptRecord, render_attempt_table};
@@ -454,6 +456,8 @@ pub struct Host {
     repo: Option<Arc<dyn RepoFiles>>,
     history: Option<Arc<dyn RepoHistory>>,
     github_pr: Option<Arc<dyn GitHubPrReader>>,
+    http_transport: Option<Arc<dyn HttpTransport>>,
+    default_model: Option<CatalogRow>,
     sandbox: Option<Arc<dyn SandboxExec>>,
     shell_denial: Option<ShellDenial>,
     retry_limits: RetryLimits,
@@ -543,6 +547,8 @@ impl Host {
             repo: None,
             history: None,
             github_pr: None,
+            http_transport: None,
+            default_model: None,
             sandbox,
             shell_denial: None,
             retry_limits: RetryLimits::default(),
@@ -712,6 +718,21 @@ impl Host {
     /// Gives the kernel the origin-bound GET-only GitHub PR handle for tools and context packs.
     pub fn with_github_pr(mut self, github_pr: Arc<dyn GitHubPrReader>) -> Self {
         self.github_pr = Some(github_pr);
+        self
+    }
+
+    /// Overrides the HTTP transport handed to providers in [`ProviderCtx`] (for tests). When
+    /// unset, the kernel builds an origin-bound [`KernelHttpTransport`] from each model row's
+    /// origin and [`Secrets`].
+    pub fn with_http_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.http_transport = Some(transport);
+        self
+    }
+
+    /// Binds a default [`CatalogRow`] for single-provider [`Host::review`] calls so the kernel can
+    /// attach an origin-bound [`KernelHttpTransport`] when no transport override is set.
+    pub fn with_model_row(mut self, model: CatalogRow) -> Self {
+        self.default_model = Some(model);
         self
     }
 
@@ -887,6 +908,13 @@ impl Host {
         deadline: Option<Instant>,
     ) -> Result<Request, RunError> {
         let mut packed_request = request.clone();
+        if packed_request.tools.is_empty() && !self.tools.is_empty() {
+            packed_request.tools = self
+                .tools
+                .iter()
+                .map(|loaded| loaded.tool.definition())
+                .collect();
+        }
         for pack in &self.context_packs {
             let bound = self
                 .output_bounds
@@ -958,11 +986,24 @@ impl Host {
         stop_if_expired(deadline, "collecting context")?;
         let packed_request = self.pack_request(request, deadline)?;
         stop_if_expired(deadline, "sending the first request")?;
-        let ctx = ProviderCtx::new().with_remaining_budget(remaining_until(
-            deadline,
-            run_start,
-            self.run_time_limit,
-        ));
+        let mut ctx = ProviderCtx::new()
+            .with_remaining_budget(remaining_until(deadline, run_start, self.run_time_limit))
+            .with_session_id(make_session_id());
+        if let Some(row) = &self.default_model {
+            ctx = ctx.with_model(row.clone());
+        }
+        if let Some(transport) = &self.http_transport {
+            ctx = ctx.with_transport(Arc::clone(transport));
+        } else if let Some(row) = &self.default_model
+            && provider.provider.wire_format().is_some()
+        {
+            let transport = KernelHttpTransport::new(&row.origin, &self.secrets, deadline)
+                .map_err(|error| RunError::Plugin {
+                    plugin: provider.id.clone(),
+                    error,
+                })?;
+            ctx = ctx.with_transport(Arc::new(transport));
+        }
 
         let mut turns = KernelTurns {
             bus,
@@ -1081,6 +1122,7 @@ impl Host {
         stop_if_expired(deadline, "collecting context")?;
         let packed_request = self.pack_request(request, deadline)?;
         let mut rng_state = seed_rng();
+        let session_id = make_session_id();
         let mut last_error = String::new();
 
         for (index, row) in chain.iter().enumerate() {
@@ -1089,9 +1131,20 @@ impl Host {
             let provider = self.find_provider_for_row(row, provider_override)?;
             let has_next_model = index + 1 < chain.len();
             let next_model = chain.get(index + 1).map(|r| r.model.as_str());
-            let ctx = ProviderCtx::new()
+            let mut ctx = ProviderCtx::new()
                 .with_model(row.clone())
-                .with_remaining_budget(remaining);
+                .with_remaining_budget(remaining)
+                .with_session_id(session_id.clone());
+            if let Some(transport) = &self.http_transport {
+                ctx = ctx.with_transport(Arc::clone(transport));
+            } else if provider.provider.wire_format().is_some() {
+                let transport = KernelHttpTransport::new(&row.origin, &self.secrets, deadline)
+                    .map_err(|error| RunError::Plugin {
+                        plugin: provider.id.clone(),
+                        error,
+                    })?;
+                ctx = ctx.with_transport(Arc::new(transport));
+            }
             let wire_format = row.wire_format.as_str();
 
             let mut turns = KernelTurns {
@@ -1280,6 +1333,10 @@ impl Host {
     }
 }
 
+fn make_session_id() -> String {
+    format!("bytemark-review-{}-{:016x}", std::process::id(), seed_rng())
+}
+
 fn seed_rng() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1465,11 +1522,13 @@ impl review_core::Turns for KernelTurns<'_, '_> {
     }
 
     fn is_quota_code(&self, failure: &SendError) -> bool {
-        let Some(code) = failure
-            .detail
-            .as_ref()
-            .and_then(|d| d.provider_code.as_deref())
-        else {
+        let Some(detail) = failure.detail.as_ref() else {
+            return false;
+        };
+        if detail.known_quota {
+            return true;
+        }
+        let Some(code) = detail.provider_code.as_deref() else {
             return false;
         };
         self.quota_codes.iter().any(|c| c == code)

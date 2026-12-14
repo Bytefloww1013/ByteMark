@@ -8,7 +8,7 @@ use grep_searcher::sinks::Lossy;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoEntryKind, RepoPath,
-    RepoReadError, Tool, ToolCall, ToolCtx, ToolOutput,
+    RepoReadError, Tool, ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -59,6 +59,14 @@ impl Plugin for GrepTool {
 }
 
 impl Tool for GrepTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Search regular files in the PR head tree by regular expression.",
+            r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression pattern"},"path":{"type":"string","description":"Optional repository-relative file or directory prefix"},"max_matches":{"type":"integer","minimum":1,"description":"Maximum matches to return"}},"required":["pattern"],"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

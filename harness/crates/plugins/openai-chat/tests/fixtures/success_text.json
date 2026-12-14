@@ -1,0 +1,27 @@
+{
+  "id": "chatcmpl-9xExampleSuccess",
+  "object": "chat.completion",
+  "created": 1796960000,
+  "model": "glm-5.3",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "## Summary\nAll good.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 1150,
+    "completion_tokens": 92,
+    "total_tokens": 1242,
+    "prompt_tokens_details": {
+      "cached_tokens": 400
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 24
+    }
+  }
+}

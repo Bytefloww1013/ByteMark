@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-FORBIDDEN_IN_CORE = ("reqwest", "gix", "git2", "octocrab")
+FORBIDDEN_IN_CORE = ("reqwest", "ureq", "hyper", "tokio", "gix", "git2", "octocrab")
 KERNEL = "review-kernel"
 CORE = "review-core"
 

@@ -3,7 +3,7 @@
 
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, MAX_LOG_COUNT, Manifest, Plugin, PluginError, RepoPath, Tool,
-    ToolCall, ToolCtx, ToolOutput,
+    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -54,6 +54,14 @@ impl Plugin for GitLogTool {
 }
 
 impl Tool for GitLogTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            ID,
+            "Read bounded commit history starting at the pinned PR head commit.",
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Optional repository-relative path filter"},"max_count":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum number of commits to return"}},"additionalProperties":false}"#,
+        )
+    }
+
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCtx,

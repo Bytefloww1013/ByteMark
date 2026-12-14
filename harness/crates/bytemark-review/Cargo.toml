@@ -14,6 +14,9 @@ test-provider = ["dep:plugin-fake-provider"]
 [dependencies]
 review-kernel.workspace = true
 plugin-api.workspace = true
+plugin-anthropic-messages.workspace = true
+plugin-openai-chat.workspace = true
+plugin-openai-responses.workspace = true
 plugin-budget.workspace = true
 plugin-opencode.workspace = true
 plugin-opencode-go.workspace = true
