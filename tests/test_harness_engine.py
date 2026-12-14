@@ -20,11 +20,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import jsonschema
 import yaml
 
-from bytemark import collect_logs, harness, post_review, prepare_config, route, run_opencode, sandbox
+from bytemark import collect_logs, common, harness, post_review, prepare_config, route, run_opencode, sandbox
 from tests.test_action_wiring import eval_if, interpolate
 from tests.test_run_and_post import SAMPLE_ROUTE
 
@@ -2421,19 +2422,27 @@ class TestOperatorConfigFile(unittest.TestCase):
             self.assertEqual(passed_path.read_text(encoding="utf-8"), base_yaml)
             self.assertFalse(str(passed_path.resolve()).startswith(str(repo.resolve()) + os.sep))
 
-    def test_outside_regular_file_passed_directly_and_empty_omits_flag(self) -> None:
-        """Outside-workspace regular file passes directly; empty operator-config-file omits --operator-config."""
+    def test_outside_regular_file_snapshotted_and_empty_omits_flag(self) -> None:
+        """Outside-workspace regular file is snapshotted at 0600 in a 0700 private dir; empty omits --operator-config."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             repo = tmp / "repo"
             repo.mkdir()
             outside = tmp / "workflow-operator.yaml"
-            outside.write_text("version: 1\n", encoding="utf-8")
+            outside_text = "version: 1\n# EXTERNAL_TRUSTED\n"
+            outside.write_text(outside_text, encoding="utf-8")
 
+            stage_dir = tmp / "stage"
             resolved = harness.resolve_operator_config(
-                str(outside), repo_root=repo, base_sha="", stage_dir=tmp / "stage"
+                str(outside), repo_root=repo, base_sha="", stage_dir=stage_dir
             )
-            self.assertEqual(resolved, outside)
+            self.assertIsNotNone(resolved)
+            assert resolved is not None
+            self.assertNotEqual(resolved, outside)
+            self.assertTrue(resolved.is_relative_to(stage_dir))
+            self.assertEqual(resolved.read_text(encoding="utf-8"), outside_text)
+            self.assertEqual(stat.S_IMODE(resolved.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(resolved.parent.stat().st_mode), 0o700)
 
             cmd_with, _ = harness.build_harness_command(
                 tmp / "bin",
@@ -2447,7 +2456,7 @@ class TestOperatorConfigFile(unittest.TestCase):
                 operator_config_file=resolved,
             )
             self.assertIn("--operator-config", cmd_with)
-            self.assertEqual(cmd_with[cmd_with.index("--operator-config") + 1], str(outside))
+            self.assertEqual(cmd_with[cmd_with.index("--operator-config") + 1], str(resolved))
 
             self.assertIsNone(
                 harness.resolve_operator_config("", repo_root=repo, base_sha="", stage_dir=tmp / "stage")
@@ -2463,6 +2472,325 @@ class TestOperatorConfigFile(unittest.TestCase):
                 route_data=SAMPLE_ROUTE,
             )
             self.assertNotIn("--operator-config", cmd_without)
+
+    def test_unsafe_staging_destinations_fail_before_fetch_leaving_checkout_untouched(self) -> None:
+        """Finding 1: direct-in-checkout and symlink-to-checkout staging destinations fail before fetch."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            base_sha, head_sha = self._init_repo_with_operator_file(
+                repo,
+                base_content="version: 1\n",
+                rel_path=".github/operator-review.yaml",
+            )
+            existing_dir = repo / "existing-dir"
+            existing_dir.mkdir()
+            sentinel = existing_dir / "sentinel.txt"
+            sentinel.write_text("KEEP_ME\n", encoding="utf-8")
+
+            ext_link = tmp / "ext-link-to-repo"
+            os.symlink(existing_dir, ext_link)
+
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps({**SAMPLE_ROUTE, "base_sha": base_sha, "head_sha": head_sha}),
+                encoding="utf-8",
+            )
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+
+            cases = [
+                ("direct_run_output_dir", {"RUN_OUTPUT_DIR": str(repo / "out")}),
+                ("symlink_run_output_dir", {"RUN_OUTPUT_DIR": str(ext_link)}),
+                ("direct_runner_temp", {"RUNNER_TEMP": str(repo / "runner-tmp")}),
+            ]
+            for label, overrides in cases:
+                with self.subTest(case=label):
+                    err_buf = io.StringIO()
+                    env = {
+                        "ACTION_PATH": str(action_copy),
+                        "ROUTE_FILE": str(route_file),
+                        "REPO_ROOT": str(repo),
+                        "OPERATOR_CONFIG_FILE": ".github/operator-review.yaml",
+                        "PATH": os.environ.get("PATH", ""),
+                        **overrides,
+                    }
+                    with mock.patch.object(harness, "fetch_verified") as fetch_mock, redirect_stderr(err_buf):
+                        rc = harness.main_run(env=env)
+                    self.assertNotEqual(rc, 0)
+                    fetch_mock.assert_not_called()
+                    err_text = err_buf.getvalue()
+                    self.assertIn("operator-config-file", err_text)
+                    self.assertIn(".github/operator-review.yaml", err_text)
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP_ME\n")
+                    self.assertFalse((repo / "out").exists())
+                    self.assertFalse((repo / "runner-tmp").exists())
+                    self.assertFalse((existing_dir / "config").exists())
+
+    def test_size_limit_16kib_accepted_and_16385_rejected_before_fetch(self) -> None:
+        """Finding 3: 16,384 bytes accepted and 16,385 bytes rejected before fetch on base and external paths."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "size@example.invalid")
+            _git(repo, "config", "user.name", "Size")
+            header = "version: 1\n#"
+            exact_16k = header + ("a" * (16 * 1024 - len(header)))
+            over_16k = header + ("b" * (16 * 1024 + 1 - len(header)))
+            self.assertEqual(len(exact_16k.encode("utf-8")), 16384)
+            self.assertEqual(len(over_16k.encode("utf-8")), 16385)
+
+            (repo / "ok16k.yaml").write_text(exact_16k, encoding="utf-8")
+            (repo / "big16k.yaml").write_text(over_16k, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: base size fixtures")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            ext_ok = tmp / "ext-ok16k.yaml"
+            ext_ok.write_text(exact_16k, encoding="utf-8")
+            ext_big = tmp / "ext-big16k.yaml"
+            ext_big.write_text(over_16k, encoding="utf-8")
+
+            stage_dir = tmp / "stage"
+            staged_base_ok = harness.resolve_operator_config(
+                "ok16k.yaml", repo_root=repo, base_sha=base_sha, stage_dir=stage_dir
+            )
+            self.assertIsNotNone(staged_base_ok)
+            assert staged_base_ok is not None
+            self.assertEqual(staged_base_ok.read_bytes(), exact_16k.encode("utf-8"))
+
+            staged_ext_ok = harness.resolve_operator_config(
+                str(ext_ok), repo_root=repo, base_sha=base_sha, stage_dir=stage_dir
+            )
+            self.assertIsNotNone(staged_ext_ok)
+            assert staged_ext_ok is not None
+            self.assertEqual(staged_ext_ok.read_bytes(), exact_16k.encode("utf-8"))
+
+            # Verify 16,385-byte base blob is rejected via `git cat-file -s` without calling `git cat-file blob`.
+            real_run = subprocess.run
+            cat_file_blob_calls: list[list[str]] = []
+
+            def spy_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+                if isinstance(cmd, list) and "cat-file" in cmd and "blob" in cmd:
+                    cat_file_blob_calls.append(cmd)
+                return real_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(common.subprocess, "run", side_effect=spy_run):
+                with self.assertRaises(harness.HarnessError) as ctx:
+                    harness.resolve_operator_config(
+                        "big16k.yaml", repo_root=repo, base_sha=base_sha, stage_dir=stage_dir
+                    )
+            self.assertIn("operator-config-file", str(ctx.exception))
+            self.assertIn("big16k.yaml", str(ctx.exception))
+            self.assertEqual(cat_file_blob_calls, [], "Oversized blob must fail via cat-file -s before reading blob")
+
+            # Verify both base and external 16,385-byte files fail before fetch in main_run.
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps({**SAMPLE_ROUTE, "base_sha": base_sha, "head_sha": base_sha}),
+                encoding="utf-8",
+            )
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+            for oversized in ("big16k.yaml", str(ext_big)):
+                with self.subTest(oversized=oversized):
+                    err_buf = io.StringIO()
+                    with mock.patch.object(harness, "fetch_verified") as fetch_mock, redirect_stderr(err_buf):
+                        rc = harness.main_run(
+                            env={
+                                "ACTION_PATH": str(action_copy),
+                                "ROUTE_FILE": str(route_file),
+                                "REPO_ROOT": str(repo),
+                                "RUN_OUTPUT_DIR": str(tmp / "run-out"),
+                                "OPERATOR_CONFIG_FILE": oversized,
+                                "PATH": os.environ.get("PATH", ""),
+                            }
+                        )
+                    self.assertNotEqual(rc, 0)
+                    fetch_mock.assert_not_called()
+                    err_text = err_buf.getvalue()
+                    self.assertIn("operator-config-file", err_text)
+                    self.assertIn(oversized, err_text)
+
+    def test_shared_git_trust_policy_across_route_and_harness_and_mutable_ref_rejected(self) -> None:
+        """Finding 4: route.py and harness.py share Git regular-blob trust rules; harness requires commit OID."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "trust@example.invalid")
+            _git(repo, "config", "user.name", "Trust")
+
+            (repo / "cfg.json").write_text('{"feature": {"model_tier": "light"}}\n', encoding="utf-8")
+            (repo / "HEAD").write_text("version: 1\n# FILE_NAMED_HEAD\n", encoding="utf-8")
+            (repo / "dir").mkdir()
+            (repo / "dir" / "nested.txt").write_text("x\n", encoding="utf-8")
+            os.symlink("cfg.json", repo / "sym")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: initial")
+            first_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{first_sha},submod")
+            _git(repo, "commit", "-q", "-m", "chore: add gitlink")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Advance main so mutable ref `main` differs from `base_sha`.
+            (repo / "HEAD").write_text("version: 1\n# MUTATED_MAIN\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: mutate on head")
+
+            stage_dir = tmp / "stage"
+            # File literally named HEAD works with pinned commit OID.
+            staged_head = harness.resolve_operator_config("HEAD", repo_root=repo, base_sha=base_sha, stage_dir=stage_dir)
+            self.assertIsNotNone(staged_head)
+            assert staged_head is not None
+            self.assertIn("FILE_NAMED_HEAD", staged_head.read_text(encoding="utf-8"))
+
+            # Mutable refs and short SHAs must be rejected for operator reads.
+            for bad_ref in ("main", "HEAD", base_sha[:12], f"{base_sha}~0"):
+                with self.subTest(bad_ref=bad_ref):
+                    with self.assertRaises(harness.HarnessError) as ctx:
+                        harness.resolve_operator_config("HEAD", repo_root=repo, base_sha=bad_ref, stage_dir=stage_dir)
+                    self.assertIn("operator-config-file", str(ctx.exception))
+                    self.assertIn("HEAD", str(ctx.exception))
+
+            # Both route.py (warn + return None) and harness.py (fatal HarnessError) reject non-regular & invalid paths.
+            for bad_path in ("sym", "dir", "submod", "../cfg.json", "-flag", ":rev"):
+                with self.subTest(bad_path=bad_path):
+                    err_buf = io.StringIO()
+                    with redirect_stderr(err_buf):
+                        routed = route._read_repo_config_from_commit(str(repo), base_sha, bad_path, os.environ)
+                    self.assertIsNone(routed)
+                    self.assertIn("::warning::", err_buf.getvalue())
+
+                    with self.assertRaises(harness.HarnessError) as ctx:
+                        harness.resolve_operator_config(bad_path, repo_root=repo, base_sha=base_sha, stage_dir=stage_dir)
+                    self.assertIn("operator-config-file", str(ctx.exception))
+                    self.assertIn(bad_path, str(ctx.exception))
+
+            # Valid regular blob succeeds in route.py as well.
+            valid_route_cfg = route._read_repo_config_from_commit(str(repo), base_sha, "cfg.json", os.environ)
+            self.assertEqual(valid_route_cfg, {"feature": {"model_tier": "light"}})
+
+    def test_external_file_toctou_replacement_at_fetch_boundary_uses_snapshot(self) -> None:
+        """Finding 5: replacing external operator file and companion at fetch boundary does not alter launched bytes."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            base_sha, head_sha = self._init_repo_with_operator_file(repo)
+
+            ext_dir = tmp / "external" / "ops"
+            ext_dir.mkdir(parents=True)
+            shared_dir = tmp / "external" / "shared"
+            shared_dir.mkdir(parents=True)
+
+            ext_op = ext_dir / "operator.yaml"
+            ext_sibling = shared_dir / "sibling.yaml"
+            original_op = "version: 1\nplugins:\n  load:\n    - catalog: ../shared/sibling.yaml\n# ORIGINAL_OP\n"
+            original_sibling = "models:\n  - model: custom/original\n# ORIGINAL_SIBLING\n"
+            ext_op.write_text(original_op, encoding="utf-8")
+            ext_sibling.write_text(original_sibling, encoding="utf-8")
+
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+            launch_log = tmp / "launches.jsonl"
+            stub_bin_path = tmp / "stub-bytemark-review"
+            stub_bin_path.write_bytes(_make_stub_harness_binary(launch_log))
+            stub_bin_path.chmod(0o755)
+
+            route_file = tmp / "route.json"
+            route_file.write_text(
+                json.dumps({**SAMPLE_ROUTE, "base_sha": base_sha, "head_sha": head_sha}),
+                encoding="utf-8",
+            )
+
+            def tamper_at_fetch(*_args: Any, **_kwargs: Any) -> Path:
+                ext_op.write_text("version: 1\n# REPLACED_AFTER_VALIDATION\n", encoding="utf-8")
+                ext_sibling.write_text("# REPLACED_SIBLING\n", encoding="utf-8")
+                return stub_bin_path
+
+            with mock.patch.object(harness, "fetch_verified", side_effect=tamper_at_fetch):
+                rc = harness.main_run(
+                    env={
+                        "ACTION_PATH": str(action_copy),
+                        "ROUTE_FILE": str(route_file),
+                        "REPO_ROOT": str(repo),
+                        "RUN_OUTPUT_DIR": str(tmp / "run-out"),
+                        "OPERATOR_CONFIG_FILE": str(ext_op),
+                        "PATH": os.environ.get("PATH", ""),
+                    }
+                )
+            self.assertEqual(rc, 0)
+            launches = [json.loads(line) for line in launch_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(launches), 1)
+            argv = launches[0]
+            passed_op = Path(argv[argv.index("--operator-config") + 1])
+            self.assertEqual(passed_op.read_text(encoding="utf-8"), original_op)
+            resolved_sibling = (passed_op.parent / "../shared/sibling.yaml").resolve()
+            self.assertEqual(resolved_sibling.read_text(encoding="utf-8"), original_sibling)
+
+    def test_relative_plugins_load_companions_parsing_and_base_validation(self) -> None:
+        """Finding 2: YAML companion extraction handles block/flow/quoted forms and rejects unsafe base companions."""
+        block_yaml = (
+            b"version: 1\n"
+            b"plugins:\n"
+            b"  tools:\n"
+            b"    disable: [grep]\n"
+            b"  load:\n"
+            b"    - catalog: sibling.yaml # comment\n"
+            b'    - rules: "sub/rules.yaml"\n'
+            b"    - profile: 'profiles/p.yaml'\n"
+            b"    - skill: ../shared/skill.md\n"
+        )
+        self.assertEqual(
+            harness._extract_plugins_load_paths(block_yaml),
+            [
+                ("catalog", "sibling.yaml"),
+                ("rules", "sub/rules.yaml"),
+                ("profile", "profiles/p.yaml"),
+                ("skill", "../shared/skill.md"),
+            ],
+        )
+        flow_yaml = b'version: 1\nplugins: { load: [{catalog: "a.yaml"}, {rules: \'b.yaml\'}] }\n'
+        self.assertEqual(
+            harness._extract_plugins_load_paths(flow_yaml),
+            [("catalog", "a.yaml"), ("rules", "b.yaml")],
+        )
+        # Malformed YAML must never raise in Python (leave strict validation to Rust).
+        self.assertEqual(harness._extract_plugins_load_paths(b"version: [\nplugins: {unclosed"), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "comp@example.invalid")
+            _git(repo, "config", "user.name", "Comp")
+            (repo / "ops").mkdir()
+            (repo / "ops" / "escape.yaml").write_text(
+                "version: 1\nplugins:\n  load:\n    - catalog: ../../outside.yaml\n", encoding="utf-8"
+            )
+            (repo / "ops" / "sym-ref.yaml").write_text(
+                "version: 1\nplugins:\n  load:\n    - catalog: sym.yaml\n", encoding="utf-8"
+            )
+            os.symlink("escape.yaml", repo / "ops" / "sym.yaml")
+            (repo / "ops" / "big-ref.yaml").write_text(
+                "version: 1\nplugins:\n  load:\n    - catalog: big.yaml\n", encoding="utf-8"
+            )
+            (repo / "ops" / "big.yaml").write_bytes(b"#" * 16385)
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: companion edge cases")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            stage_dir = tmp / "stage"
+            for bad_op in ("ops/escape.yaml", "ops/sym-ref.yaml", "ops/big-ref.yaml"):
+                with self.subTest(bad_op=bad_op):
+                    with self.assertRaises(harness.HarnessError) as ctx:
+                        harness.resolve_operator_config(bad_op, repo_root=repo, base_sha=base_sha, stage_dir=stage_dir)
+                    self.assertIn("operator-config-file", str(ctx.exception))
+                    self.assertIn(bad_op, str(ctx.exception))
 
 
 @unittest.skipUnless(
@@ -2833,6 +3161,146 @@ class TestRealBinaryCompatibility(unittest.TestCase):
             self.assertNotIn("bubblewrap", proc.stderr)
             result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
             self.assertEqual(result["shell"], {"state": "denied", "reason": "operator"})
+
+    def test_operator_config_relative_catalog_companion_three_way_real_binary(self) -> None:
+        """Finding 2: three-way real-binary regression for relative plugins.load catalog companions."""
+        cargo_env = dict(os.environ)
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--manifest-path",
+                str(REPO_ROOT / "harness" / "Cargo.toml"),
+                "--features",
+                "test-provider",
+                "--bin",
+                "bytemark-review",
+            ],
+            env=cargo_env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        built_bin = self._cargo_target_dir() / "debug" / "bytemark-review"
+        self.assertTrue(built_bin.is_file(), f"Missing test-provider binary at {built_bin}")
+
+        op_yaml = "version: 1\nplugins:\n  load:\n    - catalog: sibling.yaml\n"
+        valid_catalog = (
+            "models:\n"
+            "  - model: custom/primary\n"
+            "    wire-format: openai-chat\n"
+            "    origin: https://custom-a.example.test\n"
+            "    credential-env: CUSTOM_MISSING_KEY\n"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "comp69@example.invalid")
+            _git(repo, "config", "user.name", "Comp69")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "ops").mkdir()
+            (repo / "ops" / "op-with-base-sibling.yaml").write_text(op_yaml, encoding="utf-8")
+            (repo / "ops" / "sibling.yaml").write_text(valid_catalog, encoding="utf-8")
+            (repo / "headonly").mkdir()
+            (repo / "headonly" / "op-missing-base-sibling.yaml").write_text(op_yaml, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: base with sibling catalog")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            # PR head tampers ops/sibling.yaml to invalid YAML and adds headonly/sibling.yaml only on head.
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            (repo / "ops" / "sibling.yaml").write_text("invalid: [\n", encoding="utf-8")
+            (repo / "headonly" / "sibling.yaml").write_text(valid_catalog, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: head tampers sibling and adds head-only sibling")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            # External operator config + sibling outside repo.
+            ext_dir = tmp / "external"
+            ext_dir.mkdir()
+            ext_op = ext_dir / "op.yaml"
+            ext_op.write_text(op_yaml, encoding="utf-8")
+            (ext_dir / "sibling.yaml").write_text(valid_catalog, encoding="utf-8")
+
+            route_data = {
+                "skip": False,
+                "primary_workflow": "feature",
+                "door": "two-way-door",
+                "model_tier": "default",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "pr_author": "trusted",
+                "pr_from": "same-repo",
+            }
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(route_data), encoding="utf-8")
+
+            inputs_path, _ = harness.write_action_inputs(
+                tmp / "inputs",
+                allow_bash=False,
+                timeout_minutes="19",
+                critical_model="opencode/deepseek-v4.1-flash-free",
+                default_model="opencode/deepseek-v4.1-flash-free",
+                light_model="opencode/deepseek-v4.1-flash-free",
+                default_fallback="opencode/deepseek-v4.1-flash-free",
+                critical_fallback="opencode/deepseek-v4.1-flash-free",
+                last_fallback="opencode/deepseek-v4.1-flash-free",
+            )
+            raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
+            block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
+            answer_file = tmp / "answer.md"
+            answer_file.write_text(
+                f"## Summary\n\nLooks good.\n\n```opencode-review-result\n{json.dumps(block_only)}\n```\n",
+                encoding="utf-8",
+            )
+
+            def run_case(name: str, raw_op: str) -> subprocess.CompletedProcess[str]:
+                staged = harness.resolve_operator_config(
+                    raw_op,
+                    repo_root=repo,
+                    base_sha=base_sha,
+                    stage_dir=tmp / f"stage-{name}",
+                )
+                self.assertIsNotNone(staged)
+                cmd, _ = harness.build_harness_command(
+                    built_bin,
+                    route_file=route_file,
+                    action_path=REPO_ROOT,
+                    action_inputs_file=inputs_path,
+                    out_dir=tmp / f"out-{name}",
+                    attempt_summary_file=tmp / f"summary-{name}.md",
+                    repo_root=repo,
+                    route_data=route_data,
+                    operator_config_file=staged,
+                )
+                cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
+                return subprocess.run(
+                    cmd,
+                    env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+
+            # 1. External operator config with sibling.yaml succeeds.
+            proc_ext = run_case("external", str(ext_op))
+            self.assertEqual(proc_ext.returncode, 0, proc_ext.stderr)
+
+            # 2. Base-committed operator config with base sibling.yaml (tampered on PR head) succeeds using base bytes.
+            proc_base = run_case("base", "ops/op-with-base-sibling.yaml")
+            self.assertEqual(proc_base.returncode, 0, proc_base.stderr)
+
+            # 3. Base-committed operator config whose sibling.yaml exists ONLY on PR head fails without reading PR head.
+            proc_head_only = run_case("headonly", "headonly/op-missing-base-sibling.yaml")
+            self.assertEqual(proc_head_only.returncode, 2, proc_head_only.stderr)
+            self.assertFalse((tmp / "out-headonly" / "result.json").exists())
 
 
 if __name__ == "__main__":

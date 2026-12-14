@@ -76,7 +76,7 @@ inputs:
     required: false
     default: ""
   operator-config-file:
-    description: Optional path to an operator review.yaml file for engine "harness" (ignored with a warning under "opencode"). Repo-relative paths are read from the pull request base commit; absolute paths must point to a readable regular file outside the repository workspace.
+    description: Optional path to an operator review.yaml file (max 16 KiB) for engine "harness" (ignored with a warning under "opencode"). Repo-relative paths and workspace-absolute paths are read from the pull request's pinned base commit SHA (along with relative plugins.load companions) and staged in a private directory outside the workspace; outside-workspace absolute paths must point to readable regular files and are snapshotted into the private staging directory with their relative plugins.load companions.
     required: false
     default: ""
   repo-config-path:

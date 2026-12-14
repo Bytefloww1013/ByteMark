@@ -278,19 +278,6 @@ def build_model_chain(
     return filtered
 
 
-def _sanitize_git_rel_path(rel_path: str) -> str | None:
-    """Validate a repo-relative path for `git show <rev>:<path>`; return POSIX path or None."""
-    if not rel_path or "\x00" in rel_path or rel_path.startswith(("/", "-", ":")):
-        return None
-    if os.path.isabs(rel_path):
-        return None
-    posix = rel_path.replace("\\", "/")
-    parts = [seg for seg in posix.split("/") if seg != "."]
-    if not parts or any(seg in ("", "..") for seg in parts):
-        return None
-    return "/".join(parts)
-
-
 def _resolve_base_sha(
     repo_root: str,
     pr: Mapping[str, Any],
@@ -333,72 +320,38 @@ def _read_repo_config_from_commit(
     source: Mapping[str, str],
 ) -> dict[str, Any] | None:
     """Read repo JSON config strictly from `base_sha` via git, rejecting symlinks and never falling back to disk."""
-    posix_path = _sanitize_git_rel_path(rel_cfg)
-    if not posix_path:
-        common.warn(f"Ignoring invalid repo-config-path '{rel_cfg}'.")
-        return None
-    if not base_sha or not os.path.exists(os.path.join(repo_root, ".git")):
-        common.warn(
-            f"Cannot read repo config '{posix_path}' from base commit: "
-            "base SHA or git repository is unavailable."
-        )
-        return None
-    git_env = common.trusted_git_env(source)
     try:
-        verify = subprocess.run(
-            ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=git_env,
-            text=True,
-            check=False,
+        blob = common.read_git_regular_blob(
+            repo_root,
+            base_sha,
+            rel_cfg,
+            max_bytes=None,
+            require_commit_oid=False,
+            env=source,
         )
-    except OSError as exc:
-        common.warn(f"Could not verify base commit '{base_sha}' for repo config: {exc}")
-        return None
-    if verify.returncode != 0:
-        common.warn(f"Base commit '{base_sha}' is not available in git; skipping repo workflow config.")
-        return None
-
-    try:
-        ls_proc = subprocess.run(
-            ["git", "-C", repo_root, "ls-tree", base_sha, "--", posix_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=git_env,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        common.warn(f"Could not inspect '{posix_path}' at base commit '{base_sha}': {exc}")
-        return None
-    if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
-        return None
-    first_line = ls_proc.stdout.splitlines()[0]
-    mode = first_line.split(" ", 1)[0]
-    if mode not in ("100644", "100755"):
-        common.warn(
-            f"Refusing non-regular repo config '{posix_path}' (mode {mode}) at base commit '{base_sha}'."
-        )
-        return None
-
-    try:
-        show_proc = subprocess.run(
-            ["git", "-C", repo_root, "show", f"{base_sha}:{posix_path}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=git_env,
-            check=False,
-        )
-    except OSError as exc:
-        common.warn(f"Could not read '{posix_path}' from base commit '{base_sha}': {exc}")
-        return None
-    if show_proc.returncode != 0:
+    except common.GitBlobError as exc:
+        if exc.kind == "not_found":
+            return None
+        if exc.kind == "invalid_path":
+            common.warn(f"Ignoring invalid repo-config-path '{rel_cfg}'.")
+        elif exc.kind == "unavailable":
+            common.warn(
+                f"Cannot read repo config '{rel_cfg}' from base commit: "
+                "base SHA or git repository is unavailable."
+            )
+        elif exc.kind == "unverified_commit":
+            common.warn(f"Base commit '{base_sha}' is not available in git; skipping repo workflow config.")
+        elif exc.kind == "non_regular":
+            common.warn(
+                f"Refusing non-regular repo config '{rel_cfg}' (mode {exc.mode}) at base commit '{base_sha}'."
+            )
+        else:
+            common.warn(f"Could not read repo config '{rel_cfg}' at base commit '{base_sha}': {exc}")
         return None
     try:
-        parsed = json.loads(show_proc.stdout.decode("utf-8", errors="replace"))
+        parsed = json.loads(blob.data.decode("utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
-        common.warn(f"Could not parse repo workflow config '{base_sha}:{posix_path}': {exc}")
+        common.warn(f"Could not parse repo workflow config '{blob.commit_oid}:{blob.path}': {exc}")
         return None
     return parsed if isinstance(parsed, dict) else None
 

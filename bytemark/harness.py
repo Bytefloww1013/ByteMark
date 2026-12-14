@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import platform
+import posixpath
 import re
 import stat
 import subprocess
@@ -33,7 +34,10 @@ DOWNLOAD_CHUNK_BYTES = 1 << 16
 DOWNLOAD_TIMEOUT_SECONDS = 120
 MAX_DOWNLOAD_REDIRECTS = 5
 MAX_HARNESS_BINARY_BYTES = 128 * 1024 * 1024
-MAX_OPERATOR_CONFIG_BYTES = 1024 * 1024
+MAX_OPERATOR_CONFIG_BYTES = 16 * 1024
+MAX_OPERATOR_COMPANIONS = 32
+MAX_EXTERNAL_COMPANION_UP_DEPTH = 8
+OPERATOR_LOAD_KINDS: frozenset[str] = frozenset({"catalog", "rules", "profile", "skill"})
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 TRUSTED_RELEASE_HOSTS: frozenset[str] = frozenset(
     {
@@ -771,19 +775,6 @@ def _harness_subprocess_env(source: Mapping[str, str], *, pass_github_token: boo
     return sub_env
 
 
-def _sanitize_git_rel_path(rel_path: str) -> str | None:
-    """Validate a repo-relative path for `git show <rev>:<path>`; return POSIX path or None."""
-    if not rel_path or "\x00" in rel_path or rel_path.startswith(("/", "-", ":")):
-        return None
-    if os.path.isabs(rel_path):
-        return None
-    posix = rel_path.replace("\\", "/")
-    parts = [seg for seg in posix.split("/") if seg != "."]
-    if not parts or any(seg in ("", "..") for seg in parts):
-        return None
-    return "/".join(parts)
-
-
 def _path_within(candidate: str, root: str) -> str | None:
     """If `candidate` is equal to or inside `root`, return the relative path, else None."""
     if candidate == root:
@@ -792,6 +783,491 @@ def _path_within(candidate: str, root: str) -> str | None:
     if candidate.startswith(prefix):
         return candidate[len(prefix) :]
     return None
+
+
+def _validate_stage_parent_outside_repo(
+    candidate: str | Path,
+    *,
+    repo_root: str | Path,
+    raw_path: str,
+) -> str:
+    """Ensure `candidate` and every prefix/symlink along it resolve strictly outside `repo_root`."""
+    repo_abs = os.path.abspath(str(repo_root))
+    repo_real = os.path.realpath(repo_abs)
+    stage_abs = os.path.abspath(str(candidate))
+
+    if _path_within(stage_abs, repo_abs) is not None or _path_within(stage_abs, repo_real) is not None:
+        raise HarnessError(
+            f"Unsafe staging directory for operator-config-file '{raw_path}': "
+            f"'{candidate}' is inside repository workspace '{repo_root}'."
+        )
+
+    # Walk every prefix from root down to stage_abs so symlinked parents entering repo_real are caught
+    # even when leaf directories do not exist yet.
+    parts = Path(stage_abs).parts
+    cur = Path(parts[0]) if parts else Path(stage_abs)
+    for idx, part in enumerate(parts):
+        if idx > 0:
+            cur = cur / part
+        cur_str = str(cur)
+        try:
+            cur_real = os.path.realpath(cur_str)
+        except OSError as exc:
+            raise HarnessError(
+                f"Unsafe staging directory for operator-config-file '{raw_path}': "
+                f"could not resolve '{cur_str}': {exc}"
+            ) from exc
+        if _path_within(cur_real, repo_real) is not None:
+            raise HarnessError(
+                f"Unsafe staging directory for operator-config-file '{raw_path}': "
+                f"'{candidate}' resolves inside repository workspace '{repo_root}'."
+            )
+
+    if os.path.islink(stage_abs):
+        raise HarnessError(
+            f"Unsafe staging directory for operator-config-file '{raw_path}': "
+            f"'{candidate}' must not be a symlink."
+        )
+
+    stage_real = os.path.realpath(stage_abs)
+    if _path_within(stage_real, repo_real) is not None:
+        raise HarnessError(
+            f"Unsafe staging directory for operator-config-file '{raw_path}': "
+            f"'{candidate}' resolves inside repository workspace '{repo_root}'."
+        )
+    return stage_abs
+
+
+def _create_private_stage_dir(
+    stage_dir: str | Path,
+    *,
+    repo_root: str | Path,
+    raw_path: str,
+) -> Path:
+    """Validate `stage_dir` is outside `repo_root` and create a fresh `0o700` staging directory inside it."""
+    stage_abs = _validate_stage_parent_outside_repo(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    os.makedirs(stage_abs, exist_ok=True)
+    _validate_stage_parent_outside_repo(stage_abs, repo_root=repo_root, raw_path=raw_path)
+    stage_real = os.path.realpath(stage_abs)
+    private_dir = Path(tempfile.mkdtemp(prefix="bytemark-opcfg-", dir=stage_real))
+    os.chmod(private_dir, 0o700)
+    repo_real = os.path.realpath(os.path.abspath(str(repo_root)))
+    if _path_within(os.path.realpath(str(private_dir)), repo_real) is not None:
+        raise HarnessError(
+            f"Unsafe staging directory for operator-config-file '{raw_path}': "
+            f"created directory '{private_dir}' resolves inside repository workspace '{repo_root}'."
+        )
+    return private_dir
+
+
+def _write_staged_file_exclusive(private_dir: Path, rel_posix: str, data: bytes) -> Path:
+    """Create intermediate directories and write `data` exclusively at `0o600` inside `private_dir`."""
+    segments = [seg for seg in rel_posix.split("/") if seg != "."]
+    if not segments or any(seg in ("", "..") for seg in segments):
+        raise HarnessError(f"Invalid staged relative path '{rel_posix}'.")
+
+    cur = private_dir
+    for seg in segments[:-1]:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise HarnessError(f"Unsafe symlink encountered in private staging directory: '{cur}'.")
+        if not cur.exists():
+            os.mkdir(cur, 0o700)
+            os.chmod(cur, 0o700)
+        elif not cur.is_dir():
+            raise HarnessError(f"Non-directory encountered in private staging directory: '{cur}'.")
+
+    target = cur / segments[-1]
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return target
+
+
+def _strip_yaml_comment(text: str) -> str:
+    """Strip an unquoted YAML `# ...` comment from a line."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or text[idx - 1].isspace()):
+                return text[:idx]
+    return text
+
+
+def _unquote_yaml_scalar(raw: str) -> str | None:
+    """Decode a single-quoted, double-quoted, or plain YAML scalar; return None if empty."""
+    val = raw.strip()
+    if not val:
+        return None
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass  # quiet-ok: fall back to basic YAML double-quoted unescaping
+        return val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    return val
+
+
+def _split_yaml_kv(text: str) -> tuple[str, str] | None:
+    """Split a single `key: value` pair outside quotes, returning `(unquoted_key, raw_value)`."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == ":" and (idx + 1 == len(text) or text[idx + 1].isspace() or text[idx + 1] in ("{", "[", '"', "'")):
+                key = _unquote_yaml_scalar(text[:idx])
+                if not key:
+                    return None
+                return key, text[idx + 1 :].strip()
+    return None
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    """Split a YAML flow collection body on top-level commas outside quotes and nested brackets/braces."""
+    items: list[str] = []
+    start = 0
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(inner):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch in ("{", "["):
+                depth += 1
+            elif ch in ("}", "]"):
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                piece = inner[start:idx].strip()
+                if piece:
+                    items.append(piece)
+                start = idx + 1
+    tail = inner[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _extract_balanced_flow(text: str, open_ch: str, close_ch: str) -> str | None:
+    """Return the first balanced `{...}` or `[...]` substring starting at index 0, or None."""
+    if not text.startswith(open_ch):
+        return None
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return text[: idx + 1]
+    return None
+
+
+def _parse_flow_load_item(item: str) -> tuple[str, str] | None:
+    """Parse one `{ kind: path }` flow mapping item from `plugins.load`."""
+    stripped = item.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        stripped = stripped[1:-1].strip()
+    kv = _split_yaml_kv(stripped)
+    if kv is None:
+        return None
+    kind, raw_val = kv
+    if kind not in OPERATOR_LOAD_KINDS:
+        return None
+    val = _unquote_yaml_scalar(raw_val)
+    if not val:
+        return None
+    return kind, val
+
+
+def _extract_flow_load_sequence(flow_seq: str, max_entries: int) -> list[tuple[str, str]]:
+    """Extract `(kind, path)` entries from a `[...]` YAML flow sequence."""
+    balanced = _extract_balanced_flow(flow_seq.strip(), "[", "]")
+    if not balanced:
+        return []
+    inner = balanced[1:-1]
+    out: list[tuple[str, str]] = []
+    for item in _split_flow_items(inner):
+        parsed = _parse_flow_load_item(item)
+        if parsed is not None:
+            out.append(parsed)
+            if len(out) >= max_entries:
+                break
+    return out
+
+
+def _extract_plugins_load_paths(
+    yaml_bytes: bytes,
+    *,
+    max_entries: int = MAX_OPERATOR_COMPANIONS,
+) -> list[tuple[str, str]]:
+    """Best-effort stdlib extractor for `plugins.load` entries (`catalog`, `rules`, `profile`, `skill`).
+
+    Never raises on malformed YAML; strict schema and YAML syntax validation remain in Rust.
+    """
+    text = yaml_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
+    stripped_doc = text.lstrip()
+    if stripped_doc.startswith("{"):
+        try:
+            parsed = json.loads(stripped_doc)
+        except json.JSONDecodeError:
+            parsed = None  # quiet-ok: non-JSON flow YAML falls through to line-based extractor
+        if isinstance(parsed, dict):
+            plugins = parsed.get("plugins")
+            load = plugins.get("load") if isinstance(plugins, dict) else None
+            if isinstance(load, list):
+                out: list[tuple[str, str]] = []
+                for entry in load:
+                    if isinstance(entry, dict) and len(entry) == 1:
+                        kind, val = next(iter(entry.items()))
+                        if kind in OPERATOR_LOAD_KINDS and isinstance(val, str) and val:
+                            out.append((kind, val))
+                            if len(out) >= max_entries:
+                                break
+                return out
+
+    lines = [_strip_yaml_comment(raw_line).rstrip() for raw_line in text.splitlines()]
+    entries: list[tuple[str, str]] = []
+    in_plugins = False
+    plugins_indent = 0
+    plugins_child_indent: int | None = None
+    in_load = False
+    load_indent = 0
+    expect_item_key_indent: int | None = None
+
+    idx = 0
+    while idx < len(lines) and len(entries) < max_entries:
+        line = lines[idx]
+        if not line.strip() or line.strip() in ("---", "..."):
+            idx += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        content = line[indent:]
+
+        if in_load:
+            if indent < load_indent or (indent == load_indent and not content.startswith("-")):
+                in_load = False
+                expect_item_key_indent = None
+            else:
+                if expect_item_key_indent is not None and indent > expect_item_key_indent and not content.startswith("-"):
+                    kv = _split_yaml_kv(content)
+                    if kv is not None and kv[0] in OPERATOR_LOAD_KINDS:
+                        val = _unquote_yaml_scalar(kv[1])
+                        if val:
+                            entries.append((kv[0], val))
+                    expect_item_key_indent = None
+                    idx += 1
+                    continue
+                if content.startswith("-") and (len(content) == 1 or content[1].isspace()):
+                    expect_item_key_indent = None
+                    rest = content[1:].strip()
+                    if not rest:
+                        expect_item_key_indent = indent
+                    elif rest.startswith("{"):
+                        buf = rest
+                        while _extract_balanced_flow(buf, "{", "}") is None and idx + 1 < len(lines):
+                            idx += 1
+                            buf += " " + lines[idx].strip()
+                        balanced = _extract_balanced_flow(buf, "{", "}")
+                        if balanced:
+                            parsed_item = _parse_flow_load_item(balanced)
+                            if parsed_item is not None:
+                                entries.append(parsed_item)
+                    else:
+                        kv = _split_yaml_kv(rest)
+                        if kv is not None and kv[0] in OPERATOR_LOAD_KINDS:
+                            val = _unquote_yaml_scalar(kv[1])
+                            if val:
+                                entries.append((kv[0], val))
+                idx += 1
+                continue
+
+        if in_plugins:
+            if indent <= plugins_indent:
+                in_plugins = False
+                plugins_child_indent = None
+            else:
+                if plugins_child_indent is None:
+                    plugins_child_indent = indent
+                if indent == plugins_child_indent:
+                    kv = _split_yaml_kv(content)
+                    if kv is not None and kv[0] == "load":
+                        val = kv[1]
+                        if not val:
+                            in_load = True
+                            load_indent = indent
+                        elif val.startswith("["):
+                            buf = val
+                            while _extract_balanced_flow(buf, "[", "]") is None and idx + 1 < len(lines):
+                                idx += 1
+                                buf += " " + lines[idx].strip()
+                            entries.extend(_extract_flow_load_sequence(buf, max_entries - len(entries)))
+                idx += 1
+                continue
+
+        if indent == 0:
+            kv = _split_yaml_kv(content)
+            if kv is not None and kv[0] == "plugins":
+                val = kv[1]
+                if not val:
+                    in_plugins = True
+                    plugins_indent = indent
+                    plugins_child_indent = None
+                elif val.startswith("{"):
+                    buf = val
+                    while _extract_balanced_flow(buf, "{", "}") is None and idx + 1 < len(lines):
+                        idx += 1
+                        buf += " " + lines[idx].strip()
+                    balanced = _extract_balanced_flow(buf, "{", "}")
+                    if balanced:
+                        for pair in _split_flow_items(balanced[1:-1]):
+                            sub_kv = _split_yaml_kv(pair)
+                            if sub_kv is not None and sub_kv[0] == "load" and sub_kv[1].startswith("["):
+                                entries.extend(_extract_flow_load_sequence(sub_kv[1], max_entries - len(entries)))
+        idx += 1
+
+    return entries[:max_entries]
+
+
+def _read_bounded_regular_file(
+    file_path: str | Path,
+    *,
+    raw_path: str,
+    label: str,
+    repo_root: str | Path,
+    allow_missing: bool = False,
+) -> bytes | None:
+    """Validate and read a non-symlink regular file outside `repo_root` directly from its checked fd."""
+    path_str = str(file_path)
+    repo_real = os.path.realpath(os.path.abspath(str(repo_root)))
+    resolved_real = os.path.realpath(path_str)
+    if _path_within(resolved_real, repo_real) is not None:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': {label} resolves inside repository workspace '{repo_root}'. "
+            "Pass a repo-relative path to read from the pinned base commit, or a regular file outside the workspace."
+        )
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path_str, flags)
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return None
+        raise HarnessError(f"Missing operator-config-file '{raw_path}': {label} does not exist.") from exc
+    except PermissionError as exc:
+        raise HarnessError(f"Unreadable operator-config-file '{raw_path}': {label}: {exc}") from exc
+    except OSError as exc:
+        raise HarnessError(f"Invalid or unreadable operator-config-file '{raw_path}': {label}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(f"Invalid operator-config-file '{raw_path}': {label} must be a regular file.")
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and (st.st_mode & 0o444) == 0:
+            raise HarnessError(f"Unreadable operator-config-file '{raw_path}': {label} has no read permissions.")
+        if st.st_size > MAX_OPERATOR_CONFIG_BYTES:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': {label} exceeds {MAX_OPERATOR_CONFIG_BYTES} bytes."
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_OPERATOR_CONFIG_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, limit - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_OPERATOR_CONFIG_BYTES:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': {label} exceeds {MAX_OPERATOR_CONFIG_BYTES} bytes."
+            )
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _git_blob_error_to_harness_error(exc: common.GitBlobError, *, raw_path: str, label: str) -> HarnessError:
+    """Convert a shared `GitBlobError` into a fatal `HarnessError` naming `operator-config-file` and `raw_path`."""
+    if exc.kind == "not_found":
+        return HarnessError(f"Missing operator-config-file '{raw_path}': {label}: {exc}")
+    if exc.kind in ("invalid_path", "invalid_commit_oid", "non_regular", "too_large"):
+        return HarnessError(f"Invalid operator-config-file '{raw_path}': {label}: {exc}")
+    return HarnessError(f"Failed to read operator-config-file '{raw_path}': {label}: {exc}")
 
 
 def _stage_operator_config_from_base(
@@ -803,95 +1279,147 @@ def _stage_operator_config_from_base(
     stage_dir: str | Path,
     env: Mapping[str, str] | None = None,
 ) -> Path:
-    """Read `rel_path` strictly from `base_sha` via git and stage it under `stage_dir`."""
-    posix_path = _sanitize_git_rel_path(rel_path)
-    if not posix_path:
-        raise HarnessError(
-            f"Invalid operator-config-file '{raw_path}': path must be a relative file inside the repository "
-            "without '..', leading '-', or leading ':'."
-        )
-    repo_str = str(repo_root)
-    if not base_sha or base_sha.startswith("-") or not os.path.exists(os.path.join(repo_str, ".git")):
-        raise HarnessError(
-            f"Cannot read operator-config-file '{raw_path}' from base commit: "
-            "base SHA or git repository is unavailable."
-        )
-    source = os.environ if env is None else env
-    git_env = common.trusted_git_env(source)
-
+    """Read `rel_path` and its relative `plugins.load` companions strictly from immutable `base_sha`."""
+    _validate_stage_parent_outside_repo(stage_dir, repo_root=repo_root, raw_path=raw_path)
     try:
-        verify = subprocess.run(
-            ["git", "-C", repo_str, "rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=git_env,
-            text=True,
-            check=False,
+        main_blob = common.read_git_regular_blob(
+            repo_root,
+            base_sha,
+            rel_path,
+            max_bytes=MAX_OPERATOR_CONFIG_BYTES,
+            require_commit_oid=True,
+            env=env,
         )
-    except OSError as exc:
-        raise HarnessError(
-            f"Failed to read operator-config-file '{raw_path}': could not verify base commit '{base_sha}': {exc}"
-        ) from exc
-    if verify.returncode != 0:
-        raise HarnessError(
-            f"Failed to read operator-config-file '{raw_path}': base commit '{base_sha}' is not available in git."
-        )
+    except common.GitBlobError as exc:
+        raise _git_blob_error_to_harness_error(exc, raw_path=raw_path, label=rel_path) from exc
 
-    try:
-        ls_proc = subprocess.run(
-            ["git", "-C", repo_str, "ls-tree", base_sha, "--", posix_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=git_env,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        raise HarnessError(
-            f"Failed to inspect operator-config-file '{raw_path}' at base commit '{base_sha}': {exc}"
-        ) from exc
-    if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
-        raise HarnessError(
-            f"Missing operator-config-file '{raw_path}': file not found at base commit '{base_sha}'."
-        )
-    first_line = ls_proc.stdout.splitlines()[0]
-    mode = first_line.split(" ", 1)[0]
-    if mode not in ("100644", "100755"):
-        raise HarnessError(
-            f"Invalid operator-config-file '{raw_path}': expected a regular file at base commit '{base_sha}', "
-            f"found git mode {mode}."
-        )
+    companions: list[tuple[str, bytes]] = []
+    seen_paths: set[str] = {main_blob.path}
+    base_dir = posixpath.dirname(main_blob.path)
 
-    try:
-        show_proc = subprocess.run(
-            ["git", "-C", repo_str, "show", f"{base_sha}:{posix_path}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=git_env,
-            check=False,
-        )
-    except OSError as exc:
-        raise HarnessError(
-            f"Unreadable operator-config-file '{raw_path}' at base commit '{base_sha}': {exc}"
-        ) from exc
-    if show_proc.returncode != 0:
-        detail = common.format_stderr_detail(show_proc.stderr)
-        raise HarnessError(
-            f"Unreadable operator-config-file '{raw_path}' at base commit '{base_sha}'{detail}."
-        )
-    if len(show_proc.stdout) > MAX_OPERATOR_CONFIG_BYTES:
-        raise HarnessError(
-            f"Invalid operator-config-file '{raw_path}': file exceeds {MAX_OPERATOR_CONFIG_BYTES} bytes."
-        )
+    for _kind, comp_raw in _extract_plugins_load_paths(main_blob.data):
+        if not comp_raw or comp_raw.startswith("/") or os.path.isabs(comp_raw):
+            continue
+        if "\x00" in comp_raw:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': companion path {comp_raw!r} contains NUL byte."
+            )
+        comp_posix = comp_raw.replace("\\", "/")
+        joined = posixpath.join(base_dir, comp_posix) if base_dir else comp_posix
+        normed = posixpath.normpath(joined)
+        if normed in (".", "..") or normed.startswith("../") or normed.startswith("/"):
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': relative plugins.load companion '{comp_raw}' "
+                "escapes the repository root."
+            )
+        if normed in seen_paths:
+            continue
+        seen_paths.add(normed)
+        try:
+            comp_blob = common.read_git_regular_blob(
+                repo_root,
+                main_blob.commit_oid,
+                normed,
+                max_bytes=MAX_OPERATOR_CONFIG_BYTES,
+                require_commit_oid=True,
+                env=env,
+            )
+        except common.GitBlobError as exc:
+            if exc.kind == "not_found":
+                # Never fall back to the PR head checkout; let bytemark-review report the missing companion.
+                continue
+            raise _git_blob_error_to_harness_error(
+                exc, raw_path=raw_path, label=f"plugins.load companion '{comp_raw}'"
+            ) from exc
+        companions.append((comp_blob.path, comp_blob.data))
 
-    out_dir = Path(stage_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    staged_path = out_dir / "operator-review.yaml"
-    if staged_path.exists() or staged_path.is_symlink():
-        staged_path.unlink()
-    staged_path.write_bytes(show_proc.stdout)
-    os.chmod(staged_path, stat.S_IRUSR | stat.S_IWUSR)
-    return staged_path
+    private_dir = _create_private_stage_dir(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    staged_main = _write_staged_file_exclusive(private_dir, main_blob.path, main_blob.data)
+    for comp_rel, comp_bytes in companions:
+        _write_staged_file_exclusive(private_dir, comp_rel, comp_bytes)
+    return staged_main
+
+
+def _stage_external_operator_config(
+    raw_path: str,
+    *,
+    repo_root: str | Path,
+    stage_dir: str | Path,
+) -> Path:
+    """Validate, read, and snapshot an outside-workspace operator file and its relative companions."""
+    _validate_stage_parent_outside_repo(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    main_bytes = _read_bounded_regular_file(
+        raw_path,
+        raw_path=raw_path,
+        label="file",
+        repo_root=repo_root,
+        allow_missing=False,
+    )
+    assert main_bytes is not None
+
+    ext_parent = os.path.dirname(os.path.realpath(raw_path))
+    raw_name = os.path.basename(os.path.normpath(raw_path))
+    main_name = raw_name if common.is_valid_segment(raw_name) else "operator-review.yaml"
+
+    rel_companions: list[tuple[str, str]] = []
+    max_up = 0
+    for _kind, comp_raw in _extract_plugins_load_paths(main_bytes):
+        if not comp_raw or comp_raw.startswith("/") or os.path.isabs(comp_raw):
+            continue
+        if "\x00" in comp_raw:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': companion path {comp_raw!r} contains NUL byte."
+            )
+        comp_posix = posixpath.normpath(comp_raw.replace("\\", "/"))
+        if comp_posix in (".", "") or comp_posix.startswith("/"):
+            continue
+        parts = comp_posix.split("/")
+        up_count = 0
+        for part in parts:
+            if part == "..":
+                up_count += 1
+            else:
+                break
+        if up_count > MAX_EXTERNAL_COMPANION_UP_DEPTH:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': relative plugins.load companion '{comp_raw}' "
+                f"traverses more than {MAX_EXTERNAL_COMPANION_UP_DEPTH} parent directories."
+            )
+        max_up = max(max_up, up_count)
+        rel_companions.append((comp_raw, comp_posix))
+
+    prefix_parts = ["d"] * max_up
+    main_rel = "/".join([*prefix_parts, main_name])
+    seen_staged: set[str] = {main_rel}
+    staged_companions: list[tuple[str, bytes]] = []
+
+    for comp_raw, comp_posix in rel_companions:
+        joined = posixpath.join(*prefix_parts, comp_posix) if prefix_parts else comp_posix
+        staged_rel = posixpath.normpath(joined)
+        if staged_rel in (".", "..") or staged_rel.startswith("../") or staged_rel.startswith("/"):
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': relative plugins.load companion '{comp_raw}' "
+                "escapes the staging root."
+            )
+        if staged_rel in seen_staged:
+            continue
+        seen_staged.add(staged_rel)
+        comp_src = os.path.normpath(os.path.join(ext_parent, comp_posix))
+        comp_bytes = _read_bounded_regular_file(
+            comp_src,
+            raw_path=raw_path,
+            label=f"plugins.load companion '{comp_raw}'",
+            repo_root=repo_root,
+            allow_missing=True,
+        )
+        if comp_bytes is not None:
+            staged_companions.append((staged_rel, comp_bytes))
+
+    private_dir = _create_private_stage_dir(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    staged_main = _write_staged_file_exclusive(private_dir, main_rel, main_bytes)
+    for comp_rel, comp_bytes in staged_companions:
+        _write_staged_file_exclusive(private_dir, comp_rel, comp_bytes)
+    return staged_main
 
 
 def resolve_operator_config(
@@ -902,12 +1430,14 @@ def resolve_operator_config(
     stage_dir: str | Path,
     env: Mapping[str, str] | None = None,
 ) -> Path | None:
-    """Resolve and validate `operator-config-file` under the harness trust boundary.
+    """Resolve and stage `operator-config-file` under the harness trust boundary.
 
-    Repo-relative paths (and absolute paths inside `repo_root`) are read strictly from `base_sha`
-    via git and staged outside `repo_root`. Absolute paths strictly outside `repo_root` are
-    verified not to symlink into `repo_root` and to be readable regular files via non-blocking
-    `O_NOFOLLOW` open + `fstat`. Returns `None` when `raw_path` is empty.
+    Repo-relative paths (and absolute paths inside `repo_root`) are read strictly from the pinned
+    immutable `base_sha` commit OID via git and staged in a fresh private directory outside
+    `repo_root` along with relative `plugins.load` companions. Absolute paths strictly outside
+    `repo_root` are validated via non-blocking `O_NOFOLLOW` open + `fstat`, read from the checked
+    descriptor, and snapshotted into a fresh private directory outside `repo_root`. Returns `None`
+    when `raw_path` is empty.
     """
     if not raw_path:
         return None
@@ -939,39 +1469,11 @@ def resolve_operator_config(
             env=env,
         )
 
-    resolved_real = os.path.realpath(raw_path)
-    if _path_within(resolved_real, repo_real) is not None:
-        raise HarnessError(
-            f"Invalid operator-config-file '{raw_path}': path resolves inside repository workspace '{repo_root}'. "
-            "Pass a repo-relative path to read from the pinned base commit, or a regular file outside the workspace."
-        )
-
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(raw_path, flags)
-    except FileNotFoundError as exc:
-        raise HarnessError(f"Missing operator-config-file '{raw_path}': file does not exist.") from exc
-    except PermissionError as exc:
-        raise HarnessError(f"Unreadable operator-config-file '{raw_path}': {exc}") from exc
-    except OSError as exc:
-        raise HarnessError(
-            f"Invalid or unreadable operator-config-file '{raw_path}': {exc}"
-        ) from exc
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise HarnessError(f"Invalid operator-config-file '{raw_path}': expected a regular file.")
-        if hasattr(os, "geteuid") and os.geteuid() == 0 and (st.st_mode & 0o444) == 0:
-            raise HarnessError(f"Unreadable operator-config-file '{raw_path}': file has no read permissions.")
-        if st.st_size > MAX_OPERATOR_CONFIG_BYTES:
-            raise HarnessError(
-                f"Invalid operator-config-file '{raw_path}': file exceeds {MAX_OPERATOR_CONFIG_BYTES} bytes."
-            )
-    finally:
-        os.close(fd)
-
-    return Path(raw_path)
+    return _stage_external_operator_config(
+        raw_path,
+        repo_root=repo_root,
+        stage_dir=stage_dir,
+    )
 
 
 def build_harness_command(
@@ -1061,9 +1563,22 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error("ROUTE_FILE is required.")
         return 1
 
+    raw_operator_config = common.env_str(source, "OPERATOR_CONFIG_FILE", "")
     base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
+    explicit_run_output_dir = common.env_str(source, "RUN_OUTPUT_DIR")
+    if raw_operator_config:
+        try:
+            _validate_stage_parent_outside_repo(
+                Path(explicit_run_output_dir) / "config" if explicit_run_output_dir else base_tmp,
+                repo_root=repo_root,
+                raw_path=raw_operator_config,
+            )
+        except HarnessError as exc:
+            common.error(str(exc))
+            return 1
+
     os.makedirs(base_tmp, exist_ok=True)
-    run_output_dir = common.env_str(source, "RUN_OUTPUT_DIR") or tempfile.mkdtemp(prefix="harness-run-", dir=base_tmp)
+    run_output_dir = explicit_run_output_dir or tempfile.mkdtemp(prefix="harness-run-", dir=base_tmp)
     os.makedirs(run_output_dir, exist_ok=True)
     # Publish run-output-dir immediately so collect-logs can collect logs even if a later step fails.
     common.set_output("run-output-dir", run_output_dir, env=source)
@@ -1077,7 +1592,6 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error(f"Route file '{route_file}' must contain a JSON object.")
         return 1
 
-    raw_operator_config = common.env_str(source, "OPERATOR_CONFIG_FILE", "")
     try:
         operator_config_path = resolve_operator_config(
             raw_operator_config,
