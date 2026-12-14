@@ -449,6 +449,33 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
         .chain(ipc_probes.iter().map(|(l, _)| *l))
         .collect();
 
+    // A boolean check inside the sandbox for each dummy value, independent of event redaction:
+    // the command holds each value split in two shell words, so neither the command nor its
+    // output holds the value. The granted value is the positive control.
+    let split_word = |value: &str| {
+        let (head, tail) = value.split_at(value.len() / 2);
+        format!("\"{head}\"\"{tail}\"")
+    };
+    let mut absent_cmd = String::new();
+    for (label, value) in [
+        ("PROVIDER_KEY", dummy_provider_key),
+        ("FAKE_KEY", dummy_fake_key),
+        ("GITHUB_TOKEN_VALUE", dummy_gh_token),
+        ("CI_VALUE", dummy_ci),
+        ("GRANTED", granted_value),
+    ] {
+        absent_cmd.push_str(&format!(
+            "if env | grep -qF -- {}; then echo 'PRESENT:{label}'; else echo 'ABSENT:{label}'; fi; ",
+            split_word(value)
+        ));
+    }
+    for value in [dummy_provider_key, dummy_fake_key, dummy_gh_token, dummy_ci] {
+        assert!(
+            !absent_cmd.contains(value),
+            "the check must not hold {value}"
+        );
+    }
+
     let sentinel_name = "sentinel-ff000310.txt";
     let script = json!({
         "turns": [
@@ -463,6 +490,11 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
                         "id": "c-cred",
                         "tool": "shell",
                         "arguments": json!({"command": cred_cmd}).to_string()
+                    },
+                    {
+                        "id": "c-absent",
+                        "tool": "shell",
+                        "arguments": json!({"command": absent_cmd}).to_string()
                     },
                     {
                         "id": "c-prot",
@@ -587,6 +619,15 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
     assert!(
         stderr.contains("grants.env-allowlist[0] passes `RUST_LOG`"),
         "the grant must log its warning:\n{stderr}"
+    );
+
+    // The boolean check inside the sandbox found no dummy value and found the granted value.
+    let r_absent = by_call("c-absent");
+    assert_eq!(r_absent["status"], "ok", "{r_absent}");
+    assert_eq!(
+        r_absent["result"].as_str().unwrap().trim(),
+        "ABSENT:PROVIDER_KEY\nABSENT:FAKE_KEY\nABSENT:GITHUB_TOKEN_VALUE\nABSENT:CI_VALUE\nPRESENT:GRANTED",
+        "{r_absent}"
     );
 
     // 2. Every protected-path marker read failed.
@@ -1172,6 +1213,80 @@ fn a_grant_of_the_ff_0003_10_dummy_names_fails_to_load() {
         assert!(
             !stderr.contains("the shell tool is off for this run"),
             "{name}: no sandbox setup may run:\n{stderr}"
+        );
+    }
+}
+
+/// Finding 1 of the #65 review, with FF-0003-10's own dummy values: a permitted name whose value
+/// is a held credential, the planted fake key or the GitHub token, or contains one, fails the run
+/// before launch. The error names the entry and the file, and stderr holds neither the value nor
+/// a redaction marker, so the value was never formatted. No plugin loads and no sandbox setup
+/// runs. This needs no bwrap: the check comes before sandbox setup.
+#[test]
+fn a_granted_value_holding_an_ff_0003_10_dummy_fails_before_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let sha = commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+    let dummy_provider_key = "dummy-provider-key-ff000310-secret";
+    let dummy_fake_key = "dummy-fake-key-ff000310-secret";
+    let dummy_gh_token = "ghp_dummygithubtokenff000310secret";
+    let operator = "version: 1\nproviders:\n  - id: fake\n    origin: https://example.invalid\n    credential-env: DUMMY_PROVIDER_API_KEY\ngrants:\n  env-allowlist: [RUST_LOG]\n";
+    for (name, value) in [
+        ("provider-key-alias", dummy_provider_key.to_string()),
+        (
+            "provider-key-embedded",
+            format!("info,target={dummy_provider_key},debug"),
+        ),
+        ("fake-key-alias", dummy_fake_key.to_string()),
+        ("github-token-alias", dummy_gh_token.to_string()),
+        ("github-token-embedded", format!("warn{dummy_gh_token}warn")),
+    ] {
+        let run = run_binary(
+            &root.join(format!("run-{name}")),
+            RepoRef {
+                dir: &repo,
+                base: &sha,
+                head: &sha,
+            },
+            &json!({"turns": [{"text": FINAL_ANSWER}]}),
+            Some(operator),
+            None,
+            &[
+                ("DUMMY_PROVIDER_API_KEY", dummy_provider_key.to_string()),
+                ("BYTEMARK_FAKE_PROVIDER_KEY", dummy_fake_key.to_string()),
+                ("GITHUB_TOKEN", dummy_gh_token.to_string()),
+                ("RUST_LOG", value),
+            ],
+        );
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(2), "{name}:\n{stderr}");
+        assert!(
+            stderr.contains(
+                "operator.yaml (operator layer, operator file): grants.env-allowlist[0]: the value of `RUST_LOG` contains a provider credential or a GitHub or runner token"
+            ),
+            "{name}:\n{stderr}"
+        );
+        for leak in [
+            dummy_provider_key,
+            dummy_fake_key,
+            dummy_gh_token,
+            "[REDACTED]",
+        ] {
+            assert!(!stderr.contains(leak), "{name}: {leak}:\n{stderr}");
+        }
+        assert!(
+            !stderr.contains("the shell tool is off for this run"),
+            "{name}: no sandbox setup may run:\n{stderr}"
+        );
+        assert!(
+            run.loaded_plugins().is_empty(),
+            "{name}: no plugin may load"
+        );
+        assert!(
+            !root.join(format!("run-{name}/out/result.json")).exists(),
+            "{name}"
         );
     }
 }

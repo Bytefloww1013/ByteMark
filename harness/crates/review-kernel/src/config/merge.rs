@@ -25,6 +25,7 @@ use super::{
     ConfigError, DEFAULT_OUTPUT_BOUND, DEFAULT_SHELL_COMMAND_TIMEOUT,
     DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, Source,
 };
+use crate::secrets::{Secrets, contains_bytes};
 
 /// A value and the source that set it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,15 +200,27 @@ impl Config {
     }
 
     /// Each `grants.env-allowlist` name with its value from `lookup`, once, for the shell sandbox's
-    /// environment. The loader has already refused secret, credential, token and fixed sandbox
-    /// names. A name that `lookup` does not find is unset in the harness process and is left out.
-    /// A value that is not UTF-8 is an error that names the list entry and never the value, since
-    /// the sandbox passes only UTF-8 values. Nothing else receives these values.
+    /// environment. Call it before sandbox setup. The loader has already refused secret,
+    /// credential, token and fixed sandbox names; this checks the values. A name that `lookup`
+    /// does not find is unset in the harness process and is left out. Each of these is an error
+    /// that names the list entry and never the value:
+    ///
+    /// - a value that contains a nonempty value in `secrets` (the held credentials) or the
+    ///   nonempty value of a GitHub or runner token that `lookup` finds, compared byte for byte;
+    /// - a value that is not UTF-8, since the sandbox passes only UTF-8 values.
+    ///
+    /// Nothing else receives these values.
     pub fn granted_env(
         &self,
         lookup: impl Fn(&str) -> Option<OsString>,
+        secrets: &Secrets,
     ) -> Result<Vec<(String, String)>, ConfigError> {
         let allow = &self.env_allowlist;
+        let tokens: Vec<OsString> = TOKEN_NAMES
+            .iter()
+            .filter_map(|name| lookup(name))
+            .filter(|value| !value.is_empty())
+            .collect();
         let mut seen = HashSet::new();
         let mut env = Vec::new();
         for (i, name) in allow.value.iter().enumerate() {
@@ -226,6 +239,16 @@ impl Config {
                     ),
                 )
             };
+            let bytes = value.as_encoded_bytes();
+            if secrets.found_in(bytes)
+                || tokens
+                    .iter()
+                    .any(|token| contains_bytes(bytes, token.as_encoded_bytes()))
+            {
+                return Err(refuse(
+                    "contains a provider credential or a GitHub or runner token, and no grant passes a secret into the shell sandbox",
+                ));
+            }
             let value = value.into_string().map_err(|_| {
                 refuse("is not valid UTF-8, and the shell sandbox passes only UTF-8 values")
             })?;

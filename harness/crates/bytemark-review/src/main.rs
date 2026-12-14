@@ -760,7 +760,7 @@ fn run(
         )
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
     let granted_env = config
-        .granted_env(|name| std::env::var_os(name))
+        .granted_env(|name| std::env::var_os(name), secrets)
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
     print_config(log, secrets, &config, &setup.registry);
     let mut registry = review_kernel::active(setup.registry, &config);

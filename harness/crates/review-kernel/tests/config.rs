@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use review_kernel::Secrets;
 use review_kernel::config::{
     self, Catalog, Config, ConfigError, DEFAULT_OUTPUT_BOUND, Duration, Loaded, MAX_FILE_BYTES,
     PluginKind, RepoLayer, Source, Sources,
@@ -1519,7 +1520,10 @@ fn granted_env_passes_each_named_value_once_and_skips_an_unset_name() {
     }
     .ok();
     let env = config
-        .granted_env(|name| (name == "RUST_LOG").then(|| "debug".into()))
+        .granted_env(
+            |name| (name == "RUST_LOG").then(|| "debug".into()),
+            &Secrets::default(),
+        )
         .unwrap();
     assert_eq!(env, [("RUST_LOG".to_string(), "debug".to_string())]);
 
@@ -1530,7 +1534,7 @@ fn granted_env_passes_each_named_value_once_and_skips_an_unset_name() {
     .ok();
     assert!(
         config
-            .granted_env(|_| Some("value".into()))
+            .granted_env(|_| Some("value".into()), &Secrets::default())
             .unwrap()
             .is_empty()
     );
@@ -1550,9 +1554,10 @@ fn granted_env_refuses_a_value_that_is_not_utf8_without_showing_it() {
     }
     .ok();
     let e = config
-        .granted_env(|name| {
-            (name == "RUST_LOG").then(|| OsString::from_vec(b"marker-\xff-value".to_vec()))
-        })
+        .granted_env(
+            |name| (name == "RUST_LOG").then(|| OsString::from_vec(b"marker-\xff-value".to_vec())),
+            &Secrets::default(),
+        )
         .unwrap_err();
     assert_names(&e, "grants.env-allowlist[1]", "operator.yaml", FILE);
     assert!(
@@ -1561,6 +1566,81 @@ fn granted_env_refuses_a_value_that_is_not_utf8_without_showing_it() {
         "{e}"
     );
     assert!(!e.to_string().contains("marker"), "{e}");
+}
+
+/// A granted value that is a held credential or a GitHub or runner token, or that contains one,
+/// is an error before sandbox setup. The error names the list entry and the file, and holds
+/// neither the value nor a redaction marker, so the value was never formatted. Tokens compare
+/// byte for byte. An empty token is no match, and a clean value still passes.
+#[cfg(unix)]
+#[test]
+fn granted_env_refuses_a_value_that_holds_a_credential_or_a_token() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const HELD: &str = "dummy-held-credential-ff65";
+    const TOKEN: &str = "ghp_dummytokenff65";
+    let config = Layers {
+        operator: Some("version: 1\ngrants:\n  env-allowlist: [CARGO_TERM_COLOR, RUST_LOG]\n"),
+        ..Layers::default()
+    }
+    .ok();
+    let secrets = Secrets::new([HELD.to_string()]);
+    let embedded_held = format!("info,x={HELD},y");
+    let embedded_token = format!("debug{TOKEN}debug");
+    for (token_name, token, value) in [
+        ("GITHUB_TOKEN", TOKEN.as_bytes(), HELD.as_bytes()),
+        ("GITHUB_TOKEN", TOKEN.as_bytes(), embedded_held.as_bytes()),
+        ("GITHUB_TOKEN", TOKEN.as_bytes(), TOKEN.as_bytes()),
+        (
+            "ACTIONS_RUNTIME_TOKEN",
+            TOKEN.as_bytes(),
+            embedded_token.as_bytes(),
+        ),
+        // `é` is C3 A9 in UTF-8: a token that is the lone byte A9 still matches.
+        ("GH_TOKEN", b"\xa9".as_slice(), "é".as_bytes()),
+    ] {
+        let lookup = |name: &str| match name {
+            "CARGO_TERM_COLOR" => Some(OsString::from("always")),
+            "RUST_LOG" => Some(OsString::from_vec(value.to_vec())),
+            _ if name == token_name => Some(OsString::from_vec(token.to_vec())),
+            _ => None,
+        };
+        let e = config.granted_env(lookup, &secrets).unwrap_err();
+        assert_names(&e, "grants.env-allowlist[1]", "operator.yaml", FILE);
+        assert!(
+            e.message.contains(
+                "the value of `RUST_LOG` contains a provider credential or a GitHub or runner token"
+            ),
+            "{e}"
+        );
+        let text = e.to_string();
+        for leak in [HELD, TOKEN, "[REDACTED]"] {
+            assert!(!text.contains(leak), "{leak}: {e}");
+        }
+    }
+
+    // Clean values pass with the same credential and tokens held, and an empty token value
+    // matches nothing.
+    let env = config
+        .granted_env(
+            |name| match name {
+                "CARGO_TERM_COLOR" => Some("always".into()),
+                "RUST_LOG" => Some("debug".into()),
+                "GITHUB_TOKEN" => Some(TOKEN.into()),
+                "GH_TOKEN" => Some("".into()),
+                _ => None,
+            },
+            &secrets,
+        )
+        .unwrap();
+    assert_eq!(
+        env,
+        [
+            ("CARGO_TERM_COLOR".to_string(), "always".to_string()),
+            ("RUST_LOG".to_string(), "debug".to_string())
+        ]
+    );
 }
 
 /// Only a disable turns `shell` off. An `enable` list in repo config or in the operator file
