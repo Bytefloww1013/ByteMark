@@ -38,6 +38,7 @@ use review_kernel::config::{
     PullRequest, RepoConfigSource, RepoLayer, Sources, escape,
 };
 use review_kernel::git::RepoPath;
+use review_kernel::path::{PathGuard, resolve_posix_path};
 use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrConfig, GitHubRepo, Host, PluginSlot, Registered, Repo,
     RunError, SandboxConfig, Secrets, clean_text,
@@ -100,9 +101,10 @@ fn usage() -> String {
          \x20                       When omitted, appends to GITHUB_STEP_SUMMARY if set.\n\
          \x20 --telemetry-log <file>\n\
          \x20                       Opt in to the run telemetry observer and write its JSON Lines trace\n\
-         \x20                       to <file>. With `plugins.observers.enable: [telemetry-log]` the\n\
-         \x20                       default path is <dir>/telemetry.jsonl. The path must resolve outside\n\
-         \x20                       the reviewed repository and must not already exist.\n\
+         \x20                       to <file>. With `plugins.observers.enable: [telemetry-log]` in the\n\
+         \x20                       operator config the default path is <dir>/telemetry.jsonl. Repo\n\
+         \x20                       config cannot enable it and may disable it. The path must resolve\n\
+         \x20                       outside the reviewed repository and must not already exist.\n\
          \x20 --repo <dir>          The repository under review. Git reads it and runs none of its code.\n\
          \x20 --base <rev>          The base commit. Repo config loads from it.\n\
          \x20 --head <rev>          The PR head commit.\n\
@@ -706,46 +708,21 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
     Ok(())
 }
 
-/// Resolves `path` to its canonical existing ancestor plus any missing tail, lexically normalized.
-fn resolve_path_for_guard(path: &Path) -> Result<PathBuf, String> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("cannot read current directory: {e}"))?
-            .join(path)
-    };
-    let mut probe = abs.clone();
-    let mut missing: Vec<OsString> = Vec::new();
-    loop {
-        if let Ok(canon) = fs::canonicalize(&probe) {
-            let mut resolved = canon;
-            for part in missing.iter().rev() {
-                resolved.push(part);
-            }
-            return Ok(normalize_lexical(&resolved));
-        }
-        let Some(parent) = probe.parent().map(Path::to_path_buf) else {
-            return Ok(normalize_lexical(&abs));
-        };
-        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
-            return Ok(normalize_lexical(&abs));
-        };
-        missing.push(name);
-        probe = parent;
-    }
-}
-
-/// Whether `path` resolves inside `dir`, through symlinks or lexical `..`, even before the final
-/// file exists.
-fn path_resolves_within(path: &Path, dir: &Path) -> Result<bool, String> {
-    let resolved = resolve_path_for_guard(path)?;
-    let dir_abs = normalize_lexical(dir);
-    let dir_real = fs::canonicalize(dir).unwrap_or_else(|_| dir_abs.clone());
-    let path_lex = normalize_lexical(path);
-    Ok(resolved.starts_with(&dir_real)
-        || resolved.starts_with(&dir_abs)
-        || path_lex.starts_with(&dir_abs))
+/// Resolves a telemetry path in POSIX component order, refusing any intermediate or final path
+/// inside the reviewed checkout and failing closed if the checkout cannot be canonicalized.
+fn resolve_telemetry_path(
+    path: &Path,
+    subject: &str,
+    repo_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    resolve_posix_path(
+        path,
+        &PathGuard {
+            subject,
+            forbidden_dir: repo_dir,
+            allow_missing_parents: true,
+        },
+    )
 }
 
 /// Whether `id` is registered as an off-by-default built-in plugin.
@@ -761,48 +738,45 @@ fn open_telemetry_log(
     args: &Args,
     path: &Path,
 ) -> Result<plugin_telemetry_log::TelemetryLog, String> {
-    let check_repo = |candidate: &Path| -> Result<(), String> {
-        if let Some(repo_args) = &args.repo
-            && path_resolves_within(candidate, &repo_args.dir)?
-        {
-            return Err(format!(
-                "the telemetry log path {} resolves inside the reviewed repository {}",
-                candidate.display(),
-                repo_args.dir.display()
-            ));
-        }
-        Ok(())
-    };
-    check_repo(path)?;
-    if args.telemetry_log.is_none() {
-        fs::create_dir_all(&args.out_dir).map_err(|e| {
+    let repo_dir = args.repo.as_ref().map(|repo_args| repo_args.dir.as_path());
+    // Resolve and check both paths before any directory is created, so a symlink or `..` cannot
+    // make `create_dir_all` write inside the reviewed checkout.
+    let mut resolved_out_dir =
+        resolve_telemetry_path(&args.out_dir, "the output directory", repo_dir)?;
+    let mut resolved = resolve_telemetry_path(path, "the telemetry log path", repo_dir)?;
+    let in_out_dir = resolved.starts_with(&resolved_out_dir);
+    if args.telemetry_log.is_none() || in_out_dir {
+        fs::create_dir_all(&resolved_out_dir).map_err(|e| {
             format!(
                 "cannot create the output directory {}: {e}",
                 args.out_dir.display()
             )
         })?;
-        check_repo(path)?;
+        // Re-resolve after creating the directory so the checks and the open name the same path.
+        resolved_out_dir = resolve_telemetry_path(&args.out_dir, "the output directory", repo_dir)?;
+        resolved = resolve_telemetry_path(path, "the telemetry log path", repo_dir)?;
     }
     let reserved = [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE]
         .iter()
         .any(|file| {
-            path.file_name()
+            resolved
+                .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.eq_ignore_ascii_case(file))
         });
-    if reserved && is_within_dir(path, &args.out_dir) {
+    if reserved && resolved.starts_with(&resolved_out_dir) {
         return Err(format!(
             "the telemetry log path {} is a file that the review writes",
             path.display()
         ));
     }
-    if fs::symlink_metadata(path).is_ok() {
+    if fs::symlink_metadata(&resolved).is_ok() {
         return Err(format!(
             "the telemetry log path {} already exists or is a symlink",
             path.display()
         ));
     }
-    plugin_telemetry_log::TelemetryLog::create(path)
+    plugin_telemetry_log::TelemetryLog::create(&resolved)
 }
 
 /// Builds the opt-in telemetry observer when config or `--telemetry-log` enables it and config

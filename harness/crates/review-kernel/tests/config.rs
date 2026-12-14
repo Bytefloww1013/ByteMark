@@ -238,13 +238,16 @@ fn an_opt_in_plugin_is_off_by_default_until_explicitly_enabled_or_required() {
         "{rendered}"
     );
 
-    // Repo config may also explicitly enable it, and a disable from any layer still wins.
+    // Repo config cannot opt in to an opt-in plugin: only the operator layer may enable it.
     let repo_enabled = Layers {
         repo: Some("version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\n"),
         ..Default::default()
-    }
-    .ok();
-    assert!(repo_enabled.is_active(PluginKind::Observers, "telemetry-log"));
+    };
+    let e = repo_enabled.err();
+    assert_names(&e, "plugins.observers.enable[0]", "repo.yaml", REPO);
+    assert!(e.message.contains("only the operator layer"), "{e}");
+
+    // Repo config may still disable it, and a disable from any layer wins.
     let disabled = Layers {
         operator: Some("version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\n"),
         repo: Some("version: 1\nplugins:\n  observers:\n    disable: [telemetry-log]\n"),
@@ -377,6 +380,48 @@ fn a_repo_may_lower_a_limit_and_the_operator_may_raise_one() {
             .contains("it is 10 from the operator layer, operator file"),
         "{e}"
     );
+}
+
+#[test]
+fn repo_config_may_disable_but_not_enable_every_opt_in_plugin() {
+    let ids = plugin_ids();
+    let mut checked = 0;
+    for kind in PluginKind::ALL {
+        for id in ids.ids(kind) {
+            if !ids.is_opt_in(kind, id) {
+                continue;
+            }
+            checked += 1;
+            let enable = format!(
+                "version: 1\nplugins:\n  {}:\n    enable: [{id}]\n",
+                kind.key()
+            );
+            let e = Layers {
+                repo: Some(&enable),
+                ..Default::default()
+            }
+            .err();
+            assert_names(
+                &e,
+                &format!("plugins.{}.enable[0]", kind.key()),
+                "repo.yaml",
+                REPO,
+            );
+            assert!(e.message.contains("only the operator layer"), "{e}");
+
+            let disable = format!(
+                "version: 1\nplugins:\n  {}:\n    disable: [{id}]\n",
+                kind.key()
+            );
+            let config = Layers {
+                repo: Some(&disable),
+                ..Default::default()
+            }
+            .ok();
+            assert!(!config.is_active(kind, id.as_str()));
+        }
+    }
+    assert!(checked > 0, "the test plugin ids have no opt-in plugin");
 }
 
 #[test]

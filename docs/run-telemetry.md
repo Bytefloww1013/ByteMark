@@ -8,7 +8,7 @@ The harness has an opt-in built-in `Observer` plugin, `telemetry-log`, that writ
 
 ## Opt in
 
-Enable the observer in a `review.yaml` config, for example in the operator file (`operator-config-file` under `engine: harness`):
+Only the operator layer can opt in. Enable the observer in an operator `review.yaml` (the file passed with `--operator-config`, or `operator-config-file` under `engine: harness`):
 
 ```yaml
 version: 1
@@ -25,7 +25,7 @@ For a single CLI run, pass an explicit path:
 bytemark-review --out-dir out --provider opencode --telemetry-log /tmp/bytemark-trace.jsonl ...
 ```
 
-`--telemetry-log <file>` selects the path and opts in for that run. A `disable` of `telemetry-log` in any config layer wins over an enable or the CLI flag.
+`--telemetry-log <file>` selects the path and opts in for that run. Repo config (`.bytemark/review.yaml`) cannot enable an opt-in plugin: a repo `plugins.observers.enable: [telemetry-log]` is a config error, so untrusted repo config can never activate the observer or its full-level event text. Repo config may still `disable` `telemetry-log`, and a `disable` of `telemetry-log` in any config layer wins over an operator enable or the CLI flag.
 
 The trace file:
 
@@ -67,4 +67,4 @@ Run the same pull requests with the observer on, or with different models or pro
 - Check `text_cut` and the `run_finished` cut totals to see whether the 4 KiB bound cut useful evidence.
 - Compare `skill_loaded` and `finding_produced` across runs.
 
-Under `engine: harness`, set `operator-config-file` to an operator `review.yaml` that enables `telemetry-log`. The trace is written to the harness output directory's `out/telemetry.jsonl` inside the run output directory. Keep the file private or upload it only through a trusted workflow step.
+Under `engine: harness`, set `operator-config-file` to an operator `review.yaml` that enables `telemetry-log` (repo config cannot opt in). The trace is written to the harness output directory's `out/telemetry.jsonl` inside the run output directory. Keep the file private or upload it only through a trusted workflow step.

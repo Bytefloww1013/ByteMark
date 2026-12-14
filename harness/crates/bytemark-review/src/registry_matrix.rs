@@ -181,12 +181,26 @@ fn ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review() {
     check_provider_rows();
 }
 
-/// An opt-in built-in plugin stays off with the default config: the review succeeds, the host
-/// does not load it, and no telemetry trace file appears.
-fn check_opt_in_default_off(kind: PluginKind, id: &str) {
+struct OptInRun {
+    case: Case,
+    result: Result<Wrote, (u8, String)>,
+    render: String,
+    loaded: BTreeSet<String>,
+}
+
+/// Runs a review with an optional operator config text and returns its case, result, rendered
+/// config log and the set of loaded plugin ids from the event recorder.
+fn run_opt_in(operator: Option<&str>) -> OptInRun {
     let case = Case::new();
+    let config = match operator {
+        Some(text) => Sources {
+            operator_file: Some(case.file("operator.yaml", text)),
+            ..Sources::default()
+        },
+        None => Sources::default(),
+    };
     let events = case.dir.path().join("events.jsonl");
-    let mut args = case.args(Sources::default());
+    let mut args = case.args(config);
     args.fake.events = Some(events.clone());
     let mut log = Vec::new();
     let mut secrets_slot = Arc::new(Secrets::default());
@@ -198,18 +212,35 @@ fn check_opt_in_default_off(kind: PluginKind, id: &str) {
         &mut secrets_slot,
         false,
     );
-    assert!(
-        matches!(result, Ok(Wrote::Files)),
-        "default run with opt-in `{id}` failed: {:?}",
-        result.err()
-    );
     let loaded: BTreeSet<String> = fs::read_to_string(&events)
-        .unwrap()
+        .unwrap_or_default()
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .filter(|event| event["event"] == "plugin_loaded")
         .map(|event| event["plugin"].as_str().unwrap().to_string())
         .collect();
+    OptInRun {
+        case,
+        result,
+        render: String::from_utf8(log).unwrap(),
+        loaded,
+    }
+}
+
+/// An opt-in built-in plugin stays off with the default config: the review succeeds, the host
+/// does not load it, and no telemetry trace file appears.
+fn check_opt_in_default_off(kind: PluginKind, id: &str) {
+    let OptInRun {
+        case,
+        result,
+        render,
+        loaded,
+    } = run_opt_in(None);
+    assert!(
+        matches!(result, Ok(Wrote::Files)),
+        "default run with opt-in `{id}` failed: {:?}",
+        result.err()
+    );
     assert!(
         !loaded.contains(id),
         "opt-in `{id}` loaded by default: {loaded:?}"
@@ -222,7 +253,6 @@ fn check_opt_in_default_off(kind: PluginKind, id: &str) {
     }
     assert!(case.wrote(plugin_json_file::RESULT_FILE));
     assert!(case.wrote(plugin_json_file::BODY_FILE));
-    let render = String::from_utf8(log).unwrap();
     assert!(
         !render
             .lines()
@@ -233,36 +263,17 @@ fn check_opt_in_default_off(kind: PluginKind, id: &str) {
 
 /// Explicitly enabling an opt-in built-in plugin loads it and produces its output.
 fn check_opt_in_enabled(kind: PluginKind, id: &str) {
-    let case = Case::new();
-    let operator = case.file("operator.yaml", &enable(kind, id));
-    let events = case.dir.path().join("events.jsonl");
-    let mut args = case.args(Sources {
-        operator_file: Some(operator),
-        ..Sources::default()
-    });
-    args.fake.events = Some(events.clone());
-    let mut log = Vec::new();
-    let mut secrets_slot = Arc::new(Secrets::default());
-    let result = run(
-        &args,
-        config::read_operator(&args.config),
-        Instant::now(),
-        &mut log,
-        &mut secrets_slot,
-        false,
-    );
+    let OptInRun {
+        case,
+        result,
+        loaded,
+        ..
+    } = run_opt_in(Some(&enable(kind, id)));
     assert!(
         matches!(result, Ok(Wrote::Files)),
         "enabled opt-in `{id}` failed: {:?}",
         result.err()
     );
-    let loaded: BTreeSet<String> = fs::read_to_string(&events)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .filter(|event| event["event"] == "plugin_loaded")
-        .map(|event| event["plugin"].as_str().unwrap().to_string())
-        .collect();
     assert!(
         loaded.contains(id),
         "enabled opt-in `{id}` did not load: {loaded:?}"

@@ -9,8 +9,8 @@
 //! - Every plugin id must be one that the binary's [`PluginIds`] lists for that kind.
 //! - The operator layer may raise or lower a retry or budget limit; the repo layer may only lower
 //!   one. A `settings` output bound may only lower the kernel bound.
-//! - `providers`, `grants`, `require`, `repo-config-source` and `plugins.load` catalog entries are
-//!   errors in repo config.
+//! - `providers`, `grants`, `require`, `repo-config-source`, `plugins.load` catalog entries and
+//!   enabling an opt-in plugin are errors in repo config.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -507,6 +507,19 @@ fn apply(
                     continue;
                 };
                 check_ids(plugin_ids, kind, name, list, source)?;
+                if source.is_repo() && name == "enable" {
+                    for (i, id) in list.iter().enumerate() {
+                        if plugin_ids.is_opt_in(kind, id) {
+                            return Err(ConfigError::at(
+                                source,
+                                format!("plugins.{}.enable[{i}]", kind.key()),
+                                format!(
+                                    "`{id}` is an opt-in plugin; only the operator layer may enable it, and repo config may only disable it"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 // Inside the operator layer the operator file's list wins over the Action
                 // inputs' list, even when it is empty. The disable lists add up instead, so
                 // `allow-bash: "false"` keeps the shell off.

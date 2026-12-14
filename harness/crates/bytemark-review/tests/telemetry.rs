@@ -645,3 +645,353 @@ fn a_full_telemetry_file_cannot_stop_the_review() {
     );
     assert_eq!(fs::metadata(&trace).unwrap().len(), 1024);
 }
+
+const REPO_ENABLE: &str = "version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\n";
+const REPO_DISABLE: &str = "version: 1\nplugins:\n  observers:\n    disable: [telemetry-log]\n";
+
+#[test]
+fn repo_config_cannot_enable_telemetry_log() {
+    // Base repo config cannot opt in: the merge rejects `enable` with a named error.
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(
+        &repo,
+        &[
+            ("src/lib.rs", Some("fn a() {}\n")),
+            ("review.yaml", Some(REPO_ENABLE)),
+        ],
+        "base with repo opt-in",
+    );
+    let head = git_fixture::commit(
+        &repo,
+        &[("src/lib.rs", Some("fn a() {}\nfn b() {}\n"))],
+        "head",
+    );
+    let answer = dir.join("answer.md");
+    fs::write(&answer, ANSWER).unwrap();
+    let out_base = dir.join("out-base");
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_base)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--base")
+        .arg(&base)
+        .arg("--head")
+        .arg(&head)
+        .args(["--repo-config", "review.yaml"])
+        .env_remove(KEY_ENV)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("plugins.observers.enable[0]"),
+        "error lacks the enable key path: {stderr}"
+    );
+    assert!(
+        stderr.contains("only the operator layer"),
+        "error does not name the operator-only rule: {stderr}"
+    );
+    assert!(!out_base.join("telemetry.jsonl").exists());
+    assert!(!out_base.exists(), "invalid config created the output dir");
+
+    // The same rejection applies when an operator selects `repo-config-source: head`.
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(&repo, &[("review.yaml", Some("version: 1\n"))], "base");
+    let head = git_fixture::commit(
+        &repo,
+        &[("review.yaml", Some(REPO_ENABLE))],
+        "head with repo opt-in",
+    );
+    let operator = dir.join("operator.yaml");
+    fs::write(&operator, "version: 1\nrepo-config-source: head\n").unwrap();
+    let answer = dir.join("answer.md");
+    fs::write(&answer, ANSWER).unwrap();
+    let out_head = dir.join("out-head");
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_head)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .arg("--operator-config")
+        .arg(&operator)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--base")
+        .arg(&base)
+        .arg("--head")
+        .arg(&head)
+        .args([
+            "--repo-config",
+            "review.yaml",
+            "--pr-author",
+            "trusted",
+            "--pr-from",
+            "same-repo",
+        ])
+        .env_remove(KEY_ENV)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("plugins.observers.enable[0]"),
+        "head repo error lacks the enable key path: {stderr}"
+    );
+    assert!(
+        stderr.contains("only the operator layer"),
+        "head repo error does not name the operator-only rule: {stderr}"
+    );
+    assert!(!out_head.join("telemetry.jsonl").exists());
+    assert!(
+        !out_head.exists(),
+        "invalid head config created the output dir"
+    );
+}
+
+#[test]
+fn repo_config_disable_turns_off_operator_enabled_telemetry_log() {
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(
+        &repo,
+        &[
+            ("src/lib.rs", Some("fn a() {}\n")),
+            ("review.yaml", Some(REPO_DISABLE)),
+        ],
+        "base with repo disable",
+    );
+    let head = git_fixture::commit(
+        &repo,
+        &[("src/lib.rs", Some("fn a() {}\nfn b() {}\n"))],
+        "head",
+    );
+    let answer = dir.join("answer.md");
+    fs::write(&answer, ANSWER).unwrap();
+    let operator = dir.join("operator.yaml");
+    fs::write(&operator, ENABLE).unwrap();
+    let events = dir.join("events.jsonl");
+    let out_dir = dir.join("out");
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .arg("--fake-events")
+        .arg(&events)
+        .arg("--operator-config")
+        .arg(&operator)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--base")
+        .arg(&base)
+        .arg("--head")
+        .arg(&head)
+        .args(["--repo-config", "review.yaml"])
+        .env_remove(KEY_ENV)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(out_dir.join("result.json").exists());
+    assert!(
+        !out_dir.join("telemetry.jsonl").exists(),
+        "repo disable did not turn off the operator-enabled observer"
+    );
+    let loaded: Vec<String> = fs::read_to_string(&events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "plugin_loaded")
+        .map(|event| event["plugin"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !loaded.contains(&"telemetry-log".to_string()),
+        "repo disable still loaded telemetry-log: {loaded:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_out_dir_with_missing_dotdot_creates_nothing_in_the_checkout() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(&repo, &[("src/lib.rs", Some("fn a() {}\n"))], "base");
+    let head = git_fixture::commit(
+        &repo,
+        &[("src/lib.rs", Some("fn a() {}\nfn b() {}\n"))],
+        "head",
+    );
+    let link = dir.join("link-to-repo");
+    symlink(&repo, &link).unwrap();
+    let out_dir = link.join("new_sub").join("..").join("out2");
+    let operator = dir.join("operator.yaml");
+    fs::write(&operator, ENABLE).unwrap();
+    let script = json!({
+        "turns": [
+            {"error": {"class": "transient", "message": "stop", "should_retry": false}}
+        ]
+    });
+    let script_path = dir.join("script.json");
+    fs::write(&script_path, script.to_string()).unwrap();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-script"])
+        .arg(&script_path)
+        .arg("--operator-config")
+        .arg(&operator)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--base")
+        .arg(&base)
+        .arg("--head")
+        .arg(&head)
+        .env_remove(KEY_ENV)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("telemetry observer is off"),
+        "telemetry guard did not warn: {stderr}"
+    );
+    assert!(
+        stderr.contains("resolves inside the reviewed repository"),
+        "symlink + missing .. bypassed the guard: {stderr}"
+    );
+    assert!(
+        !repo.join("new_sub").exists(),
+        "the telemetry guard created new_sub inside the checkout"
+    );
+    assert!(
+        !repo.join("out2").exists(),
+        "the telemetry guard created out2 inside the checkout"
+    );
+    assert!(!repo.join("telemetry.jsonl").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn telemetry_path_symlink_traversal_before_missing_dotdot_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let answer_text = ANSWER.to_string();
+    let run_case = |dir: &Path, repo: &Path, base: &str, head: &str, trace: &Path| {
+        let answer = dir.join("answer.md");
+        fs::write(&answer, &answer_text).unwrap();
+        let out_dir = dir.join("out");
+        let output = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer)
+            .arg("--telemetry-log")
+            .arg(trace)
+            .arg("--repo")
+            .arg(repo)
+            .arg("--base")
+            .arg(base)
+            .arg("--head")
+            .arg(head)
+            .env_remove(KEY_ENV)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains("telemetry observer is off"),
+            "telemetry observer stayed on: {stderr}"
+        );
+        assert!(
+            stderr.contains("resolves inside the reviewed repository"),
+            "symlink + missing .. bypassed the guard: {stderr}"
+        );
+        assert!(out_dir.join("result.json").exists());
+        assert!(!out_dir.join("telemetry.jsonl").exists());
+        assert!(!repo.join("missing_sub").exists());
+        assert!(!repo.join("escape.jsonl").exists());
+    };
+
+    // `<symlink_to_repo>/missing_sub/../escape.jsonl`.
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(&repo, &[("src/lib.rs", Some("fn a() {}\n"))], "base");
+    let head = git_fixture::commit(
+        &repo,
+        &[("src/lib.rs", Some("fn a() {}\nfn b() {}\n"))],
+        "head",
+    );
+    let into_repo = dir.join("into-repo");
+    symlink(&repo, &into_repo).unwrap();
+    let trace = into_repo
+        .join("missing_sub")
+        .join("..")
+        .join("escape.jsonl");
+    run_case(&dir, &repo, &base, &head, &trace);
+
+    // `<symlink_to_outside>/../../<repo>/missing_sub/../escape.jsonl`: POSIX resolves the
+    // symlink to its deeper target before applying the two `..` components, so the path enters
+    // the checkout even though lexical normalization removes the symlink and stays outside.
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(&repo, &[("src/lib.rs", Some("fn a() {}\n"))], "base");
+    let head = git_fixture::commit(
+        &repo,
+        &[("src/lib.rs", Some("fn a() {}\nfn b() {}\n"))],
+        "head",
+    );
+    let deep = dir.join("a").join("b");
+    fs::create_dir_all(&deep).unwrap();
+    let into_outside = dir.join("into-outside");
+    symlink(&deep, &into_outside).unwrap();
+    let trace = into_outside
+        .join("..")
+        .join("..")
+        .join("repo")
+        .join("missing_sub")
+        .join("..")
+        .join("escape.jsonl");
+    run_case(&dir, &repo, &base, &head, &trace);
+}
+
+#[test]
+fn explicit_telemetry_path_in_a_new_out_dir_is_created() {
+    let dir = scratch();
+    let out_dir = dir.join("new_out");
+    let trace = out_dir.join("custom-trace.jsonl");
+    let answer = dir.join("answer.md");
+    fs::write(&answer, ANSWER).unwrap();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .arg("--telemetry-log")
+        .arg(&trace)
+        .env_remove(KEY_ENV)
+        .output()
+        .unwrap();
+    let run = Run {
+        dir,
+        out_dir,
+        output,
+    };
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert!(run.outputs()[0].is_some());
+    let lines = run.trace(&trace);
+    assert_eq!(lines.first().unwrap()["event"], "run_started");
+    assert_eq!(lines.last().unwrap()["event"], "run_finished");
+}

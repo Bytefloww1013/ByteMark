@@ -183,7 +183,7 @@ Under `engine: harness`, set `operator-config-file` to pass an operator `review.
 
 ### Run telemetry (`telemetry-log`)
 
-The harness has an opt-in `telemetry-log` observer that writes one redacted JSON Lines trace per review run for model behavior analysis. It is off by default, so normal reviews pay no event-formatting or disk cost. Enable it in the operator `review.yaml` (or pass `--telemetry-log <file>` on the CLI):
+The harness has an opt-in `telemetry-log` observer that writes one redacted JSON Lines trace per review run for model behavior analysis. It is off by default, so normal reviews pay no event-formatting or disk cost. Only the operator layer can opt in: enable it in the operator `review.yaml` (or pass `--telemetry-log <file>` on the CLI). Repo config cannot enable it and may only disable it:
 
 ```yaml
 version: 1
