@@ -281,3 +281,9 @@ jobs:
         env:
           BYTEMARK_HARNESS_CARGO_TESTS: "1"
         run: python3 -m unittest tests.test_harness_crate_graph -v
+
+      - name: Verify Action harness integration against the real binary (#68)
+        if: steps.selector.outputs.run == 'true'
+        env:
+          BYTEMARK_HARNESS_CARGO_TESTS: "1"
+        run: python3 -m unittest tests.test_harness_engine.TestRealBinaryCompatibility -v

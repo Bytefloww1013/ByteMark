@@ -23,6 +23,8 @@ SHARED_FILES = (
     b".github/workflows/ci.yml",
     b".github/scripts/harness_select.py",
     b"tests/test_harness_crate_graph.py",
+    b"tests/test_harness_engine.py",
+    b"action.yml",
     b"bytemark/post_review.py",
     b"bytemark/run_opencode.py",
     b"bytemark/harness.py",
