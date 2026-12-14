@@ -2,7 +2,7 @@
 //! passes.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -76,8 +76,12 @@ impl Secrets {
     }
 
     fn add(&mut self, values: impl IntoIterator<Item = String>) {
-        self.values
-            .extend(values.into_iter().filter(|v| !v.is_empty()));
+        for value in values.into_iter().filter(|v| !v.is_empty()) {
+            if let Some(json_escaped) = json_string_interior(&value) {
+                self.values.push(json_escaped);
+            }
+            self.values.push(value);
+        }
         self.values.sort_unstable();
         self.values.dedup();
         // Stable, so equal lengths keep the sorted order.
@@ -140,14 +144,16 @@ impl Secrets {
             kept_from = end;
         }
         redacted.push_str(&text[kept_from..]);
-        if self
-            .values
-            .iter()
-            .any(|value| redacted.contains(value.as_str()))
-        {
+        if self.contains_secret(&redacted) {
             redacted.clear();
         }
         Cow::Owned(redacted)
+    }
+
+    fn contains_secret(&self, text: &str) -> bool {
+        self.values
+            .iter()
+            .any(|value| text.contains(value.as_str()))
     }
 
     /// Removes every held secret from `review.markdown` and every string field inside
@@ -225,12 +231,73 @@ impl Secrets {
     }
 
     fn redact_json_map(&self, map: &mut serde_json::Map<String, serde_json::Value>) {
-        let entries = std::mem::take(map);
-        for (mut key, mut value) in entries {
-            self.redact_string(&mut key);
-            self.redact_json_value(&mut value);
-            map.insert(key, value);
+        let entries: Vec<(String, String, serde_json::Value)> = std::mem::take(map)
+            .into_iter()
+            .map(|(orig_key, mut value)| {
+                let redacted_key = self.redact(&orig_key).into_owned();
+                self.redact_json_value(&mut value);
+                (orig_key, redacted_key, value)
+            })
+            .collect();
+        let reserved_orig: HashSet<String> = entries.iter().map(|(o, _, _)| o.clone()).collect();
+        let reserved_redacted: HashSet<String> =
+            entries.iter().map(|(_, r, _)| r.clone()).collect();
+
+        // Keep keys that did not change at their original names so a colliding secret key does
+        // not displace an existing literal key (such as a literal `[REDACTED]` entry).
+        let mut changed = Vec::new();
+        for (orig_key, redacted_key, value) in entries {
+            if orig_key == redacted_key {
+                map.insert(redacted_key, value);
+            } else {
+                changed.push((redacted_key, value));
+            }
         }
+        for (redacted_key, value) in changed {
+            let final_key = if map.contains_key(&redacted_key) {
+                self.allocate_unique_key(&redacted_key, map, &reserved_orig, &reserved_redacted)
+            } else {
+                redacted_key
+            };
+            map.insert(final_key, value);
+        }
+    }
+
+    fn allocate_unique_key(
+        &self,
+        base: &str,
+        taken: &serde_json::Map<String, serde_json::Value>,
+        reserved_orig: &HashSet<String>,
+        reserved_redacted: &HashSet<String>,
+    ) -> String {
+        let is_usable = |candidate: &str| {
+            !taken.contains_key(candidate)
+                && !reserved_orig.contains(candidate)
+                && !reserved_redacted.contains(candidate)
+                && !self.contains_secret(candidate)
+        };
+        for sep in ["#", "_", "-", ":", "."] {
+            if self.contains_secret(sep) {
+                continue;
+            }
+            for n in 2usize.. {
+                let candidate = format!("{base}{sep}{n}");
+                if is_usable(&candidate) {
+                    return candidate;
+                }
+                if n >= 1024 && self.contains_secret(&n.to_string()) {
+                    break;
+                }
+            }
+        }
+        for idx in 0usize.. {
+            let suffix = alphabetic_suffix(idx);
+            let candidate = format!("{base}{suffix}");
+            if is_usable(&candidate) {
+                return candidate;
+            }
+        }
+        unreachable!("infinite alphabetic suffixes always yield a unique key")
     }
 
     /// The byte spans of every match of every value in `text`, overlapping matches included,
@@ -275,6 +342,31 @@ pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 pub(crate) fn normalize_origin(origin: &str) -> String {
     origin.trim_end_matches('/').to_string()
+}
+
+/// Returns the canonical JSON string interior for `value` when it differs from `value` and is not
+/// empty (for example, when `value` contains quotes, backslashes, newlines, or control characters).
+fn json_string_interior(value: &str) -> Option<String> {
+    let encoded = serde_json::to_string(value).ok()?;
+    let interior = encoded.strip_prefix('"')?.strip_suffix('"')?;
+    if interior.is_empty() || interior == value {
+        None
+    } else {
+        Some(interior.to_string())
+    }
+}
+
+fn alphabetic_suffix(mut n: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push((b'a' + (n % 26) as u8) as char);
+        n /= 26;
+        if n == 0 {
+            break;
+        }
+        n -= 1;
+    }
+    out.into_iter().rev().collect()
 }
 
 /// Cuts `text` to at most `limit` bytes at a UTF-8 character boundary. Returns the bytes cut.
@@ -516,5 +608,152 @@ mod tests {
             review.result.not_checked.as_deref(),
             Some(&["unchecked-[REDACTED]".to_string()][..])
         );
+    }
+
+    #[test]
+    fn json_escaped_secret_spellings_are_registered_and_redacted() {
+        use plugin_api::Severity;
+        use serde_json::json;
+
+        let secret = "cat\"quoted\\path\n\u{0001}end89";
+        let escaped = serde_json::to_string(secret).unwrap();
+        let escaped = escaped
+            .strip_prefix('"')
+            .unwrap()
+            .strip_suffix('"')
+            .unwrap();
+        assert_ne!(escaped, secret);
+
+        for secrets in [
+            Secrets::new([secret.to_string()]),
+            Secrets::default().with_values([secret.to_string()]),
+            Secrets::default().with_github_tokens([Some(secret.to_string())]),
+            Secrets::default().with_origin_credential("https://custom.example.test", secret),
+        ] {
+            let mixed = format!("literal={secret} escaped={escaped}");
+            let redacted = secrets.redact(&mixed);
+            assert!(!redacted.contains(secret), "{redacted}");
+            assert!(!redacted.contains(escaped), "{redacted}");
+            assert_eq!(redacted, "literal=[REDACTED] escaped=[REDACTED]");
+
+            let nested_json = format!(r#"{{"token":"{escaped}"}}"#);
+            let mut finding = Finding::new(
+                "F-1",
+                "src/lib.rs",
+                Severity::High,
+                format!("title {secret} {escaped}"),
+                format!("nested {nested_json}"),
+            );
+            finding.evidence = Some(vec![format!("ev {escaped}")]);
+
+            let mut result = ReviewResult::new(3);
+            result.findings = Some(vec![finding]);
+            result.blast_radius = Some(
+                json!({
+                    "nested": [{ "quoted": nested_json }]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            let mut review = Review::new(format!("prose {secret} and {escaped}"), result);
+            secrets.redact_review(&mut review);
+
+            assert!(!review.markdown.contains(secret));
+            assert!(!review.markdown.contains(escaped));
+            let f = &review.result.findings()[0];
+            for field in [
+                f.title.as_str(),
+                f.summary.as_str(),
+                f.evidence.as_ref().unwrap()[0].as_str(),
+            ] {
+                assert!(!field.contains(secret), "{field}");
+                assert!(!field.contains(escaped), "{field}");
+            }
+            let nested_val = review.result.blast_radius.as_ref().unwrap()["nested"][0]["quoted"]
+                .as_str()
+                .unwrap();
+            assert!(!nested_val.contains(secret), "{nested_val}");
+            assert!(!nested_val.contains(escaped), "{nested_val}");
+        }
+    }
+
+    #[test]
+    fn redact_json_map_preserves_colliding_keys() {
+        use serde_json::json;
+
+        let secret_a = "aaa-secret-key-89";
+        let secret_b = "zzz-secret-key-89";
+        let secrets = Secrets::new([secret_a.to_string(), secret_b.to_string()]);
+
+        let mut result = ReviewResult::new(2);
+        result.blast_radius = Some(
+            json!({
+                secret_a: "first",
+                secret_b: "second",
+                "[REDACTED]": "literal",
+                "[REDACTED]#2": "literal-two"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        result.risk_breakdown = Some(
+            json!({
+                secret_a: "rb-first",
+                secret_b: "rb-second"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        result.resolved_findings = Some(vec![json!({
+            secret_a: "rf-first",
+            secret_b: "rf-second",
+            "[REDACTED]": "rf-literal"
+        })]);
+
+        let mut review = Review::new("clean", result);
+        secrets.redact_review(&mut review);
+
+        let br = review.result.blast_radius.as_ref().unwrap();
+        assert_eq!(br.len(), 4, "no blast_radius entry may be dropped: {br:?}");
+        assert_eq!(
+            br.get("[REDACTED]").and_then(|v| v.as_str()),
+            Some("literal")
+        );
+        assert_eq!(
+            br.get("[REDACTED]#2").and_then(|v| v.as_str()),
+            Some("literal-two")
+        );
+        let mut br_values: Vec<&str> = br.values().filter_map(|v| v.as_str()).collect();
+        br_values.sort_unstable();
+        assert_eq!(br_values, vec!["first", "literal", "literal-two", "second"]);
+        for key in br.keys() {
+            assert!(!key.contains(secret_a), "{key}");
+            assert!(!key.contains(secret_b), "{key}");
+        }
+
+        let rb = review.result.risk_breakdown.as_ref().unwrap();
+        assert_eq!(
+            rb.len(),
+            2,
+            "no risk_breakdown entry may be dropped: {rb:?}"
+        );
+        let mut rb_values: Vec<&str> = rb.values().filter_map(|v| v.as_str()).collect();
+        rb_values.sort_unstable();
+        assert_eq!(rb_values, vec!["rb-first", "rb-second"]);
+
+        let rf = review.result.resolved_findings.as_ref().unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            rf.len(),
+            3,
+            "no resolved_findings entry may be dropped: {rf:?}"
+        );
+        let mut rf_values: Vec<&str> = rf.values().filter_map(|v| v.as_str()).collect();
+        rf_values.sort_unstable();
+        assert_eq!(rf_values, vec!["rf-first", "rf-literal", "rf-second"]);
     }
 }

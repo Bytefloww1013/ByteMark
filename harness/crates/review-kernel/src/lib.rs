@@ -2280,12 +2280,32 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             return FinalCheck::Repairable(msg);
         };
 
+        let mut review = Review::new(strip_result_block(&answer.text), result);
+        self.secrets.redact_review(&mut review);
+        if let Err(err) = check_findings(&review.result) {
+            let safe_err = match err {
+                RunError::Contract(reason) => {
+                    let redacted = self.secrets.redact(&reason).into_owned();
+                    let reason = if redacted.is_empty() {
+                        self.secrets
+                            .redact("redacted finding breaks the Finding contract")
+                            .into_owned()
+                    } else {
+                        redacted
+                    };
+                    RunError::Contract(reason)
+                }
+                other => other,
+            };
+            let msg = self.secrets.redact(&safe_err.to_string()).into_owned();
+            self.last_run_error = Some(safe_err);
+            return FinalCheck::Fatal(msg);
+        }
+
         for (id, count) in dropped_this_pass {
             *self.dropped.entry(id).or_insert(0) += count;
         }
         self.last_run_error = None;
-        let mut review = Review::new(strip_result_block(&answer.text), result);
-        self.secrets.redact_review(&mut review);
         self.accepted_review = Some(review);
         FinalCheck::Accepted
     }

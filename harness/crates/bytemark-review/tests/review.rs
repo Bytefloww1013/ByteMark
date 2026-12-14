@@ -1699,3 +1699,153 @@ fn held_secrets_are_redacted_from_all_sink_files_and_outputs() {
         }
     }
 }
+
+fn collect_cli_json_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(s) => out.push(s.as_str()),
+        Value::Array(items) => {
+            for item in items {
+                collect_cli_json_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.as_str());
+                collect_cli_json_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn json_escaped_secrets_and_colliding_keys_are_handled_in_cli_outputs() {
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer_file = dir.join("answer.md");
+    let events_file = dir.join("events.jsonl");
+    let summary_file = dir.join("attempt-summary.md");
+    let catalog_file = dir.join("catalog.yaml");
+    let operator_file = dir.join("operator.yaml");
+
+    let provider_key = "dummy-provider-cli-89";
+    let catalog_key = "cat\"quoted\\path\n\u{0001}end89";
+    let github_token = "ghp_cli_collide_89";
+    let catalog_escaped = serde_json::to_string(catalog_key).unwrap();
+    let catalog_escaped = catalog_escaped
+        .strip_prefix('"')
+        .unwrap()
+        .strip_suffix('"')
+        .unwrap();
+    let nested_json = format!(r#"{{"token":"{catalog_escaped}"}}"#);
+    let combined = format!("raw={catalog_key} esc={catalog_escaped} nested={nested_json}");
+
+    fs::write(
+        &catalog_file,
+        "models:\n  - model: custom/model-89\n    wire-format: openai-chat\n    origin: https://custom.example.test\n    credential-env: CUSTOM_CATALOG_KEY_89\n",
+    )
+    .unwrap();
+    fs::write(
+        &operator_file,
+        "version: 1\nplugins:\n  load:\n    - catalog: catalog.yaml\nproviders:\n  - id: openai-chat\n    origin: https://provider.example.test\n    credential-env: CUSTOM_PROVIDER_KEY_89\n",
+    )
+    .unwrap();
+
+    let block = serde_json::json!({
+        "merge_risk": 3,
+        "max_severity": "medium",
+        "verdict": combined,
+        "blast_radius": {
+            provider_key: "first",
+            github_token: "second",
+            "[REDACTED]": "literal"
+        },
+        "findings": [{
+            "id": "F-1",
+            "file": "src/lib.rs",
+            "line": 9,
+            "severity": "medium",
+            "confidence": "high",
+            "title": combined,
+            "summary": nested_json,
+            "evidence": [combined]
+        }]
+    });
+    let answer = format!(
+        "## Summary\nProse quotes {catalog_key} and {catalog_escaped} and {nested_json}.\n\n\
+         ```opencode-review-result\n{block}\n```\n"
+    );
+    fs::write(&answer_file, &answer).unwrap();
+
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--operator-config")
+        .arg(&operator_file)
+        .arg("--fake-events")
+        .arg(&events_file)
+        .arg("--attempt-summary")
+        .arg(&summary_file)
+        .envs([
+            ("CUSTOM_PROVIDER_KEY_89", provider_key),
+            ("CUSTOM_CATALOG_KEY_89", catalog_key),
+            ("GH_TOKEN", github_token),
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let body = fs::read_to_string(out.join("review-body.md")).unwrap();
+    let result_raw = fs::read_to_string(out.join("result.json")).unwrap();
+    let events_raw = fs::read_to_string(&events_file).unwrap();
+    let summary_raw = fs::read_to_string(&summary_file).unwrap();
+
+    let parsed_result: Value = serde_json::from_str(&result_raw).unwrap();
+    let mut decoded_result_leaves = Vec::new();
+    collect_cli_json_strings(&parsed_result, &mut decoded_result_leaves);
+    let decoded_result_text = decoded_result_leaves.join("\n");
+
+    let parsed_events: Vec<Value> = events_raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut decoded_event_leaves = Vec::new();
+    for ev in &parsed_events {
+        collect_cli_json_strings(ev, &mut decoded_event_leaves);
+    }
+    let decoded_events_text = decoded_event_leaves.join("\n");
+
+    for (label, text) in [
+        ("review-body.md", body.as_str()),
+        ("result.json raw", result_raw.as_str()),
+        ("result.json decoded", decoded_result_text.as_str()),
+        ("events.jsonl raw", events_raw.as_str()),
+        ("events.jsonl decoded", decoded_events_text.as_str()),
+        ("attempt-summary.md", summary_raw.as_str()),
+        ("stdout", stdout.as_str()),
+        ("stderr", stderr.as_str()),
+    ] {
+        for needle in [provider_key, catalog_key, catalog_escaped, github_token] {
+            assert!(!text.contains(needle), "{label} leaked `{needle}`:\n{text}");
+        }
+    }
+
+    let br = parsed_result["blast_radius"].as_object().unwrap();
+    assert_eq!(
+        br.len(),
+        3,
+        "all three blast_radius entries must survive: {br:?}"
+    );
+    assert_eq!(
+        br.get("[REDACTED]").and_then(|v| v.as_str()),
+        Some("literal")
+    );
+    let mut br_values: Vec<&str> = br.values().filter_map(|v| v.as_str()).collect();
+    br_values.sort_unstable();
+    assert_eq!(br_values, vec!["first", "literal", "second"]);
+}

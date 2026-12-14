@@ -2961,3 +2961,520 @@ fn held_secrets_are_redacted_from_sinks_events_and_subagents() {
         assert!(subagent_prompt.contains(REDACTED));
     }
 }
+
+fn collect_json_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s.as_str()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.as_str());
+                collect_json_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn json_escaped_secrets_are_redacted_from_sinks_events_and_subagents() {
+    use plugin_api::{CatalogRow, Door, ReviewPass, WireFormat};
+    use review_kernel::Secrets;
+    use serde_json::json;
+
+    struct RecordingSink {
+        manifest: Manifest,
+        reviews: Arc<Mutex<Vec<Review>>>,
+    }
+    impl Plugin for RecordingSink {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Sink for RecordingSink {
+        fn write<'a>(
+            &'a self,
+            _ctx: &'a SinkCtx,
+            review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.reviews.lock().unwrap().push(review.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct RecordingObserver {
+        manifest: Manifest,
+        events: Arc<Mutex<Vec<RunEvent>>>,
+    }
+    impl Plugin for RecordingObserver {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Observer for RecordingObserver {
+        fn level(&self) -> Level {
+            Level::Full
+        }
+        fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+            self.events.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    struct CaptureProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<String>>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl Plugin for CaptureProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for CaptureProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.seen_prompts.lock().unwrap().push(req.prompt.clone());
+            let text = self.responses.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(Response::new(text)) })
+        }
+    }
+
+    let secret = "cat\"quoted\\path\n\u{0001}end89";
+    let escaped = serde_json::to_string(secret).unwrap();
+    let escaped = escaped
+        .strip_prefix('"')
+        .unwrap()
+        .strip_suffix('"')
+        .unwrap();
+    let nested_json = format!(r#"{{"leaked":"{escaped}"}}"#);
+    let combined = format!("raw={secret} esc={escaped} nested={nested_json}");
+
+    let secrets = Secrets::new([secret.to_string()]);
+    let block = json!({
+        "merge_risk": 3,
+        "max_severity": "high",
+        "verdict": combined,
+        "blast_radius": {
+            "nested": [{ "payload": nested_json }]
+        },
+        "findings": [{
+            "id": "F-1",
+            "file": "src/lib.rs",
+            "line": 12,
+            "severity": "high",
+            "title": combined,
+            "summary": nested_json,
+            "evidence": [combined]
+        }]
+    });
+    let answer = format!(
+        "## Summary\nProse has {secret} and {escaped} and {nested_json}.\n\n\
+         ```opencode-review-result\n{block}\n```\n"
+    );
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for use_chain in [false, true] {
+        let sink_reviews = Arc::new(Mutex::new(Vec::new()));
+        let observed_events = Arc::new(Mutex::new(Vec::new()));
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = CaptureProvider {
+            manifest: Manifest::new("leak-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([answer.clone(), answer.clone()])),
+            seen_prompts: Arc::clone(&seen_prompts),
+        };
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(RecordingSink {
+                    manifest: Manifest::new("rec-sink", API_VERSION, []),
+                    reviews: Arc::clone(&sink_reviews),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Observer(Box::new(RecordingObserver {
+                    manifest: Manifest::new("rec-obs", API_VERSION, []),
+                    events: Arc::clone(&observed_events),
+                })),
+            ),
+        ])
+        .unwrap()
+        .with_secrets(secrets.clone());
+
+        let req = Request::new("Review this PR.");
+        let sub = ReviewPass::new("docs", "sys", "Verify.", "default", Door::TwoWayDoor);
+        if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("leak-provider"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap();
+        } else {
+            host.review_with_subagents("leak-provider", &req, &[sub], Path::new("unused"))
+                .unwrap();
+        }
+
+        let reviews = sink_reviews.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let written = &reviews[0];
+        let written_result_val = serde_json::to_value(&written.result).unwrap();
+        let mut decoded_result = Vec::new();
+        collect_json_strings(&written_result_val, &mut decoded_result);
+
+        let prompts = seen_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        let subagent_prompt = &prompts[1];
+
+        let events = observed_events.lock().unwrap();
+        let finding_event_vals: Vec<serde_json::Value> = events
+            .iter()
+            .filter(|e| matches!(e.event, Event::FindingProduced { .. }))
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect();
+        assert_eq!(finding_event_vals.len(), 1);
+        let mut decoded_events = Vec::new();
+        collect_json_strings(&finding_event_vals[0], &mut decoded_events);
+
+        for needle in [secret, escaped] {
+            assert!(
+                !written.markdown.contains(needle),
+                "markdown leaked {needle}"
+            );
+            assert!(
+                !subagent_prompt.contains(needle),
+                "subagent prompt leaked {needle}"
+            );
+            for leaf in &decoded_result {
+                assert!(
+                    !leaf.contains(needle),
+                    "decoded sink result leaked {needle}: {leaf}"
+                );
+            }
+            for leaf in &decoded_events {
+                assert!(
+                    !leaf.contains(needle),
+                    "decoded event leaked {needle}: {leaf}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn redaction_contract_violations_fail_cleanly_before_sinks_events_and_subagents() {
+    use plugin_api::{CatalogRow, Door, ReviewPass, WireFormat};
+    use review_kernel::Secrets;
+    use serde_json::json;
+
+    struct RecordingSink {
+        manifest: Manifest,
+        reviews: Arc<Mutex<Vec<Review>>>,
+    }
+    impl Plugin for RecordingSink {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Sink for RecordingSink {
+        fn write<'a>(
+            &'a self,
+            _ctx: &'a SinkCtx,
+            review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.reviews.lock().unwrap().push(review.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct RecordingObserver {
+        manifest: Manifest,
+        events: Arc<Mutex<Vec<RunEvent>>>,
+    }
+    impl Plugin for RecordingObserver {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Observer for RecordingObserver {
+        fn level(&self) -> Level {
+            Level::Full
+        }
+        fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+            self.events.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    struct CaptureProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<String>>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl Plugin for CaptureProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for CaptureProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.seen_prompts.lock().unwrap().push(req.prompt.clone());
+            let text = self.responses.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(Response::new(text)) })
+        }
+    }
+
+    // Case A: two distinct finding IDs collide into F-[REDACTED] after redaction.
+    let secret_a = "provider-secret-a-89";
+    let secret_b = "github-secret-b-89";
+    let collide_block = json!({
+        "merge_risk": 3,
+        "max_severity": "medium",
+        "findings": [
+            {
+                "id": format!("F-{secret_a}"),
+                "file": "src/a.rs",
+                "line": 1,
+                "severity": "medium",
+                "title": "First",
+                "summary": "First."
+            },
+            {
+                "id": format!("F-{secret_b}"),
+                "file": "src/b.rs",
+                "line": 2,
+                "severity": "medium",
+                "title": "Second",
+                "summary": "Second."
+            }
+        ]
+    });
+    let collide_answer =
+        format!("## Summary\nColliding IDs.\n\n```opencode-review-result\n{collide_block}\n```\n");
+
+    // Case B: a finding file collapses to "" when the held secret is "REDACTED".
+    let empty_block = json!({
+        "merge_risk": 3,
+        "max_severity": "medium",
+        "findings": [{
+            "id": "F-1",
+            "file": "src/REDACTED.rs",
+            "line": 1,
+            "severity": "medium",
+            "title": "Empty path after fallback",
+            "summary": "Path clears to empty."
+        }]
+    });
+    let empty_answer =
+        format!("## Summary\nEmpty path.\n\n```opencode-review-result\n{empty_block}\n```\n");
+
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    let cases: Vec<(&str, Secrets, String, Vec<&str>)> = vec![
+        (
+            "duplicate-id",
+            Secrets::new([secret_a.to_string(), secret_b.to_string()]),
+            collide_answer,
+            vec![secret_a, secret_b],
+        ),
+        (
+            "empty-file",
+            Secrets::new(["REDACTED".to_string()]),
+            empty_answer,
+            vec!["REDACTED"],
+        ),
+    ];
+
+    for (label, secrets, answer, held) in cases {
+        for use_chain in [false, true] {
+            let sink_reviews = Arc::new(Mutex::new(Vec::new()));
+            let observed_events = Arc::new(Mutex::new(Vec::new()));
+            let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+            let provider = CaptureProvider {
+                manifest: Manifest::new("contract-provider", API_VERSION, []),
+                responses: Mutex::new(VecDeque::from([answer.clone()])),
+                seen_prompts: Arc::clone(&seen_prompts),
+            };
+            let host = Host::load(vec![
+                Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Sink(Box::new(RecordingSink {
+                        manifest: Manifest::new("rec-sink", API_VERSION, []),
+                        reviews: Arc::clone(&sink_reviews),
+                    })),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Observer(Box::new(RecordingObserver {
+                        manifest: Manifest::new("rec-obs", API_VERSION, []),
+                        events: Arc::clone(&observed_events),
+                    })),
+                ),
+            ])
+            .unwrap()
+            .with_secrets(secrets.clone());
+
+            let req = Request::new("Review this PR.");
+            let sub = ReviewPass::new("docs", "sys", "Verify.", "default", Door::TwoWayDoor);
+            let outcome = if use_chain {
+                host.review_chain_with_subagents(
+                    &chain_rows,
+                    Some("contract-provider"),
+                    &req,
+                    &[sub],
+                    Path::new("unused"),
+                )
+            } else {
+                host.review_with_subagents("contract-provider", &req, &[sub], Path::new("unused"))
+            };
+
+            let err = outcome.expect_err(&format!("{label} (chain={use_chain}) must fail"));
+            assert!(
+                matches!(err, RunError::Contract(_)),
+                "{label} (chain={use_chain}) expected RunError::Contract, got {err:?}"
+            );
+            let err_text = err.to_string();
+            for secret in &held {
+                assert!(
+                    !err_text.contains(secret),
+                    "{label}: error message leaked {secret}: {err_text}"
+                );
+            }
+            assert!(
+                sink_reviews.lock().unwrap().is_empty(),
+                "{label} (chain={use_chain}): sink must not receive invalid findings"
+            );
+            let finding_events = observed_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.event, Event::FindingProduced { .. }))
+                .count();
+            assert_eq!(
+                finding_events, 0,
+                "{label} (chain={use_chain}): FindingProduced must not fire"
+            );
+            assert_eq!(
+                seen_prompts.lock().unwrap().len(),
+                1,
+                "{label} (chain={use_chain}): subagent pass must not run after contract failure"
+            );
+        }
+    }
+}
+
+#[test]
+fn redacted_object_key_collisions_preserve_all_values() {
+    use review_kernel::Secrets;
+    use serde_json::json;
+
+    struct RecordingSink {
+        manifest: Manifest,
+        reviews: Arc<Mutex<Vec<Review>>>,
+    }
+    impl Plugin for RecordingSink {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Sink for RecordingSink {
+        fn write<'a>(
+            &'a self,
+            _ctx: &'a SinkCtx,
+            review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.reviews.lock().unwrap().push(review.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let secret_a = "aaa-collide-key-89";
+    let secret_b = "zzz-collide-key-89";
+    let secrets = Secrets::new([secret_a.to_string(), secret_b.to_string()]);
+    let block = json!({
+        "merge_risk": 2,
+        "max_severity": "low",
+        "blast_radius": {
+            secret_a: "first",
+            secret_b: "second",
+            "[REDACTED]": "literal"
+        },
+        "findings": [{
+            "id": "F-1",
+            "file": "src/lib.rs",
+            "line": 1,
+            "severity": "low",
+            "title": "Note",
+            "summary": "Note."
+        }]
+    });
+    let answer =
+        format!("## Summary\nKey collisions.\n\n```opencode-review-result\n{block}\n```\n");
+
+    let sink_reviews = Arc::new(Mutex::new(Vec::new()));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(Fixture::answering(&answer))),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Sink(Box::new(RecordingSink {
+                manifest: Manifest::new("rec-sink", API_VERSION, []),
+                reviews: Arc::clone(&sink_reviews),
+            })),
+        ),
+    ])
+    .unwrap()
+    .with_secrets(secrets);
+
+    host.review(
+        "fixture-provider",
+        &Request::new("Review."),
+        Path::new("unused"),
+    )
+    .unwrap();
+
+    let reviews = sink_reviews.lock().unwrap();
+    let br = reviews[0].result.blast_radius.as_ref().unwrap();
+    assert_eq!(
+        br.len(),
+        3,
+        "all three blast_radius entries must survive: {br:?}"
+    );
+    assert_eq!(
+        br.get("[REDACTED]").and_then(|v| v.as_str()),
+        Some("literal")
+    );
+    let mut vals: Vec<&str> = br.values().filter_map(|v| v.as_str()).collect();
+    vals.sort_unstable();
+    assert_eq!(vals, vec!["first", "literal", "second"]);
+    for key in br.keys() {
+        assert!(!key.contains(secret_a), "{key}");
+        assert!(!key.contains(secret_b), "{key}");
+    }
+}
