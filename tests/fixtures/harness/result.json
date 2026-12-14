@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "shell": {
+    "state": "on"
+  },
+  "merge_risk": 2,
+  "max_severity": "low",
+  "verdict": "MERGE_WITH_NOTES",
+  "blast_radius": {
+    "reach": "service",
+    "safety_fact": "Existing refresh tokens remain valid during schema rollout.",
+    "proof_step": 2,
+    "proven": false
+  },
+  "risk_breakdown": {
+    "blast_radius": 3,
+    "finding_severity": 2,
+    "reversibility": 4,
+    "verification": 2,
+    "scope_alignment": 1
+  },
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "low",
+      "confidence": "medium",
+      "file": "src/auth/tokens.py",
+      "line": 42,
+      "title": "Document fallback refresh token decoder",
+      "summary": "Add a brief comment explaining when the legacy refresh token branch can be removed."
+    }
+  ],
+  "resolved_findings": [],
+  "cleared": [
+    "Access token signing key rotation path"
+  ],
+  "not_checked": [
+    "Production database migration duration on large token tables"
+  ]
+}

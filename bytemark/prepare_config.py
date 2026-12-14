@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from bytemark import common, post_review, sandbox
+from bytemark import common, harness, post_review, sandbox
 
 DENIED_BASH_PATTERNS: tuple[str, ...] = (
     "git push*",
@@ -335,8 +335,13 @@ def main(env: Mapping[str, str] | None = None) -> int:
     allow_unsandboxed = common.env_bool(source, "ALLOW_UNSANDBOXED_BASH", False)
     allow_web_tools = common.env_bool(source, "ALLOW_WEB_TOOLS", False)
     repo_root = common.env_str(source, "REPO_ROOT", ".")
+    try:
+        engine = harness.engine_from_env(source)
+    except ValueError as exc:
+        common.error(str(exc))
+        return 1
 
-    if allow_web_tools:
+    if allow_web_tools and engine != "harness":
         common.warn(
             "allow-web-tools is enabled; OpenCode may access external URLs via webfetch and websearch during review."
         )
@@ -345,8 +350,8 @@ def main(env: Mapping[str, str] | None = None) -> int:
             action_path,
             route_file,
             iso_home,
-            extra_skills_dir=extra_skills_dir,
-            extra_agents_dir=extra_agents_dir,
+            extra_skills_dir=extra_skills_dir if engine != "harness" else "",
+            extra_agents_dir=extra_agents_dir if engine != "harness" else "",
         )
         diff_file = _save_trusted_diff(route_file, repo_root, iso_home, source)
         mode, wrapper = sandbox.setup_shell(
@@ -357,17 +362,21 @@ def main(env: Mapping[str, str] | None = None) -> int:
             source,
             allow_bash=allow_bash,
             allow_unsandboxed=allow_unsandboxed,
+            engine=engine,
         )
-        if mode == sandbox.MODE_DENY:
-            _share_patch_without_bash(diff_file, skills_dir)
-        cfg_path = write_opencode_config(
-            config_dir,
-            skills_dir,
-            custom_config_file=custom_config_file,
-            allow_bash_commands=mode != sandbox.MODE_DENY,
-            allow_web_tools=allow_web_tools,
-            shell_wrapper=wrapper,
-        )
+        if engine == "harness":
+            cfg_path = ""
+        else:
+            if mode == sandbox.MODE_DENY:
+                _share_patch_without_bash(diff_file, skills_dir)
+            cfg_path = write_opencode_config(
+                config_dir,
+                skills_dir,
+                custom_config_file=custom_config_file,
+                allow_bash_commands=mode != sandbox.MODE_DENY,
+                allow_web_tools=allow_web_tools,
+                shell_wrapper=wrapper,
+            )
     except json.JSONDecodeError as exc:
         common.error(f"Failed to parse route file '{route_file}': {exc}")
         return 1

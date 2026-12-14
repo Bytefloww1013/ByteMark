@@ -5,6 +5,10 @@ branding:
   color: green
 
 inputs:
+  engine:
+    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode".
+    required: false
+    default: "opencode"
   opencode-version:
     description: Pinned @opencode/cli semver (for example "2.4.5") or "auto" to select the latest stable v2 release honoring minimum-release-age.
     required: false
@@ -225,7 +229,7 @@ outputs:
     value: ${{ steps.post.outputs.verdict }}
   model-used:
     description: Provider/model that produced the accepted review.
-    value: ${{ steps.run.outputs.model-used }}
+    value: ${{ steps.run.outputs.model-used || steps.harness-normalize.outputs.model-used }}
   review-url:
     description: URL of the published PR review, if posted.
     value: ${{ steps.post.outputs.review-url }}
@@ -265,6 +269,7 @@ runs:
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
+        ENGINE: ${{ inputs.engine }}
         GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         REPO_ROOT: ${{ github.workspace }}
         WORKFLOW_OVERRIDE: ${{ inputs.workflow }}
@@ -289,9 +294,31 @@ runs:
         SCAN_TIMEOUT_SECONDS: ${{ inputs.scan-timeout-seconds }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" route
 
+    - name: Check engine-specific inputs
+      id: engine-warnings
+      if: steps.route.outputs.skip != 'true'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ENGINE: ${{ inputs.engine }}
+        INPUT_OPENCODE_VERSION: ${{ inputs.opencode-version }}
+        INPUT_MINIMUM_RELEASE_AGE: ${{ inputs.minimum-release-age }}
+        INPUT_INSTALL_METHOD: ${{ inputs.install-method }}
+        INPUT_AGENT: ${{ inputs.agent }}
+        INPUT_EXTRA_SKILLS: ${{ inputs.extra-skills }}
+        INPUT_EXTRA_SKILLS_DIR: ${{ inputs.extra-skills-dir }}
+        INPUT_EXTRA_AGENTS_DIR: ${{ inputs.extra-agents-dir }}
+        INPUT_OPENCODE_CONFIG_FILE: ${{ inputs.opencode-config-file }}
+        INPUT_CUSTOM_PROMPT: ${{ inputs.custom-prompt }}
+        INPUT_CUSTOM_PROMPT_FILE: ${{ inputs.custom-prompt-file }}
+        INPUT_ALLOW_UNSANDBOXED_BASH: ${{ inputs.allow-unsandboxed-bash }}
+        INPUT_ALLOW_WEB_TOOLS: ${{ inputs.allow-web-tools }}
+        INPUT_TRUST_PR_OPENCODE_CONFIG: ${{ inputs.trust-pr-opencode-config }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" harness-warnings
+
     - name: Resolve OpenCode version
       id: version
-      if: steps.route.outputs.skip != 'true'
+      if: steps.route.outputs.skip != 'true' && inputs.engine == 'opencode'
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -302,7 +329,7 @@ runs:
 
     - name: Cache OpenCode installation
       id: cache
-      if: steps.route.outputs.skip != 'true'
+      if: steps.route.outputs.skip != 'true' && inputs.engine == 'opencode'
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/opencode-install-${{ inputs.install-method }}-${{ steps.version.outputs.opencode-version }}
@@ -310,7 +337,7 @@ runs:
 
     - name: Install OpenCode CLI
       id: install
-      if: steps.route.outputs.skip != 'true'
+      if: steps.route.outputs.skip != 'true' && inputs.engine == 'opencode'
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -325,6 +352,7 @@ runs:
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
+        ENGINE: ${{ inputs.engine }}
         ROUTE_FILE: ${{ steps.route.outputs.route-file }}
         EXTRA_SKILLS_DIR: ${{ inputs.extra-skills-dir }}
         EXTRA_AGENTS_DIR: ${{ inputs.extra-agents-dir }}
@@ -362,7 +390,7 @@ runs:
 
     - name: Run OpenCode review
       id: run
-      if: steps.route.outputs.skip != 'true'
+      if: steps.route.outputs.skip != 'true' && inputs.engine == 'opencode'
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -378,9 +406,40 @@ runs:
         TRUST_PR_OPENCODE_CONFIG: ${{ inputs.trust-pr-opencode-config }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" run
 
+    - name: Run harness review
+      id: harness-run
+      if: steps.route.outputs.skip != 'true' && inputs.engine == 'harness'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        REPO_ROOT: ${{ github.workspace }}
+        ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
+        ALLOW_BASH: ${{ inputs.allow-bash }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        MODEL_OVERRIDE: ${{ inputs.model }}
+        DEFAULT_MODEL: ${{ inputs.default-model }}
+        CRITICAL_MODEL: ${{ inputs.critical-model }}
+        LIGHT_MODEL: ${{ inputs.light-model }}
+        DEFAULT_FALLBACK_MODEL: ${{ inputs.default-fallback-model }}
+        CRITICAL_FALLBACK_MODEL: ${{ inputs.critical-fallback-model }}
+        LAST_FALLBACK_MODEL: ${{ inputs.last-fallback-model }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" harness-run
+
+    - name: Normalize harness review result
+      id: harness-normalize
+      if: steps.route.outputs.skip != 'true' && inputs.engine == 'harness' && steps.harness-run.outcome == 'success'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        HARNESS_OUT_DIR: ${{ steps.harness-run.outputs.out-dir }}
+        RUN_OUTPUT_DIR: ${{ steps.harness-run.outputs.run-output-dir }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" harness-normalize
+
     - name: Post PR review and update commit status
       id: post
-      if: steps.route.outputs.skip != 'true' && steps.run.outcome == 'success'
+      if: steps.route.outputs.skip != 'true' && ((inputs.engine == 'opencode' && steps.run.outcome == 'success') || (inputs.engine == 'harness' && steps.harness-normalize.outcome == 'success'))
       shell: bash -euo pipefail {0}
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -388,9 +447,9 @@ runs:
         GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         REPO_ROOT: ${{ github.workspace }}
         ROUTE_FILE: ${{ steps.route.outputs.route-file }}
-        RESULT_FILE: ${{ steps.run.outputs.result-file }}
-        REVIEW_BODY_FILE: ${{ steps.run.outputs.review-body-file }}
-        MODEL_USED: ${{ steps.run.outputs.model-used }}
+        RESULT_FILE: ${{ steps.run.outputs.result-file || steps.harness-normalize.outputs.result-file }}
+        REVIEW_BODY_FILE: ${{ steps.run.outputs.review-body-file || steps.harness-normalize.outputs.review-body-file }}
+        MODEL_USED: ${{ steps.run.outputs.model-used || steps.harness-normalize.outputs.model-used }}
         FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
         STATUS_CONTEXT: ${{ inputs.status-context }}
         BOT_NAME: ${{ inputs.bot-name }}
@@ -416,7 +475,7 @@ runs:
         STATUS_CONTEXT: ${{ inputs.status-context }}
         ROUTE_SKIP: ${{ steps.route.outputs.skip }}
         POST_STATUS_SET: ${{ steps.post.outputs.status-set }}
-        RUN_OUTCOME: ${{ steps.run.outcome }}
+        RUN_OUTCOME: ${{ inputs.engine == 'harness' && steps.harness-run.outcome || steps.run.outcome }}
         POST_OUTCOME: ${{ steps.post.outcome }}
         JOB_STATUS: ${{ job.status }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" finalize
@@ -429,7 +488,7 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
-        RUN_OUTPUT_DIR: ${{ steps.run.outputs.run-output-dir }}
+        RUN_OUTPUT_DIR: ${{ steps.run.outputs.run-output-dir || steps.harness-run.outputs.run-output-dir }}
         ROUTE_FILE: ${{ steps.route.outputs.route-file }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         LOG_ARTIFACT_NAME: ${{ inputs.log-artifact-name }}
