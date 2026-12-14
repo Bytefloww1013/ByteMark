@@ -35,11 +35,11 @@ use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Catalog, CatalogRow, ConfigSource, ContextPack, ContextPackCtx, DiffLines,
     Effect, Event, EventError, FilterCtx, FilterRule, FindingFilter, Form, GitHubPrReader, Guard,
-    HttpTransport, Manifest, Observer, PlannedCall, PluginError, Point, Profile, Provider,
-    ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewPass, ReviewResult,
-    RouteInput, RunCounters, RunStatus, SandboxExec, SendError, ShellDenial, ShellState, Sink,
-    SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput, ToolStatus, Verdict,
-    WireFormat,
+    HttpTransport, Manifest, Observer, OutputRedactor, PlannedCall, PluginError, Point, Profile,
+    Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewPass,
+    ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError, ShellDenial,
+    ShellState, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
+    ToolStatus, Verdict, WireFormat,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
@@ -49,7 +49,7 @@ pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
 pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo};
 pub use http::KernelHttpTransport;
 pub use sandbox::{Sandbox, SandboxConfig, SetupError, SetupFailureKind};
-pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
+pub use secrets::{BoundedRedactedText, REDACTED, Secrets, StreamEnd, bound_text, clean_text};
 pub use summary::{AttemptRecord, render_attempt_table};
 use totals::{UsageTotals, attempt_usage};
 
@@ -286,7 +286,7 @@ pub fn prepare_shell_sandbox(
         drop_shell(registry);
         return Ok(None);
     };
-    match Sandbox::setup(config) {
+    match Sandbox::setup(config.with_secrets(secrets.clone())) {
         Ok(sandbox) => Ok(Some(Arc::new(sandbox))),
         Err(err) => {
             drop_shell(registry);
@@ -466,12 +466,14 @@ pub struct Host {
     observers: Vec<LoadedObserver>,
     loaded: Vec<Loaded>,
     secrets: Secrets,
+    output_redactor: Arc<dyn OutputRedactor>,
     grants: Vec<String>,
     output_bounds: BTreeMap<String, u64>,
     tool_allowlist: Option<BTreeSet<String>>,
     tool_denylist: BTreeSet<String>,
     filter_rules: Vec<FilterRule>,
     commits: Option<Commits>,
+    repo_source: Option<Repo>,
     repo: Option<Arc<dyn RepoFiles>>,
     history: Option<Arc<dyn RepoHistory>>,
     github_pr: Option<Arc<dyn GitHubPrReader>>,
@@ -572,12 +574,14 @@ impl Host {
             observers: Vec::new(),
             loaded: Vec::new(),
             secrets: Secrets::default(),
+            output_redactor: Arc::new(Secrets::default()),
             grants: Vec::new(),
             output_bounds: BTreeMap::new(),
             tool_allowlist: None,
             tool_denylist: BTreeSet::new(),
             filter_rules: Vec::new(),
             commits: None,
+            repo_source: None,
             repo: None,
             history: None,
             github_pr: None,
@@ -696,6 +700,11 @@ impl Host {
     /// event before an observer sees it, and from its own log lines.
     pub fn with_secrets(mut self, secrets: Secrets) -> Self {
         self.secrets = secrets;
+        self.output_redactor = Arc::new(self.secrets.clone());
+        if let Some(repo) = &self.repo_source {
+            self.repo = Some(repo.head_files_with_secrets(self.secrets.clone()));
+            self.history = Some(repo.history_with_secrets(self.secrets.clone()));
+        }
         self
     }
 
@@ -788,8 +797,9 @@ impl Host {
                 config::RepoConfigSource::Head => ConfigSource::Head,
             },
         });
-        self.repo = Some(repo.head_files());
-        self.history = Some(repo.history());
+        self.repo_source = Some(repo.clone());
+        self.repo = Some(repo.head_files_with_secrets(self.secrets.clone()));
+        self.history = Some(repo.history_with_secrets(self.secrets.clone()));
         self
     }
 
@@ -1085,11 +1095,12 @@ impl Host {
         packed_request
     }
 
-    /// Computes changed files and line ranges for `FindingFilter`s from `RepoHistory::diff` and
-    /// `RepoHistory::diff_name_only_z`.
+    /// Computes changed files and line ranges for `FindingFilter`s from an unredacted internal
+    /// [`RepoHistory`] handle so exact path identity holds even when a filename matches a held
+    /// secret. Display handles handed to tools and context packs remain secret-redacted.
     /// Returns `None` when no repository is open or the diff cannot be computed.
     fn compute_diff_lines(&self) -> Option<DiffLines> {
-        let history = self.history.as_ref()?;
+        let history = self.repo_source.as_ref()?.history();
         let output = history.diff(None, 0, IN_DIFF_MAX_BYTES).ok()?;
         let mut diff_lines = DiffLines::parse_unified_diff(&output.text, output.truncated);
         if let Ok(Some(names)) = history.diff_name_only_z(IN_DIFF_MAX_BYTES) {
@@ -1251,6 +1262,7 @@ impl Host {
             dropped: &mut tally.dropped,
             attempts: &mut tally.attempts,
             secrets: &self.secrets,
+            output_redactor: &self.output_redactor,
             guards: &self.guards,
             filters: &self.filters,
             filter_rules: &self.filter_rules,
@@ -1474,6 +1486,7 @@ impl Host {
                 dropped: &mut tally.dropped,
                 attempts: &mut tally.attempts,
                 secrets: &self.secrets,
+                output_redactor: &self.output_redactor,
                 guards: &self.guards,
                 filters: &self.filters,
                 filter_rules: &self.filter_rules,
@@ -1773,6 +1786,7 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) dropped: &'a mut BTreeMap<String, u64>,
     pub(crate) attempts: &'a mut Vec<AttemptRecord>,
     pub(crate) secrets: &'h Secrets,
+    pub(crate) output_redactor: &'h Arc<dyn OutputRedactor>,
     pub(crate) guards: &'h [LoadedGuard],
     pub(crate) filters: &'h [LoadedFilter],
     pub(crate) filter_rules: &'h [FilterRule],
@@ -2145,7 +2159,8 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                     self.budget_exceeded = Some(msg.clone());
                     (ToolOutput::error(msg), Some(loaded.id.as_str()))
                 } else {
-                    let mut ctx = ToolCtx::new(effective_bound);
+                    let mut ctx = ToolCtx::new(effective_bound)
+                        .with_output_redactor(Arc::clone(self.output_redactor));
                     if let Some(repo) = self.repo {
                         ctx = ctx.with_repo(Arc::clone(repo));
                     }

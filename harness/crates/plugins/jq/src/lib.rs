@@ -16,8 +16,8 @@ use jaq_core::native::{Fun, bome, run as native_run, unary, v};
 use jaq_core::{Compiler, Ctx, DataT, Error, Exn, ValR, ValT, ValX, Vars, data, path, val};
 use jaq_json::{Num, Val, read, write};
 use plugin_api::{
-    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
-    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
+    API_VERSION, BoxFuture, Effect, Manifest, OutputRedactor, Plugin, PluginError, RepoPath,
+    RepoReadError, Tool, ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -129,7 +129,7 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         ));
     }
 
-    let bytes = match repo.read_file(&path, MAX_BLOB_BYTES) {
+    let bytes = match repo.read_json_file(&path, MAX_BLOB_BYTES) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
             return ToolOutput::error(format!("file `{path}` was not found in the PR head tree"));
@@ -147,7 +147,13 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         Err(err) => return ToolOutput::error(format!("cannot read `{path}`: {err}")),
     };
 
-    match eval_jq(&bytes, &args.filter, max_outputs, ctx.output_bound()) {
+    match eval_jq(
+        &bytes,
+        &args.filter,
+        max_outputs,
+        ctx.output_bound(),
+        ctx.output_redactor(),
+    ) {
         Ok(text) => ToolOutput::ok(text),
         Err(message) => ToolOutput::error(message),
     }
@@ -1209,6 +1215,7 @@ fn eval_jq(
     filter_src: &str,
     max_outputs: usize,
     output_bound: u64,
+    redactor: Option<&dyn OutputRedactor>,
 ) -> Result<String, String> {
     check_no_recursive_user_defs(filter_src)?;
 
@@ -1254,17 +1261,21 @@ fn eval_jq(
         })?;
 
     // Allow slightly more than the kernel bound so the kernel records exact `bytes_cut` when the
-    // formatted result exceeds the bound, while still preventing unbounded memory allocation.
+    // formatted result exceeds the bound, while still preventing unbounded memory allocation. When
+    // the kernel supplies an `OutputRedactor`, add its lookahead margin so secrets straddling
+    // `collect_cap` are redacted before any truncation.
     let collect_cap = usize::try_from(output_bound)
         .unwrap_or(MAX_COLLECT_BYTES_CAP)
         .saturating_add(KERNEL_OVERFLOW_MARGIN)
         .min(MAX_COLLECT_BYTES_CAP);
     let plugin_cap_below_bound = (collect_cap as u64) <= output_bound;
+    let lookahead = redactor.map_or(0, OutputRedactor::lookahead_bytes);
+    let writer_cap = collect_cap.saturating_add(lookahead);
 
     let _guard = BudgetGuard::install(Instant::now() + MAX_EVAL_TIME);
     let ctx = Ctx::<data::JustLut<BoundedVal>>::new(&filter.lut, Vars::new([]));
     let pp = write::Pp::default();
-    let mut writer = BoundedWriter::new(collect_cap);
+    let mut writer = BoundedWriter::new(writer_cap);
     let mut iter = filter.id.run((ctx, BoundedVal(input)));
     let mut count = 0usize;
     let mut reached_limit = false;
@@ -1291,10 +1302,14 @@ fn eval_jq(
                 };
             }
         };
+        let val_to_write = match redactor {
+            Some(redactor) => redact_jaq_val(val.0, redactor)?,
+            None => val.0,
+        };
         if count > 0 && writer.push_byte(b'\n').is_err() {
             break;
         }
-        if write::write(&mut writer, &pp, 0, &val.0).is_err() {
+        if write::write(&mut writer, &pp, 0, &val_to_write).is_err() {
             break;
         }
         count += 1;
@@ -1307,20 +1322,98 @@ fn eval_jq(
     if let Some(err) = budget_exceeded() {
         return Err(err.message());
     }
-    if writer.hit_cap && plugin_cap_below_bound {
+    let (mut out, truncated) = match redactor {
+        Some(redactor) => {
+            let finalized = redactor.finalize_bounded(&writer.buf, collect_cap, writer.hit_cap);
+            (finalized.text, writer.hit_cap || finalized.truncated)
+        }
+        None => (
+            String::from_utf8_lossy(&writer.buf).into_owned(),
+            writer.hit_cap,
+        ),
+    };
+    if truncated && plugin_cap_below_bound {
         return Err(format!(
             "jq output exceeded the {MAX_COLLECT_BYTES_CAP}-byte plugin collection cap"
         ));
     }
-
-    let mut out = String::from_utf8_lossy(&writer.buf).into_owned();
-    if reached_limit && !writer.hit_cap {
+    if reached_limit && !truncated {
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(&format!("[max_outputs limit of {max_outputs} reached]"));
     }
     Ok(out)
+}
+
+fn redact_jaq_val(val: Val, redactor: &dyn OutputRedactor) -> Result<Val, String> {
+    check_step().map_err(BudgetError::message)?;
+    Ok(match val {
+        Val::Null => match redactor.redact_text("null") {
+            Some(redacted) => Val::from(redacted),
+            None => Val::Null,
+        },
+        Val::Bool(b) => match redactor.redact_text(if b { "true" } else { "false" }) {
+            Some(redacted) => Val::from(redacted),
+            None => Val::Bool(b),
+        },
+        Val::Num(n) => {
+            let mut rendered = Vec::new();
+            let _ = write::write(
+                &mut rendered,
+                &write::Pp::default(),
+                0,
+                &Val::Num(n.clone()),
+            );
+            let token = String::from_utf8_lossy(&rendered);
+            match redactor.redact_text(&token) {
+                Some(redacted) => Val::from(redacted),
+                None => Val::Num(n),
+            }
+        }
+        Val::TStr(b) => {
+            let text = String::from_utf8_lossy(&b);
+            match redactor.redact_text(&text) {
+                Some(redacted) => Val::from(redacted),
+                None => Val::TStr(b),
+            }
+        }
+        Val::BStr(b) => {
+            let text = String::from_utf8_lossy(&b);
+            match redactor.redact_text(&text) {
+                Some(redacted) => Val::from(redacted),
+                None => Val::BStr(b),
+            }
+        }
+        Val::Arr(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(redact_jaq_val(item.clone(), redactor)?);
+            }
+            Val::Arr(out.into())
+        }
+        Val::Obj(obj) => {
+            let mut orig_keys = Vec::with_capacity(obj.len());
+            let mut values = Vec::with_capacity(obj.len());
+            for (k, v) in obj.iter() {
+                let key = match k {
+                    Val::TStr(b) | Val::BStr(b) => String::from_utf8_lossy(b).into_owned(),
+                    other => other.to_string(),
+                };
+                orig_keys.push(key);
+                values.push(redact_jaq_val(v.clone(), redactor)?);
+            }
+            let new_keys = redactor
+                .redact_object_keys(&orig_keys)
+                .map_err(|err| format!("jq output redaction failed: {err}"))?;
+            let map: jaq_json::Map<_, _> = new_keys
+                .into_iter()
+                .zip(values)
+                .map(|(k, v)| (Val::from(k), v))
+                .collect();
+            Val::Obj(map.into())
+        }
+    })
 }
 
 struct BoundedWriter {
@@ -1579,5 +1672,69 @@ mod tests {
         }
         let no_repo = run(&ToolCtx::new(16_384), r#"{"path":"a.json","filter":"."}"#);
         assert_eq!(no_repo.status, ToolStatus::Error);
+    }
+
+    struct StubRedactor {
+        secret: String,
+    }
+
+    impl OutputRedactor for StubRedactor {
+        fn lookahead_bytes(&self) -> usize {
+            self.secret.len()
+        }
+
+        fn finalize_bounded(
+            &self,
+            bytes: &[u8],
+            cap: usize,
+            truncated: bool,
+        ) -> plugin_api::BoundedGitOutput {
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(cap)]).into_owned();
+            plugin_api::BoundedGitOutput::new(text.replace(&self.secret, "[REDACTED]"), truncated)
+        }
+
+        fn redact_text(&self, text: &str) -> Option<String> {
+            if text.contains(&self.secret) {
+                Some(text.replace(&self.secret, "[REDACTED]"))
+            } else {
+                None
+            }
+        }
+
+        fn redact_object_keys(&self, keys: &[String]) -> Result<Vec<String>, String> {
+            Ok(keys
+                .iter()
+                .map(|k| k.replace(&self.secret, "[REDACTED]"))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn preserves_exact_integers_beyond_u64_when_output_redactor_is_active() {
+        let files = BTreeMap::from([(
+            "big.json".to_string(),
+            br#"{"id":123456789012345678901234567890,"secret":"xyzxyz"}"#.to_vec(),
+        )]);
+        let ctx = ToolCtx::new(16_384)
+            .with_repo(Arc::new(MockRepo { files }))
+            .with_output_redactor(Arc::new(StubRedactor {
+                secret: "xyzxyz".to_string(),
+            }));
+
+        let raw_id = run(&ctx, r#"{"path":"big.json","filter":".id"}"#);
+        assert_eq!(raw_id.status, ToolStatus::Ok, "{}", raw_id.text);
+        assert_eq!(raw_id.text, "123456789012345678901234567890");
+
+        let str_id = run(&ctx, r#"{"path":"big.json","filter":".id | tostring"}"#);
+        assert_eq!(str_id.status, ToolStatus::Ok, "{}", str_id.text);
+        assert_eq!(str_id.text, "\"123456789012345678901234567890\"");
+
+        let plus_one = run(&ctx, r#"{"path":"big.json","filter":".id + 1"}"#);
+        assert_eq!(plus_one.status, ToolStatus::Ok, "{}", plus_one.text);
+        assert_eq!(plus_one.text, "123456789012345678901234567891");
+
+        let secret = run(&ctx, r#"{"path":"big.json","filter":".secret"}"#);
+        assert_eq!(secret.status, ToolStatus::Ok, "{}", secret.text);
+        assert_eq!(secret.text, "\"[REDACTED]\"");
     }
 }

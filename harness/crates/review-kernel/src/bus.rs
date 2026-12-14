@@ -255,6 +255,8 @@ mod tests {
             observer: Box::new(Fails(Manifest::new("fails", API_VERSION, []))),
         }];
         let secrets = Secrets::default();
+        let output_redactor: std::sync::Arc<dyn plugin_api::OutputRedactor> =
+            std::sync::Arc::new(secrets.clone());
         for subscribers in [&[][..], &observers[..]] {
             let mut bus = Bus::new(subscribers, &secrets);
             let mut builds = 0;
@@ -278,6 +280,7 @@ mod tests {
                 dropped: &mut dropped,
                 attempts: &mut attempts,
                 secrets: &secrets,
+                output_redactor: &output_redactor,
                 guards: &[],
                 filters: &[],
                 filter_rules: &[],

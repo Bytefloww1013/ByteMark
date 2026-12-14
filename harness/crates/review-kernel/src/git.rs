@@ -27,9 +27,10 @@
 //! [`plugin_api::RepoHistory`] handles for code-inspection tools and context packs. Those handles
 //! never feed config, profiles, prompts or repo plugins.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -39,6 +40,8 @@ use plugin_api::{
     MAX_DIFF_CONTEXT_LINES, MAX_LOG_COUNT, RepoEntry, RepoEntryKind, RepoFiles, RepoHistory,
     RepoListing, RepoReadError,
 };
+
+use crate::secrets::{REDACTED, Secrets, StreamEnd};
 
 /// The one environment variable that git inherits from the harness process. Nothing else passes.
 const INHERITED_ENV: &str = "PATH";
@@ -325,6 +328,16 @@ impl Git {
         head: &CommitId,
         cap: u64,
     ) -> Result<BoundedGitOutput, GitError> {
+        self.diff_numstat_redacted(base, head, cap, &Secrets::default())
+    }
+
+    fn diff_numstat_redacted(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        cap: u64,
+        secrets: &Secrets,
+    ) -> Result<BoundedGitOutput, GitError> {
         let merge_base = self.merge_base(base, head)?;
         let mut command = self.command();
         command
@@ -333,7 +346,7 @@ impl Git {
             .arg(merge_base.as_str())
             .arg(head.as_str());
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot compute diff statistics for the commit range"))
     }
 
@@ -345,6 +358,16 @@ impl Git {
         head: &CommitId,
         cap: u64,
     ) -> Result<BoundedGitOutput, GitError> {
+        self.diff_name_only_z_redacted(base, head, cap, &Secrets::default())
+    }
+
+    fn diff_name_only_z_redacted(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        cap: u64,
+        secrets: &Secrets,
+    ) -> Result<BoundedGitOutput, GitError> {
         let merge_base = self.merge_base(base, head)?;
         let mut command = self.command();
         command
@@ -353,7 +376,7 @@ impl Git {
             .arg(merge_base.as_str())
             .arg(head.as_str());
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot list changed files for the commit range"))
     }
 
@@ -368,6 +391,18 @@ impl Git {
         context_lines: u32,
         cap: u64,
     ) -> Result<BoundedGitOutput, GitError> {
+        self.diff_redacted(base, head, path, context_lines, cap, &Secrets::default())
+    }
+
+    fn diff_redacted(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+        path: Option<&RepoPath>,
+        context_lines: u32,
+        cap: u64,
+        secrets: &Secrets,
+    ) -> Result<BoundedGitOutput, GitError> {
         let merge_base = self.merge_base(base, head)?;
         let context = context_lines.min(MAX_DIFF_CONTEXT_LINES);
         let mut command = self.command();
@@ -380,7 +415,7 @@ impl Git {
             command.arg("--").arg(path.as_str());
         }
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot compute the diff for the commit range"))
     }
 
@@ -392,6 +427,17 @@ impl Git {
         path: Option<&RepoPath>,
         max_count: u32,
         cap: u64,
+    ) -> Result<BoundedGitOutput, GitError> {
+        self.log_redacted(commit, path, max_count, cap, &Secrets::default())
+    }
+
+    fn log_redacted(
+        &self,
+        commit: &CommitId,
+        path: Option<&RepoPath>,
+        max_count: u32,
+        cap: u64,
+        secrets: &Secrets,
     ) -> Result<BoundedGitOutput, GitError> {
         let count = max_count.clamp(1, MAX_LOG_COUNT);
         let mut command = self.command();
@@ -409,13 +455,14 @@ impl Git {
             command.arg("--").arg(path.as_str());
         }
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
+        run_capped_redacted(command, cap_bytes, secrets)
             .map_err(|_| GitError::new("git cannot read the commit log for the commit"))
     }
 
     /// Verifies that `path` exists and is a regular file in `commit`'s tree, rejecting missing
-    /// paths, symlinks, directories, and submodules before running `blame`.
-    fn verify_regular_file(&self, commit: &CommitId, path: &RepoPath) -> Result<(), ReadError> {
+    /// paths, symlinks, directories, and submodules before running `blame`. Returns the verified
+    /// blob object id.
+    fn verify_regular_file(&self, commit: &CommitId, path: &RepoPath) -> Result<String, ReadError> {
         let mut command = self.command();
         command
             .args(["ls-tree", "-l", "-z", "--full-tree"])
@@ -430,7 +477,7 @@ impl Git {
             )));
         };
         match (entry.mode.as_str(), entry.kind.as_str()) {
-            ("100644" | "100755", "blob") => Ok(()),
+            ("100644" | "100755", "blob") => Ok(entry.oid),
             ("120000", _) => Err(ReadError::NotAFile("a symbolic link")),
             (_, "tree") => Err(ReadError::NotAFile("a directory")),
             (_, "commit") => Err(ReadError::NotAFile("a submodule")),
@@ -447,7 +494,8 @@ impl Git {
         line_range: Option<(u32, u32)>,
         cap: u64,
     ) -> Result<BoundedGitOutput, GitError> {
-        self.verify_regular_file(commit, path)
+        let blob_oid = self
+            .verify_regular_file(commit, path)
             .map_err(|e| match e {
                 ReadError::NotAFile(what) => {
                     GitError::new(format!("cannot blame: it is {what}, not a regular file"))
@@ -457,15 +505,24 @@ impl Git {
                 }
                 ReadError::Git(err) => err,
             })?;
-        self.blame_verified(commit, path, line_range, cap)
+        self.blame_verified(
+            commit,
+            path,
+            &blob_oid,
+            line_range,
+            cap,
+            &Secrets::default(),
+        )
     }
 
     fn blame_verified(
         &self,
         commit: &CommitId,
         path: &RepoPath,
+        blob_oid: &str,
         line_range: Option<(u32, u32)>,
         cap: u64,
+        secrets: &Secrets,
     ) -> Result<BoundedGitOutput, GitError> {
         let mut command = self.command();
         command
@@ -481,8 +538,344 @@ impl Git {
         }
         command.arg(commit.as_str()).arg("--").arg(path.as_str());
         let cap_bytes = usize::try_from(cap).unwrap_or(usize::MAX);
-        run_capped(command, cap_bytes)
-            .map_err(|_| GitError::new("git cannot blame the file at the commit and line range"))
+        if !secrets.has_multiline_secrets() {
+            return run_capped_redacted(command, cap_bytes, secrets).map_err(|_| {
+                GitError::new("git cannot blame the file at the commit and line range")
+            });
+        }
+
+        let read_cap = secrets.capture_read_cap(cap_bytes);
+        let (bytes, more_beyond_read_cap) = run_bounded(command, read_cap)
+            .map_err(|_| GitError::new("git cannot blame the file at the commit and line range"))?;
+        let stream_end = if more_beyond_read_cap {
+            StreamEnd::Truncated
+        } else {
+            StreamEnd::Complete
+        };
+        let finalized = secrets.finalize_bounded_bytes_with_extra_spans(
+            &bytes,
+            cap_bytes,
+            stream_end,
+            |decoded, effective_decoded_limit| {
+                self.porcelain_multiline_spans(
+                    decoded,
+                    effective_decoded_limit,
+                    blob_oid,
+                    cap_bytes,
+                    secrets,
+                )
+            },
+        );
+        Ok(BoundedGitOutput::new(finalized.text, finalized.truncated))
+    }
+
+    fn porcelain_multiline_spans(
+        &self,
+        decoded: &str,
+        effective_decoded_limit: usize,
+        blob_oid: &str,
+        cap_bytes: usize,
+        secrets: &Secrets,
+    ) -> Vec<(usize, usize)> {
+        let porcelain_lines = parse_porcelain_source_lines(decoded);
+        let visible_lines: Vec<&PorcelainLine> = porcelain_lines
+            .iter()
+            .filter(|line| line.start < effective_decoded_limit)
+            .collect();
+        if visible_lines.is_empty() {
+            return Vec::new();
+        }
+
+        // Porcelain inserts commit headers between source lines, drops the distinction of whether
+        // the blob ends with a terminal newline, and may omit adjacent lines when range-sliced
+        // (`-L`) or cap-truncated. Stream the bounded `[min_line - pad ..= max_line + pad]` window
+        // from the verified blob with exact line endings (giving padding lines their own per-line
+        // budget so a huge surrounding line never starves visible lines) and fail closed on any
+        // visible line whose surrounding context is unavailable or incomplete.
+        let min_line = visible_lines
+            .iter()
+            .map(|l| l.final_line)
+            .min()
+            .unwrap_or(1);
+        let max_line = visible_lines
+            .iter()
+            .map(|l| l.final_line)
+            .max()
+            .unwrap_or(min_line);
+        let pad =
+            u32::try_from(secrets.max_multiline_lines().saturating_sub(1)).unwrap_or(u32::MAX);
+        let secret_lookahead = secrets.capture_read_cap(0);
+        let spec = BlobWindowSpec {
+            window_start: min_line.saturating_sub(pad).max(1),
+            visible_start: min_line,
+            visible_end: max_line,
+            window_end: max_line.saturating_add(pad),
+            max_visible_bytes: cap_bytes
+                .max(64 * 1024)
+                .saturating_add(secret_lookahead)
+                .min(4 * 1024 * 1024),
+            pad_line_budget: secret_lookahead.clamp(4 * 1024, 256 * 1024),
+            secret_lookahead,
+        };
+
+        let Ok(window) = self.read_blob_line_window(blob_oid, &spec) else {
+            return visible_lines
+                .iter()
+                .filter(|pl| pl.start < pl.end)
+                .map(|pl| (pl.start, pl.end))
+                .collect();
+        };
+
+        let mut source_spans = secrets.matches(&window.text);
+        if window.truncated
+            && let Some(orig_start) =
+                secrets.trailing_unresolved_prefix_start(&window.text, window.text.len())
+        {
+            source_spans.push((orig_start, window.text.len()));
+        }
+        let mut mapped =
+            map_source_spans_to_porcelain(decoded, &visible_lines, &window.ranges, &source_spans);
+        for pl in &visible_lines {
+            if pl.start < pl.end && !line_has_complete_context(&window, pl.final_line, pad) {
+                mapped.push((pl.start, pl.end));
+            }
+        }
+        mapped
+    }
+
+    /// Streams lines `spec.window_start..=spec.window_end` (1-based inclusive) of `blob_oid`
+    /// through `git cat-file blob`, skipping earlier lines without buffering them, preserving exact
+    /// `\n` line terminators (including whether the blob ends with a trailing newline), keeping
+    /// only a bounded tail/head for padding lines outside `visible_start..=visible_end`, and
+    /// tracking exact per-line completeness so callers fail closed whenever context is
+    /// insufficient.
+    fn read_blob_line_window(
+        &self,
+        blob_oid: &str,
+        spec: &BlobWindowSpec,
+    ) -> Result<BlobLineWindow, ()> {
+        let mut command = self.command();
+        command
+            .args(["cat-file", "blob"])
+            .arg(blob_oid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|_| ())?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(());
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut current_line = 1u32;
+        let mut window_text = String::new();
+        let mut ranges: Vec<(u32, usize, usize)> = Vec::new();
+        let mut incomplete_lines: HashSet<u32> = HashSet::new();
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut line_trimmed = false;
+        let mut line_saw_backslash = false;
+        let mut visible_bytes_used = 0usize;
+        let mut stopped_early = false;
+        let mut truncated = false;
+
+        let flush_line = |line_no: u32,
+                          had_newline: bool,
+                          buf: &mut Vec<u8>,
+                          trimmed: &mut bool,
+                          saw_backslash: &mut bool,
+                          window_text: &mut String,
+                          ranges: &mut Vec<(u32, usize, usize)>,
+                          incomplete_lines: &mut HashSet<u32>| {
+            if *trimmed {
+                if line_no < spec.visible_start {
+                    trim_leading_utf8_continuations(buf);
+                } else if line_no > spec.visible_end {
+                    trim_trailing_incomplete_utf8(buf);
+                }
+                if (line_no >= spec.visible_start && line_no <= spec.visible_end)
+                    || *saw_backslash
+                    || spec.secret_lookahead > spec.pad_line_budget
+                {
+                    incomplete_lines.insert(line_no);
+                }
+            }
+            let start = window_text.len();
+            window_text.push_str(&String::from_utf8_lossy(buf));
+            let end = window_text.len();
+            if had_newline {
+                window_text.push('\n');
+            }
+            ranges.push((line_no, start, end));
+            buf.clear();
+            *trimmed = false;
+            *saw_backslash = false;
+        };
+
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(());
+                }
+            };
+            let mut consumed = 0usize;
+            while consumed < chunk.len() {
+                if current_line > spec.window_end {
+                    stopped_early = true;
+                    break;
+                }
+                let rest = &chunk[consumed..];
+                let nl = rest.iter().position(|&b| b == b'\n');
+                let seg = match nl {
+                    Some(idx) => &rest[..idx],
+                    None => rest,
+                };
+                if current_line >= spec.window_start {
+                    if current_line < spec.visible_start {
+                        if !line_saw_backslash && seg.contains(&b'\\') {
+                            line_saw_backslash = true;
+                        }
+                        push_tail_bounded(
+                            &mut line_buf,
+                            seg,
+                            spec.pad_line_budget,
+                            &mut line_trimmed,
+                        );
+                        if nl.is_some() {
+                            flush_line(
+                                current_line,
+                                true,
+                                &mut line_buf,
+                                &mut line_trimmed,
+                                &mut line_saw_backslash,
+                                &mut window_text,
+                                &mut ranges,
+                                &mut incomplete_lines,
+                            );
+                        }
+                    } else if current_line <= spec.visible_end {
+                        let used = visible_bytes_used.saturating_add(line_buf.len());
+                        let remaining = spec.max_visible_bytes.saturating_sub(used);
+                        if seg.len() > remaining {
+                            line_buf.extend_from_slice(&seg[..remaining]);
+                            line_trimmed = true;
+                            flush_line(
+                                current_line,
+                                false,
+                                &mut line_buf,
+                                &mut line_trimmed,
+                                &mut line_saw_backslash,
+                                &mut window_text,
+                                &mut ranges,
+                                &mut incomplete_lines,
+                            );
+                            truncated = true;
+                            stopped_early = true;
+                            break;
+                        }
+                        line_buf.extend_from_slice(seg);
+                        if nl.is_some() {
+                            visible_bytes_used = visible_bytes_used.saturating_add(line_buf.len());
+                            flush_line(
+                                current_line,
+                                true,
+                                &mut line_buf,
+                                &mut line_trimmed,
+                                &mut line_saw_backslash,
+                                &mut window_text,
+                                &mut ranges,
+                                &mut incomplete_lines,
+                            );
+                        }
+                    } else {
+                        if !line_saw_backslash && seg.contains(&b'\\') {
+                            line_saw_backslash = true;
+                        }
+                        let remaining = spec.pad_line_budget.saturating_sub(line_buf.len());
+                        if seg.len() > remaining {
+                            line_buf.extend_from_slice(&seg[..remaining]);
+                            line_trimmed = true;
+                        } else {
+                            line_buf.extend_from_slice(seg);
+                        }
+                        if nl.is_some() {
+                            flush_line(
+                                current_line,
+                                true,
+                                &mut line_buf,
+                                &mut line_trimmed,
+                                &mut line_saw_backslash,
+                                &mut window_text,
+                                &mut ranges,
+                                &mut incomplete_lines,
+                            );
+                        }
+                    }
+                }
+                match nl {
+                    Some(idx) => {
+                        consumed += idx + 1;
+                        current_line = current_line.saturating_add(1);
+                    }
+                    None => {
+                        consumed = chunk.len();
+                    }
+                }
+            }
+            reader.consume(consumed);
+            if stopped_early {
+                break;
+            }
+        }
+
+        if !stopped_early
+            && (!line_buf.is_empty() || line_trimmed)
+            && current_line >= spec.window_start
+            && current_line <= spec.window_end
+        {
+            flush_line(
+                current_line,
+                false,
+                &mut line_buf,
+                &mut line_trimmed,
+                &mut line_saw_backslash,
+                &mut window_text,
+                &mut ranges,
+                &mut incomplete_lines,
+            );
+        }
+
+        let last_seen_line = ranges.last().map_or(0, |&(n, _, _)| n);
+        if stopped_early {
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(BlobLineWindow {
+                text: window_text,
+                ranges,
+                incomplete_lines,
+                last_seen_line,
+                reached_eof: false,
+                truncated,
+            })
+        } else {
+            let status = child.wait().map_err(|_| ())?;
+            if status.success() {
+                Ok(BlobLineWindow {
+                    text: window_text,
+                    ranges,
+                    incomplete_lines,
+                    last_seen_line,
+                    reached_eof: true,
+                    truncated: false,
+                })
+            } else {
+                Err(())
+            }
+        }
     }
 }
 
@@ -536,12 +929,30 @@ impl Repo {
 
     /// Returns a private read-only handle restricted to regular files in the pinned PR head tree.
     pub fn head_files(&self) -> Arc<dyn RepoFiles> {
-        Arc::new(HeadTreeHandle { repo: self.clone() })
+        self.head_files_with_secrets(Secrets::default())
+    }
+
+    /// Returns a private read-only handle restricted to regular files in the pinned PR head tree,
+    /// redacting any held secrets from file contents before returning them to callers.
+    pub fn head_files_with_secrets(&self, secrets: Secrets) -> Arc<dyn RepoFiles> {
+        Arc::new(HeadTreeHandle {
+            repo: self.clone(),
+            secrets,
+        })
     }
 
     /// Returns a private read-only git history handle bound to the pinned base and head commits.
     pub fn history(&self) -> Arc<dyn RepoHistory> {
-        Arc::new(HeadHistoryHandle { repo: self.clone() })
+        self.history_with_secrets(Secrets::default())
+    }
+
+    /// Returns a private read-only git history handle bound to the pinned base and head commits,
+    /// redacting held secrets (including secrets straddling the byte cap) before cutting output.
+    pub fn history_with_secrets(&self, secrets: Secrets) -> Arc<dyn RepoHistory> {
+        Arc::new(HeadHistoryHandle {
+            repo: self.clone(),
+            secrets,
+        })
     }
 }
 
@@ -556,6 +967,23 @@ fn map_read_error(error: ReadError) -> RepoReadError {
 /// Private head-tree-only handle issued by the kernel to code-inspection tools.
 struct HeadTreeHandle {
     repo: Repo,
+    secrets: Secrets,
+}
+
+impl HeadTreeHandle {
+    fn redact_file_bytes(&self, bytes: Vec<u8>, cap: u64) -> Result<Vec<u8>, RepoReadError> {
+        if self.secrets.is_empty() {
+            return Ok(bytes);
+        }
+        let redacted = match self.secrets.redact_bytes(&bytes) {
+            std::borrow::Cow::Borrowed(_) => bytes,
+            std::borrow::Cow::Owned(redacted) => redacted,
+        };
+        if redacted.len() as u64 > cap {
+            return Err(RepoReadError::TooLarge { cap });
+        }
+        Ok(redacted)
+    }
 }
 
 impl RepoFiles for HeadTreeHandle {
@@ -575,13 +1003,68 @@ impl RepoFiles for HeadTreeHandle {
     }
 
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
-        self.repo.read_head_file(path, cap).map_err(map_read_error)
+        let Some(bytes) = self
+            .repo
+            .read_head_file(path, cap)
+            .map_err(map_read_error)?
+        else {
+            return Ok(None);
+        };
+        self.redact_file_bytes(bytes, cap).map(Some)
+    }
+
+    fn read_json_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+        let Some(bytes) = self
+            .repo
+            .read_head_file(path, cap)
+            .map_err(map_read_error)?
+        else {
+            return Ok(None);
+        };
+        if self.secrets.is_empty() {
+            return Ok(Some(bytes));
+        }
+        let Some((mut out, changed)) = self
+            .secrets
+            .redact_json_bytes(&bytes)
+            .map_err(RepoReadError::Git)?
+        else {
+            return self.redact_file_bytes(bytes, cap).map(Some);
+        };
+        let raw_has_secret = self.secrets.found_in(&bytes)
+            || std::str::from_utf8(&bytes).is_ok_and(|s| self.secrets.contains_secret(s));
+        if !changed && !raw_has_secret {
+            return Ok(Some(bytes));
+        }
+        if !changed {
+            // Raw JSON syntax formed a held secret even though no individual token matched; fall
+            // back to re-serializing or failing closed below.
+            out = bytes;
+        }
+        let out_has_secret = self.secrets.found_in(&out)
+            || std::str::from_utf8(&out).is_ok_and(|s| self.secrets.contains_secret(s));
+        if out_has_secret {
+            // Fail closed if JSON syntax around redacted values still forms a held secret.
+            let marker = format!("\"{REDACTED}\"");
+            if !self.secrets.contains_secret(&marker) {
+                out = marker.into_bytes();
+            } else if !self.secrets.contains_secret("null") {
+                out = b"null".to_vec();
+            } else {
+                out.clear();
+            }
+        }
+        if out.len() as u64 > cap {
+            return Err(RepoReadError::TooLarge { cap });
+        }
+        Ok(Some(out))
     }
 }
 
 /// Private git history handle issued by the kernel to history tools and context packs.
 struct HeadHistoryHandle {
     repo: Repo,
+    secrets: Secrets,
 }
 
 impl RepoHistory for HeadHistoryHandle {
@@ -604,14 +1087,14 @@ impl RepoHistory for HeadHistoryHandle {
     fn diff_numstat(&self, cap: u64) -> Result<BoundedGitOutput, RepoReadError> {
         self.repo
             .git
-            .diff_numstat(&self.repo.base, &self.repo.head, cap)
+            .diff_numstat_redacted(&self.repo.base, &self.repo.head, cap, &self.secrets)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 
     fn diff_name_only_z(&self, cap: u64) -> Result<Option<BoundedGitOutput>, RepoReadError> {
         self.repo
             .git
-            .diff_name_only_z(&self.repo.base, &self.repo.head, cap)
+            .diff_name_only_z_redacted(&self.repo.base, &self.repo.head, cap, &self.secrets)
             .map(Some)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
@@ -624,7 +1107,14 @@ impl RepoHistory for HeadHistoryHandle {
     ) -> Result<BoundedGitOutput, RepoReadError> {
         self.repo
             .git
-            .diff(&self.repo.base, &self.repo.head, path, context_lines, cap)
+            .diff_redacted(
+                &self.repo.base,
+                &self.repo.head,
+                path,
+                context_lines,
+                cap,
+                &self.secrets,
+            )
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 
@@ -636,7 +1126,7 @@ impl RepoHistory for HeadHistoryHandle {
     ) -> Result<BoundedGitOutput, RepoReadError> {
         self.repo
             .git
-            .log(&self.repo.head, path, max_count, cap)
+            .log_redacted(&self.repo.head, path, max_count, cap, &self.secrets)
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 
@@ -646,13 +1136,21 @@ impl RepoHistory for HeadHistoryHandle {
         line_range: Option<(u32, u32)>,
         cap: u64,
     ) -> Result<BoundedGitOutput, RepoReadError> {
-        self.repo
+        let blob_oid = self
+            .repo
             .git
             .verify_regular_file(&self.repo.head, path)
             .map_err(map_read_error)?;
         self.repo
             .git
-            .blame_verified(&self.repo.head, path, line_range, cap)
+            .blame_verified(
+                &self.repo.head,
+                path,
+                &blob_oid,
+                line_range,
+                cap,
+                &self.secrets,
+            )
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 }
@@ -973,40 +1471,84 @@ fn run_bounded(mut command: Command, cap: usize) -> Result<(Vec<u8>, bool), ()> 
     }
 }
 
-/// Runs `command` and reads up to `cap + 1` bytes of standard output. On overflow, kills the
-/// child, keeps the first `cap` bytes trimmed to a valid UTF-8 boundary, and reports
-/// `truncated = true`. Standard error is discarded.
-fn run_capped(command: Command, cap: usize) -> Result<BoundedGitOutput, ()> {
-    let (bytes, raw_truncated) = run_bounded(command, cap)?;
-    Ok(bounded_utf8_from_bytes(bytes, raw_truncated, cap))
+/// Runs `command`, reads up to `secrets.capture_read_cap(cap)` bytes so any held secret that
+/// starts before `cap` is fully visible, and finalizes the output through the kernel's unified
+/// bounded redaction policy. Standard error is discarded.
+fn run_capped_redacted(
+    command: Command,
+    cap: usize,
+    secrets: &Secrets,
+) -> Result<BoundedGitOutput, ()> {
+    let read_cap = secrets.capture_read_cap(cap);
+    let (bytes, more_beyond_read_cap) = run_bounded(command, read_cap)?;
+    let stream_end = if more_beyond_read_cap {
+        StreamEnd::Truncated
+    } else {
+        StreamEnd::Complete
+    };
+    let finalized = secrets.finalize_bounded_bytes(&bytes, cap, stream_end);
+    Ok(BoundedGitOutput::new(finalized.text, finalized.truncated))
 }
 
-/// Converts raw bytes to a UTF-8 string, trimming any incomplete trailing UTF-8 sequence caused
-/// by cutting at a byte cap before lossy decoding.
-fn bytes_to_bounded_utf8(mut bytes: Vec<u8>, truncated: bool) -> String {
-    if truncated {
-        trim_incomplete_utf8_tail(&mut bytes);
+struct BlobWindowSpec {
+    window_start: u32,
+    visible_start: u32,
+    visible_end: u32,
+    window_end: u32,
+    max_visible_bytes: usize,
+    pad_line_budget: usize,
+    secret_lookahead: usize,
+}
+
+struct BlobLineWindow {
+    text: String,
+    ranges: Vec<(u32, usize, usize)>,
+    incomplete_lines: HashSet<u32>,
+    last_seen_line: u32,
+    reached_eof: bool,
+    truncated: bool,
+}
+
+fn push_tail_bounded(buf: &mut Vec<u8>, data: &[u8], cap: usize, trimmed: &mut bool) {
+    if cap == 0 {
+        if !data.is_empty() {
+            *trimmed = true;
+        }
+        return;
     }
-    match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    if data.len() >= cap {
+        if !buf.is_empty() || data.len() > cap {
+            *trimmed = true;
+        }
+        buf.clear();
+        buf.extend_from_slice(&data[data.len() - cap..]);
+    } else {
+        let total = buf.len() + data.len();
+        if total > cap {
+            *trimmed = true;
+            let drop = total - cap;
+            buf.drain(..drop);
+        }
+        buf.extend_from_slice(data);
     }
 }
 
-/// Decodes git's output and bounds the decoded text to `cap` bytes: lossy decoding can grow
-/// the text past the raw cap. Reports either kind of truncation.
-fn bounded_utf8_from_bytes(bytes: Vec<u8>, raw_truncated: bool, cap: usize) -> BoundedGitOutput {
-    let mut text = bytes_to_bounded_utf8(bytes, raw_truncated);
-    let bytes_cut = crate::secrets::bound_text(&mut text, cap);
-    BoundedGitOutput::new(text, raw_truncated || bytes_cut > 0)
+fn trim_leading_utf8_continuations(buf: &mut Vec<u8>) {
+    let drop = buf
+        .iter()
+        .take(3)
+        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+        .count();
+    if drop > 0 {
+        buf.drain(..drop);
+    }
 }
 
-/// Drops at most 3 trailing bytes if they form an incomplete UTF-8 scalar value.
-fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
-    let len = bytes.len();
+fn trim_trailing_incomplete_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
     let start = len.saturating_sub(3);
     for i in (start..len).rev() {
-        let b = bytes[i];
+        let b = buf[i];
         if (b & 0b1100_0000) == 0b1000_0000 {
             continue;
         }
@@ -1022,10 +1564,143 @@ fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
             return;
         };
         if len - i < expected {
-            bytes.truncate(i);
+            buf.truncate(i);
         }
         return;
     }
+}
+
+fn line_has_complete_context(window: &BlobLineWindow, line: u32, pad: u32) -> bool {
+    let need_start = line.saturating_sub(pad).max(1);
+    let need_end = line.saturating_add(pad);
+    for needed in need_start..=need_end {
+        if window.incomplete_lines.contains(&needed) {
+            return false;
+        }
+        if window
+            .ranges
+            .binary_search_by_key(&needed, |&(n, _, _)| n)
+            .is_ok()
+        {
+            continue;
+        }
+        if window.reached_eof && needed > window.last_seen_line {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+struct PorcelainLine {
+    final_line: u32,
+    start: usize,
+    end: usize,
+}
+
+/// Parses `\t`-prefixed source lines from `git blame --porcelain` text, returning each line's
+/// 1-based final line number and exact `(start, end)` content byte offsets inside `decoded`
+/// (excluding the leading `\t` and trailing `\n`).
+fn parse_porcelain_source_lines(decoded: &str) -> Vec<PorcelainLine> {
+    let mut lines = Vec::new();
+    let mut current_line: Option<u32> = None;
+    let bytes = decoded.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = match bytes[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                pos = line_start + rel + 1;
+                line_start + rel
+            }
+            None => {
+                pos = bytes.len();
+                bytes.len()
+            }
+        };
+        let raw_line = &decoded[line_start..line_end];
+        if raw_line.starts_with('\t') {
+            if let Some(final_line) = current_line.take() {
+                lines.push(PorcelainLine {
+                    final_line,
+                    start: line_start + 1,
+                    end: line_end,
+                });
+            }
+            continue;
+        }
+        if current_line.is_none() {
+            let mut parts = raw_line.split_whitespace();
+            if let (Some(sha), Some(_orig), Some(final_line)) =
+                (parts.next(), parts.next(), parts.next())
+                && (sha.len() == 40 || sha.len() == 64)
+                && sha.chars().all(|c| c.is_ascii_hexdigit())
+                && let Ok(line_no) = final_line.parse::<u32>()
+            {
+                current_line = Some(line_no);
+            }
+        }
+    }
+    lines
+}
+
+fn map_source_spans_to_porcelain(
+    decoded: &str,
+    visible_lines: &[&PorcelainLine],
+    source_ranges: &[(u32, usize, usize)],
+    source_spans: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if source_spans.is_empty() || source_ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut mapped = Vec::new();
+    for pl in visible_lines {
+        let Ok(idx) = source_ranges.binary_search_by_key(&pl.final_line, |&(n, _, _)| n) else {
+            continue;
+        };
+        let (_, src_start, src_end) = source_ranges[idx];
+        let porc_len = pl.end.saturating_sub(pl.start);
+        if porc_len == 0 || src_start == src_end {
+            continue;
+        }
+        for &(s_start, s_end) in source_spans {
+            if s_end <= src_start {
+                continue;
+            }
+            if s_start >= src_end {
+                break;
+            }
+            let rel_start = s_start.saturating_sub(src_start);
+            let rel_end = s_end.min(src_end).saturating_sub(src_start);
+            if rel_start >= porc_len {
+                continue;
+            }
+            let mut mapped_start = pl.start + rel_start;
+            while mapped_start > pl.start && !decoded.is_char_boundary(mapped_start) {
+                mapped_start -= 1;
+            }
+            let mut mapped_end = (pl.start + rel_end.min(porc_len)).min(pl.end);
+            while mapped_end < pl.end && !decoded.is_char_boundary(mapped_end) {
+                mapped_end += 1;
+            }
+            if mapped_start < mapped_end {
+                mapped.push((mapped_start, mapped_end));
+            }
+        }
+    }
+    mapped
+}
+
+#[cfg(test)]
+fn bounded_utf8_from_bytes(bytes: Vec<u8>, raw_truncated: bool, cap: usize) -> BoundedGitOutput {
+    let stream_end = if raw_truncated {
+        StreamEnd::Truncated
+    } else {
+        StreamEnd::Complete
+    };
+    let finalized = Secrets::default().finalize_bounded_bytes(&bytes, cap, stream_end);
+    BoundedGitOutput::new(finalized.text, finalized.truncated)
 }
 
 fn path_from_line(out: &[u8]) -> Option<PathBuf> {

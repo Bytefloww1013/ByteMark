@@ -2228,6 +2228,47 @@ pub trait RepoFiles: Send + Sync {
     /// Reads a regular file at `path` in the PR head tree, up to `cap` bytes.
     /// Returns `Ok(None)` when the head tree has no entry at `path`.
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError>;
+    /// Reads a regular JSON file at `path` in the PR head tree, up to `cap` bytes, redacting held
+    /// secrets in decoded JSON strings, object keys, and primitive values while preserving valid
+    /// JSON syntax.
+    ///
+    /// Returns `Ok(None)` when the head tree has no entry at `path`. The default implementation
+    /// falls back to [`RepoFiles::read_file`] for test doubles without secret redaction.
+    fn read_json_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.read_file(path, cap)
+    }
+}
+
+/// Kernel-owned bounded output redactor handed to tools through [`ToolCtx`].
+///
+/// Tools that collect rendered output under an internal byte cap route their buffer through this
+/// handle so held secrets straddling that internal cap are redacted by the kernel before
+/// truncation. Implementations never expose any secret value.
+pub trait OutputRedactor: Send + Sync {
+    /// Extra lookahead bytes past an internal byte cap needed to detect any held secret that
+    /// starts before the cap.
+    fn lookahead_bytes(&self) -> usize;
+
+    /// Redacts held secrets in `bytes` up to `cap` (using `bytes[cap..]` strictly as lookahead)
+    /// and returns bounded UTF-8 text of at most `cap` bytes.
+    ///
+    /// Set `truncated` when the producer stopped before natural end-of-output.
+    fn finalize_bounded(&self, bytes: &[u8], cap: usize, truncated: bool) -> BoundedGitOutput;
+
+    /// Redacts held secrets in `text`, returning `Some(redacted)` only when `text` changed and
+    /// `None` when no secret matched.
+    ///
+    /// Returning `None` for unchanged text lets callers preserve exact original representations
+    /// (such as arbitrary-precision JSON numeric tokens) without lossy round-trips.
+    fn redact_text(&self, text: &str) -> Option<String>;
+
+    /// Redacts JSON object keys using the kernel's non-overwriting collision policy: unchanged
+    /// keys stay at their original names, and colliding redacted keys receive deterministic unique
+    /// secret-free names in the same order as `keys`.
+    ///
+    /// Returns an error when colliding redacted object keys cannot be assigned unique secret-free
+    /// names; callers must fail closed rather than emitting unredacted output.
+    fn redact_object_keys(&self, keys: &[String]) -> Result<Vec<String>, String>;
 }
 
 /// Bounded UTF-8 text returned by a read-only git history command.
@@ -2644,6 +2685,7 @@ pub struct ToolCtx {
     history: Option<Arc<dyn RepoHistory>>,
     github_pr: Option<Arc<dyn GitHubPrReader>>,
     sandbox: Option<Arc<dyn SandboxExec>>,
+    output_redactor: Option<Arc<dyn OutputRedactor>>,
     output_bound: u64,
 }
 
@@ -2654,6 +2696,7 @@ impl ToolCtx {
             history: None,
             github_pr: None,
             sandbox: None,
+            output_redactor: None,
             output_bound,
         }
     }
@@ -2678,6 +2721,11 @@ impl ToolCtx {
         self
     }
 
+    pub fn with_output_redactor(mut self, redactor: Arc<dyn OutputRedactor>) -> Self {
+        self.output_redactor = Some(redactor);
+        self
+    }
+
     /// The origin-bound repository handle, or `None` when the review runs without `--repo`.
     pub fn repo(&self) -> Option<&dyn RepoFiles> {
         self.repo.as_deref()
@@ -2698,6 +2746,11 @@ impl ToolCtx {
         self.sandbox.as_deref()
     }
 
+    /// The kernel-owned bounded output redactor, or `None` in standalone plugin tests.
+    pub fn output_redactor(&self) -> Option<&dyn OutputRedactor> {
+        self.output_redactor.as_deref()
+    }
+
     /// The tool's effective output bound in bytes.
     pub fn output_bound(&self) -> u64 {
         self.output_bound
@@ -2711,6 +2764,7 @@ impl fmt::Debug for ToolCtx {
             .field("has_history", &self.history.is_some())
             .field("has_github_pr", &self.github_pr.is_some())
             .field("has_sandbox", &self.sandbox.is_some())
+            .field("has_output_redactor", &self.output_redactor.is_some())
             .field("output_bound", &self.output_bound)
             .finish()
     }

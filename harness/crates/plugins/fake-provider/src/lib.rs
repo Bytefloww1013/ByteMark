@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use plugin_api::{
     API_VERSION, BoxFuture, FailureDetail, Level, Manifest, Observer, Plugin, PluginError,
-    Provider, ProviderCtx, Request, Response, RunEvent, SendError, Skill, Source, ToolCall, Usage,
+    Provider, ProviderCtx, Request, Response, RunEvent, SendError, Skill, Source, ToolCall,
+    ToolStatus, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,15 @@ struct RecordedRequest<'a> {
     system_prompt: Option<&'a str>,
     prompt: &'a str,
     skills: Vec<RecordedSkill<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_results: Vec<RecordedToolResult<'a>>,
+}
+
+#[derive(Serialize)]
+struct RecordedToolResult<'a> {
+    call: &'a str,
+    status: ToolStatus,
+    output: &'a str,
 }
 
 #[derive(Serialize)]
@@ -118,6 +128,15 @@ impl Provider for FakeProvider {
                         source: s.source,
                         sha: s.sha.as_deref(),
                         text: &s.text,
+                    })
+                    .collect(),
+                tool_results: req
+                    .tool_results
+                    .iter()
+                    .map(|r| RecordedToolResult {
+                        call: &r.call,
+                        status: r.status,
+                        output: &r.output,
                     })
                     .collect(),
             };

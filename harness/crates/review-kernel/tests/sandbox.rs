@@ -2050,3 +2050,144 @@ fn sandbox_copy_refuses_hard_linked_git_config_to_protected_input() {
         );
     }
 }
+
+#[test]
+fn issue_83_sandbox_redacts_timeout_prefixes_and_lossy_utf8_across_cap() {
+    use review_kernel::{REDACTED, Secrets};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+
+    let fake_bwrap = root.join("fake-bwrap");
+    write_fake_bwrap(&fake_bwrap, None);
+
+    let token = "PLANTED_TOKEN_END".to_string();
+    let big_secret = format!("PLANTED-{}", "Q".repeat(7_000));
+    let lossy_secret = "PRELUDE\u{FFFD}tail".to_string();
+    let secrets = Secrets::new([token.clone(), big_secret.clone(), lossy_secret]);
+
+    // 1. H3: Timeout suppresses trailing proper secret prefixes on both stdout and stderr while
+    //    preserving unrelated partial output.
+    let cfg = SandboxConfig::new(&repo, NO_CREDENTIALS)
+        .with_bwrap_path(&fake_bwrap)
+        .with_host_env(clean_host_env(&root))
+        .with_timeouts(Duration::from_secs(1), Duration::from_secs(5))
+        .with_secrets(secrets.clone());
+    let sandbox = Sandbox::setup(cfg).unwrap();
+
+    // stdout partial token at timeout
+    let stdout_timeout = sandbox
+        .exec(&ShellRequest::new(
+            "printf 'ok-stdout\\nPLANTED_'; sleep 5; printf 'TOKEN_END'",
+        ))
+        .unwrap();
+    assert!(stdout_timeout.timed_out, "{stdout_timeout:?}");
+    assert!(
+        stdout_timeout.output.contains("ok-stdout"),
+        "unrelated stdout partial output must be preserved: {:?}",
+        stdout_timeout.output
+    );
+    assert!(
+        !stdout_timeout.output.contains("PLANTED"),
+        "leaked stdout timeout prefix: {:?}",
+        stdout_timeout.output
+    );
+
+    // stderr partial token at timeout
+    let stderr_timeout = sandbox
+        .exec(&ShellRequest::new(
+            "printf 'ok-stderr\\nPLANTED_' >&2; sleep 5; printf 'TOKEN_END' >&2",
+        ))
+        .unwrap();
+    assert!(stderr_timeout.timed_out, "{stderr_timeout:?}");
+    assert!(
+        stderr_timeout.output.contains("ok-stderr"),
+        "unrelated stderr partial output must be preserved: {:?}",
+        stderr_timeout.output
+    );
+    assert!(
+        !stderr_timeout.output.contains("PLANTED"),
+        "leaked stderr timeout prefix: {:?}",
+        stderr_timeout.output
+    );
+
+    // Unrelated partial output at timeout stays intact.
+    let unrelated = sandbox
+        .exec(&ShellRequest::new(
+            "printf 'unrelated partial output\\n'; sleep 5",
+        ))
+        .unwrap();
+    assert!(unrelated.timed_out, "{unrelated:?}");
+    assert_eq!(unrelated.output, "unrelated partial output\n");
+
+    // Lossy UTF-8 secret prefix at timeout (`ok\n\xffPRELUDE\xff` before `tail`).
+    let lossy_timeout = sandbox
+        .exec(&ShellRequest::new(
+            "printf 'ok\\n\\377PRELUDE\\377'; sleep 5; printf 'tail'",
+        ))
+        .unwrap();
+    assert!(lossy_timeout.timed_out, "{lossy_timeout:?}");
+    assert!(
+        lossy_timeout.output.starts_with("ok\n"),
+        "{:?}",
+        lossy_timeout.output
+    );
+    assert!(
+        !lossy_timeout.output.contains("PRELU"),
+        "leaked lossy timeout prefix: {:?}",
+        lossy_timeout.output
+    );
+
+    // 2. M2 & M4: Normal exit with small output_cap covering straddling 7,008-byte secret AND
+    //    lossy UTF-8 secret with invalid bytes on both sides of the cut.
+    for cap in [128usize, 129, 133] {
+        let mut cfg = SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(clean_host_env(&root))
+            .with_timeouts(Duration::from_secs(5), Duration::from_secs(10))
+            .with_secrets(secrets.clone());
+        cfg.output_cap = cap;
+        let capped_sandbox = Sandbox::setup(cfg).unwrap();
+
+        // 122 bytes of 'a' + 0xff + "PRELUDE" + 0xff + "tail" -> cuts inside PRELUDE at 128/129
+        // and after PRELUDE\xff at 133.
+        let lossy_cmd = format!("printf '%s\\377PRELUDE\\377tail' '{}'", "a".repeat(122));
+        let res = capped_sandbox.exec(&ShellRequest::new(lossy_cmd)).unwrap();
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(
+            res.output.len() <= cap,
+            "cap={cap}, len={}",
+            res.output.len()
+        );
+        assert!(
+            !res.output.contains("PRELU"),
+            "cap={cap}: leaked lossy prefix in {:?}",
+            res.output
+        );
+
+        // Straddling 7,008-byte secret across `cap`.
+        let big_cmd = format!("printf '%s%s-end' '{}' '{}'", "b".repeat(120), big_secret);
+        let res = capped_sandbox.exec(&ShellRequest::new(big_cmd)).unwrap();
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(
+            res.output.len() <= cap,
+            "cap={cap}, len={}",
+            res.output.len()
+        );
+        assert!(
+            !res.output.contains("PLANTED"),
+            "cap={cap}: leaked big secret prefix in {:?}",
+            res.output
+        );
+        assert!(
+            res.output.contains("[RE") || res.output.contains(REDACTED),
+            "cap={cap}: expected redaction marker in {:?}",
+            res.output
+        );
+    }
+}

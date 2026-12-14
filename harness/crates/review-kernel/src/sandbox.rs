@@ -25,6 +25,7 @@ use crate::config::{
     DEFAULT_OUTPUT_BOUND, DEFAULT_SHELL_COMMAND_TIMEOUT, DEFAULT_SHELL_MAX_COMMAND_TIMEOUT,
 };
 use crate::git::{HardenedGit, is_executable};
+use crate::secrets::{Secrets, StreamEnd};
 
 /// Absolute path of the bubblewrap binary in production. Never looked up via `PATH`.
 pub const DEFAULT_BWRAP_PATH: &str = "/usr/bin/bwrap";
@@ -270,6 +271,7 @@ pub struct SandboxConfig {
     protected_scan_limit: usize,
     #[cfg(any(test, feature = "test-support"))]
     ipc_paths: Option<Vec<PathBuf>>,
+    secrets: Secrets,
 }
 
 impl SandboxConfig {
@@ -296,7 +298,13 @@ impl SandboxConfig {
             protected_scan_limit: DEFAULT_PROTECTED_SCAN_ENTRIES,
             #[cfg(any(test, feature = "test-support"))]
             ipc_paths: None,
+            secrets: Secrets::default(),
         }
+    }
+
+    pub fn with_secrets(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     pub fn with_timeouts(mut self, default_timeout: Duration, max_timeout: Duration) -> Self {
@@ -387,6 +395,7 @@ pub struct Sandbox {
     max_timeout: Duration,
     run_deadline: Option<Instant>,
     output_cap: usize,
+    secrets: Secrets,
     _staging: TempDir,
 }
 
@@ -571,6 +580,7 @@ impl Sandbox {
             max_timeout: config.max_timeout,
             run_deadline: config.run_deadline,
             output_cap: config.output_cap,
+            secrets: config.secrets,
             _staging: staging,
         };
         // The probe gets no more time than the run has left.
@@ -690,16 +700,40 @@ impl Sandbox {
         let raw_fd = reader.as_raw_fd();
         let pgid = i32::try_from(child.id()).unwrap_or(0);
         let deadline = Instant::now() + timeout;
+        let stream_cap = self.secrets.capture_read_cap(read_cap);
         let mut buf: Vec<u8> = Vec::new();
         let mut eof = false;
+        let mut hit_stream_cap = false;
         let mut chunk = [0u8; 4096];
 
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    drain_ready(&mut reader, raw_fd, &mut buf, read_cap, &mut eof, 256);
-                    let output = String::from_utf8_lossy(&buf).into_owned();
-                    return Ok(ShellResult::new(status.code(), output, false, timeout));
+                    drain_ready(
+                        &mut reader,
+                        raw_fd,
+                        &mut buf,
+                        stream_cap,
+                        &mut eof,
+                        &mut hit_stream_cap,
+                        256,
+                    );
+                    let stream_end = if hit_stream_cap {
+                        StreamEnd::Truncated
+                    } else if !eof || status.code().is_none() {
+                        StreamEnd::Incomplete
+                    } else {
+                        StreamEnd::Complete
+                    };
+                    let finalized = self
+                        .secrets
+                        .finalize_bounded_bytes(&buf, read_cap, stream_end);
+                    return Ok(ShellResult::new(
+                        status.code(),
+                        finalized.text,
+                        false,
+                        timeout,
+                    ));
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -712,11 +746,34 @@ impl Sandbox {
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                drain_ready(&mut reader, raw_fd, &mut buf, read_cap, &mut eof, 64);
+                drain_ready(
+                    &mut reader,
+                    raw_fd,
+                    &mut buf,
+                    stream_cap,
+                    &mut eof,
+                    &mut hit_stream_cap,
+                    64,
+                );
                 kill_process_tree(pgid, &mut child);
-                drain_ready(&mut reader, raw_fd, &mut buf, read_cap, &mut eof, 64);
-                let output = String::from_utf8_lossy(&buf).into_owned();
-                return Ok(ShellResult::new(None, output, true, timeout));
+                drain_ready(
+                    &mut reader,
+                    raw_fd,
+                    &mut buf,
+                    stream_cap,
+                    &mut eof,
+                    &mut hit_stream_cap,
+                    64,
+                );
+                let stream_end = if hit_stream_cap {
+                    StreamEnd::Truncated
+                } else {
+                    StreamEnd::Incomplete
+                };
+                let finalized = self
+                    .secrets
+                    .finalize_bounded_bytes(&buf, read_cap, stream_end);
+                return Ok(ShellResult::new(None, finalized.text, true, timeout));
             }
 
             if !eof {
@@ -737,7 +794,12 @@ impl Sandbox {
                     if pfd.revents & libc::POLLIN != 0 {
                         match reader.read(&mut chunk) {
                             Ok(0) => eof = true,
-                            Ok(n) => append_capped(&mut buf, &chunk[..n], read_cap),
+                            Ok(n) => append_capped(
+                                &mut buf,
+                                &chunk[..n],
+                                stream_cap,
+                                &mut hit_stream_cap,
+                            ),
                             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => eof = true,
                         }
@@ -822,6 +884,7 @@ fn drain_ready(
     buf: &mut Vec<u8>,
     cap: usize,
     eof: &mut bool,
+    hit_cap: &mut bool,
     max_reads: usize,
 ) {
     let mut chunk = [0u8; 4096];
@@ -847,7 +910,7 @@ fn drain_ready(
                 *eof = true;
                 break;
             }
-            Ok(n) => append_capped(buf, &chunk[..n], cap),
+            Ok(n) => append_capped(buf, &chunk[..n], cap, hit_cap),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 *eof = true;
@@ -870,12 +933,15 @@ fn budget_left(deadline: Option<Instant>) -> Result<Option<Duration>, SetupError
     Ok(Some(left))
 }
 
-fn append_capped(buf: &mut Vec<u8>, data: &[u8], cap: usize) {
-    if buf.len() >= cap {
-        return;
+fn append_capped(buf: &mut Vec<u8>, data: &[u8], cap: usize, hit_cap: &mut bool) {
+    let remaining = cap.saturating_sub(buf.len());
+    if data.len() > remaining {
+        *hit_cap = true;
     }
-    let take = (cap - buf.len()).min(data.len());
-    buf.extend_from_slice(&data[..take]);
+    let take = remaining.min(data.len());
+    if take > 0 {
+        buf.extend_from_slice(&data[..take]);
+    }
 }
 
 /// Rounds a time limit down to whole milliseconds, and up to at least one, so the limit that the
