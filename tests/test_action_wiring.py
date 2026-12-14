@@ -1039,6 +1039,179 @@ class TestActionWiring(unittest.TestCase):
             self.assertIn("collect-logs", res["skipped"])
             self.assertIn("upload-logs", res["skipped"])
 
+    def test_operator_config_file_wiring_opencode_warning_and_harness_modes(self) -> None:
+        """Issue #69: opencode warns in log + summary; harness passes base-staged file and fails on missing."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "wire69@example.com")
+            _git(repo, "config", "user.name", "Wire69")
+            (repo / "src").mkdir()
+            (repo / "src" / "app.ts").write_text("export function runApp() { return 1; }\n", encoding="utf-8")
+            op_rel = ".github/operator-review.yaml"
+            (repo / ".github").mkdir()
+            base_yaml = "version: 1\n# BASE_COMMIT_ONLY\n"
+            head_yaml = "version: 1\n# PR_HEAD_TAMPER\n"
+            (repo / op_rel).write_text(base_yaml, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: init with base operator config")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+
+            _git(repo, "checkout", "-q", "-b", "feat/wire69")
+            (repo / "src" / "app.ts").write_text("export function runApp() { return 2; }\n", encoding="utf-8")
+            (repo / op_rel).write_text(head_yaml, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: tamper operator config on head")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            event = {
+                "action": "opened",
+                "repository": {"full_name": "o/r"},
+                "pull_request": {
+                    "number": 69,
+                    "title": "feat: operator config wiring",
+                    "draft": False,
+                    "author_association": "OWNER",
+                    "additions": 1,
+                    "deletions": 1,
+                    "changed_files": 1,
+                    "user": {"type": "User"},
+                    "labels": [{"name": "feature"}, {"name": "two-way-door"}],
+                    "base": {"ref": "main", "sha": base_sha},
+                    "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                },
+            }
+
+            # 1. Under engine: opencode, operator-config-file emits warning in job log + step summary.
+            stub_bin_oc = tmp / "bin-oc"
+            _make_stub_bin(stub_bin_oc, tmp / "state-oc", opencode_fail=False)
+            runner_temp_oc = tmp / "rt-oc"
+            runner_temp_oc.mkdir()
+            res_oc = _run_composite_action(
+                self.action_doc,
+                repo=repo,
+                event_data=event,
+                runner_temp=runner_temp_oc,
+                stub_bin=stub_bin_oc,
+                input_overrides={"engine": "opencode", "operator-config-file": op_rel},
+            )
+            self.assertEqual(res_oc["job_status"], "success", msg=str(res_oc["step_logs"]))
+            warn_stderr = res_oc["step_logs"]["engine-warnings"]["stderr"]
+            self.assertIn("::warning::", warn_stderr)
+            self.assertIn("operator-config-file", warn_stderr)
+            summary_oc = (runner_temp_oc / "step-summary.md").read_text(encoding="utf-8")
+            self.assertIn("operator-config-file", summary_oc)
+            self.assertIn("harness-run", res_oc["skipped"])
+
+            # 2. Under engine: harness with valid base file: no warning, passes base-staged --operator-config.
+            action_copy = tmp / "action-copy"
+            for sub in ("bytemark", "scripts", "workflows", "agents", "skills", "schemas", "opencode-plugins"):
+                shutil.copytree(REPO_ROOT / sub, action_copy / sub)
+            shutil.copy2(ACTION_YML, action_copy / "action.yml")
+
+            launch_log = tmp / "harness-launches.jsonl"
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            tag = "harness-v0.1.0"
+            stub_harness_bytes = (
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
+                "out_dir.mkdir(parents=True, exist_ok=True)\n"
+                'res = {"schema_version": 1, "shell": {"state": "on"}, "merge_risk": 2, "max_severity": "low", '
+                '"verdict": "MERGE_WITH_NOTES", '
+                '"blast_radius": {"reach": "local", "safety_fact": "Checked.", "proof_step": 4, "proven": True}, '
+                '"risk_breakdown": {"blast_radius": 1, "finding_severity": 1, "reversibility": 1, "verification": 1, "scope_alignment": 1}, '
+                '"findings": [{"id": "F1", "severity": "low", "confidence": "high", "file": "src/app.ts", "line": 1, "title": "Note", "summary": "Ok."}], '
+                '"resolved_findings": [], "cleared": ["App"], "not_checked": []}\n'
+                "(out_dir / 'result.json').write_text(json.dumps(res), encoding='utf-8')\n"
+                "(out_dir / 'review-body.md').write_text('## Summary\\nHarness ok.\\n', encoding='utf-8')\n"
+            ).encode("utf-8")
+            (action_copy / "bytemark" / "harness-pin.json").write_text(
+                json.dumps(
+                    {
+                        "version": "0.1.0",
+                        "tag": tag,
+                        "targets": {
+                            target_key: {"asset": asset_name, "sha256": hashlib.sha256(stub_harness_bytes).hexdigest()}
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    if self.path == f"/{tag}/{asset_name}":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(stub_harness_bytes)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    pass
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                stub_bin_h = tmp / "bin-h"
+                _make_stub_bin(stub_bin_h, tmp / "state-h", opencode_fail=False)
+                runner_temp_h = tmp / "rt-h"
+                runner_temp_h.mkdir()
+                res_h = _run_composite_action(
+                    self.action_doc,
+                    repo=repo,
+                    event_data=event,
+                    runner_temp=runner_temp_h,
+                    stub_bin=stub_bin_h,
+                    input_overrides={"engine": "harness", "operator-config-file": op_rel},
+                    extra_env={harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}"},
+                    action_path=action_copy,
+                )
+
+                self.assertEqual(res_h["job_status"], "success", msg=str(res_h["step_logs"]))
+                self.assertEqual(res_h["step_logs"]["engine-warnings"]["stderr"], "")
+                launches = [json.loads(line) for line in launch_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(launches), 1)
+                self.assertIn("--operator-config", launches[0])
+                staged_file = Path(launches[0][launches[0].index("--operator-config") + 1])
+                self.assertEqual(staged_file.read_text(encoding="utf-8"), base_yaml)
+
+                # 3. Under engine: harness with missing operator-config-file: fails before launch, skips post.
+                runner_temp_miss = tmp / "rt-miss"
+                runner_temp_miss.mkdir()
+                res_miss = _run_composite_action(
+                    self.action_doc,
+                    repo=repo,
+                    event_data=event,
+                    runner_temp=runner_temp_miss,
+                    stub_bin=stub_bin_h,
+                    input_overrides={"engine": "harness", "operator-config-file": ".github/no-such-file.yaml"},
+                    extra_env={harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}"},
+                    action_path=action_copy,
+                )
+                self.assertEqual(res_miss["job_status"], "failure")
+                self.assertIn("post", res_miss["skipped"])
+                miss_err = res_miss["step_logs"]["harness-run"]["stderr"]
+                self.assertIn("operator-config-file", miss_err)
+                self.assertIn(".github/no-such-file.yaml", miss_err)
+                # Still only 1 launch total (missing file never launched the binary).
+                launches_after = [
+                    json.loads(line) for line in launch_log.read_text(encoding="utf-8").splitlines() if line.strip()
+                ]
+                self.assertEqual(len(launches_after), 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

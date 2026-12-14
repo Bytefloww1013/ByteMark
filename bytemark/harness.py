@@ -7,7 +7,9 @@ import hmac
 import json
 import os
 import platform
+import posixpath
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -15,6 +17,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -33,6 +36,14 @@ DOWNLOAD_CHUNK_BYTES = 1 << 16
 DOWNLOAD_TIMEOUT_SECONDS = 120
 MAX_DOWNLOAD_REDIRECTS = 5
 MAX_HARNESS_BINARY_BYTES = 128 * 1024 * 1024
+MAX_OPERATOR_CONFIG_BYTES = 16 * 1024
+MAX_DECLARATIVE_BYTES = 128 * 1024
+MAX_OPERATOR_COMPANIONS = 32
+MAX_EXTERNAL_COMPANION_UP_DEPTH = 8
+MAX_SYMLINK_HOPS = 40
+YAML_MAX_DEPTH = 16
+YAML_MAX_NODES = 1500
+OPERATOR_LOAD_KINDS: frozenset[str] = frozenset({"catalog", "rules", "profile", "skill"})
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 TRUSTED_RELEASE_HOSTS: frozenset[str] = frozenset(
     {
@@ -123,8 +134,10 @@ OPENCODE_ONLY_INPUTS: dict[str, tuple[str, str]] = {
     "trust-pr-opencode-config": ("INPUT_TRUST_PR_OPENCODE_CONFIG", "false"),
 }
 
-# Harness-only inputs (class c): empty in #68; populated when operator-config-file lands (#69).
-HARNESS_ONLY_INPUTS: dict[str, tuple[str, str]] = {}
+# Harness-only inputs (class c): input name -> (env var name, action.yml default).
+HARNESS_ONLY_INPUTS: dict[str, tuple[str, str]] = {
+    "operator-config-file": ("INPUT_OPERATOR_CONFIG_FILE", ""),
+}
 
 # Provider origins for action-inputs model chains.
 # Built-in opencode/opencode-go entries omit credential-env so free opencode rows stay keyless
@@ -428,17 +441,24 @@ def _download_file(
                         f"Refusing harness download from {url}: Content-Length {declared} exceeds limit of {max_bytes} bytes."
                     )
             total = 0
-            with open(dest, "wb") as fh:
-                while True:
-                    chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise HarnessError(
-                            f"Aborted harness download from {url}: response exceeded limit of {max_bytes} bytes."
-                        )
-                    fh.write(chunk)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(dest), flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fd = -1
+                    while True:
+                        chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise HarnessError(
+                                f"Aborted harness download from {url}: response exceeded limit of {max_bytes} bytes."
+                            )
+                        fh.write(chunk)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
     except HarnessError:
         dest.unlink(missing_ok=True)
         raise
@@ -543,6 +563,46 @@ def _strip_effort(model_id: str) -> str:
     return model_id.split("#", 1)[0]
 
 
+def _write_text_nofollow(path: Path, text: str, *, mode: int = 0o600) -> None:
+    """Write UTF-8 `text` to `path` safely, refusing symlinks, FIFOs/non-regular files, and hard links."""
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:  # quiet-ok: absent target file is safe to create freshly
+        st = None
+    except OSError as exc:
+        raise HarnessError(f"Refusing to write '{path}': {exc}") from exc
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise HarnessError(f"Refusing to write symlink '{path}'.")
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(f"Refusing to write non-regular file '{path}'.")
+        if st.st_nlink > 1:
+            raise HarnessError(f"Refusing to write multiply linked file '{path}'.")
+
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    created_tmp = False
+    try:
+        fd = os.open(str(tmp_path), flags, mode)
+        created_tmp = True
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+        os.replace(str(tmp_path), str(path))
+        created_tmp = False
+    except OSError as exc:
+        raise HarnessError(f"Refusing to write '{path}': {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if created_tmp:
+            try:
+                os.unlink(str(tmp_path))
+            except FileNotFoundError:  # quiet-ok: temp file was already removed
+                pass
+
+
 def write_action_inputs(
     dest_dir: str | Path,
     *,
@@ -603,7 +663,7 @@ def write_action_inputs(
             cat_lines.append(f"    origin: {_yaml_str(origin)}")
             cat_lines.append(f"    credential-env: {_yaml_str(cred_env)}")
         cat_lines.append("")
-        catalog_path.write_text("\n".join(cat_lines), encoding="utf-8")
+        _write_text_nofollow(catalog_path, "\n".join(cat_lines))
 
     lines: list[str] = ["version: 1"]
 
@@ -649,7 +709,7 @@ def write_action_inputs(
 
     lines.append("")
     inputs_path = out_dir / "action-inputs.yaml"
-    inputs_path.write_text("\n".join(lines), encoding="utf-8")
+    _write_text_nofollow(inputs_path, "\n".join(lines))
     return inputs_path, catalog_path
 
 
@@ -768,6 +828,1663 @@ def _harness_subprocess_env(source: Mapping[str, str], *, pass_github_token: boo
     return sub_env
 
 
+def _path_within(candidate: str, root: str) -> str | None:
+    """If `candidate` is equal to or inside `root`, return the relative path, else None."""
+    if candidate == root:
+        return "."
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    if candidate.startswith(prefix):
+        return candidate[len(prefix) :]
+    return None
+
+
+def _resolve_outside_repo(
+    candidate: str | Path,
+    *,
+    repo_root: str | Path,
+    raw_path: str,
+    label: str = "staging directory",
+    allow_final_symlink: bool = False,
+) -> Path:
+    """Walk `candidate` in POSIX component order, resolving symlinks before `..`, and reject any step inside `repo_root`."""
+    candidate_str = str(candidate)
+    if not candidate_str or "\x00" in candidate_str:
+        raise HarnessError(
+            f"Unsafe {label} for operator-config-file '{raw_path}': path {candidate_str!r} is empty or contains NUL."
+        )
+
+    repo_abs = os.path.abspath(str(repo_root))
+    repo_real = os.path.realpath(repo_abs)
+
+    def _reject_if_in_repo(path_str: str) -> None:
+        if _path_within(path_str, repo_real) is not None or _path_within(path_str, repo_abs) is not None:
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': "
+                f"'{candidate}' resolves inside repository workspace '{repo_root}'."
+            )
+
+    if os.path.isabs(candidate_str):
+        cur = os.sep
+        queue: deque[str] = deque(part for part in candidate_str.split(os.sep) if part)
+    else:
+        cur = os.path.realpath(os.getcwd())
+        _reject_if_in_repo(cur)
+        queue = deque(part for part in candidate_str.split(os.sep) if part)
+
+    _reject_if_in_repo(cur)
+    missing_started = False
+    hops = 0
+
+    while queue:
+        part = queue.popleft()
+        if part == ".":
+            if not missing_started and queue:
+                try:
+                    st = os.lstat(cur)
+                except OSError as exc:
+                    raise HarnessError(
+                        f"Unsafe {label} for operator-config-file '{raw_path}': could not inspect '{cur}': {exc}"
+                    ) from exc
+                if not stat.S_ISDIR(st.st_mode):
+                    raise HarnessError(
+                        f"Unsafe {label} for operator-config-file '{raw_path}': '{cur}' is not a directory."
+                    )
+            continue
+
+        if part == "..":
+            if missing_started:
+                raise HarnessError(
+                    f"Unsafe {label} for operator-config-file '{raw_path}': "
+                    f"'{candidate}' traverses '..' through non-existent path '{cur}'."
+                )
+            try:
+                st = os.lstat(cur)
+            except OSError as exc:
+                raise HarnessError(
+                    f"Unsafe {label} for operator-config-file '{raw_path}': could not inspect '{cur}': {exc}"
+                ) from exc
+            if not stat.S_ISDIR(st.st_mode):
+                raise HarnessError(
+                    f"Unsafe {label} for operator-config-file '{raw_path}': "
+                    f"'{candidate}' traverses '..' through non-directory '{cur}'."
+                )
+            cur = os.path.dirname(cur) or os.sep
+            _reject_if_in_repo(cur)
+            continue
+
+        if missing_started:
+            cur = os.path.join(cur, part)
+            _reject_if_in_repo(cur)
+            continue
+
+        try:
+            parent_st = os.lstat(cur)
+        except OSError as exc:
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': could not inspect '{cur}': {exc}"
+            ) from exc
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': "
+                f"intermediate component '{cur}' is not a directory."
+            )
+
+        next_path = os.path.join(cur, part)
+        try:
+            st = os.lstat(next_path)
+        except FileNotFoundError:  # quiet-ok: leaf components of a not-yet-created path are expected to be absent
+            missing_started = True
+            cur = next_path
+            _reject_if_in_repo(cur)
+            continue
+        except OSError as exc:
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': could not inspect '{next_path}': {exc}"
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            if not queue and not allow_final_symlink:
+                raise HarnessError(
+                    f"Unsafe {label} for operator-config-file '{raw_path}': '{candidate}' must not be a symlink."
+                )
+            hops += 1
+            if hops > MAX_SYMLINK_HOPS:
+                raise HarnessError(
+                    f"Unsafe {label} for operator-config-file '{raw_path}': "
+                    f"'{candidate}' exceeded maximum symlink depth ({MAX_SYMLINK_HOPS})."
+                )
+            try:
+                target = os.readlink(next_path)
+            except OSError as exc:
+                raise HarnessError(
+                    f"Unsafe {label} for operator-config-file '{raw_path}': could not read symlink '{next_path}': {exc}"
+                ) from exc
+            target_parts = [seg for seg in target.split(os.sep) if seg]
+            if os.path.isabs(target):
+                cur = os.sep
+            for seg in reversed(target_parts):
+                queue.appendleft(seg)
+            _reject_if_in_repo(cur)
+            continue
+
+        cur = next_path
+        _reject_if_in_repo(cur)
+        if queue and not stat.S_ISDIR(st.st_mode):
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': "
+                f"intermediate component '{cur}' is not a directory."
+            )
+
+    _reject_if_in_repo(cur)
+    return Path(cur)
+
+
+def _validate_stage_parent_outside_repo(
+    candidate: str | Path,
+    *,
+    repo_root: str | Path,
+    raw_path: str,
+) -> Path:
+    """Ensure `candidate` and every prefix/symlink along it resolve strictly outside `repo_root`."""
+    return _resolve_outside_repo(
+        candidate,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        label="staging directory",
+        allow_final_symlink=False,
+    )
+
+
+def _validate_run_output_tree(
+    candidate: str | Path,
+    *,
+    repo_root: str | Path,
+    raw_path: str,
+) -> tuple[Path, Path]:
+    """Validate `candidate` and every writable directory/file descendant under it outside `repo_root`."""
+    validated_root = _validate_stage_parent_outside_repo(candidate, repo_root=repo_root, raw_path=raw_path)
+    dir_specs = (
+        (validated_root, "output directory"),
+        (validated_root / "bin", "binary output directory"),
+        (validated_root / "config", "staging directory"),
+        (validated_root / "out", "harness output directory"),
+    )
+    validated_stage = validated_root / "config"
+    for dir_path, label in dir_specs:
+        resolved = _resolve_outside_repo(
+            dir_path,
+            repo_root=repo_root,
+            raw_path=raw_path,
+            label=label,
+            allow_final_symlink=False,
+        )
+        if resolved.exists() and not resolved.is_dir():
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': '{dir_path}' is not a directory."
+            )
+        if label == "staging directory":
+            validated_stage = resolved
+
+    file_specs = (
+        (validated_stage / "action-inputs.yaml", "generated action-inputs file"),
+        (validated_stage / "action-inputs-catalog.yaml", "generated action-inputs catalog file"),
+        (validated_root / "attempt-summary.md", "attempt summary file"),
+        (validated_root / "harness.err", "harness stderr log file"),
+        (validated_root / "out" / "result.json", "harness result file"),
+        (validated_root / "out" / "review-body.md", "harness review body file"),
+    )
+    for file_path, label in file_specs:
+        resolved_file = _resolve_outside_repo(
+            file_path,
+            repo_root=repo_root,
+            raw_path=raw_path,
+            label=label,
+            allow_final_symlink=False,
+        )
+        try:
+            st = os.lstat(str(resolved_file))
+        except FileNotFoundError:  # quiet-ok: absent output destination is safe
+            continue
+        except OSError as exc:
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': cannot inspect '{file_path}': {exc}"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': '{file_path}' is not a regular file."
+            )
+        if st.st_nlink > 1:
+            raise HarnessError(
+                f"Unsafe {label} for operator-config-file '{raw_path}': '{file_path}' is multiply linked."
+            )
+    return validated_root, validated_stage
+
+
+def _create_private_stage_dir(
+    stage_dir: str | Path,
+    *,
+    repo_root: str | Path,
+    raw_path: str,
+) -> Path:
+    """Validate `stage_dir` is outside `repo_root` and create a fresh `0o700` staging directory inside it."""
+    validated_stage = _validate_stage_parent_outside_repo(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    os.makedirs(validated_stage, exist_ok=True)
+    validated_stage = _validate_stage_parent_outside_repo(validated_stage, repo_root=repo_root, raw_path=raw_path)
+    private_dir = Path(tempfile.mkdtemp(prefix="bytemark-opcfg-", dir=str(validated_stage)))
+    os.chmod(private_dir, 0o700)
+    return _validate_stage_parent_outside_repo(private_dir, repo_root=repo_root, raw_path=raw_path)
+
+
+def _write_staged_file_exclusive(private_dir: Path, rel_posix: str, data: bytes) -> Path:
+    """Create intermediate directories and write `data` exclusively at `0o600` inside `private_dir`."""
+    segments = [seg for seg in rel_posix.split("/") if seg != "."]
+    if not segments or any(seg in ("", "..") for seg in segments):
+        raise HarnessError(f"Invalid staged relative path '{rel_posix}'.")
+
+    cur = private_dir
+    for seg in segments[:-1]:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise HarnessError(f"Unsafe symlink encountered in private staging directory: '{cur}'.")
+        if not cur.exists():
+            os.mkdir(cur, 0o700)
+            os.chmod(cur, 0o700)
+        elif not cur.is_dir():
+            raise HarnessError(f"Non-directory encountered in private staging directory: '{cur}'.")
+
+    target = cur / segments[-1]
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return target
+
+
+class _YamlSubsetError(ValueError):
+    """Raised when operator YAML or Markdown front matter uses malformed or unsupported syntax."""
+
+
+_BLOCK_SCALAR_HEADER_RE = re.compile(r"^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:[ \t]+(?:#.*)?|[ \t]*)$")
+_YAML_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+}
+
+
+class _YamlSubsetParser:
+    """Fail-closed bounded YAML 1.2 subset parser (stdlib-only) matching the harness loader's trust boundary.
+
+    Supports block mappings/sequences, flow mappings/sequences, single/double-quoted scalars, plain scalars,
+    literal/folded block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`), comments, and optional single-document
+    `---`/`...` markers. Fails closed on anchors, aliases, merge keys, tags, complex keys, directives,
+    duplicate keys, multi-document streams, tabs in indentation, unclosed delimiters, or budget overflow.
+    """
+
+    def __init__(self, text: str) -> None:
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        self._lines = normalized.split("\n")
+        self._idx = 0
+        self._nodes = 0
+
+    def _bump_node(self) -> None:
+        self._nodes += 1
+        if self._nodes > YAML_MAX_NODES:
+            raise _YamlSubsetError(f"YAML parse budget exceeded (more than {YAML_MAX_NODES} nodes).")
+
+    @staticmethod
+    def _line_indent(line: str, line_no: int) -> int:
+        indent = 0
+        for ch in line:
+            if ch == " ":
+                indent += 1
+            elif ch == "\t":
+                raise _YamlSubsetError(f"Tab indentation is not allowed in YAML (line {line_no}).")
+            else:
+                break
+        return indent
+
+    @staticmethod
+    def _is_doc_marker(stripped: str, marker: str) -> bool:
+        if stripped == marker:
+            return True
+        if stripped.startswith(marker) and len(stripped) > len(marker) and stripped[len(marker)] in (" ", "\t"):
+            rest = stripped[len(marker) :].lstrip(" \t")
+            return not rest or rest.startswith("#")
+        return False
+
+    @staticmethod
+    def _check_forbidden_prefix(content: str, line_no: int) -> None:
+        if not content:
+            return
+        first = content[0]
+        if first in ("&", "*", "!", "%", "@", "`"):
+            raise _YamlSubsetError(f"Unsupported YAML syntax '{first}' at line {line_no}.")
+        if first == "?" and (len(content) == 1 or content[1] in (" ", "\t")):
+            raise _YamlSubsetError(f"Unsupported complex YAML mapping key '?' at line {line_no}.")
+
+    @staticmethod
+    def _strip_comment(text: str) -> str:
+        """Strip a YAML `# ...` comment from a plain (unquoted) scalar."""
+        for idx, ch in enumerate(text):
+            if ch == "#" and (idx == 0 or text[idx - 1] in (" ", "\t")):
+                return text[:idx].rstrip(" \t")
+        return text.rstrip(" \t")
+
+    @staticmethod
+    def _find_block_colon(content: str) -> int | None:
+        if not content or content[0] in ("{", "["):
+            return None
+        in_single = False
+        in_double = False
+        escaped = False
+        idx = 0
+        n = len(content)
+        while idx < n:
+            ch = content[idx]
+            if in_double:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+            elif in_single:
+                if ch == "'":
+                    if idx + 1 < n and content[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    in_single = False
+            else:
+                if ch == '"':
+                    in_double = True
+                elif ch == "'":
+                    in_single = True
+                elif ch == "#" and (idx == 0 or content[idx - 1] in (" ", "\t")):
+                    return None
+                elif ch == ":" and (idx + 1 == n or content[idx + 1] in (" ", "\t")):
+                    return idx
+            idx += 1
+        return None
+
+    def _skip_blanks_and_comments(self) -> None:
+        while self._idx < len(self._lines):
+            line = self._lines[self._idx]
+            stripped = line.lstrip(" \t")
+            if not stripped:
+                self._idx += 1
+                continue
+            if stripped.startswith("#"):
+                self._idx += 1
+                continue
+            break
+
+    @staticmethod
+    def _decode_double_quoted_at(text: str, pos: int, line_no: int) -> tuple[str, int]:
+        assert text[pos] == '"'
+        pos += 1
+        out: list[str] = []
+        n = len(text)
+        while pos < n:
+            ch = text[pos]
+            if ch == '"':
+                return "".join(out), pos + 1
+            if ch == "\\":
+                pos += 1
+                if pos >= n:
+                    raise _YamlSubsetError(f"Unterminated escape in double-quoted string at line {line_no}.")
+                esc = text[pos]
+                if esc in ("\n", "\r"):
+                    raise _YamlSubsetError(f"Multiline double-quoted scalars are not supported at line {line_no}.")
+                if esc in _YAML_ESCAPES:
+                    out.append(_YAML_ESCAPES[esc])
+                    pos += 1
+                elif esc in ("x", "u", "U"):
+                    width = {"x": 2, "u": 4, "U": 8}[esc]
+                    hex_part = text[pos + 1 : pos + 1 + width]
+                    if len(hex_part) != width or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        raise _YamlSubsetError(f"Invalid \\{esc} escape in double-quoted string at line {line_no}.")
+                    code_point = int(hex_part, 16)
+                    if 0xD800 <= code_point <= 0xDFFF or code_point > 0x10FFFF:
+                        raise _YamlSubsetError(f"Invalid Unicode scalar in escape at line {line_no}.")
+                    out.append(chr(code_point))
+                    pos += 1 + width
+                else:
+                    raise _YamlSubsetError(f"Unsupported escape '\\{esc}' in double-quoted string at line {line_no}.")
+                continue
+            if ch in ("\n", "\r"):
+                raise _YamlSubsetError(f"Multiline double-quoted scalars are not supported at line {line_no}.")
+            out.append(ch)
+            pos += 1
+        raise _YamlSubsetError(f"Unterminated double-quoted string at line {line_no}.")
+
+    @staticmethod
+    def _decode_single_quoted_at(text: str, pos: int, line_no: int) -> tuple[str, int]:
+        assert text[pos] == "'"
+        pos += 1
+        out: list[str] = []
+        n = len(text)
+        while pos < n:
+            ch = text[pos]
+            if ch == "'":
+                if pos + 1 < n and text[pos + 1] == "'":
+                    out.append("'")
+                    pos += 2
+                    continue
+                return "".join(out), pos + 1
+            if ch in ("\n", "\r"):
+                raise _YamlSubsetError(f"Multiline single-quoted scalars are not supported at line {line_no}.")
+            out.append(ch)
+            pos += 1
+        raise _YamlSubsetError(f"Unterminated single-quoted string at line {line_no}.")
+
+    def _parse_scalar_token(
+        self, raw: str, line_no: int, *, is_key: bool = False, in_flow: bool = False
+    ) -> Any:
+        self._bump_node()
+        text = raw.strip(" \t")
+        if not text:
+            return None
+        self._check_forbidden_prefix(text, line_no)
+        if text[0] == '"':
+            val, end = self._decode_double_quoted_at(text, 0, line_no)
+            tail = text[end:].lstrip(" \t")
+            if tail and not tail.startswith("#"):
+                raise _YamlSubsetError(f"Unexpected trailing characters after double-quoted scalar at line {line_no}.")
+            return val
+        if text[0] == "'":
+            val, end = self._decode_single_quoted_at(text, 0, line_no)
+            tail = text[end:].lstrip(" \t")
+            if tail and not tail.startswith("#"):
+                raise _YamlSubsetError(f"Unexpected trailing characters after single-quoted scalar at line {line_no}.")
+            return val
+        plain = self._strip_comment(text)
+        if not plain:
+            return None
+        self._check_forbidden_prefix(plain, line_no)
+        if plain[0] in (",", "]", "}", "|", ">"):
+            raise _YamlSubsetError(f"Unexpected YAML indicator '{plain[0]}' in plain scalar at line {line_no}.")
+        if plain == "-" or plain.startswith(("- ", "-\t")):
+            raise _YamlSubsetError(f"Invalid plain scalar starting with '-' at line {line_no}.")
+        if ": " in plain or ":\t" in plain or plain.endswith(":"):
+            raise _YamlSubsetError(f"Invalid mapping indicator ':' in plain scalar at line {line_no}.")
+        if " #" in plain or "\t#" in plain:
+            raise _YamlSubsetError(f"Invalid comment marker '#' in plain scalar at line {line_no}.")
+        if in_flow and any(ch in plain for ch in (",", "[", "]", "{", "}")):
+            raise _YamlSubsetError(f"Unexpected flow indicator in plain scalar at line {line_no}.")
+        if any(ch in plain for ch in ("\x00",)):
+            raise _YamlSubsetError(f"NUL byte is not allowed in YAML scalar at line {line_no}.")
+        if not is_key:
+            if plain in ("null", "~"):
+                return None
+            if plain == "true":
+                return True
+            if plain == "false":
+                return False
+        return plain
+
+    def _parse_block_scalar(self, parent_indent: int, header: str, line_no: int) -> str:
+        self._bump_node()
+        match = _BLOCK_SCALAR_HEADER_RE.match(header)
+        if match is None:
+            raise _YamlSubsetError(f"Invalid block scalar header {header!r} at line {line_no}.")
+        style = match.group(1)
+        chomp = match.group(2) or match.group(5) or "clip"
+        indent_digit = match.group(3) or match.group(4)
+        explicit_indent = int(indent_digit) if indent_digit else None
+
+        content_indent: int | None = (parent_indent + explicit_indent) if explicit_indent is not None else None
+        raw_lines: list[tuple[bool, str]] = []  # (is_blank, text_after_indent_or_spaces)
+        pending_blanks: list[str] = []
+
+        while self._idx < len(self._lines):
+            line = self._lines[self._idx]
+            if not line or line.strip(" ") == "":
+                pending_blanks.append(line)
+                self._idx += 1
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if content_indent is None:
+                if indent <= parent_indent:
+                    break
+                content_indent = indent
+            if indent < content_indent:
+                break
+            for blank in pending_blanks:
+                if len(blank) > content_indent:
+                    raw_lines.append((False, blank[content_indent:]))
+                else:
+                    raw_lines.append((True, ""))
+            pending_blanks.clear()
+            raw_lines.append((False, line[content_indent:]))
+            self._idx += 1
+
+        if style == "|":
+            body = "\n".join(text for _is_blank, text in raw_lines)
+        else:
+            # YAML 1.2 folded scalar (`>`): fold single newlines between non-blank, non-more-indented lines into spaces.
+            parts: list[str] = []
+            prev_indented = False
+            pending_empty_count = 0
+            for idx_item, (is_blank, text) in enumerate(raw_lines):
+                if is_blank:
+                    pending_empty_count += 1
+                    continue
+                is_more_indented = text.startswith((" ", "\t"))
+                if not parts:
+                    if pending_empty_count:
+                        parts.append("\n" * pending_empty_count)
+                elif pending_empty_count > 0:
+                    if prev_indented or is_more_indented:
+                        parts.append("\n" * (pending_empty_count + 1))
+                    else:
+                        parts.append("\n" * pending_empty_count)
+                else:
+                    if prev_indented or is_more_indented:
+                        parts.append("\n")
+                    else:
+                        parts.append(" ")
+                parts.append(text)
+                prev_indented = is_more_indented
+                pending_empty_count = 0
+                _ = idx_item
+            body = "".join(parts)
+
+        if not raw_lines:
+            if chomp == "+":
+                return "\n" * len(pending_blanks)
+            return ""
+        if chomp == "-":
+            return body
+        if chomp == "+":
+            return body + "\n" + ("\n" * len(pending_blanks))
+        return body + "\n"
+
+    def _parse_flow_from_current(self, start_col: int, depth: int) -> Any:
+        """Parse a flow mapping/sequence starting at `(self._idx, start_col)` across one or more lines."""
+        start_line = self._idx
+        tail_lines = [self._lines[start_line][start_col:], *self._lines[start_line + 1 :]]
+        buf = "\n".join(tail_lines)
+        n = len(buf)
+        pos = 0
+
+        def _line_no_at(offset: int) -> int:
+            return start_line + 1 + buf.count("\n", 0, offset)
+
+        def _skip_ws_and_comments(offset: int) -> int:
+            while offset < n:
+                ch = buf[offset]
+                if ch in (" ", "\t", "\n"):
+                    offset += 1
+                    continue
+                if ch == "#":
+                    nl = buf.find("\n", offset)
+                    offset = n if nl == -1 else nl + 1
+                    continue
+                break
+            return offset
+
+        def _parse_flow_value(offset: int, cur_depth: int, *, is_key: bool = False) -> tuple[Any, int]:
+            if cur_depth > YAML_MAX_DEPTH:
+                raise _YamlSubsetError(f"YAML parse budget exceeded (depth > {YAML_MAX_DEPTH}).")
+            offset = _skip_ws_and_comments(offset)
+            line_no = _line_no_at(offset)
+            if offset >= n:
+                raise _YamlSubsetError(f"Unexpected end of input in YAML flow collection at line {line_no}.")
+            ch = buf[offset]
+            if ch == "{":
+                return _parse_flow_map(offset, cur_depth + 1)
+            if ch == "[":
+                return _parse_flow_seq(offset, cur_depth + 1)
+            if ch == '"':
+                self._bump_node()
+                val, end = self._decode_double_quoted_at(buf, offset, line_no)
+                return val, end
+            if ch == "'":
+                self._bump_node()
+                val, end = self._decode_single_quoted_at(buf, offset, line_no)
+                return val, end
+            if ch in ("&", "*", "!", "%", "@", "`", "|", ">"):
+                raise _YamlSubsetError(f"Unsupported YAML syntax '{ch}' in flow collection at line {line_no}.")
+            if ch == "?" and (offset + 1 == n or buf[offset + 1] in (" ", "\t", "\n", ",", "}", "]")):
+                raise _YamlSubsetError(f"Unsupported complex YAML key '?' in flow collection at line {line_no}.")
+
+            start = offset
+            while offset < n:
+                c = buf[offset]
+                if c in (",", "]", "}", "{", "["):
+                    break
+                if c == "\n":
+                    break
+                if c == "#" and offset > start and buf[offset - 1] in (" ", "\t"):
+                    break
+                if c == ":" and (offset + 1 == n or buf[offset + 1] in (" ", "\t", "\n", ",", "]", "}")):
+                    break
+                offset += 1
+            raw = buf[start:offset].strip(" \t")
+            if not raw:
+                raise _YamlSubsetError(f"Expected value in YAML flow collection at line {line_no}.")
+            return self._parse_scalar_token(raw, line_no, is_key=is_key, in_flow=True), offset
+
+        def _parse_flow_seq(offset: int, cur_depth: int) -> tuple[list[Any], int]:
+            self._bump_node()
+            assert buf[offset] == "["
+            offset += 1
+            items: list[Any] = []
+            while True:
+                offset = _skip_ws_and_comments(offset)
+                if offset >= n:
+                    raise _YamlSubsetError(f"Unterminated YAML flow sequence starting at line {start_line + 1}.")
+                if buf[offset] == "]":
+                    return items, offset + 1
+                val, offset = _parse_flow_value(offset, cur_depth)
+                items.append(val)
+                offset = _skip_ws_and_comments(offset)
+                if offset >= n:
+                    raise _YamlSubsetError(f"Unterminated YAML flow sequence starting at line {start_line + 1}.")
+                if buf[offset] == ",":
+                    offset += 1
+                    continue
+                if buf[offset] == "]":
+                    return items, offset + 1
+                raise _YamlSubsetError(
+                    f"Expected ',' or ']' in YAML flow sequence at line {_line_no_at(offset)}."
+                )
+
+        def _parse_flow_map(offset: int, cur_depth: int) -> tuple[dict[Any, Any], int]:
+            self._bump_node()
+            assert buf[offset] == "{"
+            offset += 1
+            mapping: dict[Any, Any] = {}
+            while True:
+                offset = _skip_ws_and_comments(offset)
+                if offset >= n:
+                    raise _YamlSubsetError(f"Unterminated YAML flow mapping starting at line {start_line + 1}.")
+                if buf[offset] == "}":
+                    return mapping, offset + 1
+                key, offset = _parse_flow_value(offset, cur_depth, is_key=True)
+                if key == "<<":
+                    raise _YamlSubsetError(f"Unsupported YAML merge key '<<' at line {_line_no_at(offset)}.")
+                if not isinstance(key, str) or not key:
+                    raise _YamlSubsetError(f"YAML mapping key must be a non-empty string at line {_line_no_at(offset)}.")
+                offset = _skip_ws_and_comments(offset)
+                if offset >= n or buf[offset] != ":":
+                    raise _YamlSubsetError(f"Expected ':' after flow mapping key at line {_line_no_at(offset)}.")
+                offset += 1
+                offset = _skip_ws_and_comments(offset)
+                if offset < n and buf[offset] in (",", "}"):
+                    val: Any = None
+                else:
+                    val, offset = _parse_flow_value(offset, cur_depth)
+                if key in mapping:
+                    raise _YamlSubsetError(f"Duplicate YAML mapping key {key!r} at line {_line_no_at(offset)}.")
+                mapping[key] = val
+                offset = _skip_ws_and_comments(offset)
+                if offset >= n:
+                    raise _YamlSubsetError(f"Unterminated YAML flow mapping starting at line {start_line + 1}.")
+                if buf[offset] == ",":
+                    offset += 1
+                    continue
+                if buf[offset] == "}":
+                    return mapping, offset + 1
+                raise _YamlSubsetError(
+                    f"Expected ',' or '}}' in YAML flow mapping at line {_line_no_at(offset)}."
+                )
+
+        val, end_pos = _parse_flow_value(pos, depth)
+        consumed_newlines = buf.count("\n", 0, end_pos)
+        nl_after = buf.find("\n", end_pos)
+        trailing = buf[end_pos : n if nl_after == -1 else nl_after].strip(" \t")
+        if trailing and not trailing.startswith("#"):
+            raise _YamlSubsetError(
+                f"Unexpected trailing content after YAML flow collection at line {start_line + 1 + consumed_newlines}."
+            )
+        self._idx = start_line + consumed_newlines + 1
+        return val
+
+    def _parse_value_after_colon(
+        self,
+        rest: str,
+        *,
+        val_col: int,
+        parent_indent: int,
+        depth: int,
+        allow_same_indent_seq: bool,
+    ) -> Any:
+        if depth > YAML_MAX_DEPTH:
+            raise _YamlSubsetError(f"YAML parse budget exceeded (depth > {YAML_MAX_DEPTH}).")
+        line_no = self._idx + 1
+        trimmed = rest.lstrip(" \t")
+        if not trimmed or trimmed.startswith("#"):
+            self._idx += 1
+            self._skip_blanks_and_comments()
+            if self._idx >= len(self._lines):
+                return None
+            next_line = self._lines[self._idx]
+            next_stripped = next_line.lstrip(" \t")
+            if self._is_doc_marker(next_stripped, "---") or self._is_doc_marker(next_stripped, "..."):
+                return None
+            next_indent = self._line_indent(next_line, self._idx + 1)
+            next_content = next_line[next_indent:]
+            if next_indent > parent_indent:
+                return self._parse_block(next_indent, depth)
+            if (
+                allow_same_indent_seq
+                and next_indent == parent_indent
+                and (next_content == "-" or next_content.startswith(("- ", "-\t")))
+            ):
+                return self._parse_block_sequence(next_indent, depth)
+            return None
+
+        self._check_forbidden_prefix(trimmed, line_no)
+        if trimmed[0] in ("{", "["):
+            return self._parse_flow_from_current(val_col, depth)
+        if trimmed[0] in ("|", ">"):
+            self._idx += 1
+            return self._parse_block_scalar(parent_indent, trimmed, line_no)
+        val = self._parse_scalar_token(trimmed, line_no)
+        self._idx += 1
+        return val
+
+    def _parse_block_mapping(self, map_indent: int, depth: int) -> dict[str, Any]:
+        if depth > YAML_MAX_DEPTH:
+            raise _YamlSubsetError(f"YAML parse budget exceeded (depth > {YAML_MAX_DEPTH}).")
+        self._bump_node()
+        mapping: dict[str, Any] = {}
+        while True:
+            self._skip_blanks_and_comments()
+            if self._idx >= len(self._lines):
+                break
+            line = self._lines[self._idx]
+            stripped = line.lstrip(" \t")
+            if self._is_doc_marker(stripped, "---") or self._is_doc_marker(stripped, "..."):
+                break
+            indent = self._line_indent(line, self._idx + 1)
+            if indent < map_indent:
+                break
+            if indent > map_indent:
+                raise _YamlSubsetError(f"Unexpected indentation at line {self._idx + 1}.")
+            content = line[indent:]
+            self._check_forbidden_prefix(content, self._idx + 1)
+            colon_idx = self._find_block_colon(content)
+            if colon_idx is None:
+                raise _YamlSubsetError(f"Expected YAML mapping entry 'key: value' at line {self._idx + 1}.")
+            key = self._parse_scalar_token(content[:colon_idx], self._idx + 1, is_key=True)
+            if key == "<<":
+                raise _YamlSubsetError(f"Unsupported YAML merge key '<<' at line {self._idx + 1}.")
+            if not isinstance(key, str) or not key:
+                raise _YamlSubsetError(f"YAML mapping key must be a non-empty string at line {self._idx + 1}.")
+            if key in mapping:
+                raise _YamlSubsetError(f"Duplicate YAML mapping key {key!r} at line {self._idx + 1}.")
+            after_colon = content[colon_idx + 1 :]
+            ws_len = len(after_colon) - len(after_colon.lstrip(" \t"))
+            val_col = indent + colon_idx + 1 + ws_len
+            mapping[key] = self._parse_value_after_colon(
+                after_colon,
+                val_col=val_col,
+                parent_indent=map_indent,
+                depth=depth + 1,
+                allow_same_indent_seq=True,
+            )
+        return mapping
+
+    def _parse_block_sequence(self, seq_indent: int, depth: int) -> list[Any]:
+        if depth > YAML_MAX_DEPTH:
+            raise _YamlSubsetError(f"YAML parse budget exceeded (depth > {YAML_MAX_DEPTH}).")
+        self._bump_node()
+        items: list[Any] = []
+        while True:
+            self._skip_blanks_and_comments()
+            if self._idx >= len(self._lines):
+                break
+            line = self._lines[self._idx]
+            stripped = line.lstrip(" \t")
+            if self._is_doc_marker(stripped, "---") or self._is_doc_marker(stripped, "..."):
+                break
+            indent = self._line_indent(line, self._idx + 1)
+            if indent < seq_indent:
+                break
+            if indent > seq_indent:
+                raise _YamlSubsetError(f"Unexpected indentation in YAML sequence at line {self._idx + 1}.")
+            content = line[indent:]
+            if not (content == "-" or content.startswith(("- ", "-\t"))):
+                break
+            after_dash = content[1:]
+            trimmed = after_dash.lstrip(" \t")
+            if not trimmed or trimmed.startswith("#"):
+                self._idx += 1
+                self._skip_blanks_and_comments()
+                if self._idx >= len(self._lines):
+                    items.append(None)
+                    break
+                next_line = self._lines[self._idx]
+                next_indent = self._line_indent(next_line, self._idx + 1)
+                if next_indent <= seq_indent:
+                    items.append(None)
+                else:
+                    items.append(self._parse_block(next_indent, depth + 1))
+                continue
+
+            if after_dash.startswith("\t"):
+                raise _YamlSubsetError(f"Tab indentation is not allowed after '-' at line {self._idx + 1}.")
+            pad = len(after_dash) - len(after_dash.lstrip(" "))
+            item_col = seq_indent + 1 + pad
+            item_text = after_dash[pad:]
+            self._check_forbidden_prefix(item_text, self._idx + 1)
+
+            if item_text[0] in ("{", "["):
+                items.append(self._parse_flow_from_current(item_col, depth + 1))
+            elif item_text[0] in ("|", ">"):
+                line_no = self._idx + 1
+                self._idx += 1
+                items.append(self._parse_block_scalar(seq_indent, item_text, line_no))
+            elif item_text == "-" or item_text.startswith(("- ", "-\t")):
+                # Compact nested sequence: replace leading "- " with spaces and parse at item_col.
+                saved_idx = self._idx
+                saved_line = self._lines[saved_idx]
+                self._lines[saved_idx] = (" " * item_col) + item_text
+                try:
+                    items.append(self._parse_block_sequence(item_col, depth + 1))
+                finally:
+                    self._lines[saved_idx] = saved_line
+            elif self._find_block_colon(item_text) is not None:
+                # Compact nested mapping starting on the `- ` line.
+                saved_idx = self._idx
+                saved_line = self._lines[saved_idx]
+                self._lines[saved_idx] = (" " * item_col) + item_text
+                try:
+                    items.append(self._parse_block_mapping(item_col, depth + 1))
+                finally:
+                    self._lines[saved_idx] = saved_line
+            else:
+                items.append(self._parse_scalar_token(item_text, self._idx + 1))
+                self._idx += 1
+        return items
+
+    def _parse_block(self, min_indent: int, depth: int) -> Any:
+        if depth > YAML_MAX_DEPTH:
+            raise _YamlSubsetError(f"YAML parse budget exceeded (depth > {YAML_MAX_DEPTH}).")
+        self._skip_blanks_and_comments()
+        if self._idx >= len(self._lines):
+            return None
+        line = self._lines[self._idx]
+        stripped = line.lstrip(" \t")
+        if self._is_doc_marker(stripped, "---") or self._is_doc_marker(stripped, "..."):
+            return None
+        indent = self._line_indent(line, self._idx + 1)
+        if indent < min_indent:
+            return None
+        content = line[indent:]
+        self._check_forbidden_prefix(content, self._idx + 1)
+        if content[0] in ("{", "["):
+            return self._parse_flow_from_current(indent, depth)
+        if content == "-" or content.startswith(("- ", "-\t")):
+            return self._parse_block_sequence(indent, depth)
+        if self._find_block_colon(content) is not None:
+            return self._parse_block_mapping(indent, depth)
+        if content[0] in ("|", ">"):
+            line_no = self._idx + 1
+            self._idx += 1
+            return self._parse_block_scalar(max(-1, indent - 1), content, line_no)
+        val = self._parse_scalar_token(content, self._idx + 1)
+        self._idx += 1
+        return val
+
+    def parse(self) -> Any:
+        self._skip_blanks_and_comments()
+        if self._idx >= len(self._lines):
+            return None
+        first_line = self._lines[self._idx]
+        first_stripped = first_line.lstrip(" \t")
+        if first_stripped.startswith("%"):
+            raise _YamlSubsetError(f"YAML directives are not supported (line {self._idx + 1}).")
+        if self._is_doc_marker(first_stripped, "---"):
+            self._idx += 1
+        elif first_stripped.startswith("---") and len(first_stripped) > 3 and first_stripped[3] in (" ", "\t"):
+            # Inline root value after `--- `, e.g. `--- {version: 1}`
+            indent = self._line_indent(first_line, self._idx + 1)
+            after_marker = first_line[indent + 3 :]
+            ws_len = len(after_marker) - len(after_marker.lstrip(" "))
+            saved_idx = self._idx
+            saved_line = self._lines[saved_idx]
+            self._lines[saved_idx] = (" " * (indent + 3 + ws_len)) + after_marker[ws_len:]
+            try:
+                value = self._parse_block(0, 0)
+            finally:
+                self._lines[saved_idx] = saved_line
+            self._finish_trailing_document()
+            return value
+
+        value = self._parse_block(0, 0)
+        self._finish_trailing_document()
+        return value
+
+    def _finish_trailing_document(self) -> None:
+        self._skip_blanks_and_comments()
+        if self._idx < len(self._lines):
+            stripped = self._lines[self._idx].lstrip(" \t")
+            if self._is_doc_marker(stripped, "..."):
+                self._idx += 1
+                self._skip_blanks_and_comments()
+        if self._idx < len(self._lines):
+            raise _YamlSubsetError(
+                f"Unexpected trailing content or multiple YAML documents at line {self._idx + 1}."
+            )
+
+
+def _parse_yaml_subset(yaml_bytes: bytes) -> Any:
+    """Decode UTF-8 bytes and parse them with the fail-closed bounded YAML 1.2 subset parser."""
+    try:
+        text = yaml_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _YamlSubsetError(f"file is not valid UTF-8: {exc}") from exc
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    for ch in text:
+        code = ord(ch)
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or (0x80 <= code <= 0x9F):
+            raise _YamlSubsetError(f"Disallowed control character U+{code:04X} in YAML document.")
+    return _YamlSubsetParser(text).parse()
+
+
+def _extract_plugins_load_paths(
+    yaml_bytes: bytes,
+    *,
+    max_entries: int = MAX_OPERATOR_COMPANIONS,
+    raw_path: str = "<operator-config>",
+) -> list[tuple[str, str]]:
+    """Fail-closed bounded extractor for `plugins.load` entries (`catalog`, `rules`, `profile`, `skill`).
+
+    Raises `HarnessError` naming `operator-config-file` and `raw_path` on invalid/unsupported YAML,
+    invalid `plugins.load` shapes, or when `plugins.load` exceeds `max_entries`.
+    """
+    try:
+        doc = _parse_yaml_subset(yaml_bytes)
+    except _YamlSubsetError as exc:
+        raise HarnessError(f"Invalid operator-config-file '{raw_path}': {exc}") from exc
+
+    if doc is None:
+        return []
+    if not isinstance(doc, dict):
+        raise HarnessError(f"Invalid operator-config-file '{raw_path}': root YAML document must be a mapping.")
+
+    plugins = doc.get("plugins")
+    if plugins is None:
+        return []
+    if not isinstance(plugins, dict):
+        raise HarnessError(f"Invalid operator-config-file '{raw_path}': 'plugins' must be a mapping.")
+
+    load = plugins.get("load")
+    if load is None:
+        return []
+    if not isinstance(load, list):
+        raise HarnessError(f"Invalid operator-config-file '{raw_path}': 'plugins.load' must be a list.")
+    if len(load) > max_entries:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': 'plugins.load' has {len(load)} entries, "
+            f"exceeding the maximum of {max_entries}."
+        )
+
+    entries: list[tuple[str, str]] = []
+    for idx, entry in enumerate(load):
+        if not isinstance(entry, dict) or len(entry) != 1:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': 'plugins.load[{idx}]' must be a single-key mapping."
+            )
+        kind, val = next(iter(entry.items()))
+        if kind not in OPERATOR_LOAD_KINDS:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': unsupported 'plugins.load[{idx}]' kind {kind!r}."
+            )
+        if not isinstance(val, str) or not val:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': 'plugins.load[{idx}].{kind}' must be a non-empty string."
+            )
+        entries.append((kind, val))
+    return entries
+
+
+def _extract_profile_prompt_path(
+    profile_bytes: bytes,
+    *,
+    profile_path: str,
+    raw_path: str,
+) -> str | None:
+    """Extract an optional `prompt` path from a `.json` or Markdown YAML-front-matter profile (fail-closed)."""
+    try:
+        text = profile_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' is not valid UTF-8."
+        ) from exc
+    if text.startswith("\ufeff"):
+        text = text[1:]
+
+    if profile_path.endswith(".json"):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(obj, dict):
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' JSON root must be an object."
+            )
+        prompt_val = obj.get("prompt")
+        if prompt_val is None:
+            return None
+        if not isinstance(prompt_val, str) or not prompt_val:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' 'prompt' must be a non-empty string."
+            )
+        return prompt_val
+
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' is missing YAML front matter."
+        )
+    rest = normalized[4:]
+    fm_lines: list[str] = []
+    closed = False
+    for line in rest.split("\n"):
+        if line == "---":
+            closed = True
+            break
+        fm_lines.append(line)
+    if not closed:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' has unterminated YAML front matter."
+        )
+    try:
+        fm = _parse_yaml_subset("\n".join(fm_lines).encode("utf-8"))
+    except _YamlSubsetError as exc:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' front matter error: {exc}"
+        ) from exc
+    if fm is None:
+        return None
+    if not isinstance(fm, dict):
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' front matter must be a mapping."
+        )
+    prompt_val = fm.get("prompt")
+    if prompt_val is None:
+        return None
+    if not isinstance(prompt_val, str) or not prompt_val:
+        raise HarnessError(
+            f"Invalid operator-config-file '{raw_path}': profile '{profile_path}' front-matter 'prompt' must be a non-empty string."
+        )
+    return prompt_val
+
+
+def _read_bounded_regular_file(
+    file_path: str | Path,
+    *,
+    raw_path: str,
+    label: str,
+    repo_root: str | Path,
+    max_bytes: int = MAX_OPERATOR_CONFIG_BYTES,
+    allow_missing: bool = False,
+) -> bytes | None:
+    """Validate and read a non-symlink regular file outside `repo_root` directly from its checked fd."""
+    resolved_path = _resolve_outside_repo(
+        file_path,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        label=label,
+        allow_final_symlink=False,
+    )
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(resolved_path), flags)
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return None
+        raise HarnessError(f"Missing operator-config-file '{raw_path}': {label} does not exist.") from exc
+    except PermissionError as exc:
+        raise HarnessError(f"Unreadable operator-config-file '{raw_path}': {label}: {exc}") from exc
+    except OSError as exc:
+        raise HarnessError(f"Invalid or unreadable operator-config-file '{raw_path}': {label}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(f"Invalid operator-config-file '{raw_path}': {label} must be a regular file.")
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and (st.st_mode & 0o444) == 0:
+            raise HarnessError(f"Unreadable operator-config-file '{raw_path}': {label} has no read permissions.")
+        if st.st_size > max_bytes:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': {label} exceeds {max_bytes} bytes."
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, limit - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': {label} exceeds {max_bytes} bytes."
+            )
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _companion_max_bytes(kind: str) -> int:
+    """Return the byte cap for a `plugins.load` companion kind (16 KiB config/catalog/rules; 128 KiB declarative)."""
+    return MAX_DECLARATIVE_BYTES if kind in ("profile", "skill") else MAX_OPERATOR_CONFIG_BYTES
+
+
+def _validate_external_absolute_companion(
+    kind: str,
+    comp_raw: str,
+    *,
+    raw_path: str,
+    repo_root: str | Path,
+) -> None:
+    """Validate an absolute `plugins.load` path: reject any workspace/symlink path and check size & profile prompt."""
+    label = f"plugins.load {kind} '{comp_raw}'"
+    resolved = _resolve_outside_repo(
+        comp_raw,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        label=label,
+        allow_final_symlink=False,
+    )
+    max_bytes = _companion_max_bytes(kind)
+    if kind == "skill":
+        try:
+            st = os.lstat(resolved)
+        except FileNotFoundError:  # quiet-ok: missing companion is deferred to bytemark-review without PR-head fallback
+            return
+        except OSError as exc:
+            raise HarnessError(f"Invalid or unreadable operator-config-file '{raw_path}': {label}: {exc}") from exc
+        if stat.S_ISDIR(st.st_mode):
+            _read_bounded_regular_file(
+                resolved / "SKILL.md",
+                raw_path=raw_path,
+                label=f"{label}/SKILL.md",
+                repo_root=repo_root,
+                max_bytes=max_bytes,
+                allow_missing=True,
+            )
+            return
+    data = _read_bounded_regular_file(
+        resolved,
+        raw_path=raw_path,
+        label=label,
+        repo_root=repo_root,
+        max_bytes=max_bytes,
+        allow_missing=True,
+    )
+    if kind == "profile" and data is not None:
+        prompt_raw = _extract_profile_prompt_path(data, profile_path=comp_raw, raw_path=raw_path)
+        if prompt_raw:
+            if "\x00" in prompt_raw:
+                raise HarnessError(
+                    f"Invalid operator-config-file '{raw_path}': profile '{comp_raw}' prompt path contains NUL byte."
+                )
+            prompt_target = Path(prompt_raw) if os.path.isabs(prompt_raw) else (resolved.parent / prompt_raw)
+            _read_bounded_regular_file(
+                prompt_target,
+                raw_path=raw_path,
+                label=f"profile '{comp_raw}' prompt '{prompt_raw}'",
+                repo_root=repo_root,
+                max_bytes=MAX_DECLARATIVE_BYTES,
+                allow_missing=True,
+            )
+
+
+def _git_blob_error_to_harness_error(exc: common.GitBlobError, *, raw_path: str, label: str) -> HarnessError:
+    """Convert a shared `GitBlobError` into a fatal `HarnessError` naming `operator-config-file` and `raw_path`."""
+    if exc.kind == "not_found":
+        return HarnessError(f"Missing operator-config-file '{raw_path}': {label}: {exc}")
+    if exc.kind in ("invalid_path", "invalid_commit_oid", "non_regular", "too_large"):
+        return HarnessError(f"Invalid operator-config-file '{raw_path}': {label}: {exc}")
+    return HarnessError(f"Failed to read operator-config-file '{raw_path}': {label}: {exc}")
+
+
+def _read_base_companion_blob(
+    repo_root: str | Path,
+    commit_oid: str,
+    rel_posix: str,
+    *,
+    kind: str,
+    raw_path: str,
+    label: str,
+    env: Mapping[str, str] | None = None,
+) -> common.GitBlobResult | None:
+    """Read a companion blob (or `skill` tree's `SKILL.md`) strictly from immutable `commit_oid`."""
+    max_bytes = _companion_max_bytes(kind)
+    try:
+        return common.read_git_regular_blob(
+            repo_root,
+            commit_oid,
+            rel_posix,
+            max_bytes=max_bytes,
+            require_commit_oid=True,
+            env=env,
+        )
+    except common.GitBlobError as exc:
+        if exc.kind == "not_found":
+            return None
+        if kind == "skill" and exc.kind == "non_regular" and exc.mode == "040000":
+            skill_md_rel = posixpath.join(rel_posix, "SKILL.md")
+            try:
+                return common.read_git_regular_blob(
+                    repo_root,
+                    commit_oid,
+                    skill_md_rel,
+                    max_bytes=MAX_DECLARATIVE_BYTES,
+                    require_commit_oid=True,
+                    env=env,
+                )
+            except common.GitBlobError as skill_exc:
+                if skill_exc.kind == "not_found":
+                    return None
+                raise _git_blob_error_to_harness_error(
+                    skill_exc, raw_path=raw_path, label=f"{label}/SKILL.md"
+                ) from skill_exc
+        raise _git_blob_error_to_harness_error(exc, raw_path=raw_path, label=label) from exc
+
+
+def _stage_operator_config_from_base(
+    raw_path: str,
+    rel_path: str,
+    *,
+    repo_root: str | Path,
+    base_sha: str,
+    stage_dir: str | Path,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Read `rel_path` and its `plugins.load` companions (including skill dirs and profile prompts) from `base_sha`."""
+    _validate_stage_parent_outside_repo(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    try:
+        main_blob = common.read_git_regular_blob(
+            repo_root,
+            base_sha,
+            rel_path,
+            max_bytes=MAX_OPERATOR_CONFIG_BYTES,
+            require_commit_oid=True,
+            env=env,
+        )
+    except common.GitBlobError as exc:
+        raise _git_blob_error_to_harness_error(exc, raw_path=raw_path, label=rel_path) from exc
+
+    companions: list[tuple[str, bytes]] = []
+    seen_paths: set[str] = {main_blob.path}
+    base_dir = posixpath.dirname(main_blob.path)
+
+    for kind, comp_raw in _extract_plugins_load_paths(main_blob.data, raw_path=raw_path):
+        if "\x00" in comp_raw:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': companion path {comp_raw!r} contains NUL byte."
+            )
+        if comp_raw.startswith("/") or os.path.isabs(comp_raw):
+            _validate_external_absolute_companion(kind, comp_raw, raw_path=raw_path, repo_root=repo_root)
+            continue
+        comp_posix = comp_raw.replace("\\", "/")
+        joined = posixpath.join(base_dir, comp_posix) if base_dir else comp_posix
+        normed = posixpath.normpath(joined)
+        if kind == "skill" and normed == ".":
+            normed = "SKILL.md"
+        if normed in (".", "..") or normed.startswith("../") or normed.startswith("/"):
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': relative plugins.load companion '{comp_raw}' "
+                "escapes the repository root."
+            )
+        comp_blob = _read_base_companion_blob(
+            repo_root,
+            main_blob.commit_oid,
+            normed,
+            kind=kind,
+            raw_path=raw_path,
+            label=f"plugins.load {kind} '{comp_raw}'",
+            env=env,
+        )
+        if comp_blob is None:
+            # Never fall back to the PR head checkout; let bytemark-review report the missing companion.
+            continue
+        if comp_blob.path not in seen_paths:
+            seen_paths.add(comp_blob.path)
+            companions.append((comp_blob.path, comp_blob.data))
+
+        if kind == "profile":
+            prompt_raw = _extract_profile_prompt_path(
+                comp_blob.data,
+                profile_path=comp_blob.path,
+                raw_path=raw_path,
+            )
+            if prompt_raw:
+                if "\x00" in prompt_raw:
+                    raise HarnessError(
+                        f"Invalid operator-config-file '{raw_path}': profile '{comp_raw}' prompt path contains NUL byte."
+                    )
+                if prompt_raw.startswith("/") or os.path.isabs(prompt_raw):
+                    _read_bounded_regular_file(
+                        prompt_raw,
+                        raw_path=raw_path,
+                        label=f"profile '{comp_raw}' prompt '{prompt_raw}'",
+                        repo_root=repo_root,
+                        max_bytes=MAX_DECLARATIVE_BYTES,
+                        allow_missing=True,
+                    )
+                else:
+                    profile_dir = posixpath.dirname(comp_blob.path)
+                    prompt_posix = prompt_raw.replace("\\", "/")
+                    prompt_joined = posixpath.join(profile_dir, prompt_posix) if profile_dir else prompt_posix
+                    prompt_normed = posixpath.normpath(prompt_joined)
+                    if prompt_normed in (".", "..") or prompt_normed.startswith("../") or prompt_normed.startswith("/"):
+                        raise HarnessError(
+                            f"Invalid operator-config-file '{raw_path}': profile '{comp_raw}' prompt '{prompt_raw}' "
+                            "escapes the repository root."
+                        )
+                    if prompt_normed not in seen_paths:
+                        try:
+                            prompt_blob = common.read_git_regular_blob(
+                                repo_root,
+                                main_blob.commit_oid,
+                                prompt_normed,
+                                max_bytes=MAX_DECLARATIVE_BYTES,
+                                require_commit_oid=True,
+                                env=env,
+                            )
+                        except common.GitBlobError as exc:
+                            if exc.kind != "not_found":
+                                raise _git_blob_error_to_harness_error(
+                                    exc,
+                                    raw_path=raw_path,
+                                    label=f"profile '{comp_raw}' prompt '{prompt_raw}'",
+                                ) from exc
+                        else:
+                            seen_paths.add(prompt_blob.path)
+                            companions.append((prompt_blob.path, prompt_blob.data))
+
+    private_dir = _create_private_stage_dir(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    staged_main = _write_staged_file_exclusive(private_dir, main_blob.path, main_blob.data)
+    for comp_rel, comp_bytes in companions:
+        _write_staged_file_exclusive(private_dir, comp_rel, comp_bytes)
+    return staged_main
+
+
+def _count_leading_parents(rel_posix: str) -> int:
+    """Count leading `..` segments in a normalized relative POSIX path."""
+    count = 0
+    for part in rel_posix.split("/"):
+        if part == "..":
+            count += 1
+        else:
+            break
+    return count
+
+
+def _stage_external_operator_config(
+    raw_path: str,
+    *,
+    repo_root: str | Path,
+    stage_dir: str | Path,
+) -> Path:
+    """Validate, read, and snapshot an outside-workspace operator file and its companions."""
+    _validate_stage_parent_outside_repo(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    resolved_main = _resolve_outside_repo(
+        raw_path,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        label="file",
+        allow_final_symlink=False,
+    )
+    main_bytes = _read_bounded_regular_file(
+        resolved_main,
+        raw_path=raw_path,
+        label="file",
+        repo_root=repo_root,
+        max_bytes=MAX_OPERATOR_CONFIG_BYTES,
+        allow_missing=False,
+    )
+    assert main_bytes is not None
+
+    ext_parent = str(resolved_main.parent)
+    raw_name = resolved_main.name
+    main_name = raw_name if common.is_valid_segment(raw_name) else "operator-review.yaml"
+
+    # Collect relative files to stage as `(rel_from_ext_parent, data)` and compute required parent-depth prefix.
+    pending_files: list[tuple[str, bytes]] = []
+    seen_rel: set[str] = set()
+    max_up = 0
+
+    def _account_rel_depth(rel_posix: str, *, desc: str) -> None:
+        nonlocal max_up
+        up_count = _count_leading_parents(rel_posix)
+        if up_count > MAX_EXTERNAL_COMPANION_UP_DEPTH:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': {desc} "
+                f"traverses more than {MAX_EXTERNAL_COMPANION_UP_DEPTH} parent directories."
+            )
+        max_up = max(max_up, up_count)
+
+    def _record_rel_file(rel_posix: str, data: bytes, *, desc: str) -> None:
+        _account_rel_depth(rel_posix, desc=desc)
+        if rel_posix not in seen_rel:
+            seen_rel.add(rel_posix)
+            pending_files.append((rel_posix, data))
+
+    for kind, comp_raw in _extract_plugins_load_paths(main_bytes, raw_path=raw_path):
+        if "\x00" in comp_raw:
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': companion path {comp_raw!r} contains NUL byte."
+            )
+        if comp_raw.startswith("/") or os.path.isabs(comp_raw):
+            _validate_external_absolute_companion(kind, comp_raw, raw_path=raw_path, repo_root=repo_root)
+            continue
+        comp_posix = posixpath.normpath(comp_raw.replace("\\", "/"))
+        if comp_posix.startswith("/"):
+            continue
+        if comp_posix in (".", "") and kind != "skill":
+            continue
+        comp_desc = f"relative plugins.load {kind} '{comp_raw}'"
+        _account_rel_depth(comp_posix, desc=comp_desc)
+        comp_src_raw = os.path.join(ext_parent, comp_raw)
+        comp_label = f"plugins.load {kind} '{comp_raw}'"
+        comp_resolved = _resolve_outside_repo(
+            comp_src_raw,
+            repo_root=repo_root,
+            raw_path=raw_path,
+            label=comp_label,
+            allow_final_symlink=False,
+        )
+        max_bytes = _companion_max_bytes(kind)
+        staged_target_rel = comp_posix
+
+        if kind == "skill":
+            try:
+                st = os.lstat(comp_resolved)
+            except FileNotFoundError:  # quiet-ok: missing companion is deferred to bytemark-review without PR-head fallback
+                continue
+            except OSError as exc:
+                raise HarnessError(
+                    f"Invalid or unreadable operator-config-file '{raw_path}': {comp_label}: {exc}"
+                ) from exc
+            if stat.S_ISDIR(st.st_mode):
+                comp_bytes = _read_bounded_regular_file(
+                    comp_resolved / "SKILL.md",
+                    raw_path=raw_path,
+                    label=f"{comp_label}/SKILL.md",
+                    repo_root=repo_root,
+                    max_bytes=max_bytes,
+                    allow_missing=True,
+                )
+                staged_target_rel = posixpath.normpath(posixpath.join(comp_posix, "SKILL.md"))
+            else:
+                comp_bytes = _read_bounded_regular_file(
+                    comp_resolved,
+                    raw_path=raw_path,
+                    label=comp_label,
+                    repo_root=repo_root,
+                    max_bytes=max_bytes,
+                    allow_missing=True,
+                )
+        else:
+            comp_bytes = _read_bounded_regular_file(
+                comp_resolved,
+                raw_path=raw_path,
+                label=comp_label,
+                repo_root=repo_root,
+                max_bytes=max_bytes,
+                allow_missing=True,
+            )
+
+        if comp_bytes is None:
+            continue
+        _record_rel_file(staged_target_rel, comp_bytes, desc=f"relative plugins.load {kind} '{comp_raw}'")
+
+        if kind == "profile":
+            prompt_raw = _extract_profile_prompt_path(
+                comp_bytes,
+                profile_path=comp_raw,
+                raw_path=raw_path,
+            )
+            if prompt_raw:
+                if "\x00" in prompt_raw:
+                    raise HarnessError(
+                        f"Invalid operator-config-file '{raw_path}': profile '{comp_raw}' prompt path contains NUL byte."
+                    )
+                if prompt_raw.startswith("/") or os.path.isabs(prompt_raw):
+                    _read_bounded_regular_file(
+                        prompt_raw,
+                        raw_path=raw_path,
+                        label=f"profile '{comp_raw}' prompt '{prompt_raw}'",
+                        repo_root=repo_root,
+                        max_bytes=MAX_DECLARATIVE_BYTES,
+                        allow_missing=True,
+                    )
+                else:
+                    profile_dir_rel = posixpath.dirname(comp_posix)
+                    prompt_posix = posixpath.normpath(
+                        posixpath.join(profile_dir_rel, prompt_raw.replace("\\", "/"))
+                        if profile_dir_rel
+                        else prompt_raw.replace("\\", "/")
+                    )
+                    prompt_desc = f"profile '{comp_raw}' prompt '{prompt_raw}'"
+                    _account_rel_depth(prompt_posix, desc=prompt_desc)
+                    prompt_src = os.path.join(str(comp_resolved.parent), prompt_raw)
+                    prompt_bytes = _read_bounded_regular_file(
+                        prompt_src,
+                        raw_path=raw_path,
+                        label=prompt_desc,
+                        repo_root=repo_root,
+                        max_bytes=MAX_DECLARATIVE_BYTES,
+                        allow_missing=True,
+                    )
+                    if prompt_bytes is not None:
+                        _record_rel_file(
+                            prompt_posix,
+                            prompt_bytes,
+                            desc=prompt_desc,
+                        )
+
+    prefix_parts = ["d"] * max_up
+    main_rel = "/".join([*prefix_parts, main_name])
+    seen_staged: set[str] = {main_rel}
+    staged_companions: list[tuple[str, bytes]] = []
+
+    for rel_posix, comp_bytes in pending_files:
+        joined = posixpath.join(*prefix_parts, rel_posix) if prefix_parts else rel_posix
+        staged_rel = posixpath.normpath(joined)
+        if staged_rel in (".", "..") or staged_rel.startswith("../") or staged_rel.startswith("/"):
+            raise HarnessError(
+                f"Invalid operator-config-file '{raw_path}': relative companion '{rel_posix}' escapes the staging root."
+            )
+        if staged_rel in seen_staged:
+            continue
+        seen_staged.add(staged_rel)
+        staged_companions.append((staged_rel, comp_bytes))
+
+    private_dir = _create_private_stage_dir(stage_dir, repo_root=repo_root, raw_path=raw_path)
+    staged_main = _write_staged_file_exclusive(private_dir, main_rel, main_bytes)
+    for comp_rel, comp_bytes in staged_companions:
+        _write_staged_file_exclusive(private_dir, comp_rel, comp_bytes)
+    return staged_main
+
+
+def resolve_operator_config(
+    raw_path: str,
+    *,
+    repo_root: str | Path,
+    base_sha: str,
+    stage_dir: str | Path,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve and stage `operator-config-file` under the harness trust boundary.
+
+    Repo-relative paths (and absolute paths inside `repo_root`) are read strictly from the pinned
+    immutable `base_sha` commit OID via git and staged in a fresh private directory outside
+    `repo_root` along with relative `plugins.load` companions. Absolute paths strictly outside
+    `repo_root` are validated via non-blocking `O_NOFOLLOW` open + `fstat`, read from the checked
+    descriptor, and snapshotted into a fresh private directory outside `repo_root`. Returns `None`
+    when `raw_path` is empty.
+    """
+    if not raw_path:
+        return None
+    if "\x00" in raw_path or not raw_path.strip():
+        raise HarnessError(f"Invalid operator-config-file {raw_path!r}: path must be a non-empty file path.")
+
+    repo_abs = os.path.abspath(str(repo_root))
+    repo_real = os.path.realpath(repo_abs)
+
+    if not os.path.isabs(raw_path):
+        return _stage_operator_config_from_base(
+            raw_path,
+            raw_path,
+            repo_root=repo_root,
+            base_sha=base_sha,
+            stage_dir=stage_dir,
+            env=env,
+        )
+
+    norm_abs = os.path.normpath(raw_path)
+    rel_in_repo = _path_within(norm_abs, repo_real) or _path_within(norm_abs, repo_abs)
+    if rel_in_repo is not None:
+        return _stage_operator_config_from_base(
+            raw_path,
+            rel_in_repo,
+            repo_root=repo_root,
+            base_sha=base_sha,
+            stage_dir=stage_dir,
+            env=env,
+        )
+
+    return _stage_external_operator_config(
+        raw_path,
+        repo_root=repo_root,
+        stage_dir=stage_dir,
+    )
+
+
 def build_harness_command(
     binary_path: str | Path,
     *,
@@ -778,6 +2495,7 @@ def build_harness_command(
     attempt_summary_file: str | Path,
     repo_root: str | Path,
     route_data: Mapping[str, Any],
+    operator_config_file: str | Path | None = None,
 ) -> tuple[list[str], bool]:
     """Assemble the CLI argument vector for `bytemark-review`; returns `(argv, pass_github_token)`."""
     tier = str(route_data.get("model_tier") or "default").strip()
@@ -796,23 +2514,29 @@ def build_harness_command(
         str(action_path),
         "--tier",
         tier,
-        "--action-inputs",
-        str(action_inputs_file),
-        "--out-dir",
-        str(out_dir),
-        "--attempt-summary",
-        str(attempt_summary_file),
-        "--repo",
-        str(repo_root),
-        "--base",
-        base_rev,
-        "--head",
-        head_sha,
-        "--pr-author",
-        pr_author,
-        "--pr-from",
-        pr_from,
     ]
+    if operator_config_file is not None and str(operator_config_file):
+        cmd.extend(["--operator-config", str(operator_config_file)])
+    cmd.extend(
+        [
+            "--action-inputs",
+            str(action_inputs_file),
+            "--out-dir",
+            str(out_dir),
+            "--attempt-summary",
+            str(attempt_summary_file),
+            "--repo",
+            str(repo_root),
+            "--base",
+            base_rev,
+            "--head",
+            head_sha,
+            "--pr-author",
+            pr_author,
+            "--pr-from",
+            pr_from,
+        ]
+    )
 
     pr_number = route_data.get("pr_number")
     github_repo = str(route_data.get("repository") or "").strip()
@@ -848,18 +2572,66 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error("ROUTE_FILE is required.")
         return 1
 
-    base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
-    os.makedirs(base_tmp, exist_ok=True)
-    run_output_dir = common.env_str(source, "RUN_OUTPUT_DIR") or tempfile.mkdtemp(prefix="harness-run-", dir=base_tmp)
-    os.makedirs(run_output_dir, exist_ok=True)
+    raw_operator_config = common.env_str(source, "OPERATOR_CONFIG_FILE", "")
+    explicit_run_output_dir = common.env_str(source, "RUN_OUTPUT_DIR")
+    if explicit_run_output_dir:
+        if raw_operator_config:
+            try:
+                validated_run_output, validated_stage_dir = _validate_run_output_tree(
+                    explicit_run_output_dir,
+                    repo_root=repo_root,
+                    raw_path=raw_operator_config,
+                )
+            except HarnessError as exc:
+                common.error(str(exc))
+                return 1
+            os.makedirs(validated_run_output, exist_ok=True)
+            run_output_path = validated_run_output
+            stage_dir = validated_stage_dir
+        else:
+            run_output_path = Path(explicit_run_output_dir)
+            os.makedirs(run_output_path, exist_ok=True)
+            stage_dir = run_output_path / "config"
+    else:
+        base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
+        if raw_operator_config:
+            try:
+                validated_base_tmp = _validate_stage_parent_outside_repo(
+                    base_tmp,
+                    repo_root=repo_root,
+                    raw_path=raw_operator_config,
+                )
+            except HarnessError as exc:
+                common.error(str(exc))
+                return 1
+            os.makedirs(validated_base_tmp, exist_ok=True)
+            try:
+                validated_base_tmp = _validate_stage_parent_outside_repo(
+                    validated_base_tmp,
+                    repo_root=repo_root,
+                    raw_path=raw_operator_config,
+                )
+            except HarnessError as exc:
+                common.error(str(exc))
+                return 1
+            run_output_path = Path(tempfile.mkdtemp(prefix="harness-run-", dir=str(validated_base_tmp)))
+            try:
+                run_output_path, stage_dir = _validate_run_output_tree(
+                    run_output_path,
+                    repo_root=repo_root,
+                    raw_path=raw_operator_config,
+                )
+            except HarnessError as exc:
+                common.error(str(exc))
+                return 1
+        else:
+            os.makedirs(base_tmp, exist_ok=True)
+            run_output_path = Path(tempfile.mkdtemp(prefix="harness-run-", dir=base_tmp))
+            stage_dir = run_output_path / "config"
+
+    run_output_dir = str(run_output_path)
     # Publish run-output-dir immediately so collect-logs can collect logs even if a later step fails.
     common.set_output("run-output-dir", run_output_dir, env=source)
-
-    try:
-        binary_path = fetch_verified(action_path, Path(run_output_dir) / "bin", env=source)
-    except HarnessError as exc:
-        common.error(str(exc))
-        return 1
 
     try:
         route_data = common.read_json_file(route_file)
@@ -871,8 +2643,26 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         return 1
 
     try:
+        operator_config_path = resolve_operator_config(
+            raw_operator_config,
+            repo_root=repo_root,
+            base_sha=str(route_data.get("base_sha") or "").strip(),
+            stage_dir=stage_dir,
+            env=source,
+        )
+    except HarnessError as exc:
+        common.error(str(exc))
+        return 1
+
+    try:
+        binary_path = fetch_verified(action_path, run_output_path / "bin", env=source)
+    except HarnessError as exc:
+        common.error(str(exc))
+        return 1
+
+    try:
         action_inputs_path, _ = write_action_inputs(
-            Path(run_output_dir) / "config",
+            stage_dir,
             allow_bash=common.env_bool(source, "ALLOW_BASH", True),
             timeout_minutes=common.env_str(source, "TIMEOUT_MINUTES", "30"),
             primary_override=common.env_str(source, "MODEL_OVERRIDE", ""),
@@ -900,6 +2690,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         attempt_summary_file=attempt_summary_path,
         repo_root=repo_root,
         route_data=route_data,
+        operator_config_file=operator_config_path,
     )
     sub_env = _harness_subprocess_env(source, pass_github_token=pass_github_token)
 
@@ -924,7 +2715,11 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         sys.stdout.flush()
     if proc.stderr:
         safe_stderr = collect_logs.redact_text(common.sanitize_utf8(proc.stderr), env=source)
-        stderr_log_path.write_text(safe_stderr, encoding="utf-8")
+        try:
+            _write_text_nofollow(stderr_log_path, safe_stderr)
+        except HarnessError as exc:
+            common.error(str(exc))
+            return 1
         sys.stderr.write(safe_stderr)
         sys.stderr.flush()
         forward_kernel_warnings(safe_stderr, env=source)

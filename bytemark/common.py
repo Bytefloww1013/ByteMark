@@ -12,12 +12,15 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 DURATION_RE = re.compile(r"^(0|[1-9][0-9]*)([smhdw])$")
 TITLE_TYPE_RE = re.compile(r"^([a-zA-Z]+)(?:\([^)]*\))?!?:[ \t\r\n\v\f]")
 VALID_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+GIT_OID_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+REGULAR_GIT_BLOB_MODES: frozenset[str] = frozenset({"100644", "100755"})
 
 
 def is_valid_segment(name: str) -> bool:
@@ -71,6 +74,202 @@ def trusted_git_env(source: Mapping[str, str]) -> dict[str, str]:
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+@dataclass(frozen=True)
+class GitBlobResult:
+    """Verified regular blob read from an immutable git commit."""
+
+    commit_oid: str
+    blob_oid: str
+    mode: str
+    path: str
+    data: bytes
+
+
+class GitBlobError(Exception):
+    """Structured error from `read_git_regular_blob` so callers can apply warn-vs-fail policy."""
+
+    def __init__(self, kind: str, message: str, *, mode: str = "", size: int | None = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.mode = mode
+        self.size = size
+
+
+def sanitize_git_rel_path(rel_path: str) -> str | None:
+    """Validate a repo-relative path for git tree/blob reads; return normalized POSIX path or None."""
+    if not rel_path or "\x00" in rel_path or rel_path.startswith(("/", "-", ":")):
+        return None
+    if os.path.isabs(rel_path):
+        return None
+    posix = rel_path.replace("\\", "/")
+    parts = [seg for seg in posix.split("/") if seg != "."]
+    if not parts or any(seg in ("", "..") for seg in parts):
+        return None
+    return "/".join(parts)
+
+
+def read_git_regular_blob(
+    repo_root: str | Path,
+    rev: str,
+    rel_path: str,
+    *,
+    max_bytes: int | None = None,
+    require_commit_oid: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> GitBlobResult:
+    """Read a regular blob from `rev` using literal pathspecs, verified OIDs, and pre-read size checks."""
+    posix_path = sanitize_git_rel_path(rel_path)
+    if not posix_path:
+        raise GitBlobError(
+            "invalid_path",
+            f"path '{rel_path}' must be a relative file inside the repository without '..', leading '-', or leading ':'.",
+        )
+    repo_str = str(repo_root)
+    if not rev or rev.startswith("-") or not os.path.exists(os.path.join(repo_str, ".git")):
+        raise GitBlobError("unavailable", "base commit SHA or git repository is unavailable.")
+    if require_commit_oid and not GIT_OID_HEX_RE.match(rev):
+        raise GitBlobError(
+            "invalid_commit_oid",
+            f"base commit '{rev}' must be a full 40- or 64-character hex commit SHA, not a mutable ref.",
+        )
+
+    source = os.environ if env is None else env
+    git_env = trusted_git_env(source)
+    git_base = [
+        "git",
+        "-C",
+        repo_str,
+        "--literal-pathspecs",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]
+
+    try:
+        verify = subprocess.run(
+            [*git_base, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise GitBlobError("git_error", f"could not verify base commit '{rev}': {exc}") from exc
+    commit_oid = verify.stdout.strip() if verify.returncode == 0 else ""
+    if not commit_oid or not GIT_OID_HEX_RE.match(commit_oid):
+        raise GitBlobError("unverified_commit", f"base commit '{rev}' is not available in git.")
+    if require_commit_oid and commit_oid.lower() != rev.lower():
+        raise GitBlobError(
+            "invalid_commit_oid",
+            f"base commit '{rev}' resolved to commit '{commit_oid}' rather than matching the exact commit OID.",
+        )
+
+    try:
+        ls_proc = subprocess.run(
+            [*git_base, "ls-tree", "-z", commit_oid, "--", posix_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            check=False,
+        )
+    except OSError as exc:
+        raise GitBlobError("git_error", f"could not inspect '{posix_path}' at base commit '{commit_oid}': {exc}") from exc
+    if ls_proc.returncode != 0:
+        detail = format_stderr_detail(ls_proc.stderr)
+        raise GitBlobError(
+            "git_error", f"could not inspect '{posix_path}' at base commit '{commit_oid}'{detail}."
+        )
+
+    expected_path_bytes = posix_path.encode("utf-8")
+    matched_meta: tuple[str, str, str] | None = None
+    for entry in ls_proc.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        meta_bytes, sep, path_bytes = entry.partition(b"\t")
+        if not sep or path_bytes != expected_path_bytes:
+            continue
+        meta_parts = meta_bytes.decode("ascii", errors="replace").split(" ")
+        if len(meta_parts) == 3:
+            matched_meta = (meta_parts[0], meta_parts[1], meta_parts[2])
+            break
+
+    if matched_meta is None:
+        raise GitBlobError("not_found", f"file not found at base commit '{commit_oid}'.")
+
+    mode, obj_type, blob_oid = matched_meta
+    if obj_type != "blob" or mode not in REGULAR_GIT_BLOB_MODES:
+        raise GitBlobError(
+            "non_regular",
+            f"expected a regular file at base commit '{commit_oid}', found git mode {mode}.",
+            mode=mode,
+        )
+    if not GIT_OID_HEX_RE.match(blob_oid):
+        raise GitBlobError("git_error", f"unexpected blob OID '{blob_oid}' for '{posix_path}'.")
+
+    try:
+        size_proc = subprocess.run(
+            [*git_base, "cat-file", "-s", blob_oid],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise GitBlobError(
+            "git_error", f"could not check size of '{posix_path}' at base commit '{commit_oid}': {exc}"
+        ) from exc
+    if size_proc.returncode != 0:
+        detail = format_stderr_detail(size_proc.stderr)
+        raise GitBlobError(
+            "git_error", f"could not check size of '{posix_path}' at base commit '{commit_oid}'{detail}."
+        )
+    try:
+        blob_size = int(size_proc.stdout.strip())
+    except ValueError as exc:
+        raise GitBlobError(
+            "git_error", f"unexpected size output for '{posix_path}' at base commit '{commit_oid}'."
+        ) from exc
+    if max_bytes is not None and blob_size > max_bytes:
+        raise GitBlobError(
+            "too_large",
+            f"file exceeds {max_bytes} bytes ({blob_size} bytes).",
+            size=blob_size,
+        )
+
+    try:
+        blob_proc = subprocess.run(
+            [*git_base, "cat-file", "blob", blob_oid],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            check=False,
+        )
+    except OSError as exc:
+        raise GitBlobError("git_error", f"could not read '{posix_path}' at base commit '{commit_oid}': {exc}") from exc
+    if blob_proc.returncode != 0:
+        detail = format_stderr_detail(blob_proc.stderr)
+        raise GitBlobError(
+            "git_error", f"could not read '{posix_path}' at base commit '{commit_oid}'{detail}."
+        )
+    if max_bytes is not None and len(blob_proc.stdout) > max_bytes:
+        raise GitBlobError(
+            "too_large",
+            f"file exceeds {max_bytes} bytes ({len(blob_proc.stdout)} bytes).",
+            size=len(blob_proc.stdout),
+        )
+
+    return GitBlobResult(
+        commit_oid=commit_oid,
+        blob_oid=blob_oid,
+        mode=mode,
+        path=posix_path,
+        data=blob_proc.stdout,
+    )
 
 
 def env_str(env: Mapping[str, str] | None, key: str, default: str = "") -> str:

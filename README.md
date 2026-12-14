@@ -160,12 +160,33 @@ Use the `engine` input to choose which review engine runs:
 - **Base-commit routing:** Under `engine: harness`, ByteMark reads `.github/bytemark.json` (or `repo-config-path`) from the pull request's base commit so routing and the harness evaluate the same commit.
 - **Sandbox provisioning:** When `allow-bash` is `"true"`, ByteMark provisions `bubblewrap` before starting the harness binary even if `allow-unsandboxed-bash` is `"true"`.
 
+### Operator config file (`operator-config-file`)
+
+Under `engine: harness`, set `operator-config-file` to pass an operator `review.yaml` to the harness binary:
+
+```yaml
+- uses: Bytefloww1013/ByteMark@v2
+  with:
+    engine: harness
+    operator-config-file: .github/operator-review.yaml
+```
+
+- **Engine scope:** `operator-config-file` applies only under `engine: harness`. Setting it under `engine: opencode` emits a `::warning::` in the job log and adds a warning to the step summary.
+- **Trust boundary:** Repo-relative paths and workspace-absolute paths are read strictly from the pull request's pinned immutable base commit SHA via Git regular-blob lookup (`100644`/`100755`, no symlinks) and staged into a fresh `0700` private directory outside the workspace (files `0600`), so pull request head edits cannot alter the operator file. Outside-workspace absolute paths (for example a file generated under `$RUNNER_TEMP`) must be readable regular files that do not symlink into the workspace and are read from the validated file descriptor and snapshotted into the same private staging directory before launch.
+- **Size limits and `plugins.load` companions:** The main operator config, `catalog`, and `rules` files are bounded to 16 KiB; declarative `profile`, `skill` (including a skill directory resolved to `SKILL.md`), and profile companion `prompt` files are bounded to 128 KiB (matching the harness loader). Relative companions and profile prompts are staged with their relative directory layout preserved in the private directory—strictly from the pinned base commit SHA for in-repo configs (never falling back to the pull request checkout) and strictly from validated outside-workspace regular files for external configs. Absolute companion or prompt paths that resolve inside the repository workspace are rejected.
+- **Fail closed on invalid inputs or unsafe staging:** If the file is missing, unreadable, larger than its size limit, uses malformed or unsupported YAML (such as anchors, aliases, merge keys, tags, or multi-document streams), exceeds the 32-entry `plugins.load` cap, is a symlink or non-regular entry, uses a non-SHA base ref, or if any staging or run directory resolves inside the repository workspace, the job fails before downloading or launching the harness with an error naming both `operator-config-file` and the path you passed.
+- **Precedence inside the operator layer:**
+  1. The operator file wins over Action inputs for any key it sets (including model chains and plugin enable/require lists).
+  2. Action inputs fill only keys that the operator file leaves unset (for example `timeout-minutes` filling `settings.budget.run-time`).
+  3. `allow-bash: "false"` unions `shell` into `plugins.tools.disable`, so the shell stays off even when the operator file sets `plugins.tools.disable` without `shell`.
+  4. Each run prints the merged config with the source of every value (`operator layer, operator file` vs `operator layer, Action inputs`).
+
 ### Per-engine input warnings
 
 Shared inputs (including `allow-bash`, `upload-logs`, `log-retention-days`, `log-artifact-name`, `timeout-minutes`, the model inputs, routing inputs, and posting inputs) apply to both engines.
 
 - Under `engine: harness`, setting any OpenCode-only input to a non-default value emits a `::warning::` in the job log and adds a warning to the step summary. OpenCode-only inputs are `opencode-version`, `minimum-release-age`, `install-method`, `agent`, `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `custom-prompt`, `custom-prompt-file`, `allow-unsandboxed-bash`, `allow-web-tools`, and `trust-pr-opencode-config`.
-- Under `engine: opencode`, any harness-only input set to a non-default value triggers the same warning in the job log and the step summary.
+- Under `engine: opencode`, setting any harness-only input (`operator-config-file`) to a non-default value triggers the same warning in the job log and the step summary.
 
 ## OpenCode hardening and log artifacts
 
