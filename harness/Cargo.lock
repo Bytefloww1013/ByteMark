@@ -168,6 +168,7 @@ dependencies = [
  "plugin-pr-context",
  "plugin-read",
  "plugin-schema",
+ "plugin-shell",
  "plugin-usage-log",
  "review-kernel",
  "serde_json",
@@ -932,6 +933,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-shell"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "plugin-usage-log"
 version = "0.1.0"
 dependencies = [
@@ -1069,6 +1079,7 @@ name = "review-kernel"
 version = "0.1.0"
 dependencies = [
  "jsonschema",
+ "libc",
  "plugin-api",
  "review-core",
  "review-kernel",

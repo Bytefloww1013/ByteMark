@@ -346,6 +346,9 @@ pub struct SettingsFile {
     /// The run budget. The repo layer may only lower it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetFile>,
+    /// Per-command time limits for the built-in `shell` tool. The repo layer may only lower them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<ShellFile>,
     /// The output bound of each tool, in bytes, keyed by plugin id. It may only lower the
     /// kernel's bound, and the repo layer may only lower it further.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +362,18 @@ pub struct BudgetFile {
     /// The time for the whole run, over every model, attempt and wait. Default `30m`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_time: Option<Duration>,
+}
+
+/// Per-command time limits for the built-in `shell` tool.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ShellFile {
+    /// Default time limit for one shell command. Default `120s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_timeout: Option<Duration>,
+    /// Maximum time limit a shell command may request. Default `600s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_command_timeout: Option<Duration>,
 }
 
 /// The model chains and the retry limits.

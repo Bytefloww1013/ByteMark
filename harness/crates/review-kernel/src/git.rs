@@ -808,6 +808,110 @@ fn run(mut command: Command, cap: usize) -> Result<Vec<u8>, RunError> {
     }
 }
 
+/// Hardened git runner used by the sandbox service during setup to inspect checkout layout and
+/// write credential-free config files without running any repository hooks or filters.
+pub(crate) struct HardenedGit {
+    program: PathBuf,
+    path_env: OsString,
+}
+
+impl HardenedGit {
+    /// Finds an executable `git` outside `checkout` using `path_env`.
+    pub(crate) fn for_checkout(path_env: Option<&OsStr>, checkout: &Path) -> Result<Self, String> {
+        let (program, path_env) = find_git(path_env, checkout).ok_or_else(|| {
+            "no executable `git` is in an absolute `PATH` directory outside the repository"
+                .to_string()
+        })?;
+        Ok(HardenedGit { program, path_env })
+    }
+
+    /// Resolves `(toplevel, git_dir, common_dir)` for `checkout`.
+    pub(crate) fn resolve_layout(
+        &self,
+        checkout: &Path,
+    ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+        let root = checkout.ancestors().last().unwrap_or(checkout);
+        let mut command = base_command(&self.program, &self.path_env, root);
+        if let Some(parent) = checkout.parent() {
+            command.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+        command.arg("-C").arg(checkout);
+        command.args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ]);
+        let out = run(command, SMALL_OUTPUT)
+            .map_err(|_| format!("git cannot resolve the layout of '{}'", checkout.display()))?;
+        let mut lines = out
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(path_from_bytes);
+        let (Some(Some(toplevel)), Some(Some(git_dir)), Some(Some(common_dir)), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        else {
+            return Err(format!(
+                "could not resolve the git layout of '{}'",
+                checkout.display()
+            ));
+        };
+        Ok((toplevel, git_dir, common_dir))
+    }
+
+    /// Lists every entry of `config_file` using `git config --file <path> --list -z`.
+    pub(crate) fn config_list_z(&self, config_file: &Path) -> Result<Vec<u8>, String> {
+        let root = config_file.ancestors().last().unwrap_or(config_file);
+        let mut command = base_command(&self.program, &self.path_env, root);
+        command
+            .args(["config", "--file"])
+            .arg(config_file)
+            .args(["--list", "-z"]);
+        run(command, 256 * 1024).map_err(|_| {
+            format!(
+                "git cannot list config entries from '{}'",
+                config_file.display()
+            )
+        })
+    }
+
+    /// Sets `key` to `value` in `config_file` using `git config --file <path> -- <key> <value>`.
+    pub(crate) fn config_set(
+        &self,
+        config_file: &Path,
+        key: &str,
+        value: &OsStr,
+    ) -> Result<(), String> {
+        let root = config_file.ancestors().last().unwrap_or(config_file);
+        let mut command = base_command(&self.program, &self.path_env, root);
+        command
+            .args(["config", "--file"])
+            .arg(config_file)
+            .arg("--")
+            .arg(key)
+            .arg(value);
+        run(command, SMALL_OUTPUT)
+            .map(|_| ())
+            .map_err(|_| format!("git cannot set `{key}` in '{}'", config_file.display()))
+    }
+}
+
+pub(crate) fn is_executable(path: &Path) -> bool {
+    is_executable_file(path)
+}
+
+fn path_from_bytes(line: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(line))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(std::str::from_utf8(line).ok()?);
+    path.is_absolute().then_some(path)
+}
+
 /// Runs `command` and reads up to `cap` bytes of standard output. Output beyond `cap` kills the
 /// command and returns the bytes read so far with `truncated = true`, so a large listing degrades
 /// cleanly instead of failing.

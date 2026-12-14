@@ -451,6 +451,46 @@
             "object",
             "null"
           ]
+        },
+        "shell": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShellFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-command time limits for the built-in `shell` tool. The repo layer may only lower them."
+        }
+      },
+      "type": "object"
+    },
+    "ShellFile": {
+      "additionalProperties": false,
+      "description": "Per-command time limits for the built-in `shell` tool.",
+      "properties": {
+        "command-timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default time limit for one shell command. Default `120s`."
+        },
+        "max-command-timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum time limit a shell command may request. Default `600s`."
         }
       },
       "type": "object"

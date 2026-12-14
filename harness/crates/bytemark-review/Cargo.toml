@@ -26,6 +26,7 @@ plugin-git-log.workspace = true
 plugin-git-blame.workspace = true
 plugin-github-pr.workspace = true
 plugin-pr-context.workspace = true
+plugin-shell.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -54,4 +55,8 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "history_and_pr"
+required-features = ["test-provider"]
+
+[[test]]
+name = "sandbox"
 required-features = ["test-provider"]

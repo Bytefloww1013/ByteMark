@@ -199,12 +199,15 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
         .collect();
     for (_, other) in rows {
         // A required row is a reserved id until its plugin is built, so it cannot load.
+        // `shell` requires `--repo` and a passing sandbox probe, so in this no-repo matrix run it
+        // is omitted cleanly rather than loaded.
         let registered = !RESERVED
             .iter()
             .any(|(_, ids)| ids.contains(&other.as_str()));
+        let expected = other != id && registered && other != plugin_shell::ID;
         assert_eq!(
             loaded.contains(other),
-            other != id && registered,
+            expected,
             "`{id}` off: `{other}` in {loaded:?}"
         );
     }

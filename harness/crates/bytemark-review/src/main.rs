@@ -25,8 +25,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 
-use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Request};
+use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Request, SandboxExec};
 use review_kernel::config::{
     self, Catalog, Config, EnvName, Origin, PluginKind, PullRequest, RepoConfigSource, RepoLayer,
     Sources, escape,
@@ -34,7 +35,7 @@ use review_kernel::config::{
 use review_kernel::git::RepoPath;
 use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrHandle, GitHubRepo, Host, PluginSlot, Registered, Repo,
-    RunError, Secrets, clean_text,
+    RunError, SandboxConfig, Secrets, clean_text,
 };
 
 const EXIT_REVIEW_FAILED: u8 = 1;
@@ -580,7 +581,6 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
 /// The v1 plugins that this binary does not build yet, from the spec's "Every v1 plugin" table.
 /// Config may name them, and they do nothing. When one joins the registry, remove it here.
 const RESERVED: &[(PluginKind, &[&str])] = &[
-    (PluginKind::Tools, &["shell"]),
     (PluginKind::Guards, &["budget"]),
     (PluginKind::Filters, &["in-diff"]),
 ];
@@ -701,6 +701,30 @@ enum Wrote {
     Nothing,
 }
 
+/// Collects the harness's own private paths that the shell sandbox must never mount or expose.
+fn harness_private_paths(args: &Args) -> Vec<PathBuf> {
+    let mut paths = vec![args.out_dir.clone()];
+    if let Some(path) = &args.config.operator_file {
+        paths.push(path.clone());
+    }
+    if let Some(path) = &args.config.action_inputs {
+        paths.push(path.clone());
+    }
+    #[cfg(feature = "test-provider")]
+    {
+        if let Some(path) = &args.fake.answer {
+            paths.push(path.clone());
+        }
+        if let Some(path) = &args.fake.script {
+            paths.push(path.clone());
+        }
+        if let Some(path) = &args.fake.events {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
 /// Runs one review with the operator layer already read and `secrets` already known, so every
 /// line from here on is redacted.
 fn run(
@@ -709,6 +733,7 @@ fn run(
     log: &mut dyn Write,
     secrets: &Secrets,
 ) -> Result<Wrote, (u8, String)> {
+    let run_started = Instant::now();
     let invalid = |message: String| (EXIT_INVALID_INPUT, message);
     // Stop on an operator read or parse error before plugin setup or output checks can print
     // other paths.
@@ -721,6 +746,13 @@ fn run(
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
     let setup = setup(args, secrets).map_err(invalid)?;
     let repo = read_repo(args, &operator, log, secrets)?;
+    // The bindings from both operator sources, taken before the merge consumes the operator
+    // layer, so the shell sandbox never takes a value from a bound name.
+    let credential_envs: Vec<String> = operator
+        .credential_envs
+        .iter()
+        .map(|name| name.as_str().to_string())
+        .collect();
     let config = operator
         .merge(
             &catalog(&setup.registry),
@@ -732,6 +764,26 @@ fn run(
     if !observers_on(args) {
         registry.retain(|e| e.config_kind() != Some(PluginKind::Observers));
     }
+    let effective_bounds = config.effective_output_bounds();
+    let sandbox_config = args.repo.as_ref().map(|repo_args| {
+        let shell_bound = effective_bounds
+            .get(plugin_shell::ID)
+            .copied()
+            .unwrap_or(config::DEFAULT_OUTPUT_BOUND);
+        SandboxConfig::new(&repo_args.dir, credential_envs.iter().cloned())
+            .with_timeouts(
+                config.shell.command_timeout.value.as_std(),
+                config.shell.max_command_timeout.value.as_std(),
+            )
+            .with_run_deadline(run_started + config.run_time.value.as_std())
+            .with_output_bound(shell_bound)
+            .with_harness_private_paths(harness_private_paths(args))
+    });
+    let sandbox: Option<Arc<dyn SandboxExec>> =
+        review_kernel::prepare_shell_sandbox(&mut registry, sandbox_config, secrets, log)
+            .ok()
+            .flatten()
+            .map(|s| s as Arc<dyn SandboxExec>);
     let wrote = if registry
         .iter()
         .any(|e| e.id() == Some(plugin_json_file::ID))
@@ -740,11 +792,11 @@ fn run(
     } else {
         Wrote::Nothing
     };
-    let mut host = Host::load(registry)
+    let mut host = Host::load_with_sandbox(registry, sandbox)
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
         .with_secrets(secrets.clone())
         .with_grants(config.grants())
-        .with_output_bounds(config.effective_output_bounds());
+        .with_output_bounds(effective_bounds);
     if let Some((repo, layer)) = &repo {
         let side = layer
             .as_ref()
@@ -912,6 +964,14 @@ mod pr_context_prompt_tests {
 
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let mut registry = tools::built_in_tools();
+        // No sandbox config, so this drops `shell` as a run without one does.
+        review_kernel::prepare_shell_sandbox(
+            &mut registry,
+            None,
+            &review_kernel::Secrets::default(),
+            &mut std::io::sink(),
+        )
+        .unwrap();
         registry.push(Registered::new(
             Form::BuiltIn,
             PluginSlot::ContextPack(Box::new(plugin_pr_context::PrContextPack::new())),

@@ -13,12 +13,14 @@ mod bus;
 pub mod config;
 pub mod git;
 pub mod github;
+pub mod sandbox;
 mod secrets;
 mod totals;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
+use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::pin::pin;
@@ -32,15 +34,20 @@ use plugin_api::{
     API_VERSION, Answer, ConfigSource, ContextPack, ContextPackCtx, Effect, Event, EventError,
     FilterCtx, FindingFilter, Form, GitHubPrReader, Manifest, Observer, PluginError, Point,
     Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewResult,
-    RunStatus, SendError, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
+    RunStatus, SandboxExec, SendError, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome,
+    ToolOutput,
 };
 
 use bus::Bus;
-pub use bus::{log_warning, panic_message};
+pub use bus::{log_warning, log_warning_to, panic_message};
 pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
 pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo};
+pub use sandbox::{Sandbox, SandboxConfig, SetupError, SetupFailureKind};
 pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
 use totals::{UsageTotals, attempt_usage};
+
+/// Plugin id of the built-in sandboxed shell tool.
+pub const SHELL_TOOL_ID: &str = "shell";
 
 /// A plugin as the binary's registry hands it to the kernel.
 pub enum PluginSlot {
@@ -179,6 +186,54 @@ pub fn active(registry: Vec<Registered>, config: &Config) -> Vec<Registered> {
     slots.into_iter().flatten().collect()
 }
 
+/// Removes the `shell` tool entry from `registry`, if present.
+pub fn drop_shell(registry: &mut Vec<Registered>) {
+    registry.retain(|entry| {
+        !(entry.config_kind() == Some(PluginKind::Tools) && entry.id() == Some(SHELL_TOOL_ID))
+    });
+}
+
+/// Sets up the shell sandbox when `shell` is active in `registry`.
+///
+/// - When `shell` is not in `registry` (for example, config disabled it), does nothing and
+///   returns `Ok(None)`.
+/// - When `sandbox_config` is `None` (no repository checkout was provided), removes `shell` from
+///   `registry` cleanly without logging a warning and returns `Ok(None)`.
+/// - Otherwise runs [`Sandbox::setup`]. On failure, removes `shell` from `registry`, logs one
+///   warning to `log`, and returns `Err(error)` so the review continues without a shell and
+///   never falls back to an unsandboxed shell.
+pub fn prepare_shell_sandbox(
+    registry: &mut Vec<Registered>,
+    sandbox_config: Option<SandboxConfig>,
+    secrets: &Secrets,
+    log: &mut dyn Write,
+) -> Result<Option<Arc<Sandbox>>, SetupError> {
+    let has_shell = registry.iter().any(|entry| {
+        entry.config_kind() == Some(PluginKind::Tools) && entry.id() == Some(SHELL_TOOL_ID)
+    });
+    if !has_shell {
+        return Ok(None);
+    }
+    let Some(config) = sandbox_config else {
+        drop_shell(registry);
+        return Ok(None);
+    };
+    match Sandbox::setup(config) {
+        Ok(sandbox) => Ok(Some(Arc::new(sandbox))),
+        Err(err) => {
+            drop_shell(registry);
+            log_warning_to(
+                log,
+                secrets,
+                &format!(
+                    "the shell tool is off for this run because sandbox setup failed, and the review goes on without it: {err}"
+                ),
+            );
+            Err(err)
+        }
+    }
+}
+
 /// What `plugin_loaded` reports for one plugin.
 struct Loaded {
     point: Point,
@@ -202,9 +257,11 @@ pub(crate) struct LoadedObserver {
     pub(crate) observer: Box<dyn Observer>,
 }
 
-/// A loaded tool and the checked id from its manifest.
+/// A loaded tool and the checked id and form from its manifest.
 struct LoadedTool {
     id: String,
+    form: Form,
+    declares_sandboxed_exec: bool,
     tool: Box<dyn Tool>,
 }
 
@@ -264,9 +321,13 @@ impl std::error::Error for LoadError {}
 
 /// Checks one manifest against the plugin API version and the allowed effects.
 ///
-/// `sandboxed-exec` is accepted only from the built-in `shell` plugin once the sandbox passes its
-/// probe. No sandbox service exists yet, so every declaration of it fails to load.
-pub fn check_manifest(manifest: &Manifest, _form: Form) -> Result<(), LoadError> {
+/// `sandboxed-exec` is accepted only from the built-in `shell` tool when `sandbox_ready` is true
+/// (that is, sandbox setup passed in this run). `write`, `exec` and `net` are refused everywhere.
+pub fn check_manifest(
+    manifest: &Manifest,
+    form: Form,
+    sandbox_ready: bool,
+) -> Result<(), LoadError> {
     if manifest.api != API_VERSION {
         return Err(LoadError::ApiMismatch {
             plugin: manifest.id.clone(),
@@ -274,12 +335,17 @@ pub fn check_manifest(manifest: &Manifest, _form: Form) -> Result<(), LoadError>
             supported: API_VERSION,
         });
     }
-    if let Some(&effect) = manifest.effects.first() {
-        // No v1 grant allows write, exec or net, and sandboxed-exec waits for the sandbox service.
-        return Err(LoadError::ForbiddenEffect {
-            plugin: manifest.id.clone(),
-            effect,
-        });
+    for &effect in &manifest.effects {
+        let allowed = matches!(effect, Effect::SandboxedExec)
+            && sandbox_ready
+            && form == Form::BuiltIn
+            && manifest.id == SHELL_TOOL_ID;
+        if !allowed {
+            return Err(LoadError::ForbiddenEffect {
+                plugin: manifest.id.clone(),
+                effect,
+            });
+        }
     }
     Ok(())
 }
@@ -300,6 +366,7 @@ pub struct Host {
     repo: Option<Arc<dyn RepoFiles>>,
     history: Option<Arc<dyn RepoHistory>>,
     github_pr: Option<Arc<dyn GitHubPrReader>>,
+    sandbox: Option<Arc<dyn SandboxExec>>,
 }
 
 /// The commits that `run_started` names.
@@ -310,15 +377,27 @@ struct Commits {
 }
 
 impl Host {
-    /// Checks every manifest and loads the plugins. One refused plugin refuses the whole load.
+    /// Checks every manifest and loads the plugins with no shell sandbox handle. One refused
+    /// plugin refuses the whole load.
     ///
     /// The host skips an observer whose manifest panics and logs a warning. The review goes on
     /// without that observer, as it does when an observer fails during the run.
     pub fn load(registry: Vec<Registered>) -> Result<Host, LoadError> {
+        Self::load_with_sandbox(registry, None)
+    }
+
+    /// Checks every manifest and loads the plugins, optionally attaching a verified shell sandbox
+    /// handle. Only the built-in `shell` tool may declare `sandboxed-exec`, and only when
+    /// `sandbox` is `Some`.
+    pub fn load_with_sandbox(
+        registry: Vec<Registered>,
+        sandbox: Option<Arc<dyn SandboxExec>>,
+    ) -> Result<Host, LoadError> {
         let mut ids = HashSet::new();
         let mut checked = Vec::new();
         for (position, mut entry) in registry.into_iter().enumerate() {
             let is_observer = matches!(entry.plugin, PluginSlot::Observer(_));
+            let is_tool = matches!(entry.plugin, PluginSlot::Tool(_));
             let manifest = entry.manifest.take();
             if is_observer && entry.form != Form::BuiltIn {
                 return Err(LoadError::ObserverMustBeBuiltIn {
@@ -337,7 +416,7 @@ impl Host {
                 );
                 continue;
             };
-            check_manifest(&manifest, entry.form)?;
+            check_manifest(&manifest, entry.form, sandbox.is_some() && is_tool)?;
             if !ids.insert(manifest.id.clone()) {
                 return Err(LoadError::DuplicateId {
                     plugin: manifest.id,
@@ -360,8 +439,10 @@ impl Host {
             repo: None,
             history: None,
             github_pr: None,
+            sandbox,
         };
         for (manifest, entry) in checked {
+            let declares_sandboxed_exec = manifest.effects.contains(&Effect::SandboxedExec);
             host.loaded.push(Loaded {
                 point: entry.plugin.point(),
                 id: manifest.id.clone(),
@@ -376,6 +457,8 @@ impl Host {
                 }),
                 PluginSlot::Tool(tool) => host.tools.push(LoadedTool {
                     id: manifest.id,
+                    form: entry.form,
+                    declares_sandboxed_exec,
                     tool,
                 }),
                 PluginSlot::ContextPack(plugin) => host.context_packs.push(LoadedPlugin {
@@ -575,6 +658,7 @@ impl Host {
             repo: self.repo.as_ref(),
             history: self.history.as_ref(),
             github_pr: self.github_pr.as_ref(),
+            sandbox: self.sandbox.as_ref(),
             requests: 0,
             started: None,
         };
@@ -655,6 +739,7 @@ struct KernelTurns<'a, 'h> {
     repo: Option<&'h Arc<dyn RepoFiles>>,
     history: Option<&'h Arc<dyn RepoHistory>>,
     github_pr: Option<&'h Arc<dyn GitHubPrReader>>,
+    sandbox: Option<&'h Arc<dyn SandboxExec>>,
     requests: u64,
     started: Option<Instant>,
 }
@@ -712,6 +797,13 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 }
                 if let Some(github_pr) = self.github_pr {
                     ctx = ctx.with_github_pr(Arc::clone(github_pr));
+                }
+                if loaded.id == SHELL_TOOL_ID
+                    && loaded.form == Form::BuiltIn
+                    && loaded.declares_sandboxed_exec
+                    && let Some(sandbox) = self.sandbox
+                {
+                    ctx = ctx.with_sandbox(Arc::clone(sandbox));
                 }
                 let output = match block_on(loaded.tool.call(&ctx, call)) {
                     Ok(output) => output,

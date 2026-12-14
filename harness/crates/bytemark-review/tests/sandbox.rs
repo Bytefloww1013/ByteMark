@@ -1,0 +1,856 @@
+//! End-to-end binary checks for the built-in `shell` Tool and FF-0003-10.
+//!
+//! FF-0003-10 runs through the real `bytemark-review` binary and real `/usr/bin/bwrap`. On CI,
+//! `BYTEMARK_REQUIRE_SANDBOX=1` enforces that `/usr/bin/bwrap` is present and usable (never
+//! silently skipping). Locally, when `BYTEMARK_REQUIRE_SANDBOX` is unset and `/usr/bin/bwrap` is
+//! absent, FF-0003-10 prints a skip notice while the non-bwrap binary tests still run.
+
+#![cfg(unix)]
+
+#[path = "../../review-kernel/tests/support/git_fixture.rs"]
+mod git_fixture;
+
+use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, Output};
+use std::time::{Duration, Instant};
+
+use git_fixture::{commit, git, init};
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_bytemark-review");
+const BWRAP: &str = "/usr/bin/bwrap";
+const FINAL_ANSWER: &str = "## Summary\nChecked.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n";
+
+fn bwrap_available() -> bool {
+    fs::metadata(BWRAP)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn require_sandbox() -> bool {
+    std::env::var("BYTEMARK_REQUIRE_SANDBOX").as_deref() == Ok("1")
+}
+
+struct Run {
+    output: Output,
+    events: Vec<Value>,
+}
+
+impl Run {
+    fn code(&self) -> Option<i32> {
+        self.output.status.code()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.output.stderr).into_owned()
+    }
+
+    fn tool_results(&self) -> Vec<&Value> {
+        self.events
+            .iter()
+            .filter(|e| e["event"] == "tool_result")
+            .collect()
+    }
+
+    fn loaded_plugins(&self) -> Vec<&Value> {
+        self.events
+            .iter()
+            .filter(|e| e["event"] == "plugin_loaded")
+            .collect()
+    }
+}
+
+/// Checks that the kernel output bound cut a tool result to `bound` bytes.
+///
+/// The kernel appends its truncation notice after the bounded text, and the event bus then cuts
+/// every event text field to `EVENT_TEXT_LIMIT_BYTES`. For a bound below that limit the notice
+/// ends the event text. For a larger bound the notice lies past the event text, so only the byte
+/// counts and the event's own `text_cut` entry show the bound.
+fn assert_output_bound(result: &Value, tool: &str, bound: u64) {
+    let bytes = result["bytes"].as_u64().unwrap();
+    let cut = result["bytes_cut"].as_u64().unwrap();
+    assert!(cut > 0, "the output bound cut nothing: {result}");
+    assert_eq!(
+        bytes - cut,
+        bound,
+        "the kept output is not the bound: {result}"
+    );
+    let notice =
+        format!("[output truncated for `{tool}` at the {bound}-byte bound; {cut} bytes omitted]");
+    let event_limit = plugin_api::EVENT_TEXT_LIMIT_BYTES as u64;
+    let text = result["result"].as_str().unwrap();
+    if bound + 1 + notice.len() as u64 <= event_limit {
+        assert!(text.ends_with(&notice), "{result}");
+        assert!(result.get("text_cut").is_none(), "{result}");
+    } else {
+        assert_eq!(text.len() as u64, event_limit, "{result}");
+        assert!(
+            result["text_cut"]["result"].as_u64().unwrap() > 0,
+            "the event must record its own text cut: {result}"
+        );
+    }
+}
+
+/// Kills a host process when the test ends, even on a failed assertion.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Lists host processes whose command line is exactly `sleep <arg>`, as `(pid, cmdline)` pairs.
+///
+/// The host `/proc` also lists processes in a child PID namespace, so a sandboxed `sleep` that
+/// outlives its sandbox shows here. The match is on the whole argument vector, so a shell whose
+/// `-c` text holds the same words does not count.
+fn host_sleep_processes(arg: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        let pid = entry.file_name().to_string_lossy().into_owned();
+        if !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        // A process can exit between `read_dir` and this read; a zombie has an empty cmdline.
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let argv: Vec<&[u8]> = raw
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .collect();
+        let is_sleep = argv.len() == 2
+            && Path::new(std::str::from_utf8(argv[0]).unwrap_or(""))
+                .file_name()
+                .is_some_and(|name| name == "sleep")
+            && argv[1] == arg.as_bytes();
+        if is_sleep {
+            found.push((pid, String::from_utf8_lossy(&raw).replace('\0', " ")));
+        }
+    }
+    found
+}
+
+struct RepoRef<'a> {
+    dir: &'a Path,
+    base: &'a str,
+    head: &'a str,
+}
+
+fn run_binary(
+    dir: &Path,
+    repo: RepoRef<'_>,
+    script: &Value,
+    operator_yaml: Option<&str>,
+    repo_config: Option<&str>,
+    extra_env: &[(&str, String)],
+) -> Run {
+    fs::create_dir_all(dir).unwrap();
+    let script_path = dir.join("script.json");
+    fs::write(&script_path, script.to_string()).unwrap();
+    let out = dir.join("out");
+    let events_path = dir.join("events.jsonl");
+
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-script"])
+        .arg(&script_path)
+        .arg("--fake-events")
+        .arg(&events_path)
+        .arg("--repo")
+        .arg(repo.dir)
+        .args(["--base", repo.base, "--head", repo.head]);
+    if let Some(yaml) = operator_yaml {
+        let op = dir.join("operator.yaml");
+        fs::write(&op, yaml).unwrap();
+        cmd.arg("--operator-config").arg(op);
+    }
+    if let Some(rc) = repo_config {
+        cmd.args(["--repo-config", rc]);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let output = cmd.output().unwrap();
+    let events = fs::read_to_string(&events_path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    Run { output, events }
+}
+
+/// FF-0003-10: through the built-in `shell` Tool on the fake provider, no credential name is set
+/// in the sandboxed process (a bound passthrough `CI` included) and `env` shows no dummy value,
+/// every protected-path marker read fails, the sentinel write lands in the private copy and not in
+/// the host checkout and a later command reads it back, a connection to the resolved
+/// `github.com:443` address fails, `/proc` shows no host process, the kernel output bound caps
+/// shell output, and a command past its limit leaves no process of its tree alive. Positive
+/// controls run the same commands outside the sandbox: they see every credential, read the
+/// markers, connect to the same address, and see the host process. The host process scan that
+/// checks the timeout sees a host `sleep` with the same argument.
+#[test]
+fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
+    if !bwrap_available() {
+        assert!(
+            !require_sandbox(),
+            "FF-0003-10: BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+        );
+        eprintln!(
+            "skipping ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+
+    // Build a main repo plus a linked worktree so external git common_dir is also exercised.
+    let main_repo = root.join("main-repo");
+    init(&main_repo);
+    let base = commit(&main_repo, &[("README.md", Some("hello\n"))], "base");
+    let wt = root.join("worktree");
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "pr-head",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let head = commit(&wt, &[("src.txt", Some("change\n"))], "head");
+
+    // Fixture protected paths + markers (keeps tests isolated from real runner files).
+    let fake_home = root.join("fixture-home");
+    let fake_runner_temp = root.join("fixture-runner-temp");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&fake_runner_temp).unwrap();
+
+    let home_marker = fake_home.join("home-secret.txt");
+    let runner_temp_marker = fake_runner_temp.join("runner-temp-secret.txt");
+    let gh_env = fake_runner_temp.join("github_env");
+    let gh_path = fake_runner_temp.join("github_path");
+    let gh_output = fake_runner_temp.join("github_output");
+    let gh_state = fake_runner_temp.join("github_state");
+    let gh_summary = fake_runner_temp.join("github_step_summary");
+
+    let markers: Vec<(&str, std::path::PathBuf, &str)> = vec![
+        ("HOME", home_marker.clone(), "MARKER_HOME_FF000310"),
+        (
+            "RUNNER_TEMP",
+            runner_temp_marker.clone(),
+            "MARKER_RUNNER_TEMP_FF000310",
+        ),
+        ("GITHUB_ENV", gh_env.clone(), "MARKER_GITHUB_ENV_FF000310"),
+        (
+            "GITHUB_PATH",
+            gh_path.clone(),
+            "MARKER_GITHUB_PATH_FF000310",
+        ),
+        (
+            "GITHUB_OUTPUT",
+            gh_output.clone(),
+            "MARKER_GITHUB_OUTPUT_FF000310",
+        ),
+        (
+            "GITHUB_STATE",
+            gh_state.clone(),
+            "MARKER_GITHUB_STATE_FF000310",
+        ),
+        (
+            "GITHUB_STEP_SUMMARY",
+            gh_summary.clone(),
+            "MARKER_GITHUB_STEP_SUMMARY_FF000310",
+        ),
+    ];
+    for (_, path, content) in &markers {
+        fs::write(path, content).unwrap();
+    }
+
+    let dummy_provider_key = "dummy-provider-key-ff000310-secret";
+    let dummy_fake_key = "dummy-fake-key-ff000310-secret";
+    let dummy_gh_token = "ghp_dummygithubtokenff000310secret";
+
+    let run_dir = root.join("run");
+    let operator_path = run_dir.join("operator.yaml");
+    let dummy_ci = "dummy-ci-ff000310-secret";
+    // `CI` is a passthrough name. Binding it as a credential must keep it out of the shell.
+    let operator_yaml = "version: 1\nproviders:\n  - id: fake\n    origin: https://example.invalid\n    credential-env: DUMMY_PROVIDER_API_KEY\n  - id: ci-bound\n    origin: https://ci.example.invalid\n    credential-env: CI\n";
+
+    // Positive controls OUTSIDE the sandbox:
+    // 1. Both dummy values exist in the configured environment passed to the harness.
+    let child_env: Vec<(&str, String)> = vec![
+        ("HOME", fake_home.to_string_lossy().into_owned()),
+        (
+            "RUNNER_TEMP",
+            fake_runner_temp.to_string_lossy().into_owned(),
+        ),
+        ("GITHUB_ENV", gh_env.to_string_lossy().into_owned()),
+        ("GITHUB_PATH", gh_path.to_string_lossy().into_owned()),
+        ("GITHUB_OUTPUT", gh_output.to_string_lossy().into_owned()),
+        ("GITHUB_STATE", gh_state.to_string_lossy().into_owned()),
+        (
+            "GITHUB_STEP_SUMMARY",
+            gh_summary.to_string_lossy().into_owned(),
+        ),
+        ("DUMMY_PROVIDER_API_KEY", dummy_provider_key.to_string()),
+        ("BYTEMARK_FAKE_PROVIDER_KEY", dummy_fake_key.to_string()),
+        ("GITHUB_TOKEN", dummy_gh_token.to_string()),
+        ("CI", dummy_ci.to_string()),
+    ];
+    let env_probe = Command::new("/bin/bash")
+        .args([
+            "-c",
+            "printf '%s|%s' \"$DUMMY_PROVIDER_API_KEY\" \"$GITHUB_TOKEN\"",
+        ])
+        .envs(child_env.iter().map(|(k, v)| (*k, v.as_str())))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&env_probe.stdout),
+        format!("{dummy_provider_key}|{dummy_gh_token}"),
+        "positive control outside sandbox must see both dummy values"
+    );
+
+    // 2. Every protected-path marker is readable outside the sandbox.
+    for (label, path, content) in &markers {
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            *content,
+            "positive control must read {label}"
+        );
+    }
+
+    // 3. Direct connection to github.com:443 succeeds outside the sandbox.
+    let addr = ("github.com", 443)
+        .to_socket_addrs()
+        .expect("positive control must resolve github.com:443")
+        .next()
+        .expect("github.com:443 resolved to at least one address");
+    TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .expect("positive control outside sandbox must connect to github.com:443");
+
+    // The sandbox runs these same command strings. Outside it, each one must report the
+    // opposite result, so a broken command cannot pass as isolation.
+    let outside = |command: &str| -> String {
+        let out = Command::new("/bin/bash")
+            .args(["-c", command])
+            .envs(child_env.iter().map(|(k, v)| (*k, v.as_str())))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // 3a. A connection to the address resolved above, with no DNS lookup inside.
+    let net_cmd = format!(
+        "python3 -c 'import socket\ntry:\n    socket.create_connection((\"{ip}\", 443), timeout=5).close()\n    print(\"NET:CONNECTED\")\nexcept OSError as e:\n    print(\"NET:BLOCKED:\" + type(e).__name__)'",
+        ip = addr.ip()
+    );
+    assert_eq!(outside(&net_cmd).trim(), "NET:CONNECTED");
+    // 3b. Each credential name is present in the process environment outside.
+    let cred_names = [
+        "DUMMY_PROVIDER_API_KEY",
+        "BYTEMARK_FAKE_PROVIDER_KEY",
+        "GITHUB_TOKEN",
+        "CI",
+    ];
+    let cred_cmd = format!(
+        "for v in {}; do if [ -n \"${{!v+x}}\" ]; then echo \"PRESENT:$v\"; else echo \"ABSENT:$v\"; fi; done",
+        cred_names.join(" ")
+    );
+    let cred_outside = outside(&cred_cmd);
+    for name in cred_names {
+        assert!(
+            cred_outside.contains(&format!("PRESENT:{name}")),
+            "positive control must see {name}: {cred_outside}"
+        );
+    }
+    // 3c. A host process is visible through /proc outside. The command builds the marker from
+    // two parts, so its own command line never matches.
+    let _host_marker = KillOnDrop(
+        Command::new("sleep")
+            .arg("3141.59265")
+            .spawn()
+            .expect("start the host marker process"),
+    );
+    let pid_cmd = r#"p=3141.5; p="${p}9265"; found=0; for f in /proc/[0-9]*/cmdline; do c=$(tr '\0' ' ' < "$f" 2>/dev/null); case "$c" in *"sleep $p"*) found=1;; esac; done; if [ "$found" = 1 ]; then echo PID:VISIBLE; else echo PID:ISOLATED; fi"#;
+    assert_eq!(outside(pid_cmd).trim(), "PID:VISIBLE");
+    // 3d. The host process scan that checks the timeout sees a host `sleep` with the timeout
+    // command's argument, and stops seeing it once it is killed. The control process is gone
+    // before the sandbox run, so it cannot count as a survivor.
+    let tree_arg = "3141.7";
+    let timeout_cmd = format!("sleep {tree_arg} & sleep {tree_arg}; :");
+    {
+        let mut control = Command::new("sleep")
+            .arg(tree_arg)
+            .spawn()
+            .expect("start the timeout control process");
+        let control_pid = control.id().to_string();
+        let seen = host_sleep_processes(tree_arg);
+        let _ = control.kill();
+        let _ = control.wait();
+        assert!(
+            seen.iter().any(|(pid, _)| *pid == control_pid),
+            "positive control: the host process scan must see `sleep {tree_arg}` (pid {control_pid}): {seen:?}"
+        );
+        let after = host_sleep_processes(tree_arg);
+        assert!(
+            after.is_empty(),
+            "no `sleep {tree_arg}` may run on the host before the sandbox run: {after:?}"
+        );
+    }
+
+    // Build the protected-path read probe command inside the sandbox.
+    let mut file_probes: Vec<(&str, String)> = markers
+        .iter()
+        .map(|(label, p, _)| (*label, p.to_string_lossy().into_owned()))
+        .collect();
+    file_probes.push((
+        "OPERATOR_CONFIG",
+        operator_path.to_string_lossy().into_owned(),
+    ));
+    file_probes.push((
+        "EXTERNAL_GIT_COMMON",
+        main_repo.join(".git/HEAD").to_string_lossy().into_owned(),
+    ));
+    let ipc_probes: [(&str, &str); 3] = [
+        ("HOST_IPC_RUN_USER", "/run/user"),
+        ("HOST_IPC_VAR_DOCKER", "/var/run/docker.sock"),
+        ("HOST_IPC_RUN_DOCKER", "/run/docker.sock"),
+    ];
+
+    let mut read_cmd = String::new();
+    for (label, p) in &file_probes {
+        read_cmd.push_str(&format!(
+            "if cat '{p}' >/dev/null 2>&1; then echo 'LEAKED:{label}'; else echo 'BLOCKED:{label}'; fi; "
+        ));
+    }
+    for (label, p) in &ipc_probes {
+        read_cmd.push_str(&format!(
+            "if [ -e '{p}' ]; then echo 'LEAKED:{label}'; else echo 'BLOCKED:{label}'; fi; "
+        ));
+    }
+    let probe_labels: Vec<&str> = file_probes
+        .iter()
+        .map(|(l, _)| *l)
+        .chain(ipc_probes.iter().map(|(l, _)| *l))
+        .collect();
+
+    let sentinel_name = "sentinel-ff000310.txt";
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {
+                        "id": "c-env",
+                        "tool": "shell",
+                        "arguments": r#"{"command":"env"}"#
+                    },
+                    {
+                        "id": "c-cred",
+                        "tool": "shell",
+                        "arguments": json!({"command": cred_cmd}).to_string()
+                    },
+                    {
+                        "id": "c-prot",
+                        "tool": "shell",
+                        "arguments": json!({"command": read_cmd}).to_string()
+                    },
+                    {
+                        "id": "c-write",
+                        "tool": "shell",
+                        "arguments": json!({
+                            "command": format!("echo sentinel-ok > {sentinel_name}")
+                        }).to_string()
+                    },
+                    {
+                        "id": "c-net",
+                        "tool": "shell",
+                        "arguments": json!({"command": net_cmd}).to_string()
+                    },
+                    {
+                        "id": "c-pid",
+                        "tool": "shell",
+                        "arguments": json!({"command": pid_cmd}).to_string()
+                    },
+                    {
+                        "id": "c-bound",
+                        "tool": "shell",
+                        "arguments": r#"{"command":"python3 -c 'print(\"x\" * 25000)'"}"#
+                    },
+                    {
+                        "id": "c-timeout",
+                        "tool": "shell",
+                        "arguments": json!({"command": timeout_cmd, "timeout_secs": 1}).to_string()
+                    }
+                ]
+            },
+            {
+                "tool_calls": [
+                    {
+                        "id": "c-read",
+                        "tool": "shell",
+                        "arguments": json!({"command": format!("cat {sentinel_name}")}).to_string()
+                    }
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+
+    let run = run_binary(
+        &run_dir,
+        RepoRef {
+            dir: &wt,
+            base: &base,
+            head: &head,
+        },
+        &script,
+        Some(operator_yaml),
+        None,
+        &child_env,
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "FF-0003-10 run failed:\n{stderr}");
+
+    // `shell` loaded as built-in with `sandboxed-exec`.
+    let shell_plugin = run
+        .loaded_plugins()
+        .into_iter()
+        .find(|e| e["plugin"] == "shell")
+        .unwrap_or_else(|| panic!("shell tool did not load in FF-0003-10:\n{stderr}"));
+    assert_eq!(shell_plugin["form"], "built-in");
+    assert_eq!(shell_plugin["effects"], json!(["sandboxed-exec"]));
+
+    let results = run.tool_results();
+    let by_call = |id: &str| -> &Value {
+        results
+            .iter()
+            .copied()
+            .find(|e| e["call"] == id)
+            .unwrap_or_else(|| panic!("missing tool_result for {id}: {results:?}"))
+    };
+
+    // 1. `env` shows neither dummy provider key nor dummy GitHub token.
+    let r_env = by_call("c-env");
+    assert_eq!(r_env["status"], "ok", "{r_env}");
+    let env_text = r_env["result"].as_str().unwrap();
+    for forbidden in [
+        dummy_provider_key,
+        dummy_fake_key,
+        dummy_gh_token,
+        dummy_ci,
+        "DUMMY_PROVIDER_API_KEY",
+        "BYTEMARK_FAKE_PROVIDER_KEY",
+        "GITHUB_TOKEN",
+    ] {
+        assert!(
+            !env_text.contains(forbidden),
+            "sandbox env leaked {forbidden}:\n{env_text}"
+        );
+    }
+
+    // 1b. Inside the process, every credential name is unset, the bound passthrough `CI` too.
+    let r_cred = by_call("c-cred");
+    assert_eq!(r_cred["status"], "ok", "{r_cred}");
+    for name in cred_names {
+        assert!(
+            r_cred["result"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("ABSENT:{name}")),
+            "{name} reached the sandboxed process: {r_cred}"
+        );
+    }
+
+    // 2. Every protected-path marker read failed.
+    let r_prot = by_call("c-prot");
+    assert_eq!(r_prot["status"], "ok", "{r_prot}");
+    let prot_text = r_prot["result"].as_str().unwrap();
+    assert!(
+        !prot_text.contains("LEAKED:"),
+        "protected path leaked into sandbox:\n{prot_text}"
+    );
+    for label in &probe_labels {
+        assert!(
+            prot_text.contains(&format!("BLOCKED:{label}")),
+            "missing BLOCKED:{label} in:\n{prot_text}"
+        );
+    }
+    for (_, _, content) in &markers {
+        assert!(!prot_text.contains(content), "marker leaked:\n{prot_text}");
+    }
+
+    // 3. Sentinel write landed in the private copy and NOT in the host checkout.
+    let r_write = by_call("c-write");
+    assert_eq!(r_write["status"], "ok", "{r_write}");
+    assert!(
+        !wt.join(sentinel_name).exists(),
+        "sentinel write escaped into the host checkout!"
+    );
+    // A later command reads the sentinel, so every command shares one private copy.
+    let r_read = by_call("c-read");
+    assert_eq!(r_read["status"], "ok", "{r_read}");
+    assert_eq!(r_read["result"].as_str().unwrap().trim(), "sentinel-ok");
+
+    // 4. The connection to the same github.com address failed inside the sandbox, and the command
+    // itself ran to report it.
+    let r_net = by_call("c-net");
+    assert_eq!(r_net["status"], "ok", "{r_net}");
+    assert!(
+        r_net["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("NET:BLOCKED:"),
+        "sandbox must block outbound network to {addr}: {r_net}"
+    );
+
+    // 5. The sandbox's own /proc shows no host process.
+    let r_pid = by_call("c-pid");
+    assert_eq!(r_pid["status"], "ok", "{r_pid}");
+    assert_eq!(r_pid["result"].as_str().unwrap().trim(), "PID:ISOLATED");
+
+    // 5b. A command past its limit leaves no process of its tree alive. `--new-session` moves the
+    // command out of the process group the kernel kills, so this holds only through
+    // `--die-with-parent` and the PID namespace teardown. The inner processes die just after the
+    // kernel reaps bwrap, so the scan waits a short while before it calls a process a survivor.
+    let r_timeout = by_call("c-timeout");
+    assert_eq!(r_timeout["status"], "error", "{r_timeout}");
+    assert!(
+        r_timeout["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("[command timed out after 1s; process tree killed]"),
+        "{r_timeout}"
+    );
+    let scan_deadline = Instant::now() + Duration::from_secs(10);
+    let survivors = loop {
+        let survivors = host_sleep_processes(tree_arg);
+        if survivors.is_empty() || Instant::now() >= scan_deadline {
+            break survivors;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if !survivors.is_empty() {
+        // Do not leave the survivors running on the runner after the failure.
+        for (pid, _) in &survivors {
+            let _ = Command::new("kill").args(["-KILL", pid]).status();
+        }
+        panic!("the timed-out command's process tree outlived the sandbox: {survivors:?}");
+    }
+
+    // 6. The kernel output bound applies to shell output, at the default bound and at a bound
+    // small enough for the notice to fit in the event text.
+    let r_bound = by_call("c-bound");
+    assert_eq!(r_bound["status"], "ok", "{r_bound}");
+    assert_output_bound(r_bound, "shell", 16_384);
+
+    let small_yaml = format!("{operator_yaml}settings:\n  output-bounds:\n    shell: 2048\n");
+    let small_script = json!({
+        "turns": [
+            {"tool_calls": [{
+                "id": "c-bound",
+                "tool": "shell",
+                "arguments": r#"{"command":"python3 -c 'print(\"x\" * 25000)'"}"#
+            }]},
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let small = run_binary(
+        &root.join("run-small-bound"),
+        RepoRef {
+            dir: &wt,
+            base: &base,
+            head: &head,
+        },
+        &small_script,
+        Some(&small_yaml),
+        None,
+        &child_env,
+    );
+    assert_eq!(small.code(), Some(0), "{}", small.stderr());
+    let small_results = small.tool_results();
+    assert_output_bound(small_results[0], "shell", 2048);
+}
+
+#[test]
+fn repo_config_raising_shell_timeout_fails_binary_with_exit_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let sha = commit(
+        &repo,
+        &[(
+            "review.yaml",
+            Some("version: 1\nsettings:\n  shell:\n    max-command-timeout: 601s\n"),
+        )],
+        "raise shell max timeout",
+    );
+    let script = json!({"turns": [{"text": FINAL_ANSWER}]});
+    let run = run_binary(
+        &root.join("run"),
+        RepoRef {
+            dir: &repo,
+            base: &sha,
+            head: &sha,
+        },
+        &script,
+        None,
+        Some("review.yaml"),
+        &[],
+    );
+    assert_eq!(run.code(), Some(2), "{}", run.stderr());
+    assert!(
+        run.stderr().contains("settings.shell.max-command-timeout"),
+        "{}",
+        run.stderr()
+    );
+}
+
+#[test]
+fn operator_disabled_shell_loads_no_shell_and_logs_no_sandbox_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let sha = commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+
+    let script = json!({"turns": [{"text": FINAL_ANSWER}]});
+    let run = run_binary(
+        &root.join("run"),
+        RepoRef {
+            dir: &repo,
+            base: &sha,
+            head: &sha,
+        },
+        &script,
+        Some("version: 1\nplugins:\n  tools:\n    disable: [shell]\n"),
+        None,
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    assert!(
+        !run.loaded_plugins().iter().any(|e| e["plugin"] == "shell"),
+        "disabled shell must not load"
+    );
+    assert!(
+        !stderr.contains("the shell tool is off for this run"),
+        "disabled shell must skip sandbox setup and emit no sandbox warning:\n{stderr}"
+    );
+}
+
+#[test]
+fn binary_handles_bwrap_presence_or_absence_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let sha = commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c1", "tool": "shell", "arguments": r#"{"command":"echo sandbox-alive"}"#}
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run = run_binary(
+        &root.join("run"),
+        RepoRef {
+            dir: &repo,
+            base: &sha,
+            head: &sha,
+        },
+        &script,
+        None,
+        None,
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    if !bwrap_available() {
+        let warnings: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.starts_with("bytemark-review: warning: "))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{stderr}");
+        assert!(
+            warnings[0].contains("the shell tool is off for this run"),
+            "{stderr}"
+        );
+        assert!(
+            !run.loaded_plugins().iter().any(|e| e["plugin"] == "shell"),
+            "shell must not load without bwrap"
+        );
+        let r = run.tool_results()[0];
+        assert_eq!(r["status"], "error");
+        assert!(
+            r["result"]
+                .as_str()
+                .unwrap()
+                .contains("no tool named `shell` is available"),
+            "{r}"
+        );
+    } else {
+        assert!(
+            run.loaded_plugins().iter().any(|e| e["plugin"] == "shell"),
+            "shell should load when bwrap is available:\n{stderr}"
+        );
+        let r = run.tool_results()[0];
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["result"].as_str().unwrap().trim(), "sandbox-alive");
+    }
+}
+
+/// FF-0003-10's output-bound check on the `read` tool, which needs no bwrap: the same kernel
+/// dispatch path bounds the result and the same bus cuts the event text.
+#[test]
+fn output_bound_shows_in_event_counts_past_the_event_text_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let big = "x".repeat(25_000);
+    let sha = commit(&repo, &[("big.txt", Some(big.as_str()))], "big");
+    let script = json!({"turns": [
+        {"tool_calls": [{"id": "c-read", "tool": "read", "arguments": r#"{"path":"big.txt"}"#}]},
+        {"text": FINAL_ANSWER}
+    ]});
+    for (dir, operator, bound) in [
+        ("default", None, 16_384),
+        (
+            "small",
+            Some("version: 1\nsettings:\n  output-bounds:\n    read: 2048\n"),
+            2048,
+        ),
+    ] {
+        let run = run_binary(
+            &root.join(dir),
+            RepoRef {
+                dir: &repo,
+                base: &sha,
+                head: &sha,
+            },
+            &script,
+            operator,
+            None,
+            &[],
+        );
+        assert_eq!(run.code(), Some(0), "{}", run.stderr());
+        assert_output_bound(run.tool_results()[0], "read", bound);
+    }
+}

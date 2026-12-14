@@ -4,12 +4,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use plugin_api::{
     API_VERSION, Answer, BoxFuture, ContextPack, ContextPackCtx, Effect, Event, FilterCtx, Finding,
     FindingFilter, Form, Level, Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx,
-    Request, Response, Review, RunEvent, SendError, Severity, Sink, SinkCtx, Tool, ToolCall,
-    ToolCtx, ToolOutcome, ToolOutput, ToolStatus,
+    Request, Response, Review, RunEvent, SandboxError, SandboxExec, SendError, Severity,
+    ShellRequest, ShellResult, Sink, SinkCtx, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
+    ToolStatus,
 };
 use review_kernel::config::{self, Catalog, Sources};
 use review_kernel::{Host, LoadError, PluginSlot, Registered, RunError};
@@ -154,26 +156,213 @@ fn write_exec_and_net_fail_to_load_in_every_form() {
     }
 }
 
-/// FF-0003-12, manifest half: a declarative plugin that declares `sandboxed-exec` fails to load,
-/// and the error names the effect.
+/// FF-0003-12: only the built-in `shell` tool may declare `sandboxed-exec` (and only when a
+/// sandbox handle is present), and only that built-in `shell` tool receives the sandbox handle in
+/// its `ToolCtx`; every other built-in tool receives `ctx.sandbox().is_none()`.
 #[test]
-fn ff_0003_12_a_declarative_plugin_with_sandboxed_exec_fails_to_load() {
-    let message = load_error(
-        Form::Declarative,
-        "shell",
-        API_VERSION,
-        &[Effect::SandboxedExec],
-    );
-    assert!(message.contains("`sandboxed-exec`"), "{message}");
-    assert!(message.starts_with("plugin `shell` declares"), "{message}");
-}
+fn ff_0003_12_only_built_in_shell_gets_sandboxed_exec_and_handle() {
+    struct StubSandbox;
 
-#[test]
-fn every_sandboxed_exec_declaration_fails_while_no_sandbox_exists() {
-    for (form, id) in [(Form::BuiltIn, "shell"), (Form::BuiltIn, "grep")] {
-        let message = load_error(form, id, API_VERSION, &[Effect::SandboxedExec]);
-        assert!(message.contains("`sandboxed-exec`"), "{message}");
+    impl SandboxExec for StubSandbox {
+        fn exec(&self, request: &ShellRequest) -> Result<ShellResult, SandboxError> {
+            Ok(ShellResult::new(
+                Some(0),
+                format!("ran:{}", request.command),
+                false,
+                Duration::from_secs(120),
+            ))
+        }
     }
+
+    struct InspectSandboxTool {
+        manifest: Manifest,
+        saw_sandbox: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl Plugin for InspectSandboxTool {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl Tool for InspectSandboxTool {
+        fn call<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _call: &'a ToolCall,
+        ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
+            *self.saw_sandbox.lock().unwrap() = Some(ctx.sandbox().is_some());
+            let text = match ctx.sandbox() {
+                Some(sb) => sb
+                    .exec(&ShellRequest::new("probe"))
+                    .map(|r| r.output)
+                    .unwrap_or_else(|e| e.to_string()),
+                None => "no-sandbox".to_string(),
+            };
+            Box::pin(async move { Ok(ToolOutput::ok(text)) })
+        }
+    }
+
+    let sandbox: Arc<dyn SandboxExec> = Arc::new(StubSandbox);
+
+    // (a) Manifest half: non-shell built-in tool declaring `sandboxed-exec` fails to load even
+    // when a sandbox is present, and the error names the effect.
+    let err = Host::load_with_sandbox(
+        vec![Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(InspectSandboxTool {
+                manifest: Manifest::new("grep", API_VERSION, [Effect::SandboxedExec]),
+                saw_sandbox: Arc::new(Mutex::new(None)),
+            })),
+        )],
+        Some(Arc::clone(&sandbox)),
+    )
+    .err()
+    .expect("non-shell built-in tool with sandboxed-exec must fail");
+    assert_eq!(
+        err,
+        LoadError::ForbiddenEffect {
+            plugin: "grep".into(),
+            effect: Effect::SandboxedExec,
+        }
+    );
+    assert!(err.to_string().contains("`sandboxed-exec`"), "{err}");
+
+    // A declarative plugin named `shell` declaring `sandboxed-exec` fails to load even with a
+    // sandbox present.
+    let err = Host::load_with_sandbox(
+        vec![Registered::new(
+            Form::Declarative,
+            PluginSlot::Tool(Box::new(InspectSandboxTool {
+                manifest: Manifest::new("shell", API_VERSION, [Effect::SandboxedExec]),
+                saw_sandbox: Arc::new(Mutex::new(None)),
+            })),
+        )],
+        Some(Arc::clone(&sandbox)),
+    )
+    .err()
+    .expect("declarative shell tool with sandboxed-exec must fail");
+    assert_eq!(
+        err,
+        LoadError::ForbiddenEffect {
+            plugin: "shell".into(),
+            effect: Effect::SandboxedExec,
+        }
+    );
+    assert!(err.to_string().contains("`sandboxed-exec`"), "{err}");
+
+    // A built-in non-tool plugin named `shell` declaring `sandboxed-exec` fails to load.
+    let err = Host::load_with_sandbox(
+        vec![Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(Fixture::new(
+                "shell",
+                API_VERSION,
+                &[Effect::SandboxedExec],
+            ))),
+        )],
+        Some(Arc::clone(&sandbox)),
+    )
+    .err()
+    .expect("built-in provider named shell with sandboxed-exec must fail");
+    assert_eq!(
+        err,
+        LoadError::ForbiddenEffect {
+            plugin: "shell".into(),
+            effect: Effect::SandboxedExec,
+        }
+    );
+
+    // `sandboxed-exec` on built-in `shell` still fails when another forbidden effect appears
+    // before or after it, and fails when no sandbox handle is attached.
+    for effects in [
+        vec![Effect::SandboxedExec, Effect::Write],
+        vec![Effect::Net, Effect::SandboxedExec],
+    ] {
+        let err = Host::load_with_sandbox(
+            vec![Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(InspectSandboxTool {
+                    manifest: Manifest::new("shell", API_VERSION, effects),
+                    saw_sandbox: Arc::new(Mutex::new(None)),
+                })),
+            )],
+            Some(Arc::clone(&sandbox)),
+        )
+        .err()
+        .expect("shell with write or net must fail");
+        assert!(matches!(err, LoadError::ForbiddenEffect { .. }), "{err}");
+    }
+    let err = Host::load(vec![Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Tool(Box::new(InspectSandboxTool {
+            manifest: Manifest::new("shell", API_VERSION, [Effect::SandboxedExec]),
+            saw_sandbox: Arc::new(Mutex::new(None)),
+        })),
+    )])
+    .err()
+    .expect("built-in shell must fail to load when no sandbox is present");
+    assert_eq!(
+        err,
+        LoadError::ForbiddenEffect {
+            plugin: "shell".into(),
+            effect: Effect::SandboxedExec,
+        }
+    );
+
+    // (b) ToolCtx handle half: a built-in fixture tool that does not declare `sandboxed-exec`
+    // receives `ctx.sandbox().is_none()`, while the built-in `shell` tool receives the handle.
+    let other_saw = Arc::new(Mutex::new(None));
+    let shell_saw = Arc::new(Mutex::new(None));
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![
+                ToolCall::new("c-other", "inspector", "{}"),
+                ToolCall::new("c-shell", "shell", "{}"),
+            ]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&seen_outcomes),
+    };
+    let host = Host::load_with_sandbox(
+        vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(InspectSandboxTool {
+                    manifest: Manifest::new("inspector", API_VERSION, []),
+                    saw_sandbox: Arc::clone(&other_saw),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(InspectSandboxTool {
+                    manifest: Manifest::new("shell", API_VERSION, [Effect::SandboxedExec]),
+                    saw_sandbox: Arc::clone(&shell_saw),
+                })),
+            ),
+        ],
+        Some(sandbox),
+    )
+    .expect("built-in shell with sandbox and plain built-in tool must load");
+
+    host.review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    assert_eq!(
+        *other_saw.lock().unwrap(),
+        Some(false),
+        "non-shell built-in tool must not receive a sandbox handle"
+    );
+    assert_eq!(
+        *shell_saw.lock().unwrap(),
+        Some(true),
+        "built-in shell tool must receive the sandbox handle"
+    );
+    let outcomes = &seen_outcomes.lock().unwrap()[1];
+    assert_eq!(outcomes[0].output, "no-sandbox");
+    assert_eq!(outcomes[1].output, "ran:probe");
 }
 
 #[test]
