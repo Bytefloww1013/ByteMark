@@ -1,3 +1,7 @@
+---
+description: Opt-in run telemetry observer plugin (telemetry-log) for recording per-run harness JSONL traces.
+---
+
 # Run telemetry (`telemetry-log`)
 
 The harness has an opt-in built-in `Observer` plugin, `telemetry-log`, that writes one JSON Lines trace file per review run. Use it to compare how models explore a repository, choose tools, load skills, retry, and spend budget. It is **off by default**: a normal review does not load the observer, does not build the event text fields that only the `full` level carries, and writes no trace file.
