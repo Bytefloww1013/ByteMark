@@ -24,6 +24,7 @@ plugin-custom.workspace = true
 plugin-schema.workspace = true
 plugin-json-file.workspace = true
 plugin-usage-log.workspace = true
+plugin-telemetry-log.workspace = true
 plugin-read.workspace = true
 plugin-grep.workspace = true
 plugin-find.workspace = true
@@ -57,6 +58,10 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "events"
+required-features = ["test-provider"]
+
+[[test]]
+name = "telemetry"
 required-features = ["test-provider"]
 
 [[test]]

@@ -115,8 +115,8 @@ pub struct Config {
 }
 
 impl Config {
-    /// The built-in defaults: every plugin in `plugin_ids` on, its required plugins required, and
-    /// the #45 numbers.
+    /// The built-in defaults: every plugin in `plugin_ids` on except opt-in plugins, the required
+    /// plugins required, and the #45 numbers.
     pub fn defaults(plugin_ids: &PluginIds) -> Self {
         let mut plugins: BTreeMap<PluginKind, KindSets> = PluginKind::ALL
             .iter()
@@ -125,7 +125,9 @@ impl Config {
         for kind in PluginKind::ALL {
             let sets = plugins.get_mut(&kind).expect("every kind has sets");
             for id in plugin_ids.ids(kind) {
-                sets.enable.insert(id.clone(), Source::Defaults);
+                if !plugin_ids.is_opt_in(kind, id) {
+                    sets.enable.insert(id.clone(), Source::Defaults);
+                }
             }
         }
         for (kind, id) in plugin_ids.required() {

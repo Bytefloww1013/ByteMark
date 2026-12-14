@@ -51,6 +51,7 @@ impl Case {
             route: None,
             bundle_dir: None,
             attempt_summary: None,
+            telemetry_log: None,
             config,
             repo: None,
             github: None,
@@ -83,7 +84,15 @@ fn disable(kind: PluginKind, id: &str) -> String {
     )
 }
 
-/// Every row: each registered plugin with a `plugins` block, and each required plugin.
+fn enable(kind: PluginKind, id: &str) -> String {
+    format!(
+        "version: 1\nplugins:\n  {}:\n    enable: [{id}]\n",
+        kind.key()
+    )
+}
+
+/// Every row: each registered plugin with a `plugins` block, each opt-in built-in plugin, and
+/// each required plugin.
 fn rows() -> BTreeSet<(PluginKind, String)> {
     let case = Case::new();
     let registry = setup(&case.args(Sources::default()), &Secrets::default(), vec![])
@@ -94,13 +103,18 @@ fn rows() -> BTreeSet<(PluginKind, String)> {
         .filter_map(|e| e.config_kind().zip(e.id()))
         .map(|(kind, id)| (kind, id.to_string()))
         .collect();
+    for (kind, id) in OPT_IN_PLUGINS {
+        rows.insert((*kind, id.to_string()));
+    }
     assert!(!rows.is_empty(), "the registry lists no plugin to turn off");
     let ids = plugin_ids(&registry);
     let defaults = Config::defaults(&ids);
     for (kind, id) in &rows {
-        assert!(
+        let expected = !is_opt_in_plugin(*kind, id);
+        assert_eq!(
             defaults.is_active(*kind, id),
-            "the built-in defaults leave `{id}` off, so turning it off tests nothing"
+            expected,
+            "built-in default state for `{id}`"
         );
     }
     for (kind, id) in ids.required() {
@@ -159,8 +173,116 @@ fn ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review() {
             check_row(*kind, id, &rows);
         }
     }
+    for (kind, id) in rows.iter().filter(|(kind, id)| is_opt_in_plugin(*kind, id)) {
+        check_opt_in_default_off(*kind, id);
+        check_opt_in_enabled(*kind, id);
+    }
     check_catalog_rows();
     check_provider_rows();
+}
+
+/// An opt-in built-in plugin stays off with the default config: the review succeeds, the host
+/// does not load it, and no telemetry trace file appears.
+fn check_opt_in_default_off(kind: PluginKind, id: &str) {
+    let case = Case::new();
+    let events = case.dir.path().join("events.jsonl");
+    let mut args = case.args(Sources::default());
+    args.fake.events = Some(events.clone());
+    let mut log = Vec::new();
+    let mut secrets_slot = Arc::new(Secrets::default());
+    let result = run(
+        &args,
+        config::read_operator(&args.config),
+        Instant::now(),
+        &mut log,
+        &mut secrets_slot,
+        false,
+    );
+    assert!(
+        matches!(result, Ok(Wrote::Files)),
+        "default run with opt-in `{id}` failed: {:?}",
+        result.err()
+    );
+    let loaded: BTreeSet<String> = fs::read_to_string(&events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["event"] == "plugin_loaded")
+        .map(|event| event["plugin"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !loaded.contains(id),
+        "opt-in `{id}` loaded by default: {loaded:?}"
+    );
+    if kind == PluginKind::Observers && id == plugin_telemetry_log::ID {
+        assert!(
+            !case.out().join(plugin_telemetry_log::FILE_NAME).exists(),
+            "default run wrote a telemetry file"
+        );
+    }
+    assert!(case.wrote(plugin_json_file::RESULT_FILE));
+    assert!(case.wrote(plugin_json_file::BODY_FILE));
+    let render = String::from_utf8(log).unwrap();
+    assert!(
+        !render
+            .lines()
+            .any(|line| line.starts_with("plugins.observers.enable:") && line.contains(id)),
+        "default config enables opt-in `{id}`:\n{render}"
+    );
+}
+
+/// Explicitly enabling an opt-in built-in plugin loads it and produces its output.
+fn check_opt_in_enabled(kind: PluginKind, id: &str) {
+    let case = Case::new();
+    let operator = case.file("operator.yaml", &enable(kind, id));
+    let events = case.dir.path().join("events.jsonl");
+    let mut args = case.args(Sources {
+        operator_file: Some(operator),
+        ..Sources::default()
+    });
+    args.fake.events = Some(events.clone());
+    let mut log = Vec::new();
+    let mut secrets_slot = Arc::new(Secrets::default());
+    let result = run(
+        &args,
+        config::read_operator(&args.config),
+        Instant::now(),
+        &mut log,
+        &mut secrets_slot,
+        false,
+    );
+    assert!(
+        matches!(result, Ok(Wrote::Files)),
+        "enabled opt-in `{id}` failed: {:?}",
+        result.err()
+    );
+    let loaded: BTreeSet<String> = fs::read_to_string(&events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["event"] == "plugin_loaded")
+        .map(|event| event["plugin"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        loaded.contains(id),
+        "enabled opt-in `{id}` did not load: {loaded:?}"
+    );
+    if kind == PluginKind::Observers && id == plugin_telemetry_log::ID {
+        let trace = case.out().join(plugin_telemetry_log::FILE_NAME);
+        let text = fs::read_to_string(&trace).expect("telemetry trace file");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(lines.iter().any(|e| e["event"] == "run_started"), "{text}");
+        assert!(lines.iter().any(|e| e["event"] == "run_finished"), "{text}");
+        assert!(
+            lines
+                .iter()
+                .any(|e| e["event"] == "plugin_loaded" && e["plugin"] == id),
+            "{text}"
+        );
+    }
 }
 
 struct OfflineProviderTransport {
@@ -522,14 +644,18 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
         .filter(|event| event["event"] == "plugin_loaded")
         .map(|event| event["plugin"].as_str().unwrap().to_string())
         .collect();
-    for (_, other) in rows {
+    for (other_kind, other) in rows {
         // A required plugin (`budget` and `schema`) is registered and loads unless it is still
         // listed in `RESERVED`. `shell` requires `--repo` and a passing sandbox probe, so in this
-        // no-repo matrix run it is omitted cleanly rather than loaded.
+        // no-repo matrix run it is omitted cleanly rather than loaded. Opt-in plugins stay off
+        // unless their own enable test turns them on.
         let registered = !RESERVED
             .iter()
             .any(|(_, ids)| ids.contains(&other.as_str()));
-        let expected = other != id && registered && other != plugin_shell::ID;
+        let expected = other != id
+            && registered
+            && other != plugin_shell::ID
+            && !is_opt_in_plugin(*other_kind, other.as_str());
         assert_eq!(
             loaded.contains(other),
             expected,

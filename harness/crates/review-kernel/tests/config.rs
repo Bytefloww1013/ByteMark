@@ -39,6 +39,7 @@ fn plugin_ids() -> PluginIds {
             ids.add(kind, id);
         }
     }
+    ids.add_opt_in(PluginKind::Observers, "telemetry-log");
     ids.require(PluginKind::Guards, "budget");
     ids.require(PluginKind::Filters, "schema");
     ids
@@ -164,9 +165,22 @@ fn no_files_give_the_built_in_defaults() {
         (PluginKind::Guards, "budget"),
         (PluginKind::Filters, "schema"),
         (PluginKind::Sinks, "json-file"),
+        (PluginKind::Observers, "usage-log"),
     ] {
         assert!(config.is_active(kind, id), "{id}");
     }
+    assert!(
+        !config.is_active(PluginKind::Observers, "telemetry-log"),
+        "an opt-in plugin must stay off by default"
+    );
+    assert!(
+        !config
+            .sets(PluginKind::Observers)
+            .enable
+            .keys()
+            .any(|id| id.as_str() == "telemetry-log"),
+        "an opt-in plugin must not be in the default enable set"
+    );
     assert!(
         config
             .sets(PluginKind::Guards)
@@ -187,6 +201,65 @@ fn no_files_give_the_built_in_defaults() {
     assert_eq!(config.retry.backoff_max.value, Duration::from_secs(20));
     assert_eq!(config.retry.retry_after_max.value, Duration::from_secs(60));
     assert_eq!(config.run_time.value, Duration::from_secs(1800));
+}
+
+#[test]
+fn an_opt_in_plugin_is_off_by_default_until_explicitly_enabled_or_required() {
+    let defaults = Layers::default().ok();
+    assert!(!defaults.is_active(PluginKind::Observers, "telemetry-log"));
+    assert!(!defaults.render().iter().any(
+        |line| line.starts_with("plugins.observers.enable:") && line.contains("telemetry-log")
+    ));
+
+    let enabled = Layers {
+        operator: Some("version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert!(enabled.is_active(PluginKind::Observers, "telemetry-log"));
+    assert_eq!(
+        enabled
+            .sets(PluginKind::Observers)
+            .enable
+            .get(&review_kernel::config::PluginId::try_from("telemetry-log".to_string()).unwrap())
+            .map(|source| source.layer()),
+        Some(FILE)
+    );
+    let rendered = enabled.render().join("\n");
+    assert!(
+        rendered.lines().any(|line| {
+            line.starts_with("plugins.observers.enable: telemetry-log  #")
+                && line.ends_with(&format!("({FILE})"))
+        }),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("plugins.observers.enable: usage-log  # built-in defaults"),
+        "{rendered}"
+    );
+
+    // Repo config may also explicitly enable it, and a disable from any layer still wins.
+    let repo_enabled = Layers {
+        repo: Some("version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert!(repo_enabled.is_active(PluginKind::Observers, "telemetry-log"));
+    let disabled = Layers {
+        operator: Some("version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\n"),
+        repo: Some("version: 1\nplugins:\n  observers:\n    disable: [telemetry-log]\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert!(!disabled.is_active(PluginKind::Observers, "telemetry-log"));
+
+    // `require` is also an explicit operator activation.
+    let required = Layers {
+        operator: Some("version: 1\nplugins:\n  observers:\n    require: [telemetry-log]\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert!(required.is_active(PluginKind::Observers, "telemetry-log"));
 }
 
 #[test]

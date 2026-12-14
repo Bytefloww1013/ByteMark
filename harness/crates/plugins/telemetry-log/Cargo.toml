@@ -1,0 +1,12 @@
+[package]
+name = "plugin-telemetry-log"
+description = "The opt-in telemetry-log Observer: writes one redacted JSONL run trace file per review."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
+serde_json.workspace = true

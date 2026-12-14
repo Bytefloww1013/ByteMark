@@ -98,6 +98,11 @@ fn usage() -> String {
          \x20 --attempt-summary <file>\n\
          \x20                       Append a redacted Markdown table of model attempts to <file>.\n\
          \x20                       When omitted, appends to GITHUB_STEP_SUMMARY if set.\n\
+         \x20 --telemetry-log <file>\n\
+         \x20                       Opt in to the run telemetry observer and write its JSON Lines trace\n\
+         \x20                       to <file>. With `plugins.observers.enable: [telemetry-log]` the\n\
+         \x20                       default path is <dir>/telemetry.jsonl. The path must resolve outside\n\
+         \x20                       the reviewed repository and must not already exist.\n\
          \x20 --repo <dir>          The repository under review. Git reads it and runs none of its code.\n\
          \x20 --base <rev>          The base commit. Repo config loads from it.\n\
          \x20 --head <rev>          The PR head commit.\n\
@@ -125,6 +130,7 @@ struct Args {
     route: Option<PathBuf>,
     bundle_dir: Option<PathBuf>,
     attempt_summary: Option<PathBuf>,
+    telemetry_log: Option<PathBuf>,
     config: Sources,
     repo: Option<RepoArgs>,
     github: Option<GitHubArgs>,
@@ -173,6 +179,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut bundle_dir = None;
     let mut check_bundle = false;
     let mut attempt_summary = None;
+    let mut telemetry_log = None;
     let mut operator_config = None;
     let mut action_inputs = None;
     let mut repo_config = None;
@@ -211,6 +218,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "--route" => &mut route,
             "--bundle-dir" => &mut bundle_dir,
             "--attempt-summary" => &mut attempt_summary,
+            "--telemetry-log" => &mut telemetry_log,
             "--operator-config" => &mut operator_config,
             "--action-inputs" => &mut action_inputs,
             "--repo-config" => &mut repo_config,
@@ -300,6 +308,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         route: route.map(PathBuf::from),
         bundle_dir: bundle_dir.map(PathBuf::from),
         attempt_summary: attempt_summary.map(PathBuf::from),
+        telemetry_log: telemetry_log.map(PathBuf::from),
         config: Sources {
             operator_file: operator_config.map(PathBuf::from),
             action_inputs: action_inputs.map(PathBuf::from),
@@ -697,6 +706,147 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
     Ok(())
 }
 
+/// Resolves `path` to its canonical existing ancestor plus any missing tail, lexically normalized.
+fn resolve_path_for_guard(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot read current directory: {e}"))?
+            .join(path)
+    };
+    let mut probe = abs.clone();
+    let mut missing: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&probe) {
+            let mut resolved = canon;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(normalize_lexical(&resolved));
+        }
+        let Some(parent) = probe.parent().map(Path::to_path_buf) else {
+            return Ok(normalize_lexical(&abs));
+        };
+        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
+            return Ok(normalize_lexical(&abs));
+        };
+        missing.push(name);
+        probe = parent;
+    }
+}
+
+/// Whether `path` resolves inside `dir`, through symlinks or lexical `..`, even before the final
+/// file exists.
+fn path_resolves_within(path: &Path, dir: &Path) -> Result<bool, String> {
+    let resolved = resolve_path_for_guard(path)?;
+    let dir_abs = normalize_lexical(dir);
+    let dir_real = fs::canonicalize(dir).unwrap_or_else(|_| dir_abs.clone());
+    let path_lex = normalize_lexical(path);
+    Ok(resolved.starts_with(&dir_real)
+        || resolved.starts_with(&dir_abs)
+        || path_lex.starts_with(&dir_abs))
+}
+
+/// Whether `id` is registered as an off-by-default built-in plugin.
+#[cfg(all(test, feature = "test-provider"))]
+fn is_opt_in_plugin(kind: PluginKind, id: &str) -> bool {
+    OPT_IN_PLUGINS.iter().any(|(k, i)| *k == kind && *i == id)
+}
+
+/// Creates the opt-in telemetry trace file, refusing paths inside the reviewed repository, review
+/// output files, existing paths and symlinks. The observer plugin itself also creates with
+/// `create_new`, so it cannot overwrite or follow an existing path.
+fn open_telemetry_log(
+    args: &Args,
+    path: &Path,
+) -> Result<plugin_telemetry_log::TelemetryLog, String> {
+    let check_repo = |candidate: &Path| -> Result<(), String> {
+        if let Some(repo_args) = &args.repo
+            && path_resolves_within(candidate, &repo_args.dir)?
+        {
+            return Err(format!(
+                "the telemetry log path {} resolves inside the reviewed repository {}",
+                candidate.display(),
+                repo_args.dir.display()
+            ));
+        }
+        Ok(())
+    };
+    check_repo(path)?;
+    if args.telemetry_log.is_none() {
+        fs::create_dir_all(&args.out_dir).map_err(|e| {
+            format!(
+                "cannot create the output directory {}: {e}",
+                args.out_dir.display()
+            )
+        })?;
+        check_repo(path)?;
+    }
+    let reserved = [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE]
+        .iter()
+        .any(|file| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(file))
+        });
+    if reserved && is_within_dir(path, &args.out_dir) {
+        return Err(format!(
+            "the telemetry log path {} is a file that the review writes",
+            path.display()
+        ));
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "the telemetry log path {} already exists or is a symlink",
+            path.display()
+        ));
+    }
+    plugin_telemetry_log::TelemetryLog::create(path)
+}
+
+/// Builds the opt-in telemetry observer when config or `--telemetry-log` enables it and config
+/// does not disable it. Setup errors are warnings, and the review goes on without the observer.
+fn telemetry_observer_entry(
+    args: &Args,
+    config: &Config,
+    secrets: &Secrets,
+    log: &mut dyn Write,
+) -> Option<Registered> {
+    let id = plugin_telemetry_log::ID;
+    let disabled = config
+        .sets(PluginKind::Observers)
+        .disable
+        .keys()
+        .any(|key| key.as_str() == id);
+    let enabled_by_config = config.is_active(PluginKind::Observers, id);
+    let enabled_by_cli = args.telemetry_log.is_some();
+    if disabled || !(enabled_by_config || enabled_by_cli) {
+        return None;
+    }
+    let path = args
+        .telemetry_log
+        .clone()
+        .unwrap_or_else(|| args.out_dir.join(plugin_telemetry_log::FILE_NAME));
+    match open_telemetry_log(args, &path) {
+        Ok(observer) => Some(Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(observer)),
+        )),
+        Err(reason) => {
+            say(
+                log,
+                secrets,
+                "bytemark-review: warning: ",
+                &format!(
+                    "the telemetry observer is off for this run, and the review goes on: {reason}"
+                ),
+            );
+            None
+        }
+    }
+}
+
 /// The v1 plugins that this binary does not build yet, from the spec's "Every v1 plugin" table.
 /// Config may name them, and they do nothing. When one joins the registry, remove it here.
 const RESERVED: &[(PluginKind, &[&str])] = &[];
@@ -707,8 +857,13 @@ const REQUIRED: &[(PluginKind, &str)] = &[
     (PluginKind::Filters, "schema"),
 ];
 
-/// The plugin ids that config may name: each registered plugin with a `plugins` block, and the
-/// reserved v1 ids. The defaults, the id checks, `active` and FF-0003-7 all read it.
+/// Built-in plugins that are registered in the catalog yet off until explicitly enabled (or
+/// required). The telemetry observer is the first: normal reviews pay no formatting or disk cost.
+const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[(PluginKind::Observers, plugin_telemetry_log::ID)];
+
+/// The plugin ids that config may name: each registered plugin with a `plugins` block, the
+/// reserved v1 ids, and the built-in opt-in plugins. The defaults, the id checks, `active` and
+/// FF-0003-7 all read it.
 fn plugin_ids(registry: &[Registered]) -> PluginIds {
     let mut ids = PluginIds::default();
     for entry in registry {
@@ -720,6 +875,9 @@ fn plugin_ids(registry: &[Registered]) -> PluginIds {
         for id in *reserved {
             ids.add(*kind, id);
         }
+    }
+    for (kind, id) in OPT_IN_PLUGINS {
+        ids.add_opt_in(*kind, id);
     }
     for (kind, id) in REQUIRED {
         ids.require(*kind, id);
@@ -1384,6 +1542,9 @@ fn harness_private_paths(args: &Args, extra_operator_paths: &[PathBuf]) -> Vec<P
     if let Some(path) = &args.attempt_summary {
         paths.push(path.clone());
     }
+    if let Some(path) = &args.telemetry_log {
+        paths.push(path.clone());
+    }
     #[cfg(feature = "test-provider")]
     {
         if let Some(path) = &args.fake.answer {
@@ -1588,6 +1749,10 @@ fn run(
     let mut registry = review_kernel::active(setup.registry, &config);
     if !observers_on(args) {
         registry.retain(|e| e.config_kind() != Some(PluginKind::Observers));
+    } else if let Some(observer) =
+        telemetry_observer_entry(args, &config, secrets_slot.as_ref(), log)
+    {
+        registry.push(observer);
     }
     let effective_bounds = config.effective_output_bounds();
     // One deadline for the whole run: the shell sandbox and the review both stop at it.
@@ -2710,6 +2875,7 @@ mod provider_dispatch_tests {
             provider: None,
             tier: Some("default".to_string()),
             attempt_summary: None,
+            telemetry_log: None,
             config: Sources {
                 operator_file: Some(operator),
                 ..Sources::default()

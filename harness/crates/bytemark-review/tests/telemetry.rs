@@ -1,0 +1,647 @@
+//! Runs the real `bytemark-review` binary with the opt-in `telemetry-log` observer: default-off
+//! behavior, complete redacted trace files, path safety and non-fatal I/O failures.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+
+#[path = "../../review-kernel/tests/support/git_fixture.rs"]
+mod git_fixture;
+
+const BIN: &str = env!("CARGO_BIN_EXE_bytemark-review");
+const KEY_ENV: &str = "BYTEMARK_FAKE_PROVIDER_KEY";
+const KEY: &str = "bytemark-dummy-key-106-not-a-secret";
+const ANSWER: &str =
+    "## Summary\nFine.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n";
+
+struct Run {
+    dir: PathBuf,
+    out_dir: PathBuf,
+    output: Output,
+}
+
+impl Run {
+    fn code(&self) -> Option<i32> {
+        self.output.status.code()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.output.stderr).into_owned()
+    }
+
+    fn outputs(&self) -> [Option<Vec<u8>>; 2] {
+        ["result.json", "review-body.md"].map(|name| fs::read(self.out_dir.join(name)).ok())
+    }
+
+    fn events(&self, name: &str) -> Vec<Value> {
+        fs::read_to_string(self.dir.join(name))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn trace(&self, path: &Path) -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+fn scratch() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "telemetry-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Options<'a> {
+    input: Input,
+    key: bool,
+    extra_args: Vec<&'a str>,
+    config: Option<&'a str>,
+    events_name: Option<&'a str>,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options {
+            input: Input::Answer(ANSWER.to_string()),
+            key: false,
+            extra_args: Vec::new(),
+            config: None,
+            events_name: None,
+        }
+    }
+}
+
+enum Input {
+    Answer(String),
+    Script(String),
+}
+
+fn run(options: Options) -> Run {
+    let dir = scratch();
+    let out_dir = dir.join("out");
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake"]);
+    match &options.input {
+        Input::Answer(text) => {
+            let answer = dir.join("answer.md");
+            fs::write(&answer, text).unwrap();
+            cmd.arg("--fake-answer").arg(answer);
+        }
+        Input::Script(text) => {
+            let script = dir.join("script.json");
+            fs::write(&script, text).unwrap();
+            cmd.arg("--fake-script").arg(script);
+        }
+    }
+    if let Some(name) = options.events_name {
+        cmd.arg("--fake-events").arg(dir.join(name));
+    }
+    if let Some(config) = options.config {
+        let path = dir.join("operator.yaml");
+        fs::write(&path, config).unwrap();
+        cmd.arg("--operator-config").arg(path);
+    }
+    cmd.args(&options.extra_args);
+    if options.key {
+        cmd.env(KEY_ENV, KEY);
+    } else {
+        cmd.env_remove(KEY_ENV);
+    }
+    Run {
+        dir,
+        out_dir,
+        output: cmd.output().unwrap(),
+    }
+}
+
+const ENABLE: &str = "version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\n";
+
+fn telemetry_path(run: &Run) -> PathBuf {
+    run.out_dir.join("telemetry.jsonl")
+}
+
+#[test]
+fn default_review_writes_no_telemetry_file_and_does_not_load_the_observer() {
+    let run = run(Options {
+        key: true,
+        events_name: Some("events.jsonl"),
+        ..Default::default()
+    });
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert!(run.outputs()[0].is_some());
+    assert!(run.outputs()[1].is_some());
+    assert!(
+        !telemetry_path(&run).exists(),
+        "default run wrote a telemetry file"
+    );
+    let loaded: Vec<String> = run
+        .events("events.jsonl")
+        .iter()
+        .filter(|e| e["event"] == "plugin_loaded")
+        .map(|e| e["plugin"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !loaded.contains(&"telemetry-log".to_string()),
+        "default run loaded telemetry-log: {loaded:?}"
+    );
+    assert!(!run.stderr().contains("telemetry"), "{}", run.stderr());
+}
+
+#[test]
+fn opt_in_config_writes_a_complete_redacted_chronological_trace() {
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(&repo, &[("src/lib.rs", Some("fn a() {}\n"))], "base");
+    let head = git_fixture::commit(
+        &repo,
+        &[(
+            "src/lib.rs",
+            Some(&format!("fn a() {{ println!(\"{KEY}\"); }}\n")),
+        )],
+        "head",
+    );
+    let block = json!({
+        "merge_risk": 2,
+        "max_severity": "low",
+        "findings": [{
+            "id": "F1",
+            "file": "src/lib.rs",
+            "line": 1,
+            "severity": "low",
+            "title": format!("Key {KEY} in a log line"),
+            "summary": format!("The change prints {KEY}."),
+            "evidence": [format!("src/lib.rs:1 prints {KEY}")]
+        }]
+    });
+    let answer = format!(
+        "I read the file.\n\n## Summary\nOne leak.\n\n```opencode-review-result\n{block}\n```\n"
+    );
+    let script = json!({
+        "skills": [{
+            "profile": "default",
+            "name": format!("blast-radius-{KEY}"),
+            "text": format!("Never print {KEY}.")
+        }],
+        "turns": [
+            {
+                "tool_calls": [{
+                    "id": "c1",
+                    "tool": "read",
+                    "arguments": json!({"path": "src/lib.rs", "extra": KEY}).to_string()
+                }],
+                "usage": {"input_tokens": 100, "output_tokens": 10, "cost": 0.5}
+            },
+            {
+                "tool_calls": [{
+                    "id": "c2",
+                    "tool": "read",
+                    "arguments": json!({"path": "src/lib.rs"}).to_string()
+                }],
+                "usage": {"input_tokens": 200, "output_tokens": 20}
+            },
+            {"text": answer, "usage": {"input_tokens": 300, "output_tokens": 30, "cost": 0.25}}
+        ]
+    });
+
+    let out_dir = dir.join("out");
+    let operator = dir.join("operator.yaml");
+    fs::write(&operator, ENABLE).unwrap();
+    let script_path = dir.join("script.json");
+    fs::write(&script_path, script.to_string()).unwrap();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-script"])
+        .arg(&script_path)
+        .arg("--operator-config")
+        .arg(&operator)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--base")
+        .arg(&base)
+        .arg("--head")
+        .arg(&head)
+        .env(KEY_ENV, KEY)
+        .output()
+        .unwrap();
+    let run = Run {
+        dir: dir.clone(),
+        out_dir: out_dir.clone(),
+        output,
+    };
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let trace_path = telemetry_path(&run);
+    let text = fs::read_to_string(&trace_path).expect("telemetry trace file");
+    assert!(
+        !text.contains(KEY),
+        "the telemetry trace holds the key: {text}"
+    );
+    assert!(
+        text.contains("[REDACTED]"),
+        "the planted key was not redacted: {text}"
+    );
+
+    let trace = run.trace(&trace_path);
+    let names: Vec<&str> = trace.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    for name in [
+        "run_started",
+        "plugin_loaded",
+        "skill_loaded",
+        "request_sent",
+        "response_received",
+        "tool_called",
+        "tool_result",
+        "finding_produced",
+        "run_finished",
+    ] {
+        assert!(names.contains(&name), "no `{name}` in trace: {names:?}");
+    }
+    assert_eq!(names.first(), Some(&"run_started"));
+    assert_eq!(names.last(), Some(&"run_finished"));
+    let run_id = &trace[0]["run_id"];
+    assert!(run_id.is_string(), "{}", trace[0]);
+    for (i, event) in trace.iter().enumerate() {
+        assert_eq!(event["schema_version"], 1, "{event}");
+        assert_eq!(&event["run_id"], run_id, "{event}");
+        assert_eq!(event["seq"], (i + 1) as u64, "{event}");
+        assert!(event["time"].as_str().unwrap().ends_with('Z'), "{event}");
+    }
+    let loaded: Vec<&str> = trace
+        .iter()
+        .filter(|e| e["event"] == "plugin_loaded")
+        .map(|e| e["plugin"].as_str().unwrap())
+        .collect();
+    assert!(loaded.contains(&"telemetry-log"), "{loaded:?}");
+    assert!(loaded.contains(&"usage-log"), "{loaded:?}");
+    let skill = trace.iter().find(|e| e["event"] == "skill_loaded").unwrap();
+    assert!(
+        skill["skill"].as_str().unwrap().contains("[REDACTED]"),
+        "{skill}"
+    );
+    let called: Vec<&Value> = trace
+        .iter()
+        .filter(|e| e["event"] == "tool_called")
+        .collect();
+    assert_eq!(called.len(), 2, "{called:?}");
+    assert!(
+        called[0]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]"),
+        "{}",
+        called[0]
+    );
+    let results: Vec<&Value> = trace
+        .iter()
+        .filter(|e| e["event"] == "tool_result")
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[1]["status"], "ok", "{}", results[1]);
+    assert!(
+        results[1]["result"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]"),
+        "{}",
+        results[1]
+    );
+    let finding = trace
+        .iter()
+        .find(|e| e["event"] == "finding_produced")
+        .unwrap();
+    assert_eq!(
+        finding["title"], "Key [REDACTED] in a log line",
+        "{finding}"
+    );
+    assert!(finding["summary"].as_str().unwrap().contains("[REDACTED]"));
+    assert!(
+        finding["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.as_str().unwrap().contains("[REDACTED]")),
+        "{finding}"
+    );
+    let finished = trace.last().unwrap();
+    assert_eq!(finished["event"], "run_finished");
+    assert_eq!(finished["status"], "ok");
+    assert_eq!(finished["input_tokens"], 600);
+    assert_eq!(finished["output_tokens"], 60);
+    assert_eq!(finished["cost"], 0.75);
+    assert_eq!(finished["findings_kept"], 1);
+}
+
+#[test]
+fn provider_errors_are_redacted_in_the_telemetry_trace() {
+    let script = json!({
+        "turns": [
+            {"error": {"class": "transient", "message": format!("upstream reset for {KEY}"), "should_retry": false}}
+        ]
+    });
+    let run = run(Options {
+        input: Input::Script(script.to_string()),
+        key: true,
+        config: Some(ENABLE),
+        ..Default::default()
+    });
+    assert_eq!(run.code(), Some(1), "{}", run.stderr());
+    let path = telemetry_path(&run);
+    let text = fs::read_to_string(&path).expect("telemetry trace file");
+    assert!(
+        !text.contains(KEY),
+        "the telemetry trace holds the key: {text}"
+    );
+    assert!(text.contains("[REDACTED]"), "{text}");
+    let trace = run.trace(&path);
+    let response = trace
+        .iter()
+        .find(|e| e["event"] == "response_received")
+        .unwrap();
+    assert_eq!(response["error"]["class"], "transient", "{response}");
+    assert_eq!(
+        response["error"]["message"], "upstream reset for [REDACTED]",
+        "{response}"
+    );
+    let finished = trace.last().unwrap();
+    assert_eq!(finished["event"], "run_finished");
+    assert_eq!(finished["status"], "failed", "{finished}");
+    assert!(
+        finished["error"].as_str().unwrap().contains("[REDACTED]"),
+        "{finished}"
+    );
+}
+
+#[test]
+fn cli_opt_in_path_works_and_config_disable_wins() {
+    let dir = scratch();
+    let trace = dir.join("custom-trace.jsonl");
+    let trace_str = trace.to_str().unwrap();
+    let enabled = run(Options {
+        extra_args: vec!["--telemetry-log", trace_str],
+        events_name: Some("events.jsonl"),
+        ..Default::default()
+    });
+    assert_eq!(enabled.code(), Some(0), "{}", enabled.stderr());
+    assert!(!telemetry_path(&enabled).exists());
+    let lines = enabled.trace(&trace);
+    assert_eq!(lines.first().unwrap()["event"], "run_started");
+    assert_eq!(lines.last().unwrap()["event"], "run_finished");
+
+    let dir = scratch();
+    let trace = dir.join("custom-trace.jsonl");
+    let trace_str = trace.to_str().unwrap();
+    let disabled = run(Options {
+        extra_args: vec!["--telemetry-log", trace_str],
+        config: Some("version: 1\nplugins:\n  observers:\n    disable: [telemetry-log]\n"),
+        ..Default::default()
+    });
+    assert_eq!(disabled.code(), Some(0), "{}", disabled.stderr());
+    assert!(
+        !trace.exists(),
+        "a config disable did not win over --telemetry-log"
+    );
+    assert!(!telemetry_path(&disabled).exists());
+}
+
+#[test]
+fn a_telemetry_path_inside_the_reviewed_repository_is_refused() {
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(&repo, &[("src/lib.rs", Some("fn a() {}\n"))], "base");
+    let head = git_fixture::commit(
+        &repo,
+        &[("src/lib.rs", Some("fn a() {}\nfn b() {}\n"))],
+        "head",
+    );
+    let answer = dir.join("answer.md");
+    fs::write(&answer, ANSWER).unwrap();
+    let operator = dir.join("operator.yaml");
+    fs::write(&operator, ENABLE).unwrap();
+    let out_dir = dir.join("out");
+    let inside = repo.join("trace.jsonl");
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .arg("--operator-config")
+        .arg(&operator)
+        .arg("--telemetry-log")
+        .arg(&inside)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--base")
+        .arg(&base)
+        .arg("--head")
+        .arg(&head)
+        .output()
+        .unwrap();
+    let run = Run {
+        dir: dir.clone(),
+        out_dir: out_dir.clone(),
+        output,
+    };
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert!(
+        run.stderr()
+            .contains("the telemetry observer is off for this run, and the review goes on"),
+        "{}",
+        run.stderr()
+    );
+    assert!(
+        run.stderr()
+            .contains("resolves inside the reviewed repository"),
+        "{}",
+        run.stderr()
+    );
+    assert!(
+        !inside.exists(),
+        "the telemetry file was created in the checkout"
+    );
+    assert!(run.outputs()[0].is_some());
+
+    // A symlink outside the checkout that points at a checkout path is refused too.
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.jsonl");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        let output = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(dir.join("out-link"))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer)
+            .arg("--operator-config")
+            .arg(&operator)
+            .arg("--telemetry-log")
+            .arg(&link)
+            .arg("--repo")
+            .arg(&repo)
+            .arg("--base")
+            .arg(&base)
+            .arg("--head")
+            .arg(&head)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains("telemetry observer is off"), "{stderr}");
+        assert!(
+            !inside.exists(),
+            "a symlinked telemetry path wrote into the checkout"
+        );
+    }
+
+    // The default path inside an output directory in the checkout is refused as well.
+    let repo_out = repo.join("out");
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&repo_out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .arg("--operator-config")
+        .arg(&operator)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--base")
+        .arg(&base)
+        .arg("--head")
+        .arg(&head)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("resolves inside the reviewed repository"),
+        "{stderr}"
+    );
+    assert!(!repo_out.join("telemetry.jsonl").exists());
+}
+
+#[test]
+fn existing_files_and_symlink_targets_are_never_overwritten() {
+    let dir = scratch();
+    let trace = dir.join("existing.jsonl");
+    fs::write(&trace, "keep me\n").unwrap();
+    let trace_str = trace.to_str().unwrap();
+    let existing = run(Options {
+        extra_args: vec!["--telemetry-log", trace_str],
+        ..Default::default()
+    });
+    assert_eq!(existing.code(), Some(0), "{}", existing.stderr());
+    assert!(
+        existing.stderr().contains("telemetry observer is off"),
+        "{}",
+        existing.stderr()
+    );
+    assert_eq!(fs::read_to_string(&trace).unwrap(), "keep me\n");
+
+    #[cfg(unix)]
+    {
+        let dir = scratch();
+        let target = dir.join("target.jsonl");
+        fs::write(&target, "target data\n").unwrap();
+        let link = dir.join("link.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        let linked = run(Options {
+            extra_args: vec!["--telemetry-log", link_str],
+            ..Default::default()
+        });
+        assert_eq!(linked.code(), Some(0), "{}", linked.stderr());
+        assert!(
+            linked.stderr().contains("telemetry observer is off"),
+            "{}",
+            linked.stderr()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target data\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+}
+
+#[test]
+fn telemetry_io_failures_are_non_fatal_warnings() {
+    let baseline = run(Options::default());
+    assert_eq!(baseline.code(), Some(0), "{}", baseline.stderr());
+
+    let dir = scratch();
+    let missing_parent = dir.join("missing").join("trace.jsonl");
+    let path_str = missing_parent.to_str().unwrap();
+    let run = run(Options {
+        extra_args: vec!["--telemetry-log", path_str],
+        ..Default::default()
+    });
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert_eq!(run.outputs(), baseline.outputs());
+    assert!(
+        run.stderr().contains(
+            "warning: the telemetry observer is off for this run, and the review goes on"
+        ),
+        "{}",
+        run.stderr()
+    );
+    assert!(
+        run.stderr().contains("cannot create the telemetry log"),
+        "{}",
+        run.stderr()
+    );
+    assert!(!missing_parent.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_telemetry_file_cannot_stop_the_review() {
+    let baseline = run(Options::default());
+    assert_eq!(baseline.code(), Some(0), "{}", baseline.stderr());
+    let dir = scratch();
+    let answer = dir.join("answer.md");
+    fs::write(&answer, ANSWER).unwrap();
+    let out = dir.join("out");
+    let trace = dir.join("telemetry.jsonl");
+    let mut cmd = Command::new("prlimit");
+    cmd.args(["--core=0", "--fsize=1024", "--", BIN])
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .arg("--telemetry-log")
+        .arg(&trace);
+    let output = cmd.output().unwrap();
+    let run = Run {
+        dir,
+        out_dir: out,
+        output,
+    };
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert_eq!(run.outputs(), baseline.outputs());
+    assert!(
+        run.stderr().contains(
+            "warning: observer `telemetry-log` failed and gets no more events in this run; the review goes on"
+        ),
+        "{}",
+        run.stderr()
+    );
+    assert_eq!(fs::metadata(&trace).unwrap().len(), 1024);
+}
