@@ -13,9 +13,14 @@ pub const EFFECTS: &[Effect] = &[];
 pub const DEFAULT_CONTEXT_LINES: u32 = 3;
 pub const MAX_CONTEXT_LINES: u32 = 20;
 
-/// Extra bytes read past the kernel's effective output bound so the kernel's truncation footer
-/// fires cleanly while git output memory stays tightly capped.
+/// Extra bytes read past the output bound, so a diff longer than the bound still reaches the
+/// kernel's cut. Redaction can shrink a cut read below the bound, so a read that stops at this
+/// cap adds [`TRUNCATED_NOTICE`] itself.
 const READ_HEADROOM_BYTES: u64 = 4096;
+
+/// Ends a diff whose git read stopped at the cap.
+pub const TRUNCATED_NOTICE: &str =
+    "[diff output truncated at the read cap; later changes are missing]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +100,11 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
     };
 
     if output.text.is_empty() {
+        if output.truncated {
+            return ToolOutput::error(
+                "diff output was truncated at the read cap before any change",
+            );
+        }
         return match path {
             Some(path) => ToolOutput::ok(format!("no diff changes for `{path}`")),
             None => ToolOutput::ok("no diff changes between merge base and PR head"),
@@ -132,6 +142,12 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
             text.push('\n');
         }
         text.push_str("[note: submodule entries show commit pointers only and are never entered]");
+    }
+    if output.truncated {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(TRUNCATED_NOTICE);
     }
     ToolOutput::ok(text)
 }
@@ -209,6 +225,26 @@ mod tests {
             out.text
                 .contains("submodule entries show commit pointers only")
         );
+    }
+
+    #[test]
+    fn a_read_cut_that_fits_the_bound_still_says_it_is_incomplete() {
+        // Redaction can shrink a cut read below the bound, so the kernel cuts nothing and only
+        // the tool can say changes are missing.
+        let raw =
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+[REDACTED]";
+        let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
+            diff_result: Ok(BoundedGitOutput::new(raw, true)),
+        }));
+        let out = run(&ctx, "{}");
+        assert_eq!(out.status, ToolStatus::Ok);
+        assert_eq!(out.text, format!("{raw}\n{TRUNCATED_NOTICE}"));
+
+        let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
+            diff_result: Ok(BoundedGitOutput::new("", true)),
+        }));
+        let out = run(&ctx, "{}");
+        assert_eq!(out.status, ToolStatus::Error, "{}", out.text);
     }
 
     #[test]

@@ -543,3 +543,73 @@ fn github_cli_flags_validate_combinations_and_origin() {
         assert!(stderr.contains(want), "{args:?}: `{want}` not in {stderr}");
     }
 }
+
+#[test]
+fn a_read_cut_that_redaction_shrinks_below_the_bound_still_says_it_is_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    // Two copies of a held secret and plain filler pass the 16 KiB bound plus the 4 KiB read
+    // headroom, so git stops at the cap inside the filler. Redaction then leaves less than the
+    // bound, so the kernel cuts nothing. The redacted result also fits the 4 KiB cut of an
+    // event text field, so the test sees its end.
+    let key = format!("planted-{}", "Q".repeat(9_000));
+    let base = commit(&repo, &[("a.txt", Some("old\n"))], "base");
+    for i in 0..4 {
+        let subject = format!("filler {i} {}", "f".repeat(1_000));
+        commit(&repo, &[("f.txt", Some(&subject))], &subject);
+    }
+    let filler = format!("{}\n", "f".repeat(79)).repeat(40);
+    let lines = format!("{key}\n{key}\n{filler}");
+    commit(&repo, &[("a.txt", Some(&lines))], &key);
+    let head = commit(&repo, &[("b.txt", Some("b\n"))], &key);
+
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-diff", "tool": "diff", "arguments": r#"{"path":"a.txt"}"#},
+                    {"id": "c-log", "tool": "git-log", "arguments": r#"{"max_count":10}"#}
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run = run_script(
+        &root,
+        "redacted-cut",
+        &script,
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head,
+        ],
+        None,
+        &[("BYTEMARK_FAKE_PROVIDER_KEY", &key)],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+
+    for (call, notice) in [
+        (
+            "c-diff",
+            "[diff output truncated at the read cap; later changes are missing]",
+        ),
+        (
+            "c-log",
+            "[git-log output truncated at the read cap; older commits are missing]",
+        ),
+    ] {
+        let result = run.by_call(call);
+        assert_eq!(result["status"], "ok", "{result}");
+        let text = result["result"].as_str().unwrap();
+        assert!(!text.contains(&key), "{call}");
+        assert!(text.contains("[REDACTED]"), "{call}: {text}");
+        // The kernel cut nothing, so only the tool's notice tells the model the result is partial.
+        assert_eq!(result["bytes_cut"], 0, "{call}: {result}");
+        assert!(text.ends_with(notice), "{call}: {text}");
+    }
+}

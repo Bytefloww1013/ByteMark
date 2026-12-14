@@ -13,7 +13,14 @@ pub const EFFECTS: &[Effect] = &[];
 pub const DEFAULT_MAX_COUNT: u32 = 20;
 pub const MAX_LOG_COUNT: u32 = 100;
 
+/// Extra bytes read past the output bound, so a log longer than the bound still reaches the
+/// kernel's cut. Trimming and redaction can shrink a cut read below the bound, so a read that
+/// stops at this cap adds [`TRUNCATED_NOTICE`] itself.
 const READ_HEADROOM_BYTES: u64 = 4096;
+
+/// Ends a log whose git read stopped at the cap.
+pub const TRUNCATED_NOTICE: &str =
+    "[git-log output truncated at the read cap; older commits are missing]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,12 +101,22 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
 
     let trimmed = output.text.trim_end();
     if trimmed.is_empty() {
+        if output.truncated {
+            return ToolOutput::error(
+                "git-log output was truncated at the read cap before the first commit",
+            );
+        }
         return match path {
             Some(path) => ToolOutput::ok(format!("no commits found for `{path}`")),
             None => ToolOutput::ok("no commits found"),
         };
     }
-    ToolOutput::ok(trimmed.to_string())
+    let mut text = trimmed.to_string();
+    if output.truncated {
+        text.push('\n');
+        text.push_str(TRUNCATED_NOTICE);
+    }
+    ToolOutput::ok(text)
 }
 
 #[cfg(test)]
@@ -112,6 +129,7 @@ mod tests {
 
     struct MockHistory {
         log_text: String,
+        truncated: bool,
     }
 
     impl RepoHistory for MockHistory {
@@ -146,7 +164,7 @@ mod tests {
             _max_count: u32,
             _cap: u64,
         ) -> Result<BoundedGitOutput, RepoReadError> {
-            Ok(BoundedGitOutput::new(self.log_text.clone(), false))
+            Ok(BoundedGitOutput::new(self.log_text.clone(), self.truncated))
         }
 
         fn blame(
@@ -166,6 +184,7 @@ mod tests {
 
         let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
             log_text: "aaaa 2026-01-01T00:00:00Z Alice | initial commit\n".into(),
+            truncated: false,
         }));
         let out = run(&ctx, r#"{"path":"src/lib.rs","max_count":5}"#);
         assert_eq!(out.status, ToolStatus::Ok);
@@ -180,5 +199,31 @@ mod tests {
             let out = run(&ctx, bad);
             assert_eq!(out.status, ToolStatus::Error, "{bad}: {}", out.text);
         }
+    }
+
+    #[test]
+    fn a_read_cut_that_trims_below_the_bound_still_says_it_is_incomplete() {
+        // The read stopped inside a run of spaces: trimming leaves far less than the bound, so
+        // the kernel cuts nothing and only the tool can say commits are missing.
+        let log_text = format!("aaaa 2026-01-01T00:00:00Z Alice | spaced{}", " ".repeat(64));
+        let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
+            log_text,
+            truncated: true,
+        }));
+        let out = run(&ctx, "{}");
+        assert_eq!(out.status, ToolStatus::Ok);
+        assert!(out.text.len() < 16_384);
+        assert_eq!(
+            out.text,
+            format!("aaaa 2026-01-01T00:00:00Z Alice | spaced\n{TRUNCATED_NOTICE}")
+        );
+
+        let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
+            log_text: " \n ".into(),
+            truncated: true,
+        }));
+        let out = run(&ctx, "{}");
+        assert_eq!(out.status, ToolStatus::Error, "{}", out.text);
+        assert!(out.text.contains("truncated"), "{}", out.text);
     }
 }
