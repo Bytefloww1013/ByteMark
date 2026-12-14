@@ -152,7 +152,7 @@ checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "bytemark-review"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "plugin-anthropic-messages",
@@ -824,7 +824,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin-anthropic-messages"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -841,21 +841,21 @@ dependencies = [
 
 [[package]]
 name = "plugin-budget"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
 ]
 
 [[package]]
 name = "plugin-custom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
 ]
 
 [[package]]
 name = "plugin-diff"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-fake-provider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-find"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "globset",
  "plugin-api",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-git-blame"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-git-log"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-github-pr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-grep"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "grep-regex",
  "grep-searcher",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-in-diff"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "globset",
  "plugin-api",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-jq"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jaq-core",
  "jaq-json",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-json-file"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde_json",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-markdown"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "plugin-api",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-openai-chat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-openai-responses"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -979,28 +979,28 @@ dependencies = [
 
 [[package]]
 name = "plugin-opencode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
 ]
 
 [[package]]
 name = "plugin-opencode-go"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
 ]
 
 [[package]]
 name = "plugin-pr-context"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
 ]
 
 [[package]]
 name = "plugin-read"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-schema"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jsonschema",
  "plugin-api",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-shell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-usage-log"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
 ]
@@ -1153,14 +1153,14 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "review-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-api",
 ]
 
 [[package]]
 name = "review-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "globset",
  "jsonschema",
