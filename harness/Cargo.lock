@@ -156,6 +156,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "plugin-api",
+ "plugin-budget",
+ "plugin-custom",
  "plugin-diff",
  "plugin-fake-provider",
  "plugin-find",
@@ -165,6 +167,8 @@ dependencies = [
  "plugin-grep",
  "plugin-jq",
  "plugin-json-file",
+ "plugin-opencode",
+ "plugin-opencode-go",
  "plugin-pr-context",
  "plugin-read",
  "plugin-schema",
@@ -821,6 +825,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-budget"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
+]
+
+[[package]]
+name = "plugin-custom"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
+]
+
+[[package]]
 name = "plugin-diff"
 version = "0.1.0"
 dependencies = [
@@ -905,6 +923,20 @@ dependencies = [
  "plugin-api",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "plugin-opencode"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
+]
+
+[[package]]
+name = "plugin-opencode-go"
+version = "0.1.0"
+dependencies = [
+ "plugin-api",
 ]
 
 [[package]]

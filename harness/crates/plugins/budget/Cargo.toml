@@ -1,0 +1,11 @@
+[package]
+name = "plugin-budget"
+description = "The budget Guard: enforces turn, run-time and token budgets with no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true

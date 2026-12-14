@@ -15,28 +15,31 @@ pub mod git;
 pub mod github;
 pub mod sandbox;
 mod secrets;
+mod summary;
 mod totals;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::{Config, PluginKind};
 use plugin_api::{
-    API_VERSION, Answer, ConfigSource, ContextPack, ContextPackCtx, Effect, Event, EventError,
-    FilterCtx, FindingFilter, Form, GitHubPrReader, Manifest, Observer, PluginError, Point,
-    Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewResult,
-    RunStatus, SandboxExec, SendError, ShellDenial, ShellState, Sink, SinkCtx, Source, Tool,
-    ToolCall, ToolCtx, ToolOutcome, ToolOutput,
+    API_VERSION, Answer, Catalog, CatalogRow, ConfigSource, ContextPack, ContextPackCtx, Effect,
+    Event, EventError, FilterCtx, FindingFilter, Form, GitHubPrReader, Guard, Manifest, Observer,
+    PlannedCall, PluginError, Point, Provider, ProviderCtx, RepoFiles, RepoHistory, Request,
+    Response, Review, ReviewResult, RunCounters, RunStatus, SandboxExec, SendError, ShellDenial,
+    ShellState, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
+    ToolStatus, Verdict, WireFormat,
 };
+use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
 use bus::Bus;
 pub use bus::{log_warning, log_warning_to, panic_message};
@@ -44,6 +47,7 @@ pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
 pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo};
 pub use sandbox::{Sandbox, SandboxConfig, SetupError, SetupFailureKind};
 pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
+pub use summary::{AttemptRecord, render_attempt_table};
 use totals::{UsageTotals, attempt_usage};
 
 /// Plugin id of the built-in sandboxed shell tool.
@@ -52,8 +56,10 @@ pub const SHELL_TOOL_ID: &str = "shell";
 /// A plugin as the binary's registry hands it to the kernel.
 pub enum PluginSlot {
     Provider(Box<dyn Provider>),
+    Catalog(Box<dyn Catalog>),
     Tool(Box<dyn Tool>),
     ContextPack(Box<dyn ContextPack>),
+    Guard(Box<dyn Guard>),
     FindingFilter(Box<dyn FindingFilter>),
     Sink(Box<dyn Sink>),
     Observer(Box<dyn Observer>),
@@ -66,8 +72,10 @@ impl PluginSlot {
     fn manifest(&self) -> Option<Manifest> {
         match self {
             PluginSlot::Provider(p) => Some(p.manifest().clone()),
+            PluginSlot::Catalog(c) => Some(c.manifest().clone()),
             PluginSlot::Tool(t) => Some(t.manifest().clone()),
             PluginSlot::ContextPack(c) => Some(c.manifest().clone()),
+            PluginSlot::Guard(g) => Some(g.manifest().clone()),
             PluginSlot::FindingFilter(f) => Some(f.manifest().clone()),
             PluginSlot::Sink(s) => Some(s.manifest().clone()),
             PluginSlot::Observer(o) => {
@@ -79,27 +87,54 @@ impl PluginSlot {
     fn point(&self) -> Point {
         match self {
             PluginSlot::Provider(_) => Point::Provider,
+            PluginSlot::Catalog(_) => Point::Catalog,
             PluginSlot::Tool(_) => Point::Tool,
             PluginSlot::ContextPack(_) => Point::ContextPack,
+            PluginSlot::Guard(_) => Point::Guard,
             PluginSlot::FindingFilter(_) => Point::FindingFilter,
             PluginSlot::Sink(_) => Point::Sink,
             PluginSlot::Observer(_) => Point::Observer,
         }
     }
 
-    /// The `plugins` block that turns this plugin on and off, or `None` for a provider, which the
-    /// run picks by id. The match is exhaustive, so a new slot cannot skip the config or the
-    /// FF-0003-7 matrix.
+    /// The `plugins` block that turns this plugin on and off, or `None` for a provider or catalog.
+    /// The match is exhaustive, so a new slot cannot skip the config or the FF-0003-7 matrix.
     pub fn config_kind(&self) -> Option<PluginKind> {
         match self {
             PluginSlot::Provider(_) => None,
+            PluginSlot::Catalog(_) => None,
             PluginSlot::Tool(_) => Some(PluginKind::Tools),
             PluginSlot::ContextPack(_) => Some(PluginKind::ContextPacks),
+            PluginSlot::Guard(_) => Some(PluginKind::Guards),
             PluginSlot::FindingFilter(_) => Some(PluginKind::Filters),
             PluginSlot::Sink(_) => Some(PluginKind::Sinks),
             PluginSlot::Observer(_) => Some(PluginKind::Observers),
         }
     }
+}
+
+/// Collects every model [`CatalogRow`] from the [`PluginSlot::Catalog`] entries in `registry`.
+pub fn catalog_rows(registry: &[Registered]) -> Vec<CatalogRow> {
+    let mut rows = Vec::new();
+    for entry in registry {
+        if let PluginSlot::Catalog(catalog) = &entry.plugin {
+            rows.extend(catalog.rows());
+        }
+    }
+    rows
+}
+
+/// Returns the [`WireFormat`]s spoken by the [`PluginSlot::Provider`] entries in `registry`.
+pub fn supported_wire_formats(registry: &[Registered]) -> BTreeSet<WireFormat> {
+    let mut formats = BTreeSet::new();
+    for entry in registry {
+        if let PluginSlot::Provider(provider) = &entry.plugin
+            && let Some(format) = provider.wire_format()
+        {
+            formats.insert(format);
+        }
+    }
+    formats
 }
 
 /// One registry entry: a plugin, its form and its manifest.
@@ -135,6 +170,10 @@ impl Registered {
 
     pub fn config_kind(&self) -> Option<PluginKind> {
         self.plugin.config_kind()
+    }
+
+    pub fn point(&self) -> Point {
+        self.plugin.point()
     }
 }
 
@@ -264,11 +303,34 @@ struct Loaded {
     form: Form,
 }
 
-/// A loaded plugin and the id from its manifest, read once at load so the host never calls
-/// the manifest again.
-struct LoadedPlugin<T> {
+/// A loaded provider and its checked manifest id.
+struct LoadedProvider {
     id: String,
-    plugin: T,
+    provider: Box<dyn Provider>,
+}
+
+/// A loaded guard and its checked manifest id.
+pub(crate) struct LoadedGuard {
+    pub(crate) id: String,
+    pub(crate) guard: Box<dyn Guard>,
+}
+
+/// A loaded context pack and its checked manifest id.
+struct LoadedContextPack {
+    id: String,
+    pack: Box<dyn ContextPack>,
+}
+
+/// A loaded filter and its checked manifest id.
+pub(crate) struct LoadedFilter {
+    pub(crate) id: String,
+    pub(crate) filter: Box<dyn FindingFilter>,
+}
+
+/// A loaded sink and its checked manifest id.
+struct LoadedSink {
+    id: String,
+    sink: Box<dyn Sink>,
 }
 
 /// A loaded observer and the id from its manifest, read once at load so the bus never calls
@@ -279,11 +341,11 @@ pub(crate) struct LoadedObserver {
 }
 
 /// A loaded tool and the checked id and form from its manifest.
-struct LoadedTool {
-    id: String,
-    form: Form,
-    declares_sandboxed_exec: bool,
-    tool: Box<dyn Tool>,
+pub(crate) struct LoadedTool {
+    pub(crate) id: String,
+    pub(crate) form: Form,
+    pub(crate) declares_sandboxed_exec: bool,
+    pub(crate) tool: Box<dyn Tool>,
 }
 
 /// Why the host refused a plugin.
@@ -371,13 +433,18 @@ pub fn check_manifest(
     Ok(())
 }
 
+/// Default wall-clock budget for one review run (30 minutes, from the #45 decision).
+pub const DEFAULT_RUN_TIME: Duration = Duration::from_secs(30 * 60);
+
 /// The loaded plugins and the secret values that the kernel holds.
 pub struct Host {
-    providers: Vec<LoadedPlugin<Box<dyn Provider>>>,
+    providers: Vec<LoadedProvider>,
+    catalog_rows: Vec<CatalogRow>,
     tools: Vec<LoadedTool>,
-    context_packs: Vec<LoadedPlugin<Box<dyn ContextPack>>>,
-    filters: Vec<LoadedPlugin<Box<dyn FindingFilter>>>,
-    sinks: Vec<LoadedPlugin<Box<dyn Sink>>>,
+    context_packs: Vec<LoadedContextPack>,
+    guards: Vec<LoadedGuard>,
+    filters: Vec<LoadedFilter>,
+    sinks: Vec<LoadedSink>,
     observers: Vec<LoadedObserver>,
     loaded: Vec<Loaded>,
     secrets: Secrets,
@@ -389,6 +456,19 @@ pub struct Host {
     github_pr: Option<Arc<dyn GitHubPrReader>>,
     sandbox: Option<Arc<dyn SandboxExec>>,
     shell_denial: Option<ShellDenial>,
+    retry_limits: RetryLimits,
+    run_time_limit: Duration,
+    run_deadline: Option<Instant>,
+    token_limit: Option<u64>,
+    last_attempts: Mutex<Vec<AttemptRecord>>,
+}
+
+/// When a review's run clock started and when its budget runs out. `deadline` is `None` only when
+/// the budget is too large to add to the clock.
+#[derive(Clone, Copy, Debug)]
+struct RunClock {
+    start: Instant,
+    deadline: Option<Instant>,
 }
 
 /// The commits that `run_started` names.
@@ -448,8 +528,10 @@ impl Host {
         }
         let mut host = Host {
             providers: Vec::new(),
+            catalog_rows: Vec::new(),
             tools: Vec::new(),
             context_packs: Vec::new(),
+            guards: Vec::new(),
             filters: Vec::new(),
             sinks: Vec::new(),
             observers: Vec::new(),
@@ -463,6 +545,11 @@ impl Host {
             github_pr: None,
             sandbox,
             shell_denial: None,
+            retry_limits: RetryLimits::default(),
+            run_time_limit: DEFAULT_RUN_TIME,
+            run_deadline: None,
+            token_limit: None,
+            last_attempts: Mutex::new(Vec::new()),
         };
         for (manifest, entry) in checked {
             let declares_sandboxed_exec = manifest.effects.contains(&Effect::SandboxedExec);
@@ -474,27 +561,32 @@ impl Host {
                 form: entry.form,
             });
             match entry.plugin {
-                PluginSlot::Provider(plugin) => host.providers.push(LoadedPlugin {
+                PluginSlot::Provider(provider) => host.providers.push(LoadedProvider {
                     id: manifest.id,
-                    plugin,
+                    provider,
                 }),
+                PluginSlot::Catalog(catalog) => host.catalog_rows.extend(catalog.rows()),
                 PluginSlot::Tool(tool) => host.tools.push(LoadedTool {
                     id: manifest.id,
                     form: entry.form,
                     declares_sandboxed_exec,
                     tool,
                 }),
-                PluginSlot::ContextPack(plugin) => host.context_packs.push(LoadedPlugin {
+                PluginSlot::ContextPack(pack) => host.context_packs.push(LoadedContextPack {
                     id: manifest.id,
-                    plugin,
+                    pack,
                 }),
-                PluginSlot::FindingFilter(plugin) => host.filters.push(LoadedPlugin {
+                PluginSlot::Guard(guard) => host.guards.push(LoadedGuard {
                     id: manifest.id,
-                    plugin,
+                    guard,
                 }),
-                PluginSlot::Sink(plugin) => host.sinks.push(LoadedPlugin {
+                PluginSlot::FindingFilter(filter) => host.filters.push(LoadedFilter {
                     id: manifest.id,
-                    plugin,
+                    filter,
+                }),
+                PluginSlot::Sink(sink) => host.sinks.push(LoadedSink {
+                    id: manifest.id,
+                    sink,
                 }),
                 PluginSlot::Observer(observer) => host.observers.push(LoadedObserver {
                     id: manifest.id,
@@ -503,6 +595,57 @@ impl Host {
             }
         }
         Ok(host)
+    }
+
+    /// Model catalog rows collected from every loaded `Catalog` plugin.
+    pub fn catalog_rows(&self) -> &[CatalogRow] {
+        &self.catalog_rows
+    }
+
+    /// Sets the retry and backoff limits for subsequent runs on this host.
+    pub fn with_retry_limits(mut self, limits: RetryLimits) -> Self {
+        self.retry_limits = limits;
+        self
+    }
+
+    /// Sets the wall-clock time budget (`settings.budget.run-time`) for subsequent runs.
+    pub fn with_run_time(mut self, limit: Duration) -> Self {
+        self.run_time_limit = limit;
+        self
+    }
+
+    /// Fixes the whole-run deadline, for a caller whose run began before the review: the CLI
+    /// passes its start plus `settings.budget.run-time`, so setup time counts against the budget.
+    /// The run clock then starts `run-time` before `deadline`. A deadline more than `run-time`
+    /// after a review starts is cut to `run-time` from then. Without it, each review gets a fresh
+    /// budget that starts when the review starts.
+    pub fn with_run_deadline(mut self, deadline: Instant) -> Self {
+        self.run_deadline = Some(deadline);
+        self
+    }
+
+    /// The run clock of a review that starts now: its start and its deadline. Each public review
+    /// method reads it once on entry, before the first observer runs, and passes it through the
+    /// run. The deadline is `run-time` from now, or the caller's deadline when that comes
+    /// earlier, so setup time counts and a review never gets more than `run-time`. The start is
+    /// `run-time` before the deadline.
+    fn run_clock(&self) -> RunClock {
+        let now = Instant::now();
+        let fresh = now.checked_add(self.run_time_limit);
+        let deadline = match (self.run_deadline, fresh) {
+            (Some(caller), Some(fresh)) => Some(caller.min(fresh)),
+            (caller, fresh) => caller.or(fresh),
+        };
+        let start = deadline
+            .and_then(|deadline| deadline.checked_sub(self.run_time_limit))
+            .map_or(now, |start| start.min(now));
+        RunClock { start, deadline }
+    }
+
+    /// Sets an optional total token budget enforced by guards (such as `budget`).
+    pub fn with_token_limit(mut self, limit: Option<u64>) -> Self {
+        self.token_limit = limit;
+        self
     }
 
     /// Gives the kernel the secret values it holds. The kernel removes each of them from every
@@ -572,6 +715,24 @@ impl Host {
         self
     }
 
+    /// Attempts recorded during the most recent `review` or `review_chain` call on this host.
+    pub fn last_attempts(&self) -> Vec<AttemptRecord> {
+        self.last_attempts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Renders the redacted Markdown attempt table for the most recent run, or `None` when no
+    /// provider attempt was recorded.
+    pub fn attempt_summary_markdown(&self) -> Option<String> {
+        let attempts = self.last_attempts();
+        if attempts.is_empty() {
+            return None;
+        }
+        Some(render_attempt_table(&attempts, &self.secrets))
+    }
+
     /// Runs one review on the provider with id `provider` and writes it through every sink.
     ///
     /// On any failure the run stops before the sinks, so a failed run writes no result. Every
@@ -582,6 +743,46 @@ impl Host {
         request: &Request,
         out_dir: &Path,
     ) -> Result<ReviewResult, RunError> {
+        let clock = self.run_clock();
+        let mut bus = self.start_bus();
+        let mut tally = Tally::default();
+        let outcome = self.run_single(&mut bus, &mut tally, clock, provider, request, out_dir);
+        *self.last_attempts.lock().unwrap_or_else(|p| p.into_inner()) = tally.attempts.clone();
+        self.finish_bus(&mut bus, tally, &outcome);
+        outcome
+    }
+
+    /// Runs one review by walking `chain` in order under the #45 retry and fallback policy, and
+    /// writes the accepted review through every sink.
+    ///
+    /// When `provider_override` is `Some(id)`, every model in `chain` is sent through that
+    /// provider plugin (used for testing with the fake provider). Otherwise each model routes to
+    /// the provider whose wire format matches `row.wire_format`.
+    pub fn review_chain(
+        &self,
+        chain: &[CatalogRow],
+        provider_override: Option<&str>,
+        request: &Request,
+        out_dir: &Path,
+    ) -> Result<ReviewResult, RunError> {
+        let clock = self.run_clock();
+        let mut bus = self.start_bus();
+        let mut tally = Tally::default();
+        let outcome = self.run_chain(
+            &mut bus,
+            &mut tally,
+            clock,
+            chain,
+            provider_override,
+            request,
+            out_dir,
+        );
+        *self.last_attempts.lock().unwrap_or_else(|p| p.into_inner()) = tally.attempts.clone();
+        self.finish_bus(&mut bus, tally, &outcome);
+        outcome
+    }
+
+    fn start_bus(&self) -> Bus<'_> {
         let mut bus = Bus::new(&self.observers, &self.secrets);
         bus.emit(|_| {
             let mut event = Event::run_started(self.grants.clone());
@@ -614,26 +815,31 @@ impl Host {
                 )
             });
         }
-        let mut tally = Tally::default();
-        let outcome = self.run(&mut bus, &mut tally, provider, request, out_dir);
+        bus
+    }
+
+    fn finish_bus(
+        &self,
+        bus: &mut Bus<'_>,
+        tally: Tally,
+        outcome: &Result<ReviewResult, RunError>,
+    ) {
         bus.emit(|_| {
-            let (status, error, kept) = match &outcome {
+            let (status, error, kept) = match outcome {
                 Ok(result) => (RunStatus::Ok, None, result.findings().len() as u64),
+                Err(e @ RunError::BudgetSpent(_)) => {
+                    (RunStatus::BudgetSpent, Some(e.to_string()), 0)
+                }
+                Err(e @ RunError::AllModelsFailed { .. }) => {
+                    (RunStatus::AllModelsFailed, Some(e.to_string()), 0)
+                }
                 Err(e) => (RunStatus::Failed, Some(e.to_string()), 0),
             };
             Event::run_finished(status, error, &tally.usage.usage(), kept, tally.dropped)
         });
-        outcome
     }
 
-    fn run<'a>(
-        &'a self,
-        bus: &mut Bus<'a>,
-        tally: &mut Tally,
-        provider_id: &str,
-        request: &Request,
-        out_dir: &Path,
-    ) -> Result<ReviewResult, RunError> {
+    fn emit_skills(bus: &mut Bus<'_>, request: &Request) {
         for skill in &request.skills {
             bus.emit(|_| {
                 Event::skill_loaded(
@@ -645,12 +851,41 @@ impl Host {
                 )
             });
         }
-        let provider = self
-            .providers
-            .iter()
-            .find(|p| p.id == provider_id)
-            .ok_or_else(|| RunError::UnknownProvider(provider_id.to_string()))?;
+    }
 
+    fn find_provider(&self, id: &str) -> Result<&LoadedProvider, RunError> {
+        self.providers
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| RunError::UnknownProvider(id.to_string()))
+    }
+
+    fn find_provider_for_row(
+        &self,
+        row: &CatalogRow,
+        provider_override: Option<&str>,
+    ) -> Result<&LoadedProvider, RunError> {
+        if let Some(id) = provider_override {
+            return self.find_provider(id);
+        }
+        self.providers
+            .iter()
+            .find(|p| {
+                p.provider.wire_format() == Some(row.wire_format)
+                    || p.id == row.wire_format.as_str()
+            })
+            .ok_or_else(|| RunError::UnknownProvider(row.wire_format.as_str().to_string()))
+    }
+
+    /// `request` with the text of every context pack appended to its prompt, each pack's text
+    /// redacted and cut to the pack's output bound. Packs run once per review, before the first
+    /// provider call, so every model in a chain sees the same prompt. A pack that is still
+    /// collecting at `deadline` stops the run as a spent budget.
+    fn pack_request(
+        &self,
+        request: &Request,
+        deadline: Option<Instant>,
+    ) -> Result<Request, RunError> {
         let mut packed_request = request.clone();
         for pack in &self.context_packs {
             let bound = self
@@ -668,7 +903,13 @@ impl Host {
             if let Some(github_pr) = &self.github_pr {
                 ctx = ctx.with_github_pr(Arc::clone(github_pr));
             }
-            let raw = block_on(pack.plugin.collect(&ctx)).map_err(|error| RunError::Plugin {
+            let Some(raw) = block_on_until(pack.pack.collect(&ctx), deadline) else {
+                return Err(RunError::BudgetSpent(format!(
+                    "run-time budget exceeded while collecting context pack `{}`",
+                    pack.id
+                )));
+            };
+            let raw = raw.map_err(|error| RunError::Plugin {
                 plugin: pack.id.clone(),
                 error,
             })?;
@@ -682,9 +923,9 @@ impl Host {
                     text.push('\n');
                 }
                 text.push_str(&format!(
-                    "[context pack `{}` truncated at the {bound}-byte bound; {bytes_cut} bytes omitted]",
-                    pack.id
-                ));
+                "[context pack `{}` truncated at the {bound}-byte bound; {bytes_cut} bytes omitted]",
+                pack.id
+            ));
             }
             if !packed_request.prompt.is_empty() {
                 if !packed_request.prompt.ends_with('\n') {
@@ -694,67 +935,338 @@ impl Host {
             }
             packed_request.prompt.push_str(&text);
         }
+        Ok(packed_request)
+    }
+
+    fn run_single<'a>(
+        &'a self,
+        bus: &mut Bus<'a>,
+        tally: &mut Tally,
+        clock: RunClock,
+        provider_id: &str,
+        request: &Request,
+        out_dir: &Path,
+    ) -> Result<ReviewResult, RunError> {
+        Self::emit_skills(bus, request);
+        let provider = self.find_provider(provider_id)?;
+        let RunClock {
+            start: run_start,
+            deadline,
+        } = clock;
+        let mut requests = 0u64;
+        let mut rng_state = seed_rng();
+        stop_if_expired(deadline, "collecting context")?;
+        let packed_request = self.pack_request(request, deadline)?;
+        stop_if_expired(deadline, "sending the first request")?;
+        let ctx = ProviderCtx::new().with_remaining_budget(remaining_until(
+            deadline,
+            run_start,
+            self.run_time_limit,
+        ));
 
         let mut turns = KernelTurns {
             bus,
             usage: &mut tally.usage,
+            dropped: &mut tally.dropped,
+            attempts: &mut tally.attempts,
+            secrets: &self.secrets,
+            guards: &self.guards,
+            filters: &self.filters,
             provider: provider_id,
             tools: &self.tools,
-            secrets: &self.secrets,
             output_bounds: &self.output_bounds,
             repo: self.repo.as_ref(),
             history: self.history.as_ref(),
             github_pr: self.github_pr.as_ref(),
             sandbox: self.sandbox.as_ref(),
-            requests: 0,
+            model: None,
+            wire_format: None,
+            next_model: None,
+            quota_codes: &[],
+            requests: &mut requests,
             started: None,
+            in_flight_started: None,
+            current_turn: 0,
+            current_attempt: 0,
+            run_start,
+            deadline,
+            run_time_limit: self.run_time_limit,
+            token_limit: self.token_limit,
+            turns_completed: 0,
+            resends_in_run: 0,
+            rng_state: &mut rng_state,
+            accepted_review: None,
+            last_run_error: None,
+            budget_exceeded: None,
         };
-        let text = block_on(review_core::run(
-            provider.plugin.as_ref(),
-            &ProviderCtx::new(),
-            &packed_request,
-            &mut turns,
-        ))
-        .map_err(|error| RunError::Plugin {
-            plugin: provider.id.clone(),
-            error,
-        })?;
-
-        let result = plugin_api::result_block(&text)
-            .and_then(|block| serde_json::from_str::<ReviewResult>(&block).ok());
-        if let Some(result) = &result {
-            check_findings(result)?;
+        let Some(outcome) = block_on_until(
+            review_core::run(
+                provider.provider.as_ref(),
+                &ctx,
+                &packed_request,
+                &self.retry_limits,
+                false,
+                0,
+                &mut turns,
+            ),
+            deadline,
+        ) else {
+            turns.record_deadline_timeout();
+            return Err(RunError::BudgetSpent(
+                "run-time budget exceeded while awaiting provider response".to_string(),
+            ));
+        };
+        if let Some(reason) = turns.budget_exceeded.take() {
+            return Err(RunError::BudgetSpent(reason));
         }
+        match outcome {
+            PassOutcome::Accepted { .. } => {
+                if deadline_expired(deadline) {
+                    return Err(RunError::BudgetSpent(
+                        "run-time budget exceeded before writing review".to_string(),
+                    ));
+                }
+                let review = turns.accepted_review.take().ok_or(RunError::NoResult)?;
+                self.publish_and_write(bus, review, out_dir, deadline)
+            }
+            PassOutcome::BudgetRefused { guard, reason, .. } => Err(RunError::BudgetSpent(
+                format!("guard `{guard}` refused the call: {reason}"),
+            )),
+            PassOutcome::Stop {
+                reason: StopReason::BudgetSpent,
+                error,
+                ..
+            } => Err(RunError::BudgetSpent(error.error.to_string())),
+            PassOutcome::Fatal { .. } => {
+                Err(turns.last_run_error.take().unwrap_or(RunError::NoResult))
+            }
+            PassOutcome::Stop { error, .. } | PassOutcome::Move { error, .. } => {
+                if let Some(err) = turns.last_run_error.take() {
+                    Err(err)
+                } else {
+                    Err(RunError::Plugin {
+                        plugin: provider_id.to_string(),
+                        error: error.error,
+                    })
+                }
+            }
+        }
+    }
 
-        let mut answer = Answer::new(text, result);
-        for filter in &self.filters {
-            let before = bus.active().then(|| finding_count(&answer));
-            answer =
-                block_on(filter.plugin.filter(&FilterCtx::new(), answer)).map_err(|error| {
-                    RunError::Plugin {
-                        plugin: filter.id.clone(),
-                        error,
+    // The run clock joins the run's state here, so it starts before `start_bus`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_chain<'a>(
+        &'a self,
+        bus: &mut Bus<'a>,
+        tally: &mut Tally,
+        clock: RunClock,
+        chain: &[CatalogRow],
+        provider_override: Option<&str>,
+        request: &Request,
+        out_dir: &Path,
+    ) -> Result<ReviewResult, RunError> {
+        if chain.is_empty() {
+            return Err(RunError::Plugin {
+                plugin: "config".to_string(),
+                error: PluginError::Config("the model chain is empty".to_string()),
+            });
+        }
+        Self::emit_skills(bus, request);
+        let RunClock {
+            start: run_start,
+            deadline,
+        } = clock;
+        let mut requests = 0u64;
+        let mut resends_in_run = 0u32;
+        stop_if_expired(deadline, "collecting context")?;
+        let packed_request = self.pack_request(request, deadline)?;
+        let mut rng_state = seed_rng();
+        let mut last_error = String::new();
+
+        for (index, row) in chain.iter().enumerate() {
+            stop_if_expired(deadline, &format!("starting model `{}`", row.model))?;
+            let remaining = remaining_until(deadline, run_start, self.run_time_limit);
+            let provider = self.find_provider_for_row(row, provider_override)?;
+            let has_next_model = index + 1 < chain.len();
+            let next_model = chain.get(index + 1).map(|r| r.model.as_str());
+            let ctx = ProviderCtx::new()
+                .with_model(row.clone())
+                .with_remaining_budget(remaining);
+            let wire_format = row.wire_format.as_str();
+
+            let mut turns = KernelTurns {
+                bus,
+                usage: &mut tally.usage,
+                dropped: &mut tally.dropped,
+                attempts: &mut tally.attempts,
+                secrets: &self.secrets,
+                guards: &self.guards,
+                filters: &self.filters,
+                provider: &provider.id,
+                tools: &self.tools,
+                output_bounds: &self.output_bounds,
+                repo: self.repo.as_ref(),
+                history: self.history.as_ref(),
+                github_pr: self.github_pr.as_ref(),
+                sandbox: self.sandbox.as_ref(),
+                model: Some(&row.model),
+                wire_format: Some(wire_format),
+                next_model,
+                quota_codes: &row.quota_codes,
+                requests: &mut requests,
+                started: None,
+                in_flight_started: None,
+                current_turn: 0,
+                current_attempt: 0,
+                run_start,
+                deadline,
+                run_time_limit: self.run_time_limit,
+                token_limit: self.token_limit,
+                turns_completed: 0,
+                resends_in_run,
+                rng_state: &mut rng_state,
+                accepted_review: None,
+                last_run_error: None,
+                budget_exceeded: None,
+            };
+
+            // Each model starts fresh from turn 1 with no transcript from any failed model.
+            let Some(outcome) = block_on_until(
+                review_core::run(
+                    provider.provider.as_ref(),
+                    &ctx,
+                    &packed_request,
+                    &self.retry_limits,
+                    has_next_model,
+                    resends_in_run,
+                    &mut turns,
+                ),
+                deadline,
+            ) else {
+                turns.record_deadline_timeout();
+                return Err(RunError::BudgetSpent(
+                    "run-time budget exceeded while awaiting provider response".to_string(),
+                ));
+            };
+            if let Some(reason) = turns.budget_exceeded.take() {
+                return Err(RunError::BudgetSpent(reason));
+            }
+
+            match outcome {
+                PassOutcome::Accepted { .. } => {
+                    if deadline_expired(deadline) {
+                        return Err(RunError::BudgetSpent(
+                            "run-time budget exceeded before writing review".to_string(),
+                        ));
                     }
-                })?;
-            if let Some(before) = before {
-                *tally.dropped.entry(filter.id.clone()).or_insert(0) +=
-                    before.saturating_sub(finding_count(&answer));
-            }
-            // A filter may change the findings, so the contract holds again before the next
-            // filter or any sink sees them.
-            if let Some(result) = &answer.result {
-                check_findings(result)?;
+                    let review = turns.accepted_review.take().ok_or(RunError::NoResult)?;
+                    return self.publish_and_write(bus, review, out_dir, deadline);
+                }
+                PassOutcome::Move {
+                    error,
+                    resends_in_run: used,
+                } => {
+                    resends_in_run = used;
+                    last_error = turns
+                        .last_run_error
+                        .take()
+                        .map_or_else(|| error.error.to_string(), |e| e.to_string());
+                    if let Some(next) = next_model {
+                        log_warning(
+                            &self.secrets,
+                            &format!(
+                                "moving from model `{}` to `{next}` after {} failure",
+                                row.model,
+                                error.error.class()
+                            ),
+                        );
+                    }
+                }
+                PassOutcome::BudgetRefused { guard, reason, .. } => {
+                    return Err(RunError::BudgetSpent(format!(
+                        "guard `{guard}` refused the call: {reason}"
+                    )));
+                }
+                PassOutcome::Stop {
+                    reason: StopReason::BudgetSpent,
+                    error,
+                    ..
+                } => {
+                    return Err(RunError::BudgetSpent(error.error.to_string()));
+                }
+                PassOutcome::Stop {
+                    reason: StopReason::ConfigError,
+                    error,
+                    ..
+                } => {
+                    return Err(RunError::Plugin {
+                        plugin: provider.id.clone(),
+                        error: error.error,
+                    });
+                }
+                PassOutcome::Stop {
+                    reason: StopReason::ChainExhausted,
+                    error,
+                    ..
+                }
+                | PassOutcome::Stop { error, .. } => {
+                    last_error = turns
+                        .last_run_error
+                        .take()
+                        .map_or_else(|| error.error.to_string(), |e| e.to_string());
+                    return Err(RunError::AllModelsFailed {
+                        tried: index + 1,
+                        last_error,
+                    });
+                }
+                PassOutcome::Fatal { reason, .. } => {
+                    return Err(turns
+                        .last_run_error
+                        .take()
+                        .unwrap_or(RunError::Contract(reason)));
+                }
             }
         }
 
-        let result = answer.result.ok_or(RunError::NoResult)?;
-        for finding in result.findings() {
+        Err(RunError::AllModelsFailed {
+            tried: chain.len(),
+            last_error,
+        })
+    }
+
+    fn publish_and_write(
+        &self,
+        bus: &mut Bus<'_>,
+        review: Review,
+        out_dir: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<ReviewResult, RunError> {
+        if deadline_expired(deadline) {
+            return Err(RunError::BudgetSpent(
+                "run-time budget exceeded before writing review".to_string(),
+            ));
+        }
+        for finding in review.result.findings() {
             bus.emit(|full| Event::finding_produced(finding, full));
         }
-        let review = Review::new(strip_result_block(&answer.text), result);
-        let ctx = SinkCtx::new(out_dir, self.shell_state());
+        let ctx = SinkCtx::new(out_dir, self.shell_state()).with_deadline(deadline);
         for sink in &self.sinks {
-            block_on(sink.plugin.write(&ctx, &review)).map_err(|error| RunError::Plugin {
+            if deadline_expired(deadline) {
+                return Err(RunError::BudgetSpent(format!(
+                    "run-time budget exceeded before writing review to sink `{}`",
+                    sink.id
+                )));
+            }
+            let written = block_on_until(sink.sink.write(&ctx, &review), deadline);
+            // A sink that does its work before it returns finishes on its first poll, so the wait
+            // above never sees the deadline. A sink that returns late fails the run all the same.
+            let Some(written) = written.filter(|_| !deadline_expired(deadline)) else {
+                return Err(RunError::BudgetSpent(format!(
+                    "run-time budget exceeded while writing review to sink `{}`",
+                    sink.id
+                )));
+            };
+            written.map_err(|error| RunError::Plugin {
                 plugin: sink.id.clone(),
                 error,
             })?;
@@ -763,70 +1275,356 @@ impl Host {
     }
 }
 
-/// What a run counts for `run_finished`.
+fn seed_rng() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64);
+    let pid = u64::from(std::process::id());
+    let seed = nanos ^ pid.rotate_left(17);
+    if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    }
+}
+
+fn next_unit_f64(state: &mut u64) -> f64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9e37_79b9_7f4a_7c15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    // Map upper 53 bits uniformly into [0.0, 1.0].
+    ((x >> 11) as f64) / (((1u64 << 53) - 1) as f64)
+}
+
+/// What a run counts for `run_finished` and the attempt summary table.
 #[derive(Default)]
 struct Tally {
     usage: UsageTotals,
     dropped: BTreeMap<String, u64>,
+    attempts: Vec<AttemptRecord>,
 }
 
 fn finding_count(answer: &Answer) -> u64 {
     answer.result.as_ref().map_or(0, |r| r.findings().len()) as u64
 }
 
-/// The kernel's side of the review loop: it publishes each request, response and tool call, and
-/// it is the gate that every planned tool call passes.
-struct KernelTurns<'a, 'h> {
-    bus: &'a mut Bus<'h>,
-    usage: &'a mut UsageTotals,
-    provider: &'a str,
-    tools: &'h [LoadedTool],
-    secrets: &'h Secrets,
-    output_bounds: &'h BTreeMap<String, u64>,
-    repo: Option<&'h Arc<dyn RepoFiles>>,
-    history: Option<&'h Arc<dyn RepoHistory>>,
-    github_pr: Option<&'h Arc<dyn GitHubPrReader>>,
-    sandbox: Option<&'h Arc<dyn SandboxExec>>,
-    requests: u64,
-    started: Option<Instant>,
+fn remaining_until(deadline: Option<Instant>, run_start: Instant, limit: Duration) -> Duration {
+    match deadline {
+        Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+        None => limit.saturating_sub(run_start.elapsed()),
+    }
+}
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// Stops the run as a spent budget when `deadline` passed before `step` could begin.
+fn stop_if_expired(deadline: Option<Instant>, step: &str) -> Result<(), RunError> {
+    if deadline_expired(deadline) {
+        return Err(RunError::BudgetSpent(format!(
+            "run-time budget exceeded before {step}"
+        )));
+    }
+    Ok(())
+}
+
+/// The kernel's side of the review loop: it publishes each request, response and tool call, keeps
+/// the run clock, runs guards at the gate, dispatches tools under output bounds, and checks final
+/// answers through the contract and filters.
+pub(crate) struct KernelTurns<'a, 'h> {
+    pub(crate) bus: &'a mut Bus<'h>,
+    pub(crate) usage: &'a mut UsageTotals,
+    pub(crate) dropped: &'a mut BTreeMap<String, u64>,
+    pub(crate) attempts: &'a mut Vec<AttemptRecord>,
+    pub(crate) secrets: &'h Secrets,
+    pub(crate) guards: &'h [LoadedGuard],
+    pub(crate) filters: &'h [LoadedFilter],
+    pub(crate) provider: &'a str,
+    pub(crate) tools: &'h [LoadedTool],
+    pub(crate) output_bounds: &'h BTreeMap<String, u64>,
+    pub(crate) repo: Option<&'h Arc<dyn RepoFiles>>,
+    pub(crate) history: Option<&'h Arc<dyn RepoHistory>>,
+    pub(crate) github_pr: Option<&'h Arc<dyn GitHubPrReader>>,
+    pub(crate) sandbox: Option<&'h Arc<dyn SandboxExec>>,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) wire_format: Option<&'a str>,
+    pub(crate) next_model: Option<&'a str>,
+    pub(crate) quota_codes: &'a [String],
+    pub(crate) requests: &'a mut u64,
+    pub(crate) started: Option<Instant>,
+    pub(crate) in_flight_started: Option<Instant>,
+    pub(crate) current_turn: u32,
+    pub(crate) current_attempt: u32,
+    pub(crate) run_start: Instant,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) run_time_limit: Duration,
+    pub(crate) token_limit: Option<u64>,
+    pub(crate) turns_completed: u32,
+    pub(crate) resends_in_run: u32,
+    pub(crate) rng_state: &'a mut u64,
+    pub(crate) accepted_review: Option<Review>,
+    pub(crate) last_run_error: Option<RunError>,
+    pub(crate) budget_exceeded: Option<String>,
+}
+
+impl KernelTurns<'_, '_> {
+    /// Records the in-flight attempt when the whole-run deadline cancels a pending provider call.
+    pub(crate) fn record_deadline_timeout(&mut self) {
+        if self.in_flight_started.is_none() {
+            return;
+        }
+        let attempt = self.current_attempt.max(1);
+        let error = SendError::new(PluginError::Transient(
+            "run-time budget exceeded while awaiting provider response".to_string(),
+        ));
+        let err_result: Result<Response, SendError> = Err(error);
+        review_core::Turns::response_received(self, attempt, false, &err_result);
+        if let Err(error) = err_result {
+            review_core::Turns::on_failure(
+                self,
+                attempt,
+                &error,
+                &Decision::Stop(StopReason::BudgetSpent),
+            );
+        }
+    }
 }
 
 impl review_core::Turns for KernelTurns<'_, '_> {
-    fn request_sent(&mut self, turn: u32, _request: &Request) {
+    fn remaining_budget(&self) -> Duration {
+        remaining_until(self.deadline, self.run_start, self.run_time_limit)
+    }
+
+    fn sleep(&mut self, wait: Duration) {
+        let cap = self.remaining_budget();
+        let actual = wait.min(cap);
+        if !actual.is_zero() {
+            thread::sleep(actual);
+        }
+    }
+
+    fn next_jitter(&mut self) -> f64 {
+        next_unit_f64(self.rng_state)
+    }
+
+    fn gate(&mut self, call: &PlannedCall) -> Result<(), (String, String)> {
+        if let Some(reason) = &self.budget_exceeded {
+            return Err(("budget".to_string(), reason.clone()));
+        }
+        let elapsed = self.run_start.elapsed();
+        let totals = self.usage.usage();
+        let counters = RunCounters::new(self.turns_completed, elapsed, self.run_time_limit)
+            .with_tokens(totals.input_tokens, totals.output_tokens)
+            .with_token_limit(self.token_limit)
+            .with_resends(self.resends_in_run);
+
+        if self.guards.is_empty() {
+            if elapsed >= self.run_time_limit {
+                return Err((
+                    "budget".to_string(),
+                    format!(
+                        "run-time budget exceeded: elapsed {}ms reached the {}ms limit",
+                        elapsed.as_millis(),
+                        self.run_time_limit.as_millis()
+                    ),
+                ));
+            }
+            if let PlannedCall::Turn { turn, .. } = call
+                && *turn > review_core::MAX_TURNS
+            {
+                return Err((
+                    "budget".to_string(),
+                    format!(
+                        "turn budget exceeded: turn {turn} exceeds the {} turn limit",
+                        review_core::MAX_TURNS
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+
+        for loaded in self.guards {
+            match loaded.guard.gate(call, &counters) {
+                Verdict::Allow => {}
+                Verdict::Refuse { reason } => return Err((loaded.id.clone(), reason)),
+                _ => return Err((loaded.id.clone(), "refused by guard".to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn is_quota_code(&self, failure: &SendError) -> bool {
+        let Some(code) = failure
+            .detail
+            .as_ref()
+            .and_then(|d| d.provider_code.as_deref())
+        else {
+            return false;
+        };
+        self.quota_codes.iter().any(|c| c == code)
+    }
+
+    fn request_sent(&mut self, turn: u32, attempt: u32, _request: &Request) {
+        // Any prior validation error belongs to an earlier turn and must not mask a later failure.
+        self.last_run_error = None;
+        self.current_turn = turn;
+        self.current_attempt = attempt;
+        self.in_flight_started = Some(Instant::now());
         let active = self.bus.emit(|_| {
-            self.requests += 1;
-            Event::request_sent(self.requests, self.provider, turn)
+            *self.requests += 1;
+            Event::request_sent_for(
+                *self.requests,
+                self.provider,
+                self.model.map(str::to_string),
+                self.wire_format.map(str::to_string),
+                turn,
+            )
         });
         self.started = active.then(Instant::now);
     }
 
-    fn response_received(&mut self, result: &Result<Response, SendError>) {
+    fn response_received(
+        &mut self,
+        attempt: u32,
+        moved_to_next: bool,
+        result: &Result<Response, SendError>,
+    ) {
+        // Track usage for the run totals and the budget Guard even when no observer is active.
+        let usage = match result {
+            Ok(response) => {
+                self.turns_completed = self.turns_completed.saturating_add(1);
+                response.usage.as_ref()
+            }
+            Err(failure) => failure.usage.as_ref(),
+        };
+        if let Some(usage) = usage {
+            self.usage.add(usage);
+        }
+        let moved_to = moved_to_next
+            .then_some(self.next_model)
+            .flatten()
+            .map(str::to_string);
+        let attempt_duration_ms = elapsed_ms(self.in_flight_started.take());
+        let (outcome, http_status, detail) = match result {
+            Ok(_) => ("ok".to_string(), None, None),
+            Err(failure) => {
+                let status = failure.detail.as_ref().and_then(|d| d.status);
+                let code = failure
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.provider_code.as_deref());
+                let msg = failure.error.message();
+                let detail = match code {
+                    Some(code) if !msg.is_empty() => format!("{code}: {msg}"),
+                    Some(code) => code.to_string(),
+                    None => msg.to_string(),
+                };
+                (failure.error.class().to_string(), status, Some(detail))
+            }
+        };
+        self.attempts.push(AttemptRecord {
+            attempt,
+            model: self.model.unwrap_or(self.provider).to_string(),
+            turn: self.current_turn.max(1),
+            outcome,
+            http_status,
+            moved_to: moved_to.clone(),
+            detail,
+            input_tokens: usage.and_then(|u| u.input_tokens),
+            output_tokens: usage.and_then(|u| u.output_tokens),
+            duration_ms: attempt_duration_ms,
+        });
         self.bus.emit(|_| {
             let duration_ms = elapsed_ms(self.started.take());
-            // A failed request keeps the usage it reported: the provider can bill a request that
-            // fails.
-            let (usage, error) = match result {
-                Ok(response) => (response.usage.as_ref(), None),
-                Err(failure) => (
-                    failure.usage.as_ref(),
-                    Some(EventError::from(&failure.error)),
-                ),
+            let error = match result {
+                Ok(_) => None,
+                Err(failure) => Some(EventError::from_send_error(failure, Some(attempt))),
             };
-            // The total sees the cost as reported, so a cost that is not finite leaves the total
-            // unavailable; the attempt's event leaves that cost off.
-            if let Some(usage) = usage {
-                self.usage.add(usage);
-            }
             let usage = usage.map(attempt_usage);
-            Event::response_received(self.requests, usage.as_ref(), duration_ms, error)
+            Event::response_received_for(
+                *self.requests,
+                self.model.map(str::to_string),
+                Some(attempt),
+                moved_to,
+                usage.as_ref(),
+                duration_ms,
+                error,
+            )
         });
     }
 
+    fn on_failure(&mut self, attempt: u32, error: &SendError, decision: &Decision) {
+        if matches!(decision, Decision::Resend { .. }) {
+            self.resends_in_run = self.resends_in_run.saturating_add(1);
+        }
+        if matches!(decision, Decision::Repair) {
+            self.last_run_error = None;
+        }
+        let target = self.model.unwrap_or(self.provider);
+        let mut parts = vec![
+            format!("model={target}"),
+            format!("attempt={attempt}"),
+            format!("class={}", error.error.class()),
+        ];
+        if let Some(detail) = &error.detail {
+            if let Some(status) = detail.status {
+                parts.push(format!("status={status}"));
+            }
+            if let Some(code) = &detail.provider_code {
+                parts.push(format!("provider_code={code}"));
+            }
+            if let Some(req_id) = &detail.request_id {
+                parts.push(format!("request_id={req_id}"));
+            }
+        }
+        let action = match decision {
+            Decision::Resend { wait } => format!("resend(wait_ms={})", wait.as_millis()),
+            Decision::Repair => "repair".to_string(),
+            Decision::Move => match self.next_model {
+                Some(next) => format!("move(to={next})"),
+                None => "move".to_string(),
+            },
+            Decision::Stop(_) => "stop".to_string(),
+            _ => "stop".to_string(),
+        };
+        parts.push(format!("action={action}"));
+        parts.push(format!("message={}", error.error.message()));
+        log_warning(
+            self.secrets,
+            &format!("attempt failed: {}", parts.join(" ")),
+        );
+    }
+
     fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
+        if let Some(reason) = &self.budget_exceeded {
+            return ToolOutcome::new(&call.id, ToolStatus::Refused, reason.clone());
+        }
         let active = self.bus.emit(|full| {
             Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
         });
         let started = active.then(Instant::now);
+        if let Err((guard_id, reason)) = self.gate(&PlannedCall::tool_call(&call.id, &call.tool)) {
+            let outcome = ToolOutcome::new(&call.id, ToolStatus::Refused, reason);
+            self.bus.emit(|full| {
+                Event::tool_result(
+                    &call.id,
+                    outcome.status,
+                    elapsed_ms(started),
+                    outcome.output.len() as u64,
+                    0,
+                    Some(guard_id.clone()),
+                    full.then(|| outcome.output.clone()),
+                )
+            });
+            return outcome;
+        }
+
         let effective_bound = self
             .output_bounds
             .get(&call.tool)
@@ -835,28 +1633,45 @@ impl review_core::Turns for KernelTurns<'_, '_> {
 
         let (output, trusted_tool_name) = match self.tools.iter().find(|t| t.id == call.tool) {
             Some(loaded) => {
-                let mut ctx = ToolCtx::new(effective_bound);
-                if let Some(repo) = self.repo {
-                    ctx = ctx.with_repo(Arc::clone(repo));
+                if deadline_expired(self.deadline) {
+                    let msg = format!(
+                        "run-time budget exceeded before running tool `{}`",
+                        loaded.id
+                    );
+                    self.budget_exceeded = Some(msg.clone());
+                    (ToolOutput::error(msg), Some(loaded.id.as_str()))
+                } else {
+                    let mut ctx = ToolCtx::new(effective_bound);
+                    if let Some(repo) = self.repo {
+                        ctx = ctx.with_repo(Arc::clone(repo));
+                    }
+                    if let Some(history) = self.history {
+                        ctx = ctx.with_history(Arc::clone(history));
+                    }
+                    if let Some(github_pr) = self.github_pr {
+                        ctx = ctx.with_github_pr(Arc::clone(github_pr));
+                    }
+                    if loaded.id == SHELL_TOOL_ID
+                        && loaded.form == Form::BuiltIn
+                        && loaded.declares_sandboxed_exec
+                        && let Some(sandbox) = self.sandbox
+                    {
+                        ctx = ctx.with_sandbox(Arc::clone(sandbox));
+                    }
+                    let output = match block_on_until(loaded.tool.call(&ctx, call), self.deadline) {
+                        Some(Ok(output)) => output,
+                        Some(Err(error)) => ToolOutput::error(error.to_string()),
+                        None => {
+                            let msg = format!(
+                                "run-time budget exceeded while running tool `{}`",
+                                loaded.id
+                            );
+                            self.budget_exceeded = Some(msg.clone());
+                            ToolOutput::error(msg)
+                        }
+                    };
+                    (output, Some(loaded.id.as_str()))
                 }
-                if let Some(history) = self.history {
-                    ctx = ctx.with_history(Arc::clone(history));
-                }
-                if let Some(github_pr) = self.github_pr {
-                    ctx = ctx.with_github_pr(Arc::clone(github_pr));
-                }
-                if loaded.id == SHELL_TOOL_ID
-                    && loaded.form == Form::BuiltIn
-                    && loaded.declares_sandboxed_exec
-                    && let Some(sandbox) = self.sandbox
-                {
-                    ctx = ctx.with_sandbox(Arc::clone(sandbox));
-                }
-                let output = match block_on(loaded.tool.call(&ctx, call)) {
-                    Ok(output) => output,
-                    Err(error) => ToolOutput::error(error.to_string()),
-                };
-                (output, Some(loaded.id.as_str()))
             }
             None => (
                 ToolOutput::error(format!(
@@ -903,6 +1718,87 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         });
         outcome
     }
+
+    fn check_final(&mut self, text: &str) -> FinalCheck {
+        let result = plugin_api::result_block(text)
+            .and_then(|block| serde_json::from_str::<ReviewResult>(&block).ok());
+        if let Some(result) = &result
+            && let Err(err) = check_findings(result)
+        {
+            let msg = err.to_string();
+            self.last_run_error = Some(err);
+            return FinalCheck::Repairable(msg);
+        }
+
+        let mut answer = Answer::new(text, result);
+        let mut dropped_this_pass: BTreeMap<String, u64> = BTreeMap::new();
+        for loaded in self.filters {
+            if deadline_expired(self.deadline) {
+                let msg = format!(
+                    "run-time budget exceeded before running filter `{}`",
+                    loaded.id
+                );
+                self.last_run_error = Some(RunError::BudgetSpent(msg.clone()));
+                return FinalCheck::Fatal(msg);
+            }
+            let before = self.bus.active().then(|| finding_count(&answer));
+            let Some(filtered) = block_on_until(
+                loaded.filter.filter(&FilterCtx::new(), answer),
+                self.deadline,
+            ) else {
+                let msg = format!(
+                    "run-time budget exceeded while running filter `{}`",
+                    loaded.id
+                );
+                self.last_run_error = Some(RunError::BudgetSpent(msg.clone()));
+                return FinalCheck::Fatal(msg);
+            };
+            answer = match filtered {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let is_bad_result = matches!(error, PluginError::BadResult(_));
+                    let msg = error.message().to_string();
+                    self.last_run_error = Some(RunError::Plugin {
+                        plugin: loaded.id.clone(),
+                        error,
+                    });
+                    return if is_bad_result {
+                        FinalCheck::Repairable(msg)
+                    } else {
+                        FinalCheck::Fatal(msg)
+                    };
+                }
+            };
+            if let Some(before) = before {
+                *dropped_this_pass.entry(loaded.id.clone()).or_insert(0) +=
+                    before.saturating_sub(finding_count(&answer));
+            }
+            // A filter may change the findings, so the contract holds again before the next
+            // filter or any sink sees them. A contract violation planted by a filter is not
+            // repairable by the model.
+            if let Some(result) = &answer.result
+                && let Err(err) = check_findings(result)
+            {
+                let msg = err.to_string();
+                self.last_run_error = Some(err);
+                return FinalCheck::Fatal(msg);
+            }
+        }
+
+        let Some(result) = answer.result else {
+            let err = RunError::NoResult;
+            let msg = err.to_string();
+            self.last_run_error = Some(err);
+            return FinalCheck::Repairable(msg);
+        };
+
+        for (id, count) in dropped_this_pass {
+            *self.dropped.entry(id).or_insert(0) += count;
+        }
+        self.last_run_error = None;
+        self.accepted_review = Some(Review::new(strip_result_block(&answer.text), result));
+        FinalCheck::Accepted
+    }
 }
 
 fn elapsed_ms(started: Option<Instant>) -> u64 {
@@ -918,6 +1814,8 @@ pub enum RunError {
     Plugin { plugin: String, error: PluginError },
     Contract(String),
     NoResult,
+    BudgetSpent(String),
+    AllModelsFailed { tried: usize, last_error: String },
 }
 
 impl fmt::Display for RunError {
@@ -929,6 +1827,14 @@ impl fmt::Display for RunError {
                 write!(f, "a finding breaks the Finding contract: {reason}")
             }
             RunError::NoResult => f.write_str("the final answer holds no parsed result block"),
+            RunError::BudgetSpent(reason) => write!(f, "budget spent: {reason}"),
+            RunError::AllModelsFailed { tried, last_error } => {
+                let noun = if *tried == 1 { "model" } else { "models" };
+                write!(
+                    f,
+                    "all {tried} {noun} in the model chain failed to produce a valid review: {last_error}"
+                )
+            }
         }
     }
 }
@@ -1053,16 +1959,29 @@ impl Wake for ThreadWaker {
     }
 }
 
-/// Drives one future to completion on the current thread.
-fn block_on<F: Future>(future: F) -> F::Output {
+/// Drives one future on the current thread until it finishes or `deadline` passes.
+/// Returns `None` and drops the future cleanly if `deadline` expires while the future is pending.
+fn block_on_until<F: Future>(future: F, deadline: Option<Instant>) -> Option<F::Output> {
     let mut future = pin!(future);
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
+            return Some(output);
         }
-        thread::park();
+        match deadline {
+            None => thread::park(),
+            Some(deadline) => {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                thread::park_timeout(remaining);
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+        }
     }
 }
 

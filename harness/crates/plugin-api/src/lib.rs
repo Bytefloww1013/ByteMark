@@ -1,16 +1,19 @@
 //! The contract between the review kernel and its plugins.
 //!
 //! Every plugin implements [`Plugin`] and one of the review traits. This crate holds the
-//! `Provider`, `Tool`, `ContextPack`, `FindingFilter`, `Sink` and `Observer` traits, and the
-//! run-event types beside `Observer`. The remaining three traits arrive with their first plugin,
-//! under the same shape rules: dyn compatible, a [`BoxFuture`] for async work, a context argument
-//! that never holds a token value, and `#[non_exhaustive]` on every public type.
+//! `Provider`, `Catalog`, `Tool`, `ContextPack`, `Guard`, `FindingFilter`, `Sink` and `Observer`
+//! traits, the handle traits ([`HttpTransport`], [`RepoFiles`], [`RepoHistory`],
+//! [`GitHubPrReader`] and [`SandboxExec`]), and the run-event types beside `Observer`. The last
+//! trait arrives with its first plugin, under the same shape rules: dyn compatible, a
+//! [`BoxFuture`] for async work, a context argument that never holds a token value, and
+//! `#[non_exhaustive]` on every public type.
 
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -129,23 +132,88 @@ impl fmt::Display for PluginError {
 
 impl std::error::Error for PluginError {}
 
-/// A failed provider request: the error class and any usage the provider reported for it. A
-/// request can fail after the provider has billed its tokens, so a failure carries usage too.
+/// Structured metadata that a provider attaches to a failed request.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FailureDetail {
+    pub status: Option<u16>,
+    pub provider_code: Option<String>,
+    pub request_id: Option<String>,
+    pub retry_after: Option<Duration>,
+    pub should_retry: Option<bool>,
+}
+
+impl FailureDetail {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    pub fn with_provider_code(mut self, code: impl Into<String>) -> Self {
+        self.provider_code = Some(code.into());
+        self
+    }
+
+    pub fn with_request_id(mut self, id: impl Into<String>) -> Self {
+        self.request_id = Some(id.into());
+        self
+    }
+
+    pub fn with_retry_after(mut self, retry_after: Duration) -> Self {
+        self.retry_after = Some(retry_after);
+        self
+    }
+
+    pub fn with_should_retry(mut self, should_retry: bool) -> Self {
+        self.should_retry = Some(should_retry);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.status.is_none()
+            && self.provider_code.is_none()
+            && self.request_id.is_none()
+            && self.retry_after.is_none()
+            && self.should_retry.is_none()
+    }
+}
+
+/// A failed provider request: the error class, any usage the provider reported for it, and any
+/// structured failure metadata. A request can fail after the provider has billed its tokens, so a
+/// failure carries usage too.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SendError {
     pub error: PluginError,
     pub usage: Option<Usage>,
+    pub detail: Option<Box<FailureDetail>>,
 }
 
 impl SendError {
     pub fn new(error: PluginError) -> Self {
-        SendError { error, usage: None }
+        SendError {
+            error,
+            usage: None,
+            detail: None,
+        }
     }
 
     pub fn with_usage(mut self, usage: Usage) -> Self {
         self.usage = Some(usage);
         self
+    }
+
+    pub fn with_detail(mut self, detail: FailureDetail) -> Self {
+        self.detail = Some(Box::new(detail));
+        self
+    }
+
+    pub fn detail(&self) -> Option<&FailureDetail> {
+        self.detail.as_deref()
     }
 }
 
@@ -348,6 +416,46 @@ impl Skill {
     }
 }
 
+/// One completed assistant-and-tool exchange in the current model pass.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriorTurn {
+    pub assistant_text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_results: Vec<ToolOutcome>,
+}
+
+impl PriorTurn {
+    pub fn new(
+        assistant_text: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+        tool_results: Vec<ToolOutcome>,
+    ) -> Self {
+        PriorTurn {
+            assistant_text: assistant_text.into(),
+            tool_calls,
+            tool_results,
+        }
+    }
+}
+
+/// Feedback sent on a repair turn after the previous final answer failed validation.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepairFeedback {
+    pub failed_answer: String,
+    pub reason: String,
+}
+
+impl RepairFeedback {
+    pub fn new(failed_answer: impl Into<String>, reason: impl Into<String>) -> Self {
+        RepairFeedback {
+            failed_answer: failed_answer.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
 /// The request that the loop sends to a provider.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -356,6 +464,10 @@ pub struct Request {
     pub skills: Vec<Skill>,
     /// The results of the tool calls that the previous turn asked for. Empty on the first turn.
     pub tool_results: Vec<ToolOutcome>,
+    /// Completed earlier turns in the current model pass. Cleared when moving to a new model.
+    pub history: Vec<PriorTurn>,
+    /// Set on a repair turn after a final answer failed schema or contract validation.
+    pub repair: Option<RepairFeedback>,
 }
 
 impl Request {
@@ -364,6 +476,8 @@ impl Request {
             prompt: prompt.into(),
             skills: Vec::new(),
             tool_results: Vec::new(),
+            history: Vec::new(),
+            repair: None,
         }
     }
 
@@ -374,6 +488,16 @@ impl Request {
 
     pub fn with_tool_results(mut self, tool_results: Vec<ToolOutcome>) -> Self {
         self.tool_results = tool_results;
+        self
+    }
+
+    pub fn with_history(mut self, history: Vec<PriorTurn>) -> Self {
+        self.history = history;
+        self
+    }
+
+    pub fn with_repair(mut self, repair: RepairFeedback) -> Self {
+        self.repair = Some(repair);
         self
     }
 }
@@ -505,14 +629,356 @@ impl Review {
     }
 }
 
+/// The wire format that a provider plugin speaks and a catalog row names.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireFormat {
+    AnthropicMessages,
+    #[serde(rename = "openai-chat")]
+    OpenAiChat,
+    #[serde(rename = "openai-responses")]
+    OpenAiResponses,
+}
+
+impl WireFormat {
+    pub const ALL: [WireFormat; 3] = [
+        WireFormat::AnthropicMessages,
+        WireFormat::OpenAiChat,
+        WireFormat::OpenAiResponses,
+    ];
+
+    /// The wire format's canonical kebab-case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WireFormat::AnthropicMessages => "anthropic-messages",
+            WireFormat::OpenAiChat => "openai-chat",
+            WireFormat::OpenAiResponses => "openai-responses",
+        }
+    }
+}
+
+impl fmt::Display for WireFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Model limits and vendor quirks carried by a [`CatalogRow`].
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ModelLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quirks: Vec<String>,
+}
+
+impl ModelLimits {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_context_tokens(mut self, tokens: u64) -> Self {
+        self.context_tokens = Some(tokens);
+        self
+    }
+
+    pub fn with_max_output_tokens(mut self, tokens: u64) -> Self {
+        self.max_output_tokens = Some(tokens);
+        self
+    }
+
+    pub fn with_quirks(mut self, quirks: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.quirks = quirks.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// One model entry supplied by a [`Catalog`] plugin.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CatalogRow {
+    pub model: String,
+    pub wire_format: WireFormat,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_codes: Vec<String>,
+    #[serde(default)]
+    pub limits: ModelLimits,
+}
+
+impl CatalogRow {
+    pub fn new(
+        model: impl Into<String>,
+        wire_format: WireFormat,
+        origin: impl Into<String>,
+    ) -> Self {
+        CatalogRow {
+            model: model.into(),
+            wire_format,
+            origin: origin.into(),
+            credential_env: None,
+            quota_codes: Vec::new(),
+            limits: ModelLimits::default(),
+        }
+    }
+
+    pub fn with_credential_env(mut self, env: impl Into<String>) -> Self {
+        self.credential_env = Some(env.into());
+        self
+    }
+
+    pub fn with_quota_codes(mut self, codes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.quota_codes = codes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_limits(mut self, limits: ModelLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+/// What the loop plans to do when it checks the gate.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlannedCall {
+    /// A provider request turn (counted from 1). Resends do not count as new turns.
+    Turn {
+        turn: u32,
+        model: Option<String>,
+        is_repair: bool,
+    },
+    /// A tool call planned by the model.
+    ToolCall { call_id: String, tool: String },
+}
+
+impl PlannedCall {
+    pub fn turn(turn: u32, model: Option<String>, is_repair: bool) -> Self {
+        PlannedCall::Turn {
+            turn,
+            model,
+            is_repair,
+        }
+    }
+
+    pub fn tool_call(call_id: impl Into<String>, tool: impl Into<String>) -> Self {
+        PlannedCall::ToolCall {
+            call_id: call_id.into(),
+            tool: tool.into(),
+        }
+    }
+}
+
+/// The run's live counters as a [`Guard`] sees them.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunCounters {
+    /// Completed turns in the current model pass.
+    pub turns: u32,
+    /// Elapsed wall-clock time since run start.
+    pub elapsed: Duration,
+    /// Configured run-time budget (`settings.budget.run-time`).
+    pub run_time_limit: Duration,
+    /// Total input tokens reported across the run so far.
+    pub input_tokens: Option<u64>,
+    /// Total output tokens reported across the run so far.
+    pub output_tokens: Option<u64>,
+    /// Optional total token limit across the run.
+    pub token_limit: Option<u64>,
+    /// Total resends used across the run so far.
+    pub resends: u32,
+}
+
+impl RunCounters {
+    pub fn new(turns: u32, elapsed: Duration, run_time_limit: Duration) -> Self {
+        RunCounters {
+            turns,
+            elapsed,
+            run_time_limit,
+            input_tokens: None,
+            output_tokens: None,
+            token_limit: None,
+            resends: 0,
+        }
+    }
+
+    pub fn with_tokens(mut self, input_tokens: Option<u64>, output_tokens: Option<u64>) -> Self {
+        self.input_tokens = input_tokens;
+        self.output_tokens = output_tokens;
+        self
+    }
+
+    pub fn with_token_limit(mut self, limit: Option<u64>) -> Self {
+        self.token_limit = limit;
+        self
+    }
+
+    pub fn with_resends(mut self, resends: u32) -> Self {
+        self.resends = resends;
+        self
+    }
+
+    /// Combined input and output tokens reported so far, or `None` when neither was reported.
+    pub fn total_tokens(&self) -> Option<u64> {
+        match (self.input_tokens, self.output_tokens) {
+            (None, None) => None,
+            (Some(i), None) => Some(i),
+            (None, Some(o)) => Some(o),
+            (Some(i), Some(o)) => Some(i.saturating_add(o)),
+        }
+    }
+}
+
+/// A [`Guard`]'s verdict on a [`PlannedCall`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Refuse { reason: String },
+}
+
+impl Verdict {
+    pub fn allow() -> Self {
+        Verdict::Allow
+    }
+
+    pub fn refuse(reason: impl Into<String>) -> Self {
+        Verdict::Refuse {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// HTTP method for an origin-bound request.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HttpMethod {
+    Get,
+    Post,
+}
+
+/// One request sent through an origin-bound [`HttpTransport`]. Carries only a relative path under
+/// the kernel-bound origin, never a full URL and never a credential value.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub timeout: Option<Duration>,
+}
+
+impl HttpRequest {
+    pub fn new(method: HttpMethod, path: impl Into<String>) -> Self {
+        HttpRequest {
+            method,
+            path: path.into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout: None,
+        }
+    }
+
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
+/// One response returned by an origin-bound [`HttpTransport`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn new(status: u16, headers: Vec<(String, String)>, body: impl Into<Vec<u8>>) -> Self {
+        HttpResponse {
+            status,
+            headers,
+            body: body.into(),
+        }
+    }
+}
+
+/// An origin-bound HTTP handle owned by the kernel.
+///
+/// Each handle is bound to one operator-configured `https://` origin and attaches any credential
+/// from the kernel's secret store itself. Plugins pass a relative path and never see a token.
+pub trait HttpTransport: Send + Sync {
+    /// The bound `https://` origin, with no credentials.
+    fn origin(&self) -> &str;
+    /// Sends `request` to `request.path` under [`HttpTransport::origin`].
+    fn send<'a>(&'a self, request: HttpRequest)
+    -> BoxFuture<'a, Result<HttpResponse, PluginError>>;
+}
+
 /// The context of a provider call. It never holds a token value.
 #[non_exhaustive]
-#[derive(Clone, Debug, Default)]
-pub struct ProviderCtx {}
+#[derive(Clone, Default)]
+pub struct ProviderCtx {
+    /// The resolved catalog row for this call when invoked through a model chain.
+    pub model: Option<CatalogRow>,
+    /// Remaining time in the run's budget when this request starts.
+    pub remaining_budget: Option<Duration>,
+    transport: Option<Arc<dyn HttpTransport>>,
+}
 
 impl ProviderCtx {
     pub fn new() -> Self {
-        ProviderCtx {}
+        ProviderCtx::default()
+    }
+
+    pub fn with_model(mut self, model: CatalogRow) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    pub fn with_remaining_budget(mut self, remaining: Duration) -> Self {
+        self.remaining_budget = Some(remaining);
+        self
+    }
+
+    pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// The origin-bound HTTP transport for this provider call, when one is configured.
+    pub fn transport(&self) -> Option<&dyn HttpTransport> {
+        self.transport.as_deref()
+    }
+}
+
+impl fmt::Debug for ProviderCtx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderCtx")
+            .field("model", &self.model)
+            .field("remaining_budget", &self.remaining_budget)
+            .field("origin", &self.transport.as_ref().map(|t| t.origin()))
+            .finish()
     }
 }
 
@@ -1299,13 +1765,14 @@ impl ShellState {
     }
 }
 
-/// The context of a sink call: the output directory that the kernel was given and the run's
-/// shell state. It never holds a token value.
+/// The context of a sink call: the output directory that the kernel was given, the run's shell
+/// state and the run's deadline. It never holds a token value.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct SinkCtx {
     out_dir: PathBuf,
     shell: ShellState,
+    deadline: Option<Instant>,
 }
 
 impl SinkCtx {
@@ -1313,7 +1780,22 @@ impl SinkCtx {
         SinkCtx {
             out_dir: out_dir.into(),
             shell,
+            deadline: None,
         }
+    }
+
+    /// Sets the run's deadline. `None` means the run has no deadline.
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Whether the run's deadline has passed. The kernel fails a run whose sink returns after the
+    /// deadline, so a sink that publishes output checks this last, just before it publishes, and
+    /// publishes nothing when it is true.
+    pub fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     pub fn out_dir(&self) -> &Path {
@@ -1334,11 +1816,26 @@ pub trait Plugin: Send + Sync {
 /// Sends a request to a model and returns its answer. A failed request returns its error class
 /// and any usage the provider reported for it.
 pub trait Provider: Plugin {
+    /// The wire format this provider speaks, or `None` for a test double that handles any format.
+    fn wire_format(&self) -> Option<WireFormat> {
+        None
+    }
+
     fn send<'a>(
         &'a self,
         ctx: &'a ProviderCtx,
         req: &'a Request,
     ) -> BoxFuture<'a, Result<Response, SendError>>;
+}
+
+/// Supplies model catalog rows. Sync and performs no I/O during `rows`.
+pub trait Catalog: Plugin {
+    fn rows(&self) -> Vec<CatalogRow>;
+}
+
+/// Checks a planned call against the run's counters at the gate. Sync and performs no I/O.
+pub trait Guard: Plugin {
+    fn gate(&self, call: &PlannedCall, counters: &RunCounters) -> Verdict;
 }
 
 /// Checks or changes the final answer before any sink sees it.
@@ -1400,18 +1897,38 @@ mod tests {
         fn repo_files(_: Option<Arc<dyn RepoFiles>>) {}
         fn repo_history(_: Option<Arc<dyn RepoHistory>>) {}
         fn github_pr(_: Option<Arc<dyn GitHubPrReader>>) {}
+        fn catalog(_: Option<Box<dyn Catalog>>) {}
+        fn guard(_: Option<Box<dyn Guard>>) {}
         fn filter(_: Option<Box<dyn FindingFilter>>) {}
         fn sink(_: Option<Box<dyn Sink>>) {}
         fn observer(_: Option<Box<dyn Observer>>) {}
+        fn transport(_: Option<Box<dyn HttpTransport>>) {}
         provider(None);
         tool(None);
         context_pack(None);
         repo_files(None);
         repo_history(None);
         github_pr(None);
+        catalog(None);
+        guard(None);
         filter(None);
         sink(None);
         observer(None);
+        transport(None);
+    }
+
+    #[test]
+    fn wire_format_serializes_in_kebab_case() {
+        for (format, expected) in [
+            (WireFormat::AnthropicMessages, "\"anthropic-messages\""),
+            (WireFormat::OpenAiChat, "\"openai-chat\""),
+            (WireFormat::OpenAiResponses, "\"openai-responses\""),
+        ] {
+            let encoded = serde_json::to_string(&format).unwrap();
+            assert_eq!(encoded, expected);
+            let decoded: WireFormat = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, format);
+        }
     }
 
     #[test]

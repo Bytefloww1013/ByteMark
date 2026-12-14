@@ -4,16 +4,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use plugin_api::{CatalogRow, WireFormat};
 use review_kernel::Secrets;
 use review_kernel::config::{
-    self, Catalog, Config, ConfigError, DEFAULT_OUTPUT_BOUND, Duration, Loaded, MAX_FILE_BYTES,
-    PluginKind, RepoLayer, Source, Sources,
+    self, Config, ConfigError, DEFAULT_OUTPUT_BOUND, Duration, Loaded, MAX_FILE_BYTES,
+    ModelCatalog, PluginIds, PluginKind, RepoLayer, Source, Sources,
 };
 
-/// A catalog like the binary's: the spec's v1 plugins, with `budget` and `schema` required.
-fn catalog() -> Catalog {
-    let mut catalog = Catalog::default();
-    for (kind, ids) in [
+/// Plugin ids like the binary's: the spec's v1 plugins, with `budget` and `schema` required.
+fn plugin_ids() -> PluginIds {
+    let mut ids = PluginIds::default();
+    for (kind, names) in [
         (
             PluginKind::Tools,
             &[
@@ -34,13 +35,41 @@ fn catalog() -> Catalog {
         (PluginKind::Sinks, &["json-file"]),
         (PluginKind::Observers, &["usage-log"]),
     ] {
-        for id in ids {
-            catalog.add(kind, id);
+        for id in names {
+            ids.add(kind, id);
         }
     }
-    catalog.require(PluginKind::Guards, "budget");
-    catalog.require(PluginKind::Filters, "schema");
-    catalog
+    ids.require(PluginKind::Guards, "budget");
+    ids.require(PluginKind::Filters, "schema");
+    ids
+}
+
+fn default_models() -> ModelCatalog {
+    ModelCatalog::with_all_formats([
+        CatalogRow::new(
+            "opencode/primary-model",
+            WireFormat::OpenAiChat,
+            "https://opencode.ai/inference",
+        ),
+        CatalogRow::new(
+            "opencode/fallback-model",
+            WireFormat::OpenAiChat,
+            "https://opencode.ai/inference",
+        ),
+        CatalogRow::new(
+            "opencode/strong-model",
+            WireFormat::AnthropicMessages,
+            "https://opencode.ai/inference",
+        ),
+        CatalogRow::new(
+            "opencode/small-model",
+            WireFormat::OpenAiResponses,
+            "https://opencode.ai/inference",
+        ),
+        CatalogRow::new("a/one", WireFormat::OpenAiChat, "https://a.test"),
+        CatalogRow::new("a/two", WireFormat::OpenAiChat, "https://a.test"),
+        CatalogRow::new("a/small", WireFormat::OpenAiChat, "https://a.test"),
+    ])
 }
 
 struct Dir(tempfile::TempDir);
@@ -67,13 +96,17 @@ struct Layers<'a> {
 
 impl Layers<'_> {
     fn load(&self) -> (Dir, Loaded) {
+        self.load_with_models(&default_models())
+    }
+
+    fn load_with_models(&self, models: &ModelCatalog) -> (Dir, Loaded) {
         let dir = Dir::new();
         let sources = Sources {
             action_inputs: self.inputs.map(|t| dir.file("inputs.yaml", t)),
             operator_file: self.operator.map(|t| dir.file("operator.yaml", t)),
         };
         let repo = self.repo.map(|t| RepoLayer::from_text("repo.yaml", t));
-        let loaded = config::load(&sources, repo, &catalog());
+        let loaded = config::load(&sources, repo, &plugin_ids(), models);
         (dir, loaded)
     }
 
@@ -117,10 +150,15 @@ const INPUTS: &str = "operator layer, Action inputs";
 
 #[test]
 fn no_files_give_the_built_in_defaults() {
-    let config = config::load(&Sources::default(), None, &catalog())
-        .config
-        .unwrap();
-    assert_eq!(config, Config::defaults(&catalog()));
+    let config = config::load(
+        &Sources::default(),
+        None,
+        &plugin_ids(),
+        &ModelCatalog::empty(),
+    )
+    .config
+    .unwrap();
+    assert_eq!(config, Config::defaults(&plugin_ids()));
     for (kind, id) in [
         (PluginKind::Tools, "shell"),
         (PluginKind::Guards, "budget"),
@@ -550,7 +588,7 @@ fn output_bounds_only_lower_the_kernel_bound_unless_the_operator_grants_more() {
 fn a_later_layer_replaces_a_chain_and_maps_merge_by_key() {
     let config = Layers {
         operator: Some(
-            "version: 1\nmodels:\n  chains:\n    default: [a/one, a/two]\n    light: [a/small]\n",
+            "version: 1\nproviders:\n  - id: a\n    origin: https://a.test\nmodels:\n  chains:\n    default: [a/one, a/two]\n    light: [a/small]\n",
         ),
         repo: Some("version: 1\nmodels:\n  chains:\n    default: [a/two]\n"),
         ..Default::default()
@@ -670,7 +708,9 @@ fn a_missing_file_names_the_file_and_the_layer() {
         operator_file: Some(PathBuf::from("/nonexistent/review.yaml")),
         ..Default::default()
     };
-    let e = config::load(&sources, None, &catalog()).config.unwrap_err();
+    let e = config::load(&sources, None, &plugin_ids(), &ModelCatalog::empty())
+        .config
+        .unwrap_err();
     assert_eq!(
         e.to_string(),
         "/nonexistent/review.yaml (operator layer, operator file): cannot open the file: it does not exist"
@@ -1318,7 +1358,8 @@ fn operator_initial_read_failures_recover_prefix_bindings_and_hide_untrusted_pat
             operator_file: Some(oversized_path),
         },
         None,
-        &catalog(),
+        &plugin_ids(),
+        &ModelCatalog::default(),
     );
     let err = loaded.config.unwrap_err();
     let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
@@ -1342,7 +1383,8 @@ fn operator_initial_read_failures_recover_prefix_bindings_and_hide_untrusted_pat
             operator_file: Some(valid_inputs.clone()),
         },
         None,
-        &catalog(),
+        &plugin_ids(),
+        &ModelCatalog::default(),
     );
     let err = loaded.config.unwrap_err();
     let names: Vec<&str> = loaded.credential_envs.iter().map(|n| n.as_str()).collect();
@@ -1389,7 +1431,8 @@ fn operator_initial_read_failures_recover_prefix_bindings_and_hide_untrusted_pat
             operator_file: Some(bad_utf8_path),
         },
         None,
-        &catalog(),
+        &plugin_ids(),
+        &ModelCatalog::default(),
     );
     let err = loaded.config.unwrap_err();
     assert!(!err.to_string().contains(secret), "{err}");
@@ -1662,5 +1705,631 @@ fn an_enable_list_never_turns_the_shell_off() {
         let config = layers.ok();
         assert!(config.is_active(PluginKind::Tools, "shell"));
         assert_eq!(review_kernel::config_shell_denial(&config), None);
+    }
+}
+
+#[test]
+fn repo_config_cannot_load_a_catalog() {
+    let e = Layers {
+        repo: Some("version: 1\nplugins:\n  load:\n    - catalog: extra-models.yaml\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "plugins.load[0].catalog", "repo.yaml", REPO);
+    assert!(
+        e.message.contains("provider origin") || e.message.contains("catalog"),
+        "{e}"
+    );
+}
+
+#[test]
+fn models_chains_validation_checks_catalog_origin_and_wire_format() {
+    // Unknown model fails naming the key path, file and layer.
+    let e = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: a\n    origin: https://a.test\nmodels:\n  chains:\n    default: [a/one, a/does-not-exist]\n",
+        ),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "models.chains.default[1]", "operator.yaml", FILE);
+    assert!(e.message.contains("a/does-not-exist"), "{e}");
+
+    // Model in catalog whose origin is not in operator `providers` fails.
+    let e = Layers {
+        repo: Some("version: 1\nmodels:\n  chains:\n    default: [a/one]\n"),
+        ..Default::default()
+    }
+    .err();
+    assert_names(&e, "models.chains.default[0]", "repo.yaml", REPO);
+    assert!(e.message.contains("https://a.test"), "{e}");
+
+    // Model whose wire format is not supported by the binary fails.
+    let models = ModelCatalog::new(
+        [CatalogRow::new(
+            "anthropic/claude-sonnet-5-5",
+            WireFormat::AnthropicMessages,
+            "https://api.anthropic.test",
+        )],
+        [WireFormat::OpenAiChat],
+    );
+    let e = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: anthropic\n    origin: https://api.anthropic.test\nmodels:\n  chains:\n    default: [anthropic/claude-sonnet-5-5#high]\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models)
+    .1
+    .config
+    .unwrap_err();
+    assert_names(&e, "models.chains.default[0]", "operator.yaml", FILE);
+    assert!(e.message.contains("anthropic-messages"), "{e}");
+}
+
+#[test]
+fn resolve_chain_skips_unset_credentials_with_warning_and_fails_when_all_skipped() {
+    let models = ModelCatalog::with_all_formats([
+        CatalogRow::new("p1/m1", WireFormat::OpenAiChat, "https://p1.test")
+            .with_credential_env("P1_KEY"),
+        CatalogRow::new("p2/m2", WireFormat::OpenAiChat, "https://p2.test")
+            .with_credential_env("P2_KEY"),
+    ]);
+    let config = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: p1\n    origin: https://p1.test\n    credential-env: P1_KEY\n  - id: p2\n    origin: https://p2.test\n    credential-env: P2_KEY\nmodels:\n  chains:\n    default: [p1/m1, p2/m2]\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models)
+    .1
+    .config
+    .unwrap();
+
+    let (resolved, warnings) = config
+        .resolve_chain("default", &models, |env| env == "P2_KEY")
+        .unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].model, "p2/m2");
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("models.chains.default[0]") && warnings[0].contains("P1_KEY"),
+        "{warnings:?}"
+    );
+
+    let err = config
+        .resolve_chain("default", &models, |_| false)
+        .unwrap_err();
+    assert_names(&err, "models.chains.default", "operator.yaml", FILE);
+    assert!(err.message.contains("skipped"), "{err}");
+}
+
+#[test]
+fn catalog_default_credentials_are_discovered_bound_refused_in_allowlist_and_overridable() {
+    // Use a name (`GATEWAY_CRED`) that does NOT match SECRET_NAME_WORDS so allowlist refusal
+    // proves the catalog-default binding itself was resolved.
+    let models = ModelCatalog::with_all_formats([
+        CatalogRow::new("gw/paid", WireFormat::OpenAiChat, "https://gateway.test")
+            .with_credential_env("GATEWAY_CRED"),
+        CatalogRow::new("gw/free", WireFormat::OpenAiChat, "https://gateway.test"),
+    ]);
+
+    // 1. Omitted provider `credential-env`: inherits catalog default `GATEWAY_CRED`, keeps keyless
+    //    `gw/free` usable when `GATEWAY_CRED` is unset.
+    let (_dir, loaded) = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: gw\n    origin: https://gateway.test\nmodels:\n  chains:\n    default: [gw/paid, gw/free]\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models);
+    let env_names: Vec<&str> = loaded.credential_envs.iter().map(|e| e.as_str()).collect();
+    assert_eq!(env_names, ["GATEWAY_CRED"]);
+    let config = loaded.config.unwrap();
+    let bound: Vec<(String, String)> = config
+        .effective_origin_credentials(&models)
+        .into_iter()
+        .map(|(o, e)| (o, e.as_str().to_string()))
+        .collect();
+    assert_eq!(
+        bound,
+        [(
+            "https://gateway.test".to_string(),
+            "GATEWAY_CRED".to_string()
+        )]
+    );
+    // Keyless row stays usable when GATEWAY_CRED is unset.
+    let (chain, warnings) = config.resolve_chain("default", &models, |_| false).unwrap();
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain[0].model, "gw/free");
+    assert_eq!(chain[0].credential_env, None);
+    assert_eq!(warnings.len(), 1);
+
+    // 2. `grants.env-allowlist` refuses the catalog-default credential.
+    let (_dir, loaded) = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: gw\n    origin: https://gateway.test\ngrants:\n  env-allowlist: [GATEWAY_CRED]\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models);
+    let err = loaded.config.unwrap_err();
+    assert_names(&err, "grants.env-allowlist[0]", "operator.yaml", FILE);
+    assert!(err.message.contains("credential-env"), "{err}");
+
+    // 3. Explicit provider `credential-env` overrides catalog default.
+    let (_dir, loaded) = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: gw\n    origin: https://gateway.test\n    credential-env: CUSTOM_OVERRIDE\nmodels:\n  chains:\n    default: [gw/paid]\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models);
+    let env_names: Vec<&str> = loaded.credential_envs.iter().map(|e| e.as_str()).collect();
+    assert_eq!(env_names, ["CUSTOM_OVERRIDE"]);
+    let config = loaded.config.unwrap();
+    let bound: Vec<(String, String)> = config
+        .effective_origin_credentials(&models)
+        .into_iter()
+        .map(|(o, e)| (o, e.as_str().to_string()))
+        .collect();
+    assert_eq!(
+        bound,
+        [(
+            "https://gateway.test".to_string(),
+            "CUSTOM_OVERRIDE".to_string()
+        )]
+    );
+    let (chain, warnings) = config
+        .resolve_chain("default", &models, |env| env == "CUSTOM_OVERRIDE")
+        .unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(chain[0].credential_env.as_deref(), Some("CUSTOM_OVERRIDE"));
+}
+
+#[test]
+fn conflicting_catalog_defaults_for_one_origin_fail_unless_the_provider_overrides_them() {
+    let models = ModelCatalog::with_all_formats([
+        CatalogRow::new("gw/a", WireFormat::OpenAiChat, "https://gateway.test")
+            .with_credential_env("KEY_A"),
+        CatalogRow::new("gw/b", WireFormat::OpenAiChat, "https://gateway.test/")
+            .with_credential_env("KEY_B"),
+        CatalogRow::new("gw/free", WireFormat::OpenAiChat, "https://gateway.test"),
+    ]);
+
+    // Two defaults for one origin, and no override: the load fails, and both names stay known
+    // so their values are still redacted.
+    let (_dir, loaded) = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: gw\n    origin: https://gateway.test\nmodels:\n  chains:\n    default: [gw/a]\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models);
+    let env_names: Vec<&str> = loaded.credential_envs.iter().map(|e| e.as_str()).collect();
+    assert_eq!(env_names, ["KEY_A", "KEY_B"]);
+    let err = loaded.config.unwrap_err();
+    assert_names(&err, "providers[0]", "operator.yaml", FILE);
+    for expected in [
+        "https://gateway.test",
+        "`KEY_A`",
+        "`KEY_B`",
+        "credential-env",
+    ] {
+        assert!(err.message.contains(expected), "`{err}` lacks `{expected}`");
+    }
+
+    // An explicit `credential-env` wins for every row on the origin, keyless rows included.
+    let (_dir, loaded) = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: gw\n    origin: https://gateway.test\n    credential-env: GATEWAY_OVERRIDE\nmodels:\n  chains:\n    default: [gw/a, gw/b, gw/free]\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models);
+    let config = loaded.config.unwrap();
+    let bound: Vec<(String, String)> = config
+        .effective_origin_credentials(&models)
+        .into_iter()
+        .map(|(o, e)| (o, e.as_str().to_string()))
+        .collect();
+    assert_eq!(
+        bound,
+        [(
+            "https://gateway.test".to_string(),
+            "GATEWAY_OVERRIDE".to_string()
+        )]
+    );
+    let (chain, warnings) = config
+        .resolve_chain("default", &models, |env| env == "GATEWAY_OVERRIDE")
+        .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let creds: Vec<Option<&str>> = chain.iter().map(|m| m.credential_env.as_deref()).collect();
+    assert_eq!(creds, [Some("GATEWAY_OVERRIDE"); 3]);
+}
+
+#[test]
+fn rows_sharing_one_default_or_keyless_rows_on_an_origin_load() {
+    let models = ModelCatalog::with_all_formats([
+        CatalogRow::new("gw/a", WireFormat::OpenAiChat, "https://gateway.test")
+            .with_credential_env("KEY_A"),
+        CatalogRow::new("gw/a2", WireFormat::OpenAiChat, "https://gateway.test/")
+            .with_credential_env("KEY_A"),
+        CatalogRow::new("gw/free", WireFormat::OpenAiChat, "https://gateway.test"),
+    ]);
+    let (_dir, loaded) = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: gw\n    origin: https://gateway.test\nmodels:\n  chains:\n    default: [gw/a, gw/a2, gw/free]\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models);
+    let config = loaded.config.unwrap();
+    let bound: Vec<(String, String)> = config
+        .effective_origin_credentials(&models)
+        .into_iter()
+        .map(|(o, e)| (o, e.as_str().to_string()))
+        .collect();
+    assert_eq!(
+        bound,
+        [("https://gateway.test".to_string(), "KEY_A".to_string())]
+    );
+}
+
+#[test]
+fn provider_entries_that_repeat_an_origin_must_resolve_to_one_credential() {
+    let models = ModelCatalog::with_all_formats([CatalogRow::new(
+        "gw/a",
+        WireFormat::OpenAiChat,
+        "https://gateway.test",
+    )
+    .with_credential_env("KEY_A")]);
+
+    // An explicit entry naming the catalog default agrees with an entry that inherits it.
+    let (_dir, loaded) = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: gw\n    origin: https://gateway.test\n  - id: gw-explicit\n    origin: https://gateway.test/\n    credential-env: KEY_A\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models);
+    loaded.config.unwrap();
+
+    // A second entry that names another variable for the same origin is refused.
+    let (_dir, loaded) = Layers {
+        operator: Some(
+            "version: 1\nproviders:\n  - id: gw\n    origin: https://gateway.test\n  - id: gw-other\n    origin: https://gateway.test\n    credential-env: KEY_OTHER\n",
+        ),
+        ..Default::default()
+    }
+    .load_with_models(&models);
+    let err = loaded.config.unwrap_err();
+    assert_names(&err, "providers[1]", "operator.yaml", FILE);
+    assert!(err.message.contains("providers[0]"), "{err}");
+}
+
+#[test]
+fn a_repeated_origin_gives_a_keyless_row_the_same_credential_in_either_entry_order() {
+    let models = ModelCatalog::with_all_formats([
+        CatalogRow::new("gw/paid", WireFormat::OpenAiChat, "https://gateway.test")
+            .with_credential_env("KEY_A"),
+        CatalogRow::new("gw/free", WireFormat::OpenAiChat, "https://gateway.test"),
+    ]);
+    let inherited = "  - id: gw\n    origin: https://gateway.test\n";
+    let explicit =
+        "  - id: gw-explicit\n    origin: https://gateway.test/\n    credential-env: KEY_A\n";
+    for (order, first, second) in [
+        ("inherited first", inherited, explicit),
+        ("explicit first", explicit, inherited),
+    ] {
+        let text = format!(
+            "version: 1\nproviders:\n{first}{second}models:\n  chains:\n    default: [gw/free]\n"
+        );
+        let (_dir, loaded) = Layers {
+            operator: Some(&text),
+            ..Default::default()
+        }
+        .load_with_models(&models);
+        let config = loaded.config.unwrap();
+        let bound: Vec<(String, String)> = config
+            .effective_origin_credentials(&models)
+            .into_iter()
+            .map(|(o, e)| (o, e.as_str().to_string()))
+            .collect();
+        assert_eq!(
+            bound,
+            [("https://gateway.test".to_string(), "KEY_A".to_string())],
+            "{order}"
+        );
+        // The explicit entry overrides the keyless row's missing default, so with `KEY_A` unset
+        // the row is skipped whichever entry comes first.
+        let err = config
+            .resolve_chain("default", &models, |_| false)
+            .unwrap_err();
+        assert!(err.message.contains("skipped"), "{order}: {err}");
+        let (chain, warnings) = config
+            .resolve_chain("default", &models, |env| env == "KEY_A")
+            .unwrap();
+        assert!(warnings.is_empty(), "{order}: {warnings:?}");
+        let creds: Vec<Option<&str>> = chain.iter().map(|m| m.credential_env.as_deref()).collect();
+        assert_eq!(creds, [Some("KEY_A")], "{order}");
+    }
+}
+
+#[test]
+fn load_catalogs_hides_operator_errors_while_a_catalog_credential_is_unknown() {
+    let secret = "dummy-secret-in-operator-path";
+    let dir = Dir::new();
+    let catalog = "models:\n  - model: custom/model\n    wire-format: openai-chat\n    origin: https://custom.test\n    credential-env: CUSTOM_KEY\n";
+    dir.file("custom.yaml", catalog);
+    dir.file("broken.yaml", &format!("{catalog}unknown: true\n"));
+    let operator_text = "version: 1\nplugins:\n  load:\n    - catalog: custom.yaml\nproviders:\n  - id: custom\n    origin: https://custom.test\n";
+
+    // A broken catalog in the Action inputs leaves its credential unknown, so the operator file's
+    // error hides its path and diagnostic. The catalog error comes after it, hidden as well.
+    let inputs = dir.file(
+        "inputs.yaml",
+        "version: 1\nplugins:\n  load:\n    - catalog: broken.yaml\n",
+    );
+    let operator = dir.file(
+        &format!("{secret}-a.yaml"),
+        "version: 1\nno-such-key: true\n",
+    );
+    let mut op = config::read_operator(&Sources {
+        action_inputs: Some(inputs.clone()),
+        operator_file: Some(operator),
+    });
+    op.load_catalogs();
+    let err = op.check().unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "<operator-config> (operator layer, operator file): cannot load the file; details are hidden because not every catalog's credentials could be read"
+    );
+
+    // Without the operator file error, the catalog error shows the layer and no path.
+    let mut op = config::read_operator(&Sources {
+        action_inputs: Some(inputs),
+        operator_file: None,
+    });
+    op.load_catalogs();
+    let err = op.check().unwrap_err().to_string();
+    assert!(
+        err.starts_with("<catalog> (operator layer, Action inputs): "),
+        "{err}"
+    );
+    assert!(
+        !err.contains("broken.yaml") && !err.contains("unknown"),
+        "{err}"
+    );
+
+    // An operator file that fails its strict parse still loads the catalog it declares, so its
+    // credential is known and the error keeps its detail for the caller to redact.
+    let operator = dir.file(
+        &format!("{secret}-b.yaml"),
+        &format!("{operator_text}no-such-key: true\n"),
+    );
+    let mut op = config::read_operator(&Sources {
+        operator_file: Some(operator),
+        ..Default::default()
+    });
+    let rows = op.load_catalogs().rows;
+    assert_eq!(rows.len(), 1);
+    let names: Vec<String> = op
+        .effective_credential_envs(&ModelCatalog::with_all_formats(rows))
+        .iter()
+        .map(|n| n.as_str().to_string())
+        .collect();
+    assert_eq!(names, ["CUSTOM_KEY"]);
+    let err = op.check().unwrap_err().to_string();
+    assert!(err.contains(&format!("{secret}-b.yaml")), "{err}");
+    assert!(err.contains("no-such-key"), "{err}");
+
+    // A `plugins.load` entry the scan cannot read leaves the file's catalogs unknown.
+    let operator = dir.file(
+        &format!("{secret}-c.yaml"),
+        &format!(
+            "{}no-such-key: true\n",
+            operator_text.replace(
+                "    - catalog: custom.yaml\n",
+                "    - catalog: custom.yaml\n    - 5\n"
+            )
+        ),
+    );
+    let mut op = config::read_operator(&Sources {
+        operator_file: Some(operator),
+        ..Default::default()
+    });
+    op.load_catalogs();
+    let err = op.check().unwrap_err().to_string();
+    assert!(
+        err.starts_with("<operator-config> (operator layer, operator file): "),
+        "{err}"
+    );
+    assert!(!err.contains(secret), "{err}");
+
+    // A duplicate key does not stop the scan, so the file's catalog still loads and the error
+    // keeps its detail. So does a file without a catalog.
+    for text in [
+        format!("{operator_text}version: 1\n"),
+        "version: 1\nversion: 1\n".to_string(),
+    ] {
+        let operator = dir.file(&format!("{secret}-d.yaml"), &text);
+        let mut op = config::read_operator(&Sources {
+            operator_file: Some(operator),
+            ..Default::default()
+        });
+        op.load_catalogs();
+        let err = op.check().unwrap_err().to_string();
+        assert!(err.contains(&format!("{secret}-d.yaml")), "{err}");
+        assert!(err.contains("duplicate mapping key"), "{err}");
+    }
+}
+
+/// A `plugins.load` key that the strict parser decodes to `catalog` without spelling it: the
+/// base64 of `catalog` under a `!!binary` tag. The file text holds neither `catalog` nor a
+/// backslash.
+const BINARY_CATALOG_KEY: &str = "!!binary Y2F0YWxvZw==";
+
+#[test]
+fn load_catalogs_returns_each_declared_catalog_file_resolved_beside_its_operator_file() {
+    let dir = Dir::new();
+    let loaded = dir.file(
+        "custom.yaml",
+        "models:\n  - model: custom/model\n    wire-format: openai-chat\n    origin: https://custom.test\n    credential-env: CUSTOM_KEY\n",
+    );
+    let absolute = dir.0.path().join("elsewhere/absolute.yaml");
+    let operator = dir.file(
+        "operator.yaml",
+        &format!(
+            "version: 1\nplugins:\n  load:\n    - catalog: custom.yaml\n    - catalog: missing.yaml\n    - catalog: {}\n",
+            absolute.display()
+        ),
+    );
+    let mut op = config::read_operator(&Sources {
+        operator_file: Some(operator),
+        ..Default::default()
+    });
+    let catalogs = op.load_catalogs();
+    assert_eq!(catalogs.rows.len(), 1);
+    // A catalog that failed to load is still an operator file, so its path comes back too.
+    assert_eq!(
+        catalogs.paths,
+        [loaded, dir.0.path().join("missing.yaml"), absolute]
+    );
+}
+
+#[test]
+fn a_failed_operator_file_with_a_binary_catalog_key_loads_that_catalog_or_hides_its_error() {
+    let secret = "dummy-secret-in-operator-path";
+    let dir = Dir::new();
+    dir.file(
+        "custom.yaml",
+        "models:\n  - model: custom/model\n    wire-format: openai-chat\n    origin: https://custom.test\n    credential-env: CUSTOM_KEY\n",
+    );
+    let operator_text = format!(
+        "version: 1\nplugins:\n  load:\n    - {BINARY_CATALOG_KEY}: custom.yaml\nproviders:\n  - id: custom\n    origin: https://custom.test\n"
+    );
+    assert!(!operator_text.contains("catalog") && !operator_text.contains('\\'));
+
+    // The valid file loads the catalog through the strict parser.
+    let operator = dir.file(&format!("{secret}-valid.yaml"), &operator_text);
+    let mut op = config::read_operator(&Sources {
+        operator_file: Some(operator),
+        ..Default::default()
+    });
+    assert_eq!(op.load_catalogs().rows.len(), 1);
+    op.check().unwrap();
+
+    // Failed by an unknown field and by a duplicate key, the file still loads the catalog, so its
+    // credential is known before the error is printed with its detail for the caller to redact.
+    for (name, extra, detail) in [
+        ("unknown", "no-such-key: true\n", "no-such-key"),
+        ("duplicate", "version: 1\n", "duplicate mapping key"),
+    ] {
+        let operator = dir.file(
+            &format!("{secret}-{name}.yaml"),
+            &format!("{operator_text}{extra}"),
+        );
+        let mut op = config::read_operator(&Sources {
+            operator_file: Some(operator),
+            ..Default::default()
+        });
+        let rows = op.load_catalogs().rows;
+        assert_eq!(rows.len(), 1, "{name}");
+        let names: Vec<String> = op
+            .effective_credential_envs(&ModelCatalog::with_all_formats(rows))
+            .iter()
+            .map(|n| n.as_str().to_string())
+            .collect();
+        assert_eq!(names, ["CUSTOM_KEY"], "{name}");
+        let err = op.check().unwrap_err().to_string();
+        assert!(err.contains(detail), "{name}: {err}");
+
+        // When that catalog cannot load, its credential is unknown, so the error hides the path.
+        let operator = dir.file(
+            &format!("{secret}-{name}-missing.yaml"),
+            &format!(
+                "{}{extra}",
+                operator_text.replace("custom.yaml", "missing.yaml")
+            ),
+        );
+        let mut op = config::read_operator(&Sources {
+            operator_file: Some(operator),
+            ..Default::default()
+        });
+        assert!(op.load_catalogs().rows.is_empty(), "{name}");
+        let err = op.check().unwrap_err().to_string();
+        assert!(
+            err.starts_with("<operator-config> (operator layer, operator file): "),
+            "{name}: {err}"
+        );
+        assert!(!err.contains(secret), "{name}: {err}");
+    }
+}
+
+#[test]
+fn the_catalog_loader_reads_yaml_and_json_and_refuses_bad_rows() {
+    let dir = Dir::new();
+    let layer = Source::OperatorFile(dir.file("operator.yaml", "version: 1\n"));
+    let load = |name: &str, text: &str| {
+        dir.file(name, text);
+        config::load_catalog_file(Path::new(name), &layer)
+    };
+
+    let yaml = load(
+        "models.yaml",
+        "models:\n  - model: custom/my-model\n    wire-format: openai-chat\n    origin: https://api.example.test/v1\n    credential-env: CUSTOM_API_KEY\n    quota-codes: [spend_limit]\n",
+    )
+    .unwrap();
+    let json = load(
+        "models.json",
+        r#"{"models": [{"model": "custom/my-model", "wire-format": "openai-chat", "origin": "https://api.example.test/v1", "credential-env": "CUSTOM_API_KEY", "quota-codes": ["spend_limit"]}]}"#,
+    )
+    .unwrap();
+    let expected = [CatalogRow::new(
+        "custom/my-model",
+        WireFormat::OpenAiChat,
+        "https://api.example.test/v1",
+    )
+    .with_credential_env("CUSTOM_API_KEY")
+    .with_quota_codes(["spend_limit"])];
+    assert_eq!(yaml, expected);
+    assert_eq!(json, expected);
+
+    for (name, key_path, text) in [
+        (
+            "bare.json",
+            // The top level: a bare array is not the `models` mapping.
+            "",
+            r#"[{"model": "custom/m", "wire-format": "openai-chat", "origin": "https://api.example.test"}]"#,
+        ),
+        (
+            "http.yaml",
+            "models[0].origin",
+            "models:\n  - model: custom/m\n    wire-format: openai-chat\n    origin: http://insecure.test\n",
+        ),
+        (
+            "wire.yaml",
+            "models[0].wire-format",
+            "models:\n  - model: custom/m\n    wire-format: gemini\n    origin: https://api.example.test\n",
+        ),
+        (
+            "empty-model.yaml",
+            "models[0].model",
+            "models:\n  - model: ''\n    wire-format: openai-chat\n    origin: https://api.example.test\n",
+        ),
+        (
+            "unknown-key.yaml",
+            "models[0].extra",
+            "models:\n  - model: custom/m\n    wire-format: openai-chat\n    origin: https://api.example.test\n    extra: 1\n",
+        ),
+    ] {
+        let err = load(name, text).unwrap_err();
+        assert_eq!(err.path.as_deref(), Some(key_path), "{err}");
+        assert_eq!(
+            err.source.file(),
+            Some(dir.0.path().join(name).as_path()),
+            "{err}"
+        );
     }
 }

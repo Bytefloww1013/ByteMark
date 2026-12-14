@@ -166,8 +166,8 @@
       ]
     },
     "ModelId": {
-      "description": "Expected a model id: letters, digits and `.`, `_`, `:`, `/` or `-`, starting with a letter or digit.",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+      "description": "Expected a model id: letters, digits and `.`, `_`, `:`, `/`, `#` or `-`, starting with a letter or digit.",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/#-]*$",
       "type": "string"
     },
     "ModelsFile": {

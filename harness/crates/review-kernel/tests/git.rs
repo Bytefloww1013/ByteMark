@@ -13,18 +13,18 @@ use std::path::Path;
 
 use git_fixture::{Fixture, commit, git, init};
 use review_kernel::config::{
-    self, Catalog, Config, ConfigError, MAX_FILE_BYTES, PluginKind, PullRequest, RepoConfigSource,
-    RepoLayer, Sources,
+    self, Config, ConfigError, MAX_FILE_BYTES, ModelCatalog, PluginIds, PluginKind, PullRequest,
+    RepoConfigSource, RepoLayer, Sources,
 };
 use review_kernel::git::{ReadError, RepoPath};
 use review_kernel::{Git, Repo};
 
-fn catalog() -> Catalog {
-    let mut catalog = Catalog::default();
-    catalog.add(PluginKind::Tools, "shell");
-    catalog.add(PluginKind::Filters, "schema");
-    catalog.require(PluginKind::Filters, "schema");
-    catalog
+fn plugin_ids() -> PluginIds {
+    let mut ids = PluginIds::default();
+    ids.add(PluginKind::Tools, "shell");
+    ids.add(PluginKind::Filters, "schema");
+    ids.require(PluginKind::Filters, "schema");
+    ids
 }
 
 fn repo(dir: &Path, base: &str, head: &str) -> Repo {
@@ -63,7 +63,7 @@ fn select(
     let repo = repo(&fixture.repo, &fixture.base, head);
     let operator = operator(&fixture.root, operator_text);
     let layer = operator.read_repo(&repo, &path("review.yaml"), pull_request)?;
-    let config = operator.merge(&catalog(), Some(layer.clone()))?;
+    let config = operator.merge(&plugin_ids(), &ModelCatalog::empty(), Some(layer.clone()))?;
     Ok((layer, config))
 }
 
@@ -161,7 +161,9 @@ fn ff_0003_5_repo_files_and_config_come_from_the_base_commit() {
     let invalid_base = repo(&fixture.repo, &fixture.invalid, &fixture.invalid);
     let e = operator(&fixture.root, None)
         .read_repo(&invalid_base, &path("review.yaml"), PullRequest::default())
-        .and_then(|layer| operator(&fixture.root, None).merge(&catalog(), Some(layer)))
+        .and_then(|layer| {
+            operator(&fixture.root, None).merge(&plugin_ids(), &ModelCatalog::empty(), Some(layer))
+        })
         .unwrap_err();
     assert_eq!(e.path.as_deref(), Some("plugins.load[0].process"), "{e}");
     assert!(e.message.contains("names a process plugin"), "{e}");
@@ -187,7 +189,9 @@ fn ff_0003_5_repo_files_and_config_come_from_the_base_commit() {
         let layer = op
             .read_repo(&pinned, &path("review.yaml"), TRUSTED_SAME_REPO)
             .unwrap();
-        let config = op.merge(&catalog(), Some(layer.clone())).unwrap();
+        let config = op
+            .merge(&plugin_ids(), &ModelCatalog::empty(), Some(layer.clone()))
+            .unwrap();
         let [note] = layer.notes() else {
             panic!("{label}: {:?}", layer.notes())
         };
@@ -273,7 +277,7 @@ fn an_invalid_base_copy_with_operator_key_fails_in_both_modes() {
         let pinned = repo(&repo_dir, base, &head);
         let op = operator(&root, op_text);
         let layer = op.read_repo(&pinned, &path("review.yaml"), TRUSTED_SAME_REPO)?;
-        op.merge(&catalog(), Some(layer))
+        op.merge(&plugin_ids(), &ModelCatalog::empty(), Some(layer))
     };
     for (base, want_path, want_msg) in [
         (

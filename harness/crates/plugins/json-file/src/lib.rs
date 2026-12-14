@@ -116,9 +116,11 @@ fn publish(file: NamedTempFile, path: &Path) -> Result<(), PluginError> {
 }
 
 /// Stage both files before publishing either. Publish the result last so an interrupted
-/// write cannot leave a partial result under the name that the Action reads.
-fn write_files(out_dir: &Path, review: &Review, shell: ShellState) -> Result<(), PluginError> {
-    let document = result_document(review, shell)?;
+/// write cannot leave a partial result under the name that the Action reads. When the run's
+/// deadline passes before publication, publish neither: the kernel fails a late run.
+fn write_files(ctx: &SinkCtx, review: &Review) -> Result<(), PluginError> {
+    let out_dir = ctx.out_dir();
+    let document = result_document(review, ctx.shell())?;
     let mut json = serde_json::to_string(&document)
         .map_err(|e| PluginError::BadResult(format!("cannot encode the review result: {e}")))?;
     json.push('\n');
@@ -126,6 +128,11 @@ fn write_files(out_dir: &Path, review: &Review, shell: ShellState) -> Result<(),
     let body = out_dir.join(BODY_FILE);
     let body_file = stage(out_dir, review.markdown.as_bytes())?;
     let result_file = stage(out_dir, json.as_bytes())?;
+    if ctx.expired() {
+        return Err(PluginError::Transient(
+            "the run-time budget ran out before the review was published".to_string(),
+        ));
+    }
     publish(body_file, &body)?;
     publish(result_file, &out_dir.join(RESULT_FILE)).inspect_err(|_| {
         let _ = fs::remove_file(&body);
@@ -138,7 +145,7 @@ impl Sink for JsonFileSink {
         ctx: &'a SinkCtx,
         review: &'a Review,
     ) -> BoxFuture<'a, Result<(), PluginError>> {
-        Box::pin(async move { write_files(ctx.out_dir(), review, ctx.shell()) })
+        Box::pin(async move { write_files(ctx, review) })
     }
 }
 
@@ -173,7 +180,7 @@ mod tests {
         // `result.json` appears after that check.
         let dir = scratch("rollback");
         fs::write(dir.join(RESULT_FILE), "earlier").unwrap();
-        let err = write_files(&dir, &review(), ShellState::On).unwrap_err();
+        let err = write_files(&SinkCtx::new(&dir, ShellState::On), &review()).unwrap_err();
         assert!(
             err.message().contains("Use a fresh output directory"),
             "{err}"
@@ -190,9 +197,20 @@ mod tests {
     fn an_existing_body_is_kept_and_no_result_is_written() {
         let dir = scratch("body");
         fs::write(dir.join(BODY_FILE), "earlier").unwrap();
-        assert!(write_files(&dir, &review(), ShellState::On).is_err());
+        assert!(write_files(&SinkCtx::new(&dir, ShellState::On), &review()).is_err());
         assert_eq!(names(&dir), [BODY_FILE]);
         assert_eq!(fs::read_to_string(dir.join(BODY_FILE)).unwrap(), "earlier");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_review_past_the_run_deadline_publishes_nothing() {
+        let dir = scratch("late");
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let ctx = SinkCtx::new(&dir, ShellState::On).with_deadline(Some(past));
+        let err = write_files(&ctx, &review()).unwrap_err();
+        assert!(err.message().contains("run-time budget"), "{err}");
+        assert!(names(&dir).is_empty(), "{:?}", names(&dir));
         fs::remove_dir_all(dir).unwrap();
     }
 

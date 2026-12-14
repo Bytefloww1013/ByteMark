@@ -7,19 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::types::{PluginId, PluginKind};
 
 /// The plugin ids of each kind that config may name. The built-in defaults turn every one on and
-/// require the ones added with [`Catalog::require`].
+/// require the ones added with [`PluginIds::require`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Catalog {
+pub struct PluginIds {
     known: BTreeMap<PluginKind, BTreeSet<PluginId>>,
     required: BTreeSet<(PluginKind, PluginId)>,
 }
 
 fn plugin_id(id: &str) -> PluginId {
     PluginId::try_from(id.to_string())
-        .unwrap_or_else(|e| panic!("the catalog holds a bad plugin id `{id}`: {e}"))
+        .unwrap_or_else(|e| panic!("the plugin-id list holds a bad plugin id `{id}`: {e}"))
 }
 
-impl Catalog {
+impl PluginIds {
     /// Adds a plugin that the built-in defaults turn on. Panics on an id that is not a plugin id,
     /// which is a bug in the composition root.
     pub fn add(&mut self, kind: PluginKind, id: &str) {

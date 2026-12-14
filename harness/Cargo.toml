@@ -21,6 +21,10 @@ plugin-api = { path = "crates/plugin-api" }
 review-core = { path = "crates/review-core" }
 review-kernel = { path = "crates/review-kernel" }
 plugin-fake-provider = { path = "crates/plugins/fake-provider" }
+plugin-budget = { path = "crates/plugins/budget" }
+plugin-opencode = { path = "crates/plugins/opencode" }
+plugin-opencode-go = { path = "crates/plugins/opencode-go" }
+plugin-custom = { path = "crates/plugins/custom" }
 plugin-schema = { path = "crates/plugins/schema" }
 plugin-json-file = { path = "crates/plugins/json-file" }
 plugin-usage-log = { path = "crates/plugins/usage-log" }

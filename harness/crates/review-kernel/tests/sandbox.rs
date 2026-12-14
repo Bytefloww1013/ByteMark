@@ -26,7 +26,7 @@ use plugin_api::{
     SendError, ShellDenial, ShellRequest, ShellState, Sink, SinkCtx, Tool, ToolCall, ToolCtx,
     ToolOutcome, ToolOutput, ToolStatus,
 };
-use review_kernel::config::{self, Catalog, RepoLayer, Sources};
+use review_kernel::config::{self, ModelCatalog, PluginIds, RepoLayer, Sources};
 use review_kernel::sandbox::{
     GitLayout, HOST_ENV_NAMES, Mount, RUNNER_FILE_COMMAND_VARS, SHELL_HOME, SHELL_PASSTHROUGH_ENV,
     build_bwrap_args, build_shell_env, check_mount_sources,
@@ -1222,7 +1222,7 @@ fn run_shell_case(root: &Path, case: &ShellCase) -> ShellCaseRun {
         ),
     ];
 
-    let mut catalog = Catalog::default();
+    let mut catalog = PluginIds::default();
     for entry in &registry {
         if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
             catalog.add(kind, id);
@@ -1240,7 +1240,7 @@ fn run_shell_case(root: &Path, case: &ShellCase) -> ShellCaseRun {
     let repo_layer = case
         .repo
         .map(|text| RepoLayer::from_text("review.yaml", text));
-    let config = config::load(&sources, repo_layer, &catalog)
+    let config = config::load(&sources, repo_layer, &catalog, &ModelCatalog::empty())
         .config
         .unwrap_or_else(|e| panic!("{}: {e}", case.name));
 

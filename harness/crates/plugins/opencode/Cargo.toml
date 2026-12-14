@@ -1,0 +1,11 @@
+[package]
+name = "plugin-opencode"
+description = "The opencode Catalog: model rows for https://opencode.ai/inference."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true

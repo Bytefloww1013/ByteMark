@@ -1,0 +1,11 @@
+[package]
+name = "plugin-custom"
+description = "The custom Catalog: supplies model rows loaded from operator-configured catalog files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true

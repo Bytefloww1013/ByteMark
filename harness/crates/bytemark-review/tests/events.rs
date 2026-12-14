@@ -186,7 +186,7 @@ fn failing_script() -> Input {
             "turns": [
                 {"tool_calls": [{"id": "c1", "tool": "grep", "arguments": "{}"}],
                  "usage": {"input_tokens": 900, "cost": 0.001}},
-                {"error": {"class": "transient", "message": format!("upstream reset for {KEY}")}}
+                {"error": {"class": "transient", "message": format!("upstream reset for {KEY}"), "should_retry": false}}
             ]
         })
         .to_string(),
@@ -251,6 +251,10 @@ fn a_scripted_review_emits_the_nine_events_in_seq_order() {
             "git-blame",
             "github-pr",
             "pr-context",
+            "budget",
+            "opencode",
+            "opencode-go",
+            "custom",
             "schema",
             "json-file",
             "usage-log",
@@ -501,7 +505,7 @@ fn invalid_arguments_never_echo_values_before_credentials_are_known() {
 fn cut_totals_include_the_final_error() {
     let input = Input::Script(
         json!({
-            "turns": [{"error": {"class": "transient", "message": "文".repeat(5000)}}]
+            "turns": [{"error": {"class": "transient", "message": "文".repeat(5000), "should_retry": false}}]
         })
         .to_string(),
     );

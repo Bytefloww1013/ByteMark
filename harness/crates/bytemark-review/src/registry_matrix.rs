@@ -1,10 +1,9 @@
 //! FF-0003-7: turning off any one plugin leaves a working review, and the host never loads it.
 //! The event recorder's `plugin_loaded` events show what the host loaded.
 //!
-//! The matrix reads the same `registry()` and `catalog()` that a run uses, so each plugin joins it
+//! The matrix reads the same `setup()` and `plugin_ids()` that a run uses, so each plugin joins it
 //! when it joins the registry. `PluginSlot::config_kind` matches every slot, so a new kind of
-//! plugin cannot skip it. Providers have no `plugins` block: the run picks one by id, so they are
-//! not rows.
+//! plugin cannot skip it. Providers and catalogs have no `plugins` block, so they are not rows.
 //!
 //! A required plugin cannot be turned off. For each one in the catalog (the built-in defaults
 //! require the `budget` Guard and the `schema` filter), a disable from each source must fail the
@@ -12,9 +11,11 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use review_kernel::config::{Config, PluginKind};
+use plugin_api::{CatalogRow, Point, WireFormat};
+use review_kernel::config::{Config, ModelCatalog, PluginKind};
 
 use super::*;
 
@@ -41,7 +42,9 @@ impl Case {
     fn args(&self, config: Sources) -> Args {
         Args {
             out_dir: self.out(),
-            provider: plugin_fake_provider::ID.to_string(),
+            provider: Some(plugin_fake_provider::ID.to_string()),
+            tier: None,
+            attempt_summary: None,
             config,
             repo: None,
             github: None,
@@ -76,7 +79,7 @@ fn disable(kind: PluginKind, id: &str) -> String {
 /// Every row: each registered plugin with a `plugins` block, and each required plugin.
 fn rows() -> BTreeSet<(PluginKind, String)> {
     let case = Case::new();
-    let registry = setup(&case.args(Sources::default()), &Secrets::default())
+    let registry = setup(&case.args(Sources::default()), &Secrets::default(), vec![])
         .unwrap()
         .registry;
     let mut rows: BTreeSet<(PluginKind, String)> = registry
@@ -85,15 +88,15 @@ fn rows() -> BTreeSet<(PluginKind, String)> {
         .map(|(kind, id)| (kind, id.to_string()))
         .collect();
     assert!(!rows.is_empty(), "the registry lists no plugin to turn off");
-    let catalog = catalog(&registry);
-    let defaults = Config::defaults(&catalog);
+    let ids = plugin_ids(&registry);
+    let defaults = Config::defaults(&ids);
     for (kind, id) in &rows {
         assert!(
             defaults.is_active(*kind, id),
             "the built-in defaults leave `{id}` off, so turning it off tests nothing"
         );
     }
-    for (kind, id) in catalog.required() {
+    for (kind, id) in ids.required() {
         rows.insert((kind, id.to_string()));
     }
     rows
@@ -101,10 +104,10 @@ fn rows() -> BTreeSet<(PluginKind, String)> {
 
 fn is_required(kind: PluginKind, id: &str) -> bool {
     let case = Case::new();
-    let registry = setup(&case.args(Sources::default()), &Secrets::default())
+    let registry = setup(&case.args(Sources::default()), &Secrets::default(), vec![])
         .unwrap()
         .registry;
-    catalog(&registry)
+    plugin_ids(&registry)
         .required()
         .any(|(k, r)| k == kind && r.as_str() == id)
 }
@@ -112,7 +115,7 @@ fn is_required(kind: PluginKind, id: &str) -> bool {
 #[test]
 fn the_reserved_ids_are_not_registered_and_the_required_ids_are_known() {
     let case = Case::new();
-    let registry = setup(&case.args(Sources::default()), &Secrets::default())
+    let registry = setup(&case.args(Sources::default()), &Secrets::default(), vec![])
         .unwrap()
         .registry;
     for (kind, ids) in RESERVED {
@@ -125,9 +128,9 @@ fn the_reserved_ids_are_not_registered_and_the_required_ids_are_known() {
             );
         }
     }
-    let catalog = catalog(&registry);
+    let ids = plugin_ids(&registry);
     for (kind, id) in REQUIRED {
-        assert!(catalog.ids(*kind).any(|k| k.as_str() == *id), "{id}");
+        assert!(ids.ids(*kind).any(|k| k.as_str() == *id), "{id}");
     }
 }
 
@@ -149,6 +152,129 @@ fn ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review() {
             check_row(*kind, id, &rows);
         }
     }
+    check_catalog_rows();
+}
+
+/// Discovers every built-in `Catalog` plugin from `setup()`, removes each one in turn, and
+/// confirms a fake review still succeeds using an independent remaining catalog row while the
+/// removed catalog never loads.
+fn check_catalog_rows() {
+    let probe = Case::new();
+    let base_registry = setup(&probe.args(Sources::default()), &Secrets::default(), vec![])
+        .unwrap()
+        .registry;
+    let catalog_ids: Vec<String> = base_registry
+        .iter()
+        .filter(|e| e.point() == Point::Catalog)
+        .map(|e| e.id().expect("built-in catalog has an id").to_string())
+        .collect();
+    assert!(
+        catalog_ids.len() >= 2,
+        "expected multiple built-in catalogs, found {catalog_ids:?}"
+    );
+
+    for removed_id in &catalog_ids {
+        let case = Case::new();
+        let events = case.dir.path().join("events.jsonl");
+        let custom_row = CatalogRow::new(
+            "custom/matrix-model",
+            WireFormat::OpenAiChat,
+            "https://matrix.example.test",
+        );
+        let mut args = case.args(Sources::default());
+        args.tier = Some("default".to_string());
+        args.fake.events = Some(events.clone());
+
+        let mut setup_out = setup(&args, &Secrets::default(), vec![custom_row]).unwrap();
+        let before = setup_out.registry.len();
+        setup_out
+            .registry
+            .retain(|e| !(e.point() == Point::Catalog && e.id() == Some(removed_id.as_str())));
+        assert_eq!(
+            setup_out.registry.len() + 1,
+            before,
+            "catalog `{removed_id}` was not removed from the registry"
+        );
+
+        let remaining_rows = review_kernel::catalog_rows(&setup_out.registry);
+        let chosen = remaining_rows
+            .iter()
+            .find(|r| r.credential_env.is_none())
+            .or_else(|| remaining_rows.first())
+            .unwrap_or_else(|| panic!("no remaining catalog row after removing `{removed_id}`"))
+            .clone();
+
+        let operator_yaml = format!(
+            "version: 1\nproviders:\n  - id: matrix\n    origin: {}\nmodels:\n  chains:\n    default: [{}]\n",
+            chosen.origin, chosen.model
+        );
+        let operator_file = case.file("operator.yaml", &operator_yaml);
+        args.config.operator_file = Some(operator_file);
+
+        let model_catalog = build_model_catalog(&args, &setup_out.registry);
+        let config = config::read_operator(&args.config)
+            .merge(&plugin_ids(&setup_out.registry), &model_catalog, None)
+            .unwrap_or_else(|e| panic!("with catalog `{removed_id}` removed: {e}"));
+        let (chain, _warnings) = config
+            .resolve_chain("default", &model_catalog, |_| true)
+            .unwrap_or_else(|e| panic!("with catalog `{removed_id}` removed: {e}"));
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].model, chosen.model);
+
+        let mut registry = review_kernel::active(setup_out.registry, &config);
+        // No `--repo` here, so the shell tool leaves the registry as it does in `run`.
+        review_kernel::prepare_shell_sandbox(
+            &mut registry,
+            None,
+            &Secrets::default(),
+            &mut io::sink(),
+        )
+        .unwrap();
+        let host = Host::load(registry)
+            .unwrap()
+            .with_retry_limits(config.retry_limits())
+            .with_run_time(config.run_time.value.as_std());
+        host.review_chain(
+            &chain,
+            Some(plugin_fake_provider::ID),
+            &setup_out.request,
+            &case.out(),
+        )
+        .unwrap_or_else(|e| panic!("with catalog `{removed_id}` removed, review failed: {e}"));
+
+        for name in [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE] {
+            assert!(case.wrote(name), "catalog `{removed_id}` removed: {name}");
+        }
+        let parsed: Vec<serde_json::Value> = fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let loaded_catalogs: BTreeSet<String> = parsed
+            .iter()
+            .filter(|e| e["event"] == "plugin_loaded" && e["point"] == "catalog")
+            .map(|e| e["plugin"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            !loaded_catalogs.contains(removed_id),
+            "removed catalog `{removed_id}` still loaded: {loaded_catalogs:?}"
+        );
+        for other in &catalog_ids {
+            if other != removed_id {
+                assert!(
+                    loaded_catalogs.contains(other),
+                    "remaining catalog `{other}` missing when `{removed_id}` removed: {loaded_catalogs:?}"
+                );
+            }
+        }
+        assert!(
+            parsed
+                .iter()
+                .any(|e| e["event"] == "request_sent" && e["model"] == chosen.model),
+            "request did not use remaining row `{}`",
+            chosen.model
+        );
+    }
 }
 
 /// With the plugin off, the review still runs and exits 0, and the host never loads it.
@@ -160,10 +286,15 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
         ..Sources::default()
     });
     // The plugin leaves the active registry, not only the printed config.
-    let registry = setup(&args, &Secrets::default()).unwrap().registry;
-    let config = config::load(&args.config, None, &catalog(&registry))
-        .config
-        .unwrap();
+    let registry = setup(&args, &Secrets::default(), vec![]).unwrap().registry;
+    let config = config::load(
+        &args.config,
+        None,
+        &plugin_ids(&registry),
+        &ModelCatalog::empty(),
+    )
+    .config
+    .unwrap();
     assert!(
         !review_kernel::active(registry, &config)
             .iter()
@@ -174,11 +305,14 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
     let events = case.dir.path().join("events.jsonl");
     args.fake.events = Some(events.clone());
     let mut log = Vec::new();
+    let mut secrets_slot = Arc::new(Secrets::default());
     let result = run(
         &args,
         config::read_operator(&args.config),
+        Instant::now(),
         &mut log,
-        &Secrets::default(),
+        &mut secrets_slot,
+        false,
     );
     let log = String::from_utf8(log).unwrap();
     let wrote = match result {
@@ -198,9 +332,9 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
         .map(|event| event["plugin"].as_str().unwrap().to_string())
         .collect();
     for (_, other) in rows {
-        // A required row is a reserved id until its plugin is built, so it cannot load.
-        // `shell` requires `--repo` and a passing sandbox probe, so in this no-repo matrix run it
-        // is omitted cleanly rather than loaded.
+        // A required plugin (`budget` and `schema`) is registered and loads unless it is still
+        // listed in `RESERVED`. `shell` requires `--repo` and a passing sandbox probe, so in this
+        // no-repo matrix run it is omitted cleanly rather than loaded.
         let registered = !RESERVED
             .iter()
             .any(|(_, ids)| ids.contains(&other.as_str()));
@@ -256,8 +390,15 @@ fn check_required_row(kind: PluginKind, id: &str) {
         let mut args = case.args(config);
         args.repo = repo;
         let operator = review_kernel::config::read_operator(&args.config);
-        let Err((code, message)) = run(&args, operator, &mut Vec::new(), &Secrets::default())
-        else {
+        let mut secrets_slot = Arc::new(Secrets::default());
+        let Err((code, message)) = run(
+            &args,
+            operator,
+            Instant::now(),
+            &mut Vec::new(),
+            &mut secrets_slot,
+            false,
+        ) else {
             panic!("a disable of the required `{id}` in {name} loaded");
         };
         assert_eq!(code, EXIT_INVALID_INPUT, "{message}");

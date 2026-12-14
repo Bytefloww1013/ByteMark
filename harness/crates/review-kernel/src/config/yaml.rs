@@ -5,11 +5,14 @@
 
 use std::io::Read;
 
+use plugin_api::{CatalogRow, ModelLimits, WireFormat};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_saphyr::options::DuplicateKeyPolicy;
 
-use super::{ConfigError, EnvName, MAX_FILE_BYTES, ReviewFile, SUPPORTED_VERSIONS, Source};
+use super::{
+    ConfigError, EnvName, MAX_FILE_BYTES, ModelId, Origin, ReviewFile, SUPPORTED_VERSIONS, Source,
+};
 
 /// The most parser events in one file. About ten times the full example config.
 pub const BUDGET_MAX_EVENTS: usize = 2000;
@@ -254,36 +257,214 @@ fn complete_utf8_prefix(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-/// Recover credential names from an operator file that failed strict parsing. Record each
-/// binding as it is read so a later syntax error cannot discard earlier bindings. Returns the
-/// bindings found and whether the scan reached the end of the file without a YAML error.
-pub(crate) fn credential_envs(text: &str) -> (Vec<EnvName>, bool) {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct CatalogFile {
+    models: Vec<CatalogFileRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct CatalogFileRow {
+    model: ModelId,
+    wire_format: WireFormat,
+    origin: Origin,
+    #[serde(default)]
+    credential_env: Option<EnvName>,
+    #[serde(default)]
+    quota_codes: Vec<String>,
+    #[serde(default)]
+    limits: ModelLimits,
+}
+
+/// Reads and parses a declarative operator catalog file (YAML or JSON) under the loader's size cap
+/// and strict YAML settings.
+pub(crate) fn parse_catalog_file(source: &Source) -> Result<Vec<CatalogRow>, ConfigError> {
+    let text = match read_operator_text(source) {
+        OperatorRead::Ok(text) => text,
+        OperatorRead::Failed { error, .. } => return Err(error),
+    };
+    let parsed: CatalogFile = parse(&text).map_err(|e| e.into_config_error(source))?;
+    Ok(parsed
+        .models
+        .into_iter()
+        .map(|raw| {
+            let mut row = CatalogRow::new(raw.model.as_str(), raw.wire_format, raw.origin.as_str())
+                .with_quota_codes(raw.quota_codes)
+                .with_limits(raw.limits);
+            if let Some(env) = raw.credential_env {
+                row = row.with_credential_env(env.as_str());
+            }
+            row
+        })
+        .collect())
+}
+
+/// Recover credential names and keyless provider origins from an operator file that failed strict
+/// parsing. Record each binding as it is read so a later syntax error cannot discard earlier
+/// bindings. Returns the bindings found, any `https://` origins whose provider entry omitted
+/// `credential-env`, and whether the scan reached the end of the file without a YAML error.
+pub(crate) fn scan_provider_bindings(text: &str) -> (Vec<EnvName>, Vec<String>, bool) {
     let mut options = options();
     options.duplicate_keys = DuplicateKeyPolicy::PassThrough;
     let mut names = Vec::new();
+    let mut origins = Vec::new();
     // The strict parse supplies the diagnostic. This pass only protects its text.
     let complete = serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
         de.deserialize_any(Bindings::Root {
             text,
             names: &mut names,
+            origins: &mut origins,
         })
     })
     .is_ok();
+    (names, origins, complete)
+}
+
+/// Recover credential names from an operator file that failed strict parsing.
+#[cfg(test)]
+pub(crate) fn credential_envs(text: &str) -> (Vec<EnvName>, bool) {
+    let (names, _, complete) = scan_provider_bindings(text);
     (names, complete)
+}
+
+/// Lists every `plugins.load[].catalog` path of an operator file that failed its strict parse.
+///
+/// Duplicate keys pass through, so every repeated `plugins`, `load` or `catalog` key adds its
+/// paths. Each key and each path is read as a `String`, the way `LoadEntry` reads them, so a key
+/// that the strict parser decodes to `catalog` (such as `!!binary Y2F0YWxvZw==`) counts here too.
+/// Returns `None` when the scan cannot read the whole file, or finds a shape along
+/// `plugins.load[]` other than the map, list or null it expects. The caller then treats the file's
+/// catalog list as unknown.
+pub(crate) fn scan_catalog_paths(text: &str) -> Option<Vec<String>> {
+    let mut options = options();
+    options.duplicate_keys = DuplicateKeyPolicy::PassThrough;
+    let mut paths = Vec::new();
+    serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
+        de.deserialize_any(Catalogs {
+            level: CatalogLevel::Root,
+            paths: &mut paths,
+        })
+    })
+    .ok()?;
+    Some(paths)
+}
+
+/// Where the catalog scan stands on the way to `plugins.load[].catalog`.
+#[derive(Clone, Copy)]
+enum CatalogLevel {
+    /// The file: a map.
+    Root,
+    /// The `plugins` value: a map.
+    Plugins,
+    /// The `load` value: a list.
+    Load,
+    /// One `load` entry: a map.
+    Entry,
+}
+
+struct Catalogs<'a> {
+    level: CatalogLevel,
+    paths: &'a mut Vec<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for Catalogs<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+// A null holds no catalog. Every other scalar falls through to serde's default, an error, so the
+// scan stops and the caller treats the catalog list as unknown.
+impl<'de> serde::de::Visitor<'de> for Catalogs<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self.level {
+            CatalogLevel::Root | CatalogLevel::Plugins | CatalogLevel::Entry => "a map",
+            CatalogLevel::Load => "a list",
+        })
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_any(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let CatalogLevel::Load = self.level else {
+            return Err(serde::de::Error::invalid_type(
+                serde::de::Unexpected::Seq,
+                &self,
+            ));
+        };
+        while seq
+            .next_element_seed(Catalogs {
+                level: CatalogLevel::Entry,
+                paths: &mut *self.paths,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        if let CatalogLevel::Load = self.level {
+            return Err(serde::de::Error::invalid_type(
+                serde::de::Unexpected::Map,
+                &self,
+            ));
+        }
+        while let Some(key) = map.next_key::<String>()? {
+            let level = match (self.level, key.as_str()) {
+                (CatalogLevel::Root, "plugins") => CatalogLevel::Plugins,
+                (CatalogLevel::Plugins, "load") => CatalogLevel::Load,
+                (CatalogLevel::Entry, "catalog") => {
+                    let path: String = map.next_value()?;
+                    // The strict parser refuses an empty path, so it never loads.
+                    if !path.is_empty() {
+                        self.paths.push(path);
+                    }
+                    continue;
+                }
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    continue;
+                }
+            };
+            map.next_value_seed(Catalogs {
+                level,
+                paths: &mut *self.paths,
+            })?;
+        }
+        Ok(())
+    }
 }
 
 enum Bindings<'a> {
     Root {
         text: &'a str,
         names: &'a mut Vec<EnvName>,
+        origins: &'a mut Vec<String>,
     },
     Providers {
         text: &'a str,
         names: &'a mut Vec<EnvName>,
+        origins: &'a mut Vec<String>,
     },
     Provider {
         text: &'a str,
         names: &'a mut Vec<EnvName>,
+        origins: &'a mut Vec<String>,
     },
 }
 
@@ -338,9 +519,17 @@ impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         match self {
-            Self::Providers { text, names } => {
+            Self::Providers {
+                text,
+                names,
+                origins,
+            } => {
                 while seq
-                    .next_element_seed(Bindings::Provider { text, names })?
+                    .next_element_seed(Bindings::Provider {
+                        text,
+                        names,
+                        origins,
+                    })?
                     .is_some()
                 {}
             }
@@ -350,21 +539,46 @@ impl<'de> serde::de::Visitor<'de> for Bindings<'_> {
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        let mut entry_origin: Option<String> = None;
+        let mut saw_credential_env = false;
         while let Some(key) = map.next_key_seed(Text)? {
             match (&mut self, key.as_deref()) {
-                (Self::Root { text, names }, Some("providers")) => {
-                    map.next_value_seed(Bindings::Providers { text, names })?
-                }
-                (Self::Provider { text, names }, Some("credential-env")) => {
+                (
+                    Self::Root {
+                        text,
+                        names,
+                        origins,
+                    },
+                    Some("providers"),
+                ) => map.next_value_seed(Bindings::Providers {
+                    text,
+                    names,
+                    origins,
+                })?,
+                (Self::Provider { text, names, .. }, Some("credential-env")) => {
                     let spanned = map.next_value::<serde_saphyr::Spanned<CredentialScalar>>()?;
                     if let Some(name) = resolve_credential_scalar(spanned, text) {
                         names.push(name);
+                        saw_credential_env = true;
+                    }
+                }
+                (Self::Provider { .. }, Some("origin")) => {
+                    if let Some(origin) = map.next_value_seed(Text)?
+                        && origin.starts_with("https://")
+                    {
+                        entry_origin = Some(origin);
                     }
                 }
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
             }
+        }
+        if let Self::Provider { origins, .. } = self
+            && !saw_credential_env
+            && let Some(origin) = entry_origin
+        {
+            origins.push(origin);
         }
         Ok(())
     }
@@ -802,5 +1016,91 @@ mod tests {
             safe_message("unknown variant `sk-x`, expected `base` or `head`"),
             "unknown value, expected `base` or `head`"
         );
+    }
+
+    /// The catalog paths that the strict parser loads from `text`.
+    fn strict_catalogs(text: &str) -> Vec<String> {
+        let file = parse::<ReviewFile>(text).unwrap_or_else(|e| panic!("{text}: {}", e.message));
+        file.plugins
+            .and_then(|p| p.load)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match entry {
+                crate::config::LoadEntry::Catalog(path) => Some(path),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_catalog_scan_reads_every_key_form_that_the_strict_parser_loads() {
+        let entry = |key: &str| format!("version: 1\nplugins:\n  load:\n    - {key}: c.yaml\n");
+        for text in [
+            entry("catalog"),
+            entry("!!binary Y2F0YWxvZw=="),
+            entry("!!str catalog"),
+            entry("!custom catalog"),
+            entry("\"cat\\x61log\""),
+            entry("? catalog\n      "),
+            "version: 1\nplugins:\n  load:\n    - catalog: !!binary Yy55YW1s\n".to_string(),
+            "version: 1\nplugins:\n  load:\n    - catalog: 5\n".to_string(),
+            "version: 1\nplugins: &p\n  load:\n    - skill: s.md\n    - catalog: c.yaml\n"
+                .to_string(),
+            "version: 1\nplugins:\n  load: []\n".to_string(),
+            "version: 1\n".to_string(),
+        ] {
+            let strict = strict_catalogs(&text);
+            assert_eq!(scan_catalog_paths(&text), Some(strict), "{text}");
+            // The same file, failing its strict parse, still lists the same catalogs.
+            for broken in [
+                format!("{text}no-such-key: true\n"),
+                format!("{text}version: 1\n"),
+            ] {
+                assert!(parse::<ReviewFile>(&broken).is_err(), "{broken}");
+                assert_eq!(
+                    scan_catalog_paths(&broken),
+                    Some(strict_catalogs(&text)),
+                    "{broken}"
+                );
+            }
+        }
+        // An alias key decodes as its anchor's value, as the strict parser decodes it.
+        let alias = "version: 1\nname: &k catalog\nplugins:\n  load:\n    - *k : c.yaml\n";
+        assert!(parse::<ReviewFile>(alias).is_err());
+        assert_eq!(scan_catalog_paths(alias), Some(vec!["c.yaml".to_string()]));
+    }
+
+    #[test]
+    fn the_catalog_scan_lists_every_duplicate_and_stops_on_shapes_it_cannot_read() {
+        let duplicates = "version: 1\nplugins:\n  load:\n    - catalog: a.yaml\n      catalog: b.yaml\n  load:\n    - catalog: c.yaml\nplugins:\n  load:\n    - !!binary Y2F0YWxvZw==: d.yaml\n";
+        assert_eq!(
+            scan_catalog_paths(duplicates),
+            Some(
+                ["a.yaml", "b.yaml", "c.yaml", "d.yaml"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        // A null holds no catalog, and an empty path never loads.
+        assert_eq!(
+            scan_catalog_paths("version: 1\nplugins:\n  load:\n    - ~\n    - catalog: \"\"\n"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            scan_catalog_paths("version: 1\nplugins:\n"),
+            Some(Vec::new())
+        );
+        for text in [
+            "[1, {load: [{catalog: c.yaml}]}]",
+            "version: 1\nplugins: [load]\n",
+            "version: 1\nplugins:\n  load:\n    catalog: c.yaml\n",
+            "version: 1\nplugins:\n  load:\n    - 5\n",
+            "version: 1\nplugins:\n  load:\n    - catalog: [c.yaml]\n",
+            "version: 1\nplugins:\n  load:\n    - [catalog]: c.yaml\n",
+            "version: 1\nplugins:\n  load:\n    - !!binary not-base64: c.yaml\n",
+            "version: 1\nplugins:\n  load:\n    - catalog: c.yaml\n  oops\n",
+        ] {
+            assert_eq!(scan_catalog_paths(text), None, "{text}");
+        }
     }
 }

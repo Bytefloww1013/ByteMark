@@ -21,16 +21,20 @@ mod registry_matrix;
 mod git_fixture;
 
 use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Request, SandboxExec};
+use plugin_api::{
+    Catalog, CatalogRow, EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Request,
+    SandboxExec,
+};
 use review_kernel::config::{
-    self, Catalog, Config, EnvName, Origin, PluginKind, PullRequest, RepoConfigSource, RepoLayer,
-    Sources, escape,
+    self, Config, EnvName, ModelCatalog, Origin, PluginIds, PluginKind, PullRequest,
+    RepoConfigSource, RepoLayer, Sources, escape,
 };
 use review_kernel::git::RepoPath;
 use review_kernel::{
@@ -63,8 +67,9 @@ fn usage() -> String {
         ""
     };
     format!(
-        "Usage: bytemark-review --out-dir <dir> --provider <id> [--operator-config <file>]\n\
-         \x20                      [--action-inputs <file>]\n\
+        "Usage: bytemark-review --out-dir <dir> [--provider <id>] [--tier <tier>]\n\
+         \x20                      [--operator-config <file>] [--action-inputs <file>]\n\
+         \x20                      [--attempt-summary <file>]\n\
          \x20                      [--repo <dir> --base <rev> --head <rev> [--repo-config <path>]\n\
          \x20                       [--pr-author <trust>] [--pr-from <origin>]]\n\
          \x20                      [--pr <number> --github-repo <owner/name>\n\
@@ -74,10 +79,15 @@ fn usage() -> String {
          Options:\n\
          \x20 --out-dir <dir>       Where to write the result and the review body.\n\
          \x20 --provider <id>       The provider plugin to send the review to.\n\
+         \x20 --tier <tier>         The model chain tier under `models.chains` (defaults to `default`\n\
+         \x20                       when configured).\n\
          \x20 --operator-config <file>\n\
          \x20                       The operator's review.yaml. It wins over the Action inputs.\n\
          \x20 --action-inputs <file>\n\
          \x20                       The review.yaml that the ByteMark Action writes from its inputs.\n\
+         \x20 --attempt-summary <file>\n\
+         \x20                       Append a redacted Markdown table of model attempts to <file>.\n\
+         \x20                       When omitted, appends to GITHUB_STEP_SUMMARY if set.\n\
          \x20 --repo <dir>          The repository under review. Git reads it and runs none of its code.\n\
          \x20 --base <rev>          The base commit. Repo config loads from it.\n\
          \x20 --head <rev>          The PR head commit.\n\
@@ -100,7 +110,9 @@ fn usage() -> String {
 
 struct Args {
     out_dir: PathBuf,
-    provider: String,
+    provider: Option<String>,
+    tier: Option<String>,
+    attempt_summary: Option<PathBuf>,
     config: Sources,
     repo: Option<RepoArgs>,
     github: Option<GitHubArgs>,
@@ -142,6 +154,8 @@ enum Parsed {
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
     let mut out_dir = None;
     let mut provider = None;
+    let mut tier = None;
+    let mut attempt_summary = None;
     let mut operator_config = None;
     let mut action_inputs = None;
     let mut repo_config = None;
@@ -168,6 +182,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "-h" | "--help" => return Ok(Parsed::Help),
             "--out-dir" => &mut out_dir,
             "--provider" => &mut provider,
+            "--tier" => &mut tier,
+            "--attempt-summary" => &mut attempt_summary,
             "--operator-config" => &mut operator_config,
             "--action-inputs" => &mut action_inputs,
             "--repo-config" => &mut repo_config,
@@ -194,9 +210,20 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         }
     }
     let provider = provider
-        .ok_or("`--provider` is required")?
-        .into_string()
-        .map_err(|_| "provider id is not valid UTF-8")?;
+        .map(|p| {
+            p.into_string()
+                .map_err(|_| "provider id is not valid UTF-8".to_string())
+        })
+        .transpose()?;
+    let tier = tier
+        .map(|t| {
+            t.into_string()
+                .map_err(|_| "tier name is not valid UTF-8".to_string())
+        })
+        .transpose()?;
+    if provider.is_none() && tier.is_none() {
+        return Err("`--provider` or `--tier` is required".to_string());
+    }
     let repo = parse_repo(repo, base, head, repo_config, pr_author, pr_from)?;
     let has_fixture = github_fixture.is_some();
     let github = parse_github(pr_number, github_repo, github_api_url, has_fixture)?;
@@ -235,6 +262,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     Ok(Parsed::Run(Box::new(Args {
         out_dir: out_dir.ok_or("`--out-dir` is required")?.into(),
         provider,
+        tier,
+        attempt_summary: attempt_summary.map(PathBuf::from),
         config: Sources {
             operator_file: operator_config.map(PathBuf::from),
             action_inputs: action_inputs.map(PathBuf::from),
@@ -362,12 +391,28 @@ struct Setup {
 }
 
 /// Every built-in plugin and its form.
-fn setup(args: &Args, secrets: &Secrets) -> Result<Setup, String> {
+fn setup(args: &Args, secrets: &Secrets, custom_rows: Vec<CatalogRow>) -> Result<Setup, String> {
     let mut registry = tools::built_in_tools();
     registry.extend([
         Registered::new(
             Form::BuiltIn,
             PluginSlot::ContextPack(Box::new(plugin_pr_context::PrContextPack::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Guard(Box::new(plugin_budget::BudgetGuard::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Catalog(Box::new(plugin_opencode::OpenCodeCatalog::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Catalog(Box::new(plugin_opencode_go::OpenCodeGoCatalog::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Catalog(Box::new(plugin_custom::CustomCatalog::new(custom_rows))),
         ),
         Registered::new(
             Form::BuiltIn,
@@ -411,27 +456,31 @@ const FAKE_KEY_ENV: &str = "BYTEMARK_FAKE_PROVIDER_KEY";
 /// The GitHub token variables, in the order the GitHub reader prefers them.
 const GITHUB_TOKEN_ENVS: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
 
-/// The secret values that the kernel holds: the value of each credential variable that the
-/// operator layer binds, from both of its sources, the GitHub token values when PR flags are
-/// used, and in a `test-provider` build the fake provider's planted key. Only those trusted names
-/// are read: repo config never names a variable to read. Each value is held as is and with its
-/// control characters escaped, because a log line escapes them before it is printed. This is the
-/// only place that reads the GitHub token variables: the GitHub reader takes its credential from
-/// the store.
+/// The secret values that the kernel holds: the value of each variable in `credential_envs`, the
+/// GitHub token values when PR flags are used, and in a `test-provider` build the fake provider's
+/// planted key. The caller passes only names from trusted sources: the operator layer's bindings,
+/// the built-in catalogs and the catalogs that the operator layer loads. Repo config never names a
+/// variable to read. This is the only place that reads the GitHub token variables, and only one
+/// call in `main` asks for them: the GitHub reader takes its credential from the store.
 fn secrets(credential_envs: &[EnvName], include_github_tokens: bool) -> Secrets {
-    let bound = credential_envs
-        .iter()
-        .filter_map(|name| std::env::var(name.as_str()).ok());
-    let store = Secrets::new(
-        bound
-            .chain(planted_key())
-            .flat_map(|value| [escape(&value), value]),
-    );
+    let store = Secrets::new(credential_values(credential_envs));
     if include_github_tokens {
         store.with_github_tokens(GITHUB_TOKEN_ENVS.map(|name| std::env::var(name).ok()))
     } else {
         store
     }
+}
+
+/// The value of each variable in `credential_envs` that is set, and in a `test-provider` build the
+/// fake provider's planted key. Each value comes as is and with its control characters escaped,
+/// because a log line escapes them before it is printed.
+fn credential_values(credential_envs: &[EnvName]) -> Vec<String> {
+    credential_envs
+        .iter()
+        .filter_map(|name| std::env::var(name.as_str()).ok())
+        .chain(planted_key())
+        .flat_map(|value| [escape(&value), value])
+        .collect()
 }
 
 fn has_github_context(args: &Args) -> bool {
@@ -580,10 +629,7 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
 
 /// The v1 plugins that this binary does not build yet, from the spec's "Every v1 plugin" table.
 /// Config may name them, and they do nothing. When one joins the registry, remove it here.
-const RESERVED: &[(PluginKind, &[&str])] = &[
-    (PluginKind::Guards, &["budget"]),
-    (PluginKind::Filters, &["in-diff"]),
-];
+const RESERVED: &[(PluginKind, &[&str])] = &[(PluginKind::Filters, &["in-diff"])];
 
 /// The plugins that the built-in defaults require. Nothing can disable them.
 const REQUIRED: &[(PluginKind, &str)] = &[
@@ -593,22 +639,160 @@ const REQUIRED: &[(PluginKind, &str)] = &[
 
 /// The plugin ids that config may name: each registered plugin with a `plugins` block, and the
 /// reserved v1 ids. The defaults, the id checks, `active` and FF-0003-7 all read it.
-fn catalog(registry: &[Registered]) -> Catalog {
-    let mut catalog = Catalog::default();
+fn plugin_ids(registry: &[Registered]) -> PluginIds {
+    let mut ids = PluginIds::default();
     for entry in registry {
         if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
-            catalog.add(kind, id);
+            ids.add(kind, id);
         }
     }
-    for (kind, ids) in RESERVED {
-        for id in *ids {
-            catalog.add(*kind, id);
+    for (kind, reserved) in RESERVED {
+        for id in *reserved {
+            ids.add(*kind, id);
         }
     }
     for (kind, id) in REQUIRED {
-        catalog.require(*kind, id);
+        ids.require(*kind, id);
     }
-    catalog
+    ids
+}
+
+/// Rows supplied by the static built-in catalogs, available before plugin setup so catalog-default
+/// credentials can be loaded into `Secrets` before any log line or error is printed.
+fn built_in_catalog_rows() -> Vec<CatalogRow> {
+    let mut rows = plugin_opencode::OpenCodeCatalog::new().rows();
+    rows.extend(plugin_opencode_go::OpenCodeGoCatalog::new().rows());
+    rows
+}
+
+fn build_model_catalog(args: &Args, registry: &[Registered]) -> ModelCatalog {
+    let rows = review_kernel::catalog_rows(registry);
+    #[cfg(feature = "test-provider")]
+    if args.provider.as_deref() == Some(plugin_fake_provider::ID) {
+        return ModelCatalog::with_all_formats(rows);
+    }
+    let _ = args;
+    ModelCatalog::new(rows, review_kernel::supported_wire_formats(registry))
+}
+
+fn bind_origin_credentials(secrets: &Secrets, config: &Config, models: &ModelCatalog) -> Secrets {
+    let mut bound = secrets.clone();
+    for (origin, env_name) in config.effective_origin_credentials(models) {
+        if let Ok(value) = std::env::var(env_name.as_str())
+            && !value.is_empty()
+        {
+            bound = bound.with_origin_credential(&origin, value);
+        }
+    }
+    bound
+}
+
+/// Normalizes `.` and `..` components lexically without touching the file system.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether `path` lies inside `dir` (lexically or through a resolved parent directory).
+fn is_within_dir(path: &Path, dir: &Path) -> bool {
+    let norm_path = normalize_lexical(path);
+    let norm_dir = normalize_lexical(dir);
+    if norm_path.starts_with(&norm_dir) {
+        return true;
+    }
+    if let Ok(canon_dir) = fs::canonicalize(dir)
+        && let Some(parent) = path.parent()
+    {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent)
+            && canon_parent.starts_with(&canon_dir)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Appends the redacted attempt summary table to `path`, refusing symlinks and other files that
+/// are not regular files at `path`, refusing review output files in `out_dir`, and refusing any
+/// write inside `out_dir` on a failed run. It never waits on a named pipe.
+fn append_attempt_summary(
+    path: &Path,
+    out_dir: &Path,
+    run_succeeded: bool,
+    table: &str,
+) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| "the attempt summary path names no file".to_string())?;
+    let in_out_dir = is_within_dir(path, out_dir);
+    if !run_succeeded && in_out_dir {
+        return Err("refusing to write attempt summary into `--out-dir` on a failed run".into());
+    }
+    let reserved = [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE]
+        .iter()
+        .any(|file| name.eq_ignore_ascii_case(file));
+    if reserved && in_out_dir {
+        return Err("the attempt summary path is a review output file".into());
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to follow a symlink at the attempt summary path".into());
+        }
+        // Opening a named pipe or a device can wait forever, so refuse one before the open.
+        if !meta.is_file() {
+            return Err("the attempt summary path is not a regular file".into());
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: a named pipe put at the path after the check above fails the open at
+        // once instead of waiting for a reader. The descriptor check below then refuses it.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return "refusing to follow a symlink at the attempt summary path".to_string();
+        }
+        format!("cannot open attempt summary file: {e}")
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect attempt summary file: {e}"))?;
+    if !meta.is_file() {
+        return Err("the attempt summary path is not a regular file".into());
+    }
+    if meta.len() > 0 {
+        file.write_all(b"\n")
+            .map_err(|e| format!("cannot write attempt summary file: {e}"))?;
+    }
+    file.write_all(table.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("cannot write attempt summary file: {e}"))
 }
 
 /// Writes `prefix` and then `text`, with control characters escaped and every secret value
@@ -701,13 +885,19 @@ enum Wrote {
     Nothing,
 }
 
-/// Collects the harness's own private paths that the shell sandbox must never mount or expose.
-fn harness_private_paths(args: &Args) -> Vec<PathBuf> {
+/// Collects the harness's own private paths that the shell sandbox must never mount or expose:
+/// the output directory, the operator layer's files, the custom catalogs it declares
+/// (`catalog_paths`, as resolved for loading), and an explicit `--attempt-summary` target.
+fn harness_private_paths(args: &Args, catalog_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = vec![args.out_dir.clone()];
     if let Some(path) = &args.config.operator_file {
         paths.push(path.clone());
     }
     if let Some(path) = &args.config.action_inputs {
+        paths.push(path.clone());
+    }
+    paths.extend(catalog_paths.iter().cloned());
+    if let Some(path) = &args.attempt_summary {
         paths.push(path.clone());
     }
     #[cfg(feature = "test-provider")]
@@ -725,18 +915,55 @@ fn harness_private_paths(args: &Args) -> Vec<PathBuf> {
     paths
 }
 
-/// Runs one review with the operator layer already read and `secrets` already known, so every
-/// line from here on is redacted.
+/// Runs one review with the operator layer already read and `secrets` already holding explicit
+/// and built-in catalog credentials. The run-time budget counts from `run_started`, the start of
+/// the CLI, so setup time is part of it for the shell sandbox and the review alike. Updates `secrets_slot` (and the panic hook when requested) as
+/// custom catalog defaults and origin credentials resolve, so every line from here through `main`
+/// is redacted.
 fn run(
     args: &Args,
-    operator: config::Operator,
+    mut operator: config::Operator,
+    run_started: Instant,
     log: &mut dyn Write,
-    secrets: &Secrets,
+    secrets_slot: &mut Arc<Secrets>,
+    update_panic_hook: bool,
 ) -> Result<Wrote, (u8, String)> {
-    let run_started = Instant::now();
     let invalid = |message: String| (EXIT_INVALID_INPUT, message);
-    // Stop on an operator read or parse error before plugin setup or output checks can print
-    // other paths.
+    // Load every readable custom catalog and register all discovered credentials before any error
+    // or output check can print a path or a diagnostic that holds a custom-catalog credential.
+    // The kernel hides operator and catalog error details while that discovery is incomplete.
+    let catalogs = operator.load_catalogs();
+    let catalog_paths = catalogs.paths;
+    let custom_rows = catalogs.rows;
+    // Resolve effective credentials across operator providers and all loaded catalog rows
+    // (built-in and custom) before operator or catalog errors, output checks, plugin setup
+    // warnings, repo reads or config printing.
+    let catalog_rows: Vec<CatalogRow> = built_in_catalog_rows()
+        .into_iter()
+        .chain(custom_rows.iter().cloned())
+        .collect();
+    let pre_catalog = ModelCatalog::with_all_formats(catalog_rows.iter().cloned());
+    let mut redacted_envs = operator.effective_credential_envs(&pre_catalog);
+    // Redact the credential that every loaded catalog row names, even when no `providers` entry
+    // configures the row's origin. This adds redaction only: the credential a request sends still
+    // comes from the operator's `providers` bindings.
+    redacted_envs.extend(
+        catalog_rows
+            .iter()
+            .filter_map(|row| row.credential_env.clone())
+            .filter_map(|name| EnvName::try_from(name).ok()),
+    );
+    // Add to the store that `main` built, so the GitHub token variables are read only once.
+    *secrets_slot = Arc::new(
+        (**secrets_slot)
+            .clone()
+            .with_values(credential_values(&redacted_envs)),
+    );
+    if update_panic_hook {
+        install_panic_hook(Arc::clone(secrets_slot));
+    }
+    // Stop on an operator read or parse error, or a catalog that failed to load, before plugin
+    // setup or output checks can print other paths.
     operator
         .check()
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
@@ -744,47 +971,81 @@ fn run(
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
-    let setup = setup(args, secrets).map_err(invalid)?;
-    let repo = read_repo(args, &operator, log, secrets)?;
-    // The bindings from both operator sources, taken before the merge consumes the operator
-    // layer, so the shell sandbox never takes a value from a bound name.
-    let credential_envs: Vec<String> = operator
-        .credential_envs
+
+    let setup = setup(args, secrets_slot, custom_rows).map_err(invalid)?;
+    let repo = read_repo(args, &operator, log, secrets_slot)?;
+    let model_catalog = build_model_catalog(args, &setup.registry);
+    // Every credential variable named so far: the operator layer's bindings from both sources and
+    // the credential each loaded catalog row names. The shell sandbox never takes a value from one.
+    let credential_envs: Vec<String> = redacted_envs
         .iter()
         .map(|name| name.as_str().to_string())
         .collect();
     let config = operator
         .merge(
-            &catalog(&setup.registry),
+            &plugin_ids(&setup.registry),
+            &model_catalog,
             repo.as_ref().and_then(|(_, layer)| layer.clone()),
         )
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
+    let bound_secrets = bind_origin_credentials(secrets_slot, &config, &model_catalog);
+    *secrets_slot = Arc::new(bound_secrets);
+    if update_panic_hook {
+        install_panic_hook(Arc::clone(secrets_slot));
+    }
+    // After the origin binding, so a granted value that holds any credential in the store,
+    // including a catalog row's, is refused.
     let granted_env = config
-        .granted_env(|name| std::env::var_os(name), secrets)
+        .granted_env(|name| std::env::var_os(name), secrets_slot)
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
-    print_config(log, secrets, &config, &setup.registry);
+    print_config(log, secrets_slot, &config, &setup.registry);
+    let selected_tier = args.tier.as_deref().or_else(|| {
+        config
+            .chains
+            .keys()
+            .any(|t| t.as_str() == "default")
+            .then_some("default")
+    });
+    let resolved_chain = if let Some(tier) = selected_tier {
+        let (chain, warnings) = config
+            .resolve_chain(tier, &model_catalog, |env| {
+                std::env::var(env).is_ok_and(|v| !v.is_empty())
+            })
+            .map_err(|e| invalid(format!("invalid config: {e}")))?;
+        for warning in warnings {
+            say(log, secrets_slot, "bytemark-review: warning: ", &warning);
+        }
+        Some(chain)
+    } else {
+        None
+    };
     let mut registry = review_kernel::active(setup.registry, &config);
     if !observers_on(args) {
         registry.retain(|e| e.config_kind() != Some(PluginKind::Observers));
     }
     let effective_bounds = config.effective_output_bounds();
+    // One deadline for the whole run: the shell sandbox and the review both stop at it.
+    let run_deadline = run_started.checked_add(config.run_time.value.as_std());
     let sandbox_config = args.repo.as_ref().map(|repo_args| {
         let shell_bound = effective_bounds
             .get(plugin_shell::ID)
             .copied()
             .unwrap_or(config::DEFAULT_OUTPUT_BOUND);
-        SandboxConfig::new(&repo_args.dir, credential_envs.iter().cloned())
+        let sandbox_config = SandboxConfig::new(&repo_args.dir, credential_envs.iter().cloned())
             .with_timeouts(
                 config.shell.command_timeout.value.as_std(),
                 config.shell.max_command_timeout.value.as_std(),
             )
-            .with_run_deadline(run_started + config.run_time.value.as_std())
             .with_output_bound(shell_bound)
-            .with_harness_private_paths(harness_private_paths(args))
-            .with_extra_env(granted_env)
+            .with_harness_private_paths(harness_private_paths(args, &catalog_paths))
+            .with_extra_env(granted_env);
+        match run_deadline {
+            Some(deadline) => sandbox_config.with_run_deadline(deadline),
+            None => sandbox_config,
+        }
     });
     let sandbox: Option<Arc<dyn SandboxExec>> =
-        review_kernel::prepare_shell_sandbox(&mut registry, sandbox_config, secrets, log)
+        review_kernel::prepare_shell_sandbox(&mut registry, sandbox_config, secrets_slot, log)
             .ok()
             .flatten()
             .map(|s| s as Arc<dyn SandboxExec>);
@@ -798,10 +1059,15 @@ fn run(
     };
     let mut host = Host::load_with_sandbox(registry, sandbox)
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
-        .with_secrets(secrets.clone())
+        .with_secrets((**secrets_slot).clone())
         .with_grants(config.grants())
         .with_shell_config(&config)
-        .with_output_bounds(effective_bounds);
+        .with_output_bounds(effective_bounds)
+        .with_retry_limits(config.retry_limits())
+        .with_run_time(config.run_time.value.as_std());
+    if let Some(deadline) = run_deadline {
+        host = host.with_run_deadline(deadline);
+    }
     if let Some((repo, layer)) = &repo {
         let side = layer
             .as_ref()
@@ -809,12 +1075,45 @@ fn run(
         host = host.with_repo(repo, side);
     }
     let reviewed_head = repo.as_ref().map(|(r, _)| r.head().as_str());
-    if let Some(github_pr) = open_github_pr(args, reviewed_head, secrets)
+    if let Some(github_pr) = open_github_pr(args, reviewed_head, secrets_slot)
         .map_err(|e| invalid(format!("invalid input: {e}")))?
     {
         host = host.with_github_pr(github_pr);
     }
-    match host.review(&args.provider, &setup.request, &args.out_dir) {
+    let outcome = if let Some(chain) = &resolved_chain {
+        host.review_chain(
+            chain,
+            args.provider.as_deref(),
+            &setup.request,
+            &args.out_dir,
+        )
+    } else {
+        let provider = args
+            .provider
+            .as_deref()
+            .expect("parse_args requires --provider or --tier");
+        host.review(provider, &setup.request, &args.out_dir)
+    };
+    let summary_target = args.attempt_summary.clone().or_else(|| {
+        std::env::var_os("GITHUB_STEP_SUMMARY")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(target) = summary_target
+        && let Some(table) = host.attempt_summary_markdown()
+        && let Err(reason) = append_attempt_summary(&target, &args.out_dir, outcome.is_ok(), &table)
+    {
+        say(
+            log,
+            secrets_slot,
+            "bytemark-review: warning: ",
+            &format!(
+                "could not write attempt summary to {}: {reason}",
+                target.display()
+            ),
+        );
+    }
+    match outcome {
         Ok(_) => Ok(wrote),
         Err(e @ RunError::UnknownProvider(_))
         | Err(
@@ -858,6 +1157,8 @@ fn handle_file_size_limit() {
 }
 
 fn main() -> ExitCode {
+    // The run-time budget covers the whole CLI run, setup included.
+    let run_started = Instant::now();
     #[cfg(unix)]
     handle_file_size_limit();
     // Until the arguments name the operator layer, only the planted test key is known.
@@ -877,14 +1178,22 @@ fn main() -> ExitCode {
         }
     };
     // The bindings come before any plugin, test file or repo config is read, so every later
-    // line, panic and event can be redacted.
+    // line, panic and event can be redacted. Include built-in catalog defaults immediately.
     let operator = config::read_operator(&args.config);
-    let secrets = Arc::new(secrets(
-        &operator.credential_envs,
+    let built_in_catalog = ModelCatalog::with_all_formats(built_in_catalog_rows());
+    let mut secrets = Arc::new(secrets(
+        &operator.effective_credential_envs(&built_in_catalog),
         has_github_context(&args),
     ));
     install_panic_hook(Arc::clone(&secrets));
-    match run(&args, operator, &mut io::stderr(), &secrets) {
+    match run(
+        &args,
+        operator,
+        run_started,
+        &mut io::stderr(),
+        &mut secrets,
+        true,
+    ) {
         Ok(Wrote::Files) => {
             let text = format!(
                 "wrote {} and {}",
@@ -1006,5 +1315,88 @@ mod pr_context_prompt_tests {
         assert!(prompt.contains(&format!("merge_base: {base}")), "{prompt}");
         assert!(prompt.contains("1\t0\tsrc/app.rs"), "{prompt}");
         assert!(prompt.contains("labels: harness, enhancement"), "{prompt}");
+    }
+}
+
+#[cfg(test)]
+mod private_path_tests {
+    //! FF-0003-10 for the private files that only the CLI knows: the custom catalogs that the
+    //! operator layer declares and an explicit `--attempt-summary` target. These cases run the
+    //! sandbox's workspace check without bubblewrap. `tests/sandbox.rs` runs setup with it.
+
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use review_kernel::sandbox::{check_workspace_holds_no_protected_path, protected_paths};
+    use review_kernel::{SetupError, SetupFailureKind};
+
+    use super::*;
+
+    const CATALOG: &str = "models:\n  - model: custom/model\n    wire-format: openai-chat\n    origin: https://custom.example.test\n    credential-env: REVIEW_TEST_ENV\n";
+
+    /// The private paths of a run whose operator file loads `catalog` (as written in the file)
+    /// and whose attempt summary goes to `summary`.
+    fn private_paths(root: &Path, catalog: &str, summary: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let operator = root.join("operator/operator.yaml");
+        fs::write(
+            &operator,
+            format!("version: 1\nplugins:\n  load:\n    - catalog: {catalog}\n"),
+        )
+        .unwrap();
+        let argv = [
+            OsString::from("--provider"),
+            OsString::from("fake"),
+            OsString::from("--operator-config"),
+            operator.into_os_string(),
+            OsString::from("--attempt-summary"),
+            summary.as_os_str().to_os_string(),
+            OsString::from("--out-dir"),
+            root.join("out").into_os_string(),
+        ];
+        let Ok(Parsed::Run(args)) = parse_args(argv) else {
+            panic!("the arguments parse");
+        };
+        let mut operator = config::read_operator(&args.config);
+        let catalogs = operator.load_catalogs();
+        assert_eq!(catalogs.rows.len(), 1, "the catalog loads");
+        let private = harness_private_paths(&args, &catalogs.paths);
+        (private, catalogs.paths)
+    }
+
+    fn workspace_check(checkout: &Path, private: &[PathBuf]) -> Result<(), SetupError> {
+        let env = BTreeMap::<String, String>::new();
+        let protected = protected_paths(&env, checkout, None, private);
+        check_workspace_holds_no_protected_path(checkout, &protected, None)
+    }
+
+    #[test]
+    fn a_catalog_or_attempt_summary_inside_the_checkout_is_a_protected_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(root.join("operator")).unwrap();
+        fs::write(checkout.join("models.yaml"), CATALOG).unwrap();
+        fs::write(root.join("operator/models.yaml"), CATALOG).unwrap();
+        fs::write(checkout.join("summary.md"), "an earlier summary\n").unwrap();
+        let summary_outside = root.join("summary.md");
+
+        // A catalog in the checkout, named relative to the operator file outside it.
+        let (private, catalogs) = private_paths(&root, "../checkout/models.yaml", &summary_outside);
+        assert_eq!(catalogs, [root.join("operator/../checkout/models.yaml")]);
+        let err = workspace_check(&checkout, &private).expect_err("catalog in the checkout");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+
+        // An explicit attempt summary in the checkout, with the catalog outside it.
+        let (private, _) = private_paths(&root, "models.yaml", &checkout.join("summary.md"));
+        let err = workspace_check(&checkout, &private).expect_err("summary in the checkout");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+
+        // Every private file outside the checkout keeps the shell.
+        let (private, catalogs) = private_paths(&root, "models.yaml", &summary_outside);
+        assert_eq!(catalogs, [root.join("operator/models.yaml")]);
+        assert!(private.contains(&summary_outside), "{private:?}");
+        workspace_check(&checkout, &private).expect("no private file in the checkout");
     }
 }

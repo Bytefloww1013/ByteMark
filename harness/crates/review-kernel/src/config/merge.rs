@@ -6,16 +6,19 @@
 //!   enable, and a disable of a required plugin is an error. Inside the operator layer, the
 //!   operator file's `enable` or `require` list replaces the Action inputs' list; the two
 //!   `disable` lists add up.
-//! - Every plugin id must be one that the binary's [`Catalog`] lists for that kind.
+//! - Every plugin id must be one that the binary's [`PluginIds`] lists for that kind.
 //! - The operator layer may raise or lower a retry or budget limit; the repo layer may only lower
 //!   one. A `settings` output bound may only lower the kernel bound.
-//! - `providers`, `grants`, `require` and `repo-config-source` are errors in repo config.
+//! - `providers`, `grants`, `require`, `repo-config-source` and `plugins.load` catalog entries are
+//!   errors in repo config.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fmt::Display;
 
-use super::catalog::Catalog;
+use plugin_api::CatalogRow;
+
+use super::catalog::PluginIds;
 use super::types::{
     BudgetFile, Duration, EnvName, GrantsFile, LoadEntry, ModelId, ModelsFile, PluginId,
     PluginKind, ProviderEntry, RepoConfigSource, RetryFile, ReviewFile, SettingsFile, ShellFile,
@@ -23,9 +26,9 @@ use super::types::{
 };
 use super::{
     ConfigError, DEFAULT_OUTPUT_BOUND, DEFAULT_SHELL_COMMAND_TIMEOUT,
-    DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, Source,
+    DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, ModelCatalog, Source,
 };
-use crate::secrets::{Secrets, contains_bytes};
+use crate::secrets::{Secrets, contains_bytes, normalize_origin};
 
 /// A value and the source that set it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,20 +115,20 @@ pub struct Config {
 }
 
 impl Config {
-    /// The built-in defaults: every plugin in `catalog` on, its required plugins required, and
+    /// The built-in defaults: every plugin in `plugin_ids` on, its required plugins required, and
     /// the #45 numbers.
-    pub fn defaults(catalog: &Catalog) -> Self {
+    pub fn defaults(plugin_ids: &PluginIds) -> Self {
         let mut plugins: BTreeMap<PluginKind, KindSets> = PluginKind::ALL
             .iter()
             .map(|&k| (k, KindSets::default()))
             .collect();
         for kind in PluginKind::ALL {
             let sets = plugins.get_mut(&kind).expect("every kind has sets");
-            for id in catalog.ids(kind) {
+            for id in plugin_ids.ids(kind) {
                 sets.enable.insert(id.clone(), Source::Defaults);
             }
         }
-        for (kind, id) in catalog.required() {
+        for (kind, id) in plugin_ids.required() {
             let sets = plugins.get_mut(&kind).expect("every kind has sets");
             sets.require.insert(id.clone(), Source::Defaults);
         }
@@ -266,6 +269,80 @@ impl Config {
             .collect()
     }
 
+    /// Converts the merged retry settings into `review_core::RetryLimits`.
+    pub fn retry_limits(&self) -> review_core::RetryLimits {
+        review_core::RetryLimits::new(
+            self.retry.resends_per_request.value,
+            self.retry.resends_per_run.value,
+            self.retry.backoff_start.value.as_std(),
+            self.retry.backoff_max.value.as_std(),
+            self.retry.retry_after_max.value.as_std(),
+        )
+    }
+
+    /// Resolves every effective `(origin, EnvName)` credential binding across the merged
+    /// operator `providers` and `models`: an explicit `credential-env` on a provider entry wins
+    /// for its origin; otherwise the one `credential_env` declared by catalog rows sharing that
+    /// normalized origin becomes active.
+    pub fn effective_origin_credentials(&self, models: &ModelCatalog) -> Vec<(String, EnvName)> {
+        resolve_origin_credentials(&self.providers.value, models)
+    }
+
+    /// Resolves `models.chains.<tier>` into runnable [`CatalogRow`] entries, skipping any entry
+    /// whose credential environment variable is unset (with a warning). Returns an error naming
+    /// the key path, file and layer when `tier` is absent or when every entry in the chain was
+    /// skipped.
+    pub fn resolve_chain(
+        &self,
+        tier: &str,
+        models: &ModelCatalog,
+        has_env: impl Fn(&str) -> bool,
+    ) -> Result<(Vec<CatalogRow>, Vec<String>), ConfigError> {
+        let Some((_, chain)) = self.chains.iter().find(|(t, _)| t.as_str() == tier) else {
+            return Err(ConfigError::at(
+                &Source::Defaults,
+                format!("models.chains.{tier}"),
+                format!("no model chain is configured for tier `{tier}`"),
+            ));
+        };
+        let mut resolved = Vec::new();
+        let mut warnings = Vec::new();
+        for (i, model_id) in chain.value.iter().enumerate() {
+            let Some(base_row) = models.lookup(model_id.as_str()) else {
+                return Err(ConfigError::at(
+                    &chain.source,
+                    format!("models.chains.{tier}[{i}]"),
+                    format!("model `{model_id}` is not in any loaded model catalog"),
+                ));
+            };
+            let cred_env = effective_credential_env(&self.providers.value, base_row);
+            if let Some(env_name) = cred_env
+                && !has_env(env_name)
+            {
+                warnings.push(format!(
+                    "models.chains.{tier}[{i}] (`{model_id}`) skipped because credential environment variable `{env_name}` is not set"
+                ));
+                continue;
+            }
+            let mut row = base_row.clone();
+            row.model = model_id.as_str().to_string();
+            if let Some(env_name) = cred_env {
+                row.credential_env = Some(env_name.to_string());
+            }
+            resolved.push(row);
+        }
+        if resolved.is_empty() {
+            return Err(ConfigError::at(
+                &chain.source,
+                format!("models.chains.{tier}"),
+                format!(
+                    "every model in `models.chains.{tier}` was skipped because its credential environment variable is not set"
+                ),
+            ));
+        }
+        Ok((resolved, warnings))
+    }
+
     /// The name and the warning of each active grant. A bound that only lowers relaxes nothing,
     /// so it is not one.
     fn active_grants(&self) -> impl Iterator<Item = (String, String)> + '_ {
@@ -302,15 +379,88 @@ impl Config {
     }
 }
 
+/// Returns the explicit `credential-env` that any provider entry sets for `origin` (after
+/// trailing-slash normalization). Validation refuses entries that set different names for one
+/// origin, so the result does not depend on the order of the entries.
+fn explicit_credential_env<'a>(
+    providers: &'a [ProviderEntry],
+    origin: &str,
+) -> Option<&'a EnvName> {
+    let origin = normalize_origin(origin);
+    providers
+        .iter()
+        .filter(|p| normalize_origin(p.origin.as_str()) == origin)
+        .find_map(|p| p.credential_env.as_ref())
+}
+
+/// Resolves the effective credential environment variable for `row` against `providers`.
+/// An explicit `credential-env` on any provider entry for the row's origin wins over the catalog
+/// row's default; keyless rows with no provider override return `None`.
+pub(crate) fn effective_credential_env<'a>(
+    providers: &'a [ProviderEntry],
+    row: &'a CatalogRow,
+) -> Option<&'a str> {
+    explicit_credential_env(providers, &row.origin)
+        .map(EnvName::as_str)
+        .or(row.credential_env.as_deref())
+}
+
+/// Resolves every effective `(origin, EnvName)` binding across `providers` and `models`:
+/// an explicit `credential-env` on any provider entry wins for that origin; otherwise a single
+/// `credential_env` declared by catalog rows sharing that normalized origin becomes active.
+pub(crate) fn resolve_origin_credentials(
+    providers: &[ProviderEntry],
+    models: &ModelCatalog,
+) -> Vec<(String, EnvName)> {
+    let mut by_origin: BTreeMap<String, EnvName> = BTreeMap::new();
+    for provider in providers {
+        let origin = normalize_origin(provider.origin.as_str());
+        if by_origin.contains_key(&origin) {
+            continue;
+        }
+        if let Some(env) = explicit_credential_env(providers, provider.origin.as_str()) {
+            by_origin.insert(origin, env.clone());
+            continue;
+        }
+        // Validation refuses more than one default for an origin, so only one can be bound.
+        if let [env] =
+            catalog_credential_envs_for_origin(provider.origin.as_str(), models).as_slice()
+        {
+            by_origin.insert(origin, env.clone());
+        }
+    }
+    by_origin.into_iter().collect()
+}
+
+/// Returns every distinct valid [`EnvName`] declared as `credential_env` by catalog rows sharing
+/// `origin` (after trailing-slash normalization).
+pub(crate) fn catalog_credential_envs_for_origin(
+    origin: &str,
+    models: &ModelCatalog,
+) -> Vec<EnvName> {
+    let target_origin = normalize_origin(origin);
+    let mut seen = BTreeSet::new();
+    for row in models.rows() {
+        if normalize_origin(&row.origin) == target_origin
+            && let Some(raw_env) = &row.credential_env
+            && let Ok(env) = EnvName::try_from(raw_env.clone())
+        {
+            seen.insert(env);
+        }
+    }
+    seen.into_iter().collect()
+}
+
 /// Merges the files over the built-in defaults, in the order given: the Action inputs, the
-/// operator file, then repo config. `credential_envs` holds the credential variables that the
-/// operator sources bind, which no grant may pass to the shell.
+/// operator file, then repo config. `credential_envs` holds the effective credential variables
+/// that the operator sources and matched catalog rows bind, which no grant may pass to the shell.
 pub(crate) fn merge(
     files: Vec<(Source, ReviewFile)>,
-    catalog: &Catalog,
+    plugin_ids: &PluginIds,
+    models: &ModelCatalog,
     credential_envs: &[EnvName],
 ) -> Result<Config, ConfigError> {
-    let mut config = Config::defaults(catalog);
+    let mut config = Config::defaults(plugin_ids);
     let mut checked_operator_bounds = false;
     for (source, file) in files {
         if source.is_repo() && !checked_operator_bounds {
@@ -318,13 +468,15 @@ pub(crate) fn merge(
             check_shell_timeouts(&config)?;
             checked_operator_bounds = true;
         }
-        apply(&mut config, file, &source, catalog)?;
+        apply(&mut config, file, &source, plugin_ids)?;
     }
     check_required(&config)?;
     check_filter_order(&config)?;
     check_output_bounds(&config)?;
     check_shell_timeouts(&config)?;
     check_env_allowlist(&config, credential_envs)?;
+    check_provider_credentials(&config, models)?;
+    check_chains(&config, models)?;
     Ok(config)
 }
 
@@ -332,7 +484,7 @@ fn apply(
     config: &mut Config,
     file: ReviewFile,
     source: &Source,
-    catalog: &Catalog,
+    plugin_ids: &PluginIds,
 ) -> Result<(), ConfigError> {
     if source.is_repo() {
         refuse_operator_only(&file, source)?;
@@ -352,7 +504,7 @@ fn apply(
                 let Some(list) = list else {
                     continue;
                 };
-                check_ids(catalog, kind, name, list, source)?;
+                check_ids(plugin_ids, kind, name, list, source)?;
                 // Inside the operator layer the operator file's list wins over the Action
                 // inputs' list, even when it is empty. The disable lists add up instead, so
                 // `allow-bash: "false"` keeps the shell off.
@@ -365,7 +517,7 @@ fn apply(
             }
         }
         if let Some(order) = plugins.filters.and_then(|f| f.order) {
-            check_ids(catalog, PluginKind::Filters, "order", &order, source)?;
+            check_ids(plugin_ids, PluginKind::Filters, "order", &order, source)?;
             config.filter_order = Some(Sourced::new(order, source));
         }
         // An ordered list: a later list replaces it, even an empty one. A path resolves against
@@ -426,7 +578,7 @@ fn apply(
         }
         for (id, bound) in output_bounds.into_iter().flatten() {
             let path = format!("settings.output-bounds.{id}");
-            check_tool(catalog, &id, source, &path)?;
+            check_tool(plugin_ids, &id, source, &path)?;
             match config.output_bounds.get_mut(&id) {
                 Some(current) => set_limit(current, Some(bound), source, &path)?,
                 None => {
@@ -501,7 +653,12 @@ fn apply(
             config.env_allowlist = Sourced::new(names, source);
         }
         for (id, bound) in output_bounds.into_iter().flatten() {
-            check_tool(catalog, &id, source, &format!("grants.output-bounds.{id}"))?;
+            check_tool(
+                plugin_ids,
+                &id,
+                source,
+                &format!("grants.output-bounds.{id}"),
+            )?;
             config
                 .granted_output_bounds
                 .insert(id, Sourced::new(bound, source));
@@ -513,17 +670,17 @@ fn apply(
     Ok(())
 }
 
-/// Refuses an id that the catalog does not list under `kind`, so a typo such as `shel` cannot
+/// Refuses an id that `plugin_ids` does not list under `kind`, so a typo such as `shel` cannot
 /// leave the shell on in silence.
 fn check_ids(
-    catalog: &Catalog,
+    plugin_ids: &PluginIds,
     kind: PluginKind,
     list: &str,
     ids: &[PluginId],
     source: &Source,
 ) -> Result<(), ConfigError> {
     for (i, id) in ids.iter().enumerate() {
-        if let Some(refusal) = catalog.refusal(kind, id) {
+        if let Some(refusal) = plugin_ids.refusal(kind, id) {
             return Err(ConfigError::at(
                 source,
                 format!("plugins.{}.{list}[{i}]", kind.key()),
@@ -535,12 +692,12 @@ fn check_ids(
 }
 
 fn check_tool(
-    catalog: &Catalog,
+    plugin_ids: &PluginIds,
     id: &PluginId,
     source: &Source,
     path: &str,
 ) -> Result<(), ConfigError> {
-    match catalog.refusal(PluginKind::Tools, id) {
+    match plugin_ids.refusal(PluginKind::Tools, id) {
         Some(refusal) => Err(ConfigError::at(source, path, refusal)),
         None => Ok(()),
     }
@@ -594,6 +751,114 @@ fn refuse_operator_only(file: &ReviewFile, source: &Source) -> Result<(), Config
         for kind in PluginKind::ALL {
             if plugins.sets(kind).is_some_and(|s| s.require.is_some()) {
                 return Err(operator_only(&format!("plugins.{}.require", kind.key())));
+            }
+        }
+        if let Some(load) = &plugins.load {
+            for (i, entry) in load.iter().enumerate() {
+                if matches!(entry, LoadEntry::Catalog(_)) {
+                    return Err(ConfigError::at(
+                        source,
+                        format!("plugins.load[{i}].catalog"),
+                        "only the operator layer may load a model catalog or add a provider origin; remove this entry from repo config",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every operator-configured normalized origin resolves to at most one effective
+/// credential variable, so chain resolution and origin binding select the same credential.
+/// Catalog rows sharing an origin may declare one default variable, or mix keyless rows with one
+/// variable. An explicit `credential-env` on the provider entry overrides every catalog default
+/// for that origin. Provider entries that repeat an origin must resolve to the same variable.
+fn check_provider_credentials(config: &Config, models: &ModelCatalog) -> Result<(), ConfigError> {
+    let mut by_origin: BTreeMap<String, (usize, Option<EnvName>)> = BTreeMap::new();
+    for (i, provider) in config.providers.value.iter().enumerate() {
+        let effective = match &provider.credential_env {
+            Some(env) => Some(env.clone()),
+            None => {
+                let defaults = catalog_credential_envs_for_origin(provider.origin.as_str(), models);
+                if defaults.len() > 1 {
+                    let names = defaults
+                        .iter()
+                        .map(|e| format!("`{e}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(ConfigError::at(
+                        &config.providers.source,
+                        format!("providers[{i}]"),
+                        format!(
+                            "the loaded catalogs give origin `{}` more than one default credential ({names}); set `credential-env` on this provider entry, or give the catalog rows one credential",
+                            provider.origin
+                        ),
+                    ));
+                }
+                defaults.into_iter().next()
+            }
+        };
+        let origin = normalize_origin(provider.origin.as_str());
+        match by_origin.get(&origin) {
+            Some((first, first_env)) if *first_env != effective => {
+                return Err(ConfigError::at(
+                    &config.providers.source,
+                    format!("providers[{i}]"),
+                    format!(
+                        "origin `{}` resolves to a different credential than `providers[{first}]`; use one credential for each origin",
+                        provider.origin
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                by_origin.insert(origin, (i, effective));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks every `models.chains.<tier>[i]` entry against the loaded model catalog, the operator's
+/// configured provider origins, and the wire formats supported by this binary.
+fn check_chains(config: &Config, models: &ModelCatalog) -> Result<(), ConfigError> {
+    for (tier, chain) in &config.chains {
+        for (i, model_id) in chain.value.iter().enumerate() {
+            let path = format!("models.chains.{tier}[{i}]");
+            let Some(row) = models.lookup(model_id.as_str()) else {
+                return Err(ConfigError::at(
+                    &chain.source,
+                    path,
+                    format!(
+                        "model `{model_id}` is not in any loaded model catalog; check the spelling or load a catalog that defines it"
+                    ),
+                ));
+            };
+            let row_origin = normalize_origin(&row.origin);
+            let origin_configured = config
+                .providers
+                .value
+                .iter()
+                .any(|p| normalize_origin(p.origin.as_str()) == row_origin);
+            if !origin_configured {
+                return Err(ConfigError::at(
+                    &chain.source,
+                    path,
+                    format!(
+                        "model `{model_id}` uses origin `{}`, which the operator has not configured under `providers`",
+                        row.origin
+                    ),
+                ));
+            }
+            if !models.supports(row.wire_format) {
+                return Err(ConfigError::at(
+                    &chain.source,
+                    path,
+                    format!(
+                        "model `{model_id}` uses wire format `{}`, which this binary does not support",
+                        row.wire_format
+                    ),
+                ));
             }
         }
     }
