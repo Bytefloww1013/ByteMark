@@ -481,7 +481,10 @@ impl Sandbox {
         }
 
         let git_sources = git_metadata_sources(&layout);
-        check_git_metadata_sources(&git_sources, &layout, &protected)?;
+        check_git_metadata_sources(&checkout, &git_sources, &layout, &protected)?;
+
+        let mut protected_inodes =
+            ProtectedInodes::collect(&protected, &checkout, &layout, &staging_path, &git_sources);
 
         let workspace_copy = staging_path.join("workspace");
         let gitconfig = staging_path.join("gitconfig");
@@ -490,6 +493,8 @@ impl Sandbox {
             &workspace_copy,
             &layout,
             &git_sources,
+            &protected,
+            &mut protected_inodes,
             &hardened_git,
             deadline,
         )?;
@@ -1034,26 +1039,38 @@ struct GitSource {
     /// The name it gets under the private `.git`.
     name: OsString,
     dir: bool,
+    is_symlink: bool,
 }
 
 /// Lists every git metadata source that [`copy_git_metadata`] copies, so setup checks exactly
 /// what it copies: `objects`, `refs` and `reftable` and the `packed-refs` and `shallow` files from
-/// the common dir, `HEAD` and `index` from the git dir, and the regular `sharedindex.*` files from
-/// both (the git dir's copy wins).
+/// the common dir, `HEAD` and `index` from the git dir, and the `sharedindex.*` files from both
+/// (the git dir's copy wins). Symlinks at any of those names are still included so
+/// [`check_git_metadata_sources`] refuses them explicitly.
 fn git_metadata_sources(layout: &GitLayout) -> Vec<GitSource> {
     let mut sources = Vec::new();
     let mut push = |dir: &Path, name: &str, want_dir: bool| {
         let path = dir.join(name);
-        let found = if want_dir {
-            path.is_dir()
-        } else {
-            path.is_file()
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return;
         };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            sources.push(GitSource {
+                path,
+                name: OsString::from(name),
+                dir: want_dir,
+                is_symlink: true,
+            });
+            return;
+        }
+        let found = if want_dir { ft.is_dir() } else { ft.is_file() };
         if found {
             sources.push(GitSource {
                 path,
                 name: OsString::from(name),
                 dir: want_dir,
+                is_symlink: false,
             });
         }
     };
@@ -1084,7 +1101,18 @@ fn git_metadata_sources(layout: &GitLayout) -> Vec<GitSource> {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                shared.insert(name.clone());
+                sources.push(GitSource {
+                    path,
+                    name,
+                    dir: false,
+                    is_symlink: true,
+                });
+                continue;
+            }
+            if !ft.is_file() {
                 continue;
             }
             shared.insert(name.clone());
@@ -1092,23 +1120,52 @@ fn git_metadata_sources(layout: &GitLayout) -> Vec<GitSource> {
                 path,
                 name,
                 dir: false,
+                is_symlink: false,
             });
         }
     }
     sources
 }
 
-/// Rejects git metadata that would carry a protected path into the private copy.
+/// Rejects git metadata that would carry a protected path or symlink into the private copy.
 ///
-/// `is_dir` and `fs::copy` follow symlinks, so each source is checked where it resolves. A source
-/// must not equal or contain a protected path other than the git dirs themselves, and it must
-/// resolve inside the git dir or common dir, so a symlinked source cannot pull in a file from
-/// elsewhere.
+/// Refuses symlinks at `.git` itself, at top-level git metadata files (`config`, `commondir`,
+/// `objects/info/alternates`), and at every copied git source (whether pointing outside the git
+/// directory or to another file inside it such as `config`). Also rejects any source whose
+/// resolved path exposes a protected path or escapes the git directories.
 fn check_git_metadata_sources(
+    checkout: &Path,
     sources: &[GitSource],
     layout: &GitLayout,
     protected: &[PathBuf],
 ) -> Result<(), SetupError> {
+    let extra_git_entries = [
+        checkout.join(".git"),
+        layout.common_dir.join("config"),
+        layout.git_dir.join("config"),
+        layout.git_dir.join("commondir"),
+        layout
+            .common_dir
+            .join("objects")
+            .join("info")
+            .join("alternates"),
+        layout
+            .git_dir
+            .join("objects")
+            .join("info")
+            .join("alternates"),
+    ];
+    for entry in &extra_git_entries {
+        if let Ok(meta) = fs::symlink_metadata(entry)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SetupError::protected_path(format!(
+                "git metadata '{}' is a symlink",
+                entry.display()
+            )));
+        }
+    }
+
     let roots = [
         resolve_path(&layout.git_dir),
         resolve_path(&layout.common_dir),
@@ -1131,6 +1188,12 @@ fn check_git_metadata_sources(
                 "git metadata '{}' resolves to '{}', outside the git directory",
                 source.path.display(),
                 resolved.display()
+            )));
+        }
+        if source.is_symlink {
+            return Err(SetupError::protected_path(format!(
+                "git metadata '{}' is a symlink",
+                source.path.display()
             )));
         }
     }
@@ -1408,12 +1471,215 @@ fn create_staging_dir(parent: Option<&Path>) -> Result<TempDir, SetupError> {
     Ok(dir)
 }
 
+/// Upper bound on entries visited during lazy protected-directory inode scanning so a large local
+/// `$HOME` cannot stall setup indefinitely.
 #[cfg(unix)]
+const MAX_PROTECTED_SCAN_ENTRIES: usize = 100_000;
+
+/// Tracks Unix `(dev, ino)` identities of protected files and directories so hard-linked or
+/// symlinked copies cannot smuggle protected content into the sandbox.
+#[cfg(unix)]
+struct ProtectedInodes {
+    identities: HashSet<(u64, u64)>,
+    pending_dirs: Vec<PathBuf>,
+    skip_dir_inodes: HashSet<(u64, u64)>,
+    git_dirs: Vec<PathBuf>,
+    copied_git_names: HashSet<OsString>,
+    scanned_dirs: bool,
+}
+
+#[cfg(unix)]
+impl ProtectedInodes {
+    fn collect(
+        protected: &[PathBuf],
+        checkout: &Path,
+        layout: &GitLayout,
+        staging_path: &Path,
+        git_sources: &[GitSource],
+    ) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        let skip_paths = [
+            resolve_path(checkout),
+            resolve_path(&layout.git_dir),
+            resolve_path(&layout.common_dir),
+            resolve_path(staging_path),
+        ];
+        let mut skip_dir_inodes = HashSet::new();
+        for p in &skip_paths {
+            if let Ok(m) = fs::symlink_metadata(p) {
+                skip_dir_inodes.insert((m.dev(), m.ino()));
+            }
+            if let Ok(m) = fs::metadata(p) {
+                skip_dir_inodes.insert((m.dev(), m.ino()));
+            }
+        }
+
+        let mut identities = HashSet::new();
+        let mut pending_dirs = Vec::new();
+        for prot in protected {
+            if skip_paths.iter().any(|s| s == prot) {
+                continue;
+            }
+            if let Ok(m) = fs::symlink_metadata(prot) {
+                identities.insert((m.dev(), m.ino()));
+            }
+            if let Ok(m) = fs::metadata(prot) {
+                identities.insert((m.dev(), m.ino()));
+                if m.is_dir() {
+                    pending_dirs.push(prot.clone());
+                }
+            }
+        }
+
+        let mut git_dirs = vec![layout.git_dir.clone()];
+        if layout.common_dir != layout.git_dir {
+            git_dirs.push(layout.common_dir.clone());
+        }
+        for dir in &git_dirs {
+            for name in ["config", "config.worktree", "FETCH_HEAD"] {
+                let path = dir.join(name);
+                if let Ok(m) = fs::symlink_metadata(&path) {
+                    identities.insert((m.dev(), m.ino()));
+                }
+                if let Ok(m) = fs::metadata(&path) {
+                    identities.insert((m.dev(), m.ino()));
+                }
+            }
+        }
+
+        let copied_git_names: HashSet<OsString> =
+            git_sources.iter().map(|s| s.name.clone()).collect();
+
+        ProtectedInodes {
+            identities,
+            pending_dirs,
+            skip_dir_inodes,
+            git_dirs,
+            copied_git_names,
+            scanned_dirs: false,
+        }
+    }
+
+    fn matches_metadata(
+        &mut self,
+        meta: &fs::Metadata,
+        deadline: Option<Instant>,
+    ) -> Result<bool, SetupError> {
+        use std::os::unix::fs::MetadataExt;
+
+        let id = (meta.dev(), meta.ino());
+        if self.identities.contains(&id) {
+            return Ok(true);
+        }
+        if meta.is_file() && meta.nlink() > 1 && !self.scanned_dirs {
+            self.scan_pending_dirs(deadline)?;
+            if self.identities.contains(&id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn scan_pending_dirs(&mut self, deadline: Option<Instant>) -> Result<(), SetupError> {
+        use std::os::unix::fs::MetadataExt;
+
+        self.scanned_dirs = true;
+        let mut stack: Vec<PathBuf> = Vec::new();
+        let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+
+        for gdir in self.git_dirs.clone() {
+            let Ok(entries) = fs::read_dir(&gdir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if self.copied_git_names.contains(&entry.file_name()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let id = (meta.dev(), meta.ino());
+                self.identities.insert(id);
+                if meta.is_dir() && visited_dirs.insert(id) {
+                    stack.push(path);
+                }
+            }
+        }
+
+        for dir in self.pending_dirs.clone() {
+            if let Ok(meta) = fs::symlink_metadata(&dir) {
+                let id = (meta.dev(), meta.ino());
+                if !self.skip_dir_inodes.contains(&id) && visited_dirs.insert(id) {
+                    stack.push(dir);
+                }
+            }
+        }
+
+        let mut scanned = 0usize;
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                scanned += 1;
+                if scanned.is_multiple_of(1024) {
+                    budget_left(deadline)?;
+                }
+                if scanned > MAX_PROTECTED_SCAN_ENTRIES {
+                    return Ok(());
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let id = (meta.dev(), meta.ino());
+                if meta.is_dir() {
+                    if !self.skip_dir_inodes.contains(&id) && visited_dirs.insert(id) {
+                        self.identities.insert(id);
+                        stack.push(path);
+                    }
+                } else {
+                    self.identities.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyMode {
+    WorkingTree,
+    GitMetadata,
+}
+
+#[cfg(unix)]
+struct CopyContext<'a> {
+    checkout: &'a Path,
+    layout: &'a GitLayout,
+    protected: &'a [PathBuf],
+    protected_inodes: &'a mut ProtectedInodes,
+    deadline: Option<Instant>,
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn make_workspace_copy(
     checkout: &Path,
     dest: &Path,
     layout: &GitLayout,
     git_sources: &[GitSource],
+    protected: &[PathBuf],
+    protected_inodes: &mut ProtectedInodes,
     git: &HardenedGit,
     deadline: Option<Instant>,
 ) -> Result<(), SetupError> {
@@ -1422,14 +1688,118 @@ fn make_workspace_copy(
             SetupError::workspace_copy(format!("cannot clear workspace copy destination: {err}"))
         })?;
     }
-    copy_dir_tree(checkout, dest, true)?;
+    let mut ctx = CopyContext {
+        checkout,
+        layout,
+        protected,
+        protected_inodes,
+        deadline,
+    };
+    copy_dir_tree(checkout, dest, true, CopyMode::WorkingTree, &mut ctx)?;
     budget_left(deadline)?;
-    copy_git_metadata(layout, git_sources, &dest.join(".git"), git)?;
+    copy_git_metadata(layout, git_sources, &dest.join(".git"), git, &mut ctx)?;
+    Ok(())
+}
+
+/// Opens a regular file without following symlinks (`O_NOFOLLOW | O_NONBLOCK`), verifies via
+/// `fstat` that it is a regular file and does not share a `(dev, ino)` with any protected file,
+/// and copies bytes directly from the open descriptor.
+#[cfg(unix)]
+fn copy_regular_file(src: &Path, dest: &Path, ctx: &mut CopyContext<'_>) -> Result<(), SetupError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut src_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                SetupError::protected_path(format!(
+                    "refused to follow symlink while copying '{}'",
+                    src.display()
+                ))
+            } else {
+                SetupError::workspace_copy(format!("could not open '{}': {err}", src.display()))
+            }
+        })?;
+    let meta = src_file.metadata().map_err(|err| {
+        SetupError::workspace_copy(format!("could not stat '{}': {err}", src.display()))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(SetupError::workspace_copy(format!(
+            "could not copy special file '{}'",
+            src.display()
+        )));
+    }
+    if ctx.protected_inodes.matches_metadata(&meta, ctx.deadline)? {
+        return Err(SetupError::protected_path(format!(
+            "'{}' is linked to a protected file",
+            src.display()
+        )));
+    }
+
+    let mut dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|err| {
+            SetupError::workspace_copy(format!("could not create '{}': {err}", dest.display()))
+        })?;
+    io::copy(&mut src_file, &mut dst_file).map_err(|err| {
+        SetupError::workspace_copy(format!("could not copy '{}': {err}", src.display()))
+    })?;
+    let mode = meta.permissions().mode() & 0o777;
+    let _ = dst_file.set_permissions(fs::Permissions::from_mode(mode));
+    Ok(())
+}
+
+/// Refuses any working-tree symlink that resolves to a protected path or to a protected file's
+/// `(dev, ino)` identity.
+#[cfg(unix)]
+fn check_working_tree_symlink(from: &Path, ctx: &mut CopyContext<'_>) -> Result<(), SetupError> {
+    let resolved = resolve_path(from);
+    let dot_git = ctx.checkout.join(".git");
+    let git_dir = resolve_path(&ctx.layout.git_dir);
+    let common_dir = resolve_path(&ctx.layout.common_dir);
+    let inside_working_tree = is_within(&resolved, ctx.checkout)
+        && !is_within(&resolved, &dot_git)
+        && !is_within(&resolved, &git_dir)
+        && !is_within(&resolved, &common_dir);
+    if !inside_working_tree {
+        for prot in ctx.protected {
+            if prot == ctx.checkout {
+                continue;
+            }
+            if is_within(&resolved, prot) {
+                return Err(SetupError::protected_path(format!(
+                    "symlink '{}' resolves to protected path '{}'",
+                    from.display(),
+                    prot.display()
+                )));
+            }
+        }
+    }
+    if let Ok(target_meta) = fs::metadata(from)
+        && ctx
+            .protected_inodes
+            .matches_metadata(&target_meta, ctx.deadline)?
+    {
+        return Err(SetupError::protected_path(format!(
+            "symlink '{}' resolves to a protected file",
+            from.display()
+        )));
+    }
     Ok(())
 }
 
 #[cfg(unix)]
-fn copy_dir_tree(src: &Path, dest: &Path, skip_root_dot_git: bool) -> Result<(), SetupError> {
+fn copy_dir_tree(
+    src: &Path,
+    dest: &Path,
+    skip_root_dot_git: bool,
+    mode: CopyMode,
+    ctx: &mut CopyContext<'_>,
+) -> Result<(), SetupError> {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fs::create_dir_all(dest).map_err(|err| {
@@ -1437,8 +1807,8 @@ fn copy_dir_tree(src: &Path, dest: &Path, skip_root_dot_git: bool) -> Result<(),
     })?;
     // Keep directories user-rwx so read-only dirs in the repo never block copying or TempDir Drop.
     if let Ok(meta) = fs::symlink_metadata(src) {
-        let mode = (meta.permissions().mode() & 0o777) | 0o700;
-        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(mode));
+        let dir_mode = (meta.permissions().mode() & 0o777) | 0o700;
+        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(dir_mode));
     }
 
     let entries = fs::read_dir(src).map_err(|err| {
@@ -1459,24 +1829,33 @@ fn copy_dir_tree(src: &Path, dest: &Path, skip_root_dot_git: bool) -> Result<(),
         })?;
         let ft = meta.file_type();
         if ft.is_symlink() {
-            let target = fs::read_link(&from).map_err(|err| {
-                SetupError::workspace_copy(format!(
-                    "could not read symlink '{}': {err}",
-                    from.display()
-                ))
-            })?;
-            symlink(&target, &to).map_err(|err| {
-                SetupError::workspace_copy(format!(
-                    "could not create symlink '{}': {err}",
-                    to.display()
-                ))
-            })?;
+            match mode {
+                CopyMode::GitMetadata => {
+                    return Err(SetupError::protected_path(format!(
+                        "git metadata '{}' is a symlink",
+                        from.display()
+                    )));
+                }
+                CopyMode::WorkingTree => {
+                    check_working_tree_symlink(&from, ctx)?;
+                    let target = fs::read_link(&from).map_err(|err| {
+                        SetupError::workspace_copy(format!(
+                            "could not read symlink '{}': {err}",
+                            from.display()
+                        ))
+                    })?;
+                    symlink(&target, &to).map_err(|err| {
+                        SetupError::workspace_copy(format!(
+                            "could not create symlink '{}': {err}",
+                            to.display()
+                        ))
+                    })?;
+                }
+            }
         } else if ft.is_dir() {
-            copy_dir_tree(&from, &to, false)?;
+            copy_dir_tree(&from, &to, false, mode, ctx)?;
         } else if ft.is_file() {
-            fs::copy(&from, &to).map_err(|err| {
-                SetupError::workspace_copy(format!("could not copy '{}': {err}", from.display()))
-            })?;
+            copy_regular_file(&from, &to, ctx)?;
         } else {
             return Err(SetupError::workspace_copy(format!(
                 "could not copy special file '{}'",
@@ -1493,6 +1872,7 @@ fn copy_git_metadata(
     sources: &[GitSource],
     dot_git: &Path,
     git: &HardenedGit,
+    ctx: &mut CopyContext<'_>,
 ) -> Result<(), SetupError> {
     check_no_alternates(layout)?;
     fs::create_dir_all(dot_git).map_err(|err| {
@@ -1502,14 +1882,9 @@ fn copy_git_metadata(
     for source in sources {
         let dest = dot_git.join(&source.name);
         if source.dir {
-            copy_dir_tree(&source.path, &dest, false)?;
+            copy_dir_tree(&source.path, &dest, false, CopyMode::GitMetadata, ctx)?;
         } else {
-            fs::copy(&source.path, &dest).map_err(|err| {
-                SetupError::workspace_copy(format!(
-                    "could not copy git metadata '{}': {err}",
-                    source.name.to_string_lossy()
-                ))
-            })?;
+            copy_regular_file(&source.path, &dest, ctx)?;
         }
     }
 
@@ -1523,22 +1898,30 @@ fn copy_git_metadata(
     })?;
 
     let config_src = layout.common_dir.join("config");
-    if config_src.is_file() {
-        let listing = git
-            .config_list_z(&config_src)
-            .map_err(SetupError::workspace_copy)?;
-        for item in listing.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-            let (key_bytes, val_bytes) = match item.iter().position(|&b| b == b'\n') {
-                Some(idx) => (&item[..idx], &item[idx + 1..]),
-                None => (item, &[][..]),
-            };
-            let Ok(key) = std::str::from_utf8(key_bytes) else {
-                continue;
-            };
-            if is_allowed_copy_config_key(key) {
-                use std::os::unix::ffi::OsStrExt;
-                git.config_set(&config_dst, key, OsStr::from_bytes(val_bytes))
-                    .map_err(SetupError::workspace_copy)?;
+    if let Ok(meta) = fs::symlink_metadata(&config_src) {
+        if meta.file_type().is_symlink() {
+            return Err(SetupError::protected_path(format!(
+                "git metadata '{}' is a symlink",
+                config_src.display()
+            )));
+        }
+        if meta.file_type().is_file() {
+            let listing = git
+                .config_list_z(&config_src)
+                .map_err(SetupError::workspace_copy)?;
+            for item in listing.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                let (key_bytes, val_bytes) = match item.iter().position(|&b| b == b'\n') {
+                    Some(idx) => (&item[..idx], &item[idx + 1..]),
+                    None => (item, &[][..]),
+                };
+                let Ok(key) = std::str::from_utf8(key_bytes) else {
+                    continue;
+                };
+                if is_allowed_copy_config_key(key) {
+                    use std::os::unix::ffi::OsStrExt;
+                    git.config_set(&config_dst, key, OsStr::from_bytes(val_bytes))
+                        .map_err(SetupError::workspace_copy)?;
+                }
             }
         }
     }

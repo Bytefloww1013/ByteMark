@@ -1454,3 +1454,166 @@ fn ff_0003_11_the_kernel_records_the_shell_state_for_every_sink() {
         }
     }
 }
+
+/// Issue #85: sandbox setup must refuse hard links and symlinks to protected files in both
+/// `.git/objects` and the working tree, as well as top-level git symlinks (such as
+/// `.git/packed-refs -> config` and `.git -> ...`), while allowing benign working-tree files and
+/// repo-internal symlinks.
+#[test]
+fn sandbox_copy_refuses_linked_protected_files_and_git_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let fake_bwrap = root.join("fake-bwrap");
+    write_fake_bwrap(&fake_bwrap, None);
+
+    let env = clean_host_env(&root);
+    let home_dir = PathBuf::from(env.get("HOME").unwrap());
+    fs::create_dir_all(&home_dir).unwrap();
+    let home_secret = home_dir.join("home-secret.txt");
+    fs::write(&home_secret, "HOME_SECRET_ISSUE85").unwrap();
+
+    let operator_secret = root.join("operator-secret.yaml");
+    fs::write(&operator_secret, "OPERATOR_SECRET_ISSUE85").unwrap();
+
+    let staging_parent = root.join("staging-root");
+    fs::create_dir_all(&staging_parent).unwrap();
+
+    let make_repo = |name: &str| {
+        let repo = root.join(name);
+        init(&repo);
+        commit(&repo, &[("a.txt", Some("benign\n"))], "init");
+        repo
+    };
+
+    let run_setup = |repo: &Path| {
+        Sandbox::setup(
+            SandboxConfig::new(repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env.clone())
+                .with_harness_private_paths([operator_secret.clone()])
+                .with_staging_parent(&staging_parent),
+        )
+    };
+
+    let assert_refused = |label: &str, repo: &Path| {
+        let err = run_setup(repo).expect_err(label);
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{label}: {err}");
+        let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
+        assert!(
+            leftover.is_empty(),
+            "{label}: staging dir must be empty after refusal"
+        );
+    };
+
+    // 1. Hard link to explicit protected file inside `.git/objects/...`.
+    {
+        let repo = make_repo("hl-git-objects-explicit");
+        let obj_dir = repo.join(".git/objects/aa");
+        fs::create_dir_all(&obj_dir).unwrap();
+        fs::hard_link(&operator_secret, obj_dir.join("linked-secret")).unwrap();
+        assert_refused("hard link to operator secret in .git/objects", &repo);
+    }
+
+    // 2. Hard link to a file inside a protected directory (`HOME`) inside `.git/objects/...`.
+    {
+        let repo = make_repo("hl-git-objects-home");
+        let obj_dir = repo.join(".git/objects/bb");
+        fs::create_dir_all(&obj_dir).unwrap();
+        fs::hard_link(&home_secret, obj_dir.join("linked-home-secret")).unwrap();
+        assert_refused("hard link to HOME secret in .git/objects", &repo);
+    }
+
+    // 3. Hard link to `.git/config` inside `.git/objects/...`.
+    {
+        let repo = make_repo("hl-git-objects-config");
+        let obj_dir = repo.join(".git/objects/cc");
+        fs::create_dir_all(&obj_dir).unwrap();
+        fs::hard_link(repo.join(".git/config"), obj_dir.join("linked-config")).unwrap();
+        assert_refused("hard link to .git/config in .git/objects", &repo);
+    }
+
+    // 4. Hard link to explicit protected file inside the working tree.
+    {
+        let repo = make_repo("hl-worktree-explicit");
+        fs::hard_link(&operator_secret, repo.join("linked-secret.txt")).unwrap();
+        assert_refused("hard link to operator secret in working tree", &repo);
+    }
+
+    // 5. Hard link to a file inside a protected directory (`HOME`) inside the working tree.
+    {
+        let repo = make_repo("hl-worktree-home");
+        fs::hard_link(&home_secret, repo.join("linked-home.txt")).unwrap();
+        assert_refused("hard link to HOME secret in working tree", &repo);
+    }
+
+    // 6. Hard link to `.git/config` inside the working tree.
+    {
+        let repo = make_repo("hl-worktree-config");
+        fs::hard_link(repo.join(".git/config"), repo.join("linked-config.txt")).unwrap();
+        assert_refused("hard link to .git/config in working tree", &repo);
+    }
+
+    // 7. Symlink to a protected file inside `.git/objects/...`.
+    {
+        let repo = make_repo("sym-git-objects");
+        let obj_dir = repo.join(".git/objects/dd");
+        fs::create_dir_all(&obj_dir).unwrap();
+        std::os::unix::fs::symlink(&operator_secret, obj_dir.join("sym-secret")).unwrap();
+        assert_refused("symlink to protected file in .git/objects", &repo);
+    }
+
+    // 8. Top-level git symlink pointing inside `.git/` (`.git/packed-refs -> config`).
+    {
+        let repo = make_repo("sym-packed-refs-config");
+        let packed = repo.join(".git/packed-refs");
+        let _ = fs::remove_file(&packed);
+        std::os::unix::fs::symlink("config", &packed).unwrap();
+        assert_refused("top-level .git/packed-refs -> config symlink", &repo);
+    }
+
+    // 9. Top-level `.git` itself is a symlink.
+    {
+        let repo = make_repo("sym-dot-git");
+        let moved_git = root.join("moved-dot-git");
+        fs::rename(repo.join(".git"), &moved_git).unwrap();
+        std::os::unix::fs::symlink(&moved_git, repo.join(".git")).unwrap();
+        assert_refused("top-level .git symlink", &repo);
+    }
+
+    // 10. Symlink to a protected file inside the working tree.
+    {
+        let repo = make_repo("sym-worktree-file");
+        std::os::unix::fs::symlink(&operator_secret, repo.join("sym-secret.txt")).unwrap();
+        assert_refused("symlink to protected file in working tree", &repo);
+    }
+
+    // 11. Symlink to a protected directory (`HOME`) inside the working tree.
+    {
+        let repo = make_repo("sym-worktree-dir");
+        std::os::unix::fs::symlink(&home_dir, repo.join("sym-home")).unwrap();
+        assert_refused("symlink to protected dir in working tree", &repo);
+    }
+
+    // 12. Symlink to `.git/config` inside the working tree.
+    {
+        let repo = make_repo("sym-worktree-git-config");
+        std::os::unix::fs::symlink(".git/config", repo.join("sym-git-config")).unwrap();
+        assert_refused("symlink to .git/config in working tree", &repo);
+    }
+
+    // 13. Control: benign working-tree file and benign repo-internal symlink succeed.
+    {
+        let repo = make_repo("control-benign");
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        std::os::unix::fs::symlink("../a.txt", repo.join("docs/a-link.txt")).unwrap();
+        let sandbox = run_setup(&repo).expect("benign checkout must set up cleanly");
+        let res = sandbox
+            .exec(&ShellRequest::new(
+                "cat a.txt && readlink docs/a-link.txt && cat docs/a-link.txt",
+            ))
+            .unwrap();
+        assert_eq!(res.exit_code, Some(0), "{}", res.output);
+        assert!(res.output.contains("benign"), "{}", res.output);
+        assert!(res.output.contains("../a.txt"), "{}", res.output);
+    }
+}
