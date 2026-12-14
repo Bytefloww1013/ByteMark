@@ -203,6 +203,12 @@ The first build of the bus fixes these details:
 - **Tool calls.** The kernel dispatches each planned call to the registered `Tool` plugin with that manifest id. It enforces the smaller of the tool's effective output bound and any lower bound the tool requests, then records `bytes` and `bytes_cut` in `tool_result`. A call for an unknown or disabled tool ends with `status` `error` and a result that names the tool. The model gets the result on the next turn. A review pass takes at most 16 turns until the `budget` Guard sets the limit.
 - **`usage-log`.** It subscribes at `summary` and writes one job log line per request: the request number, tokens, cost, duration and, for a failed request, the error class. A line holds no model or provider text. A count that the provider did not report is left off the line.
 
+#### The `grep` tool invokes a kernel-owned `rg` runner
+
+The `grep` Tool runs the `rg` (ripgrep) binary through the kernel's hardened `TextSearch` handle, not through an in-process search loop and not by spawning a process from the plugin. The kernel resolves `rg` from an absolute `PATH` directory outside the repository (mirroring `git`), materializes a private snapshot of regular files in the pinned PR head tree through the hardened `RepoFiles` handle, runs `rg` with `--no-config`, `--no-follow`, `--no-pre`, `--no-search-zip`, no raw flags, always `--` before the pattern and path, and a clean secret-free environment, and routes stdout and stderr through bounded lookahead redaction. A PR cannot plant or redirect `rg`, `.ripgreprc` or `RIPGREP_CONFIG_PATH` cannot run a preprocessor, and symlink escapes are blocked. The grep search handle is injected only into the built-in `grep` tool's `ToolCtx`; `grep` declares no effect and FF-0003-1 still forbids any built-in `write`, `exec`, or `net` declaration.
+
+GitHub-hosted Ubuntu runners include `ripgrep`; `harness` CI asserts `rg` is available before running the workspace tests, and README documents that self-hosted runners under `engine: harness` must install `ripgrep`. When `rg` is missing, the `grep` tool returns a structured error naming `rg` and the review continues without falling back to a repo-supplied binary or in-process search.
+
 #### The YAML crate
 
 The config loader reads YAML with `serde-saphyr`, set to strict booleans, a tight parse budget and an error on duplicate keys ([#44 decision](https://github.com/Bytefloww1013/ByteMark/issues/44#issuecomment-7640536888)). The `include` and `properties` features stay off. Only the config loader names the crate.
@@ -231,7 +237,7 @@ This list holds every plugin that v1 builds. Each is built in. The `markdown` Pr
 | `Catalog` | `opencode`, `opencode-go` | Rows for `opencode.ai/inference` and `/inference/go` | v1 scope and [#18](https://github.com/Bytefloww1013/ByteMark/issues/18#issuecomment-7608898737) |
 | `Catalog` | `custom` | Rows from config for any compatible provider | v1 scope |
 | `Tool` | `read` | Reads the head tree, paged | v1 scope |
-| `Tool` | `grep` | Searches with `grep-searcher`, with match caps | v1 scope |
+| `Tool` | `grep` | Searches the pinned PR head tree through the kernel-owned hardened ripgrep (`rg`) runner, with match, output-byte, and timeout caps | v1 scope; [ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool) |
 | `Tool` | `find` | Finds files | v1 scope |
 | `Tool` | `diff` | Returns changed files with hunk context (default 3 lines) from `merge_base(base, head)` to `head` through `RepoHistory` | v1 scope |
 | `Tool` | `git-log`, `git-blame` | Read bounded commit history and line history pinned to `head` through `RepoHistory` | v1 scope |

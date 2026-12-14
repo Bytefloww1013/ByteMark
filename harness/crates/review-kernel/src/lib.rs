@@ -18,6 +18,7 @@ mod github_fixture;
 pub mod http;
 pub mod path;
 pub mod sandbox;
+pub mod search;
 mod secrets;
 mod summary;
 mod totals;
@@ -41,8 +42,8 @@ use plugin_api::{
     HttpTransport, Manifest, Observer, OutputRedactor, PlannedCall, PluginError, Point, Profile,
     Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewPass,
     ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError, ShellDenial,
-    ShellState, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
-    ToolStatus, Verdict, WireFormat,
+    ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx, ToolOutcome,
+    ToolOutput, ToolStatus, Verdict, WireFormat,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
@@ -54,12 +55,16 @@ pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrConfig, GitHubPrHandle, GitH
 pub use github_fixture::GitHubPrFixture;
 pub use http::KernelHttpTransport;
 pub use sandbox::{Sandbox, SandboxConfig, SetupError, SetupFailureKind};
+pub use search::HeadSearch;
 pub use secrets::{BoundedRedactedText, REDACTED, Secrets, StreamEnd, bound_text, clean_text};
 pub use summary::{AttemptRecord, render_attempt_table};
 use totals::{UsageTotals, attempt_usage};
 
 /// Plugin id of the built-in sandboxed shell tool.
 pub const SHELL_TOOL_ID: &str = "shell";
+
+/// Plugin id of the built-in grep tool that receives the kernel's hardened ripgrep handle.
+pub const GREP_TOOL_ID: &str = "grep";
 
 /// A plugin as the binary's registry hands it to the kernel.
 pub enum PluginSlot {
@@ -510,6 +515,7 @@ pub struct Host {
     http_transport: Option<Arc<dyn HttpTransport>>,
     default_model: Option<CatalogRow>,
     sandbox: Option<Arc<dyn SandboxExec>>,
+    search: Option<Arc<dyn TextSearch>>,
     shell_denial: Option<ShellDenial>,
     retry_limits: RetryLimits,
     run_time_limit: Duration,
@@ -618,6 +624,7 @@ impl Host {
             http_transport: None,
             default_model: None,
             sandbox,
+            search: None,
             shell_denial: None,
             retry_limits: RetryLimits::default(),
             run_time_limit: DEFAULT_RUN_TIME,
@@ -731,11 +738,21 @@ impl Host {
     pub fn with_secrets(mut self, secrets: Secrets) -> Self {
         self.secrets = secrets;
         self.output_redactor = Arc::new(self.secrets.clone());
-        if let Some(repo) = &self.repo_source {
-            self.repo = Some(repo.head_files_with_secrets(self.secrets.clone()));
-            self.history = Some(repo.history_with_secrets(self.secrets.clone()));
-        }
+        self.refresh_repo_handles();
         self
+    }
+
+    fn refresh_repo_handles(&mut self) {
+        if let Some(repo) = &self.repo_source {
+            let files = repo.head_files_with_secrets(self.secrets.clone());
+            self.repo = Some(Arc::clone(&files));
+            self.history = Some(repo.history_with_secrets(self.secrets.clone()));
+            self.search = Some(Arc::new(search::HeadSearch::new(
+                repo,
+                files,
+                self.secrets.clone(),
+            )));
+        }
     }
 
     /// Gives the kernel the names of the active operator grants, which `run_started` reports.
@@ -828,8 +845,7 @@ impl Host {
             },
         });
         self.repo_source = Some(repo.clone());
-        self.repo = Some(repo.head_files_with_secrets(self.secrets.clone()));
-        self.history = Some(repo.history_with_secrets(self.secrets.clone()));
+        self.refresh_repo_handles();
         self
     }
 
@@ -1370,6 +1386,7 @@ impl Host {
             history: self.history.as_ref(),
             github_pr,
             sandbox: self.sandbox.as_ref(),
+            search: self.search.as_ref(),
             model: None,
             wire_format: None,
             next_model: None,
@@ -1598,6 +1615,7 @@ impl Host {
                 history: self.history.as_ref(),
                 github_pr,
                 sandbox: self.sandbox.as_ref(),
+                search: self.search.as_ref(),
                 model: Some(&row.model),
                 wire_format: Some(wire_format),
                 next_model,
@@ -1898,6 +1916,7 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) history: Option<&'h Arc<dyn RepoHistory>>,
     pub(crate) github_pr: Option<&'a Arc<dyn GitHubPrReader>>,
     pub(crate) sandbox: Option<&'h Arc<dyn SandboxExec>>,
+    pub(crate) search: Option<&'h Arc<dyn TextSearch>>,
     pub(crate) model: Option<&'a str>,
     pub(crate) wire_format: Option<&'a str>,
     pub(crate) next_model: Option<&'a str>,
@@ -2273,6 +2292,12 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                         && let Some(sandbox) = self.sandbox
                     {
                         ctx = ctx.with_sandbox(Arc::clone(sandbox));
+                    }
+                    if loaded.id == GREP_TOOL_ID
+                        && loaded.form == Form::BuiltIn
+                        && let Some(search) = self.search
+                    {
+                        ctx = ctx.with_search(Arc::clone(search));
                     }
                     let output = match block_on_until(loaded.tool.call(&ctx, call), self.deadline) {
                         Some(Ok(output)) => output,

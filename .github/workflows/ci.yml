@@ -136,6 +136,15 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 .github/scripts/harness_select.py
 
+      - name: Ensure ripgrep (rg) is available for the grep tool
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends ripgrep
+          fi
+          rg --version
+
       - name: Provision the shell sandbox as prepare does (FF-0003-10)
         if: steps.selector.outputs.run == 'true'
         run: |

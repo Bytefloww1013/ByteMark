@@ -3,7 +3,8 @@
 //! Every plugin implements [`Plugin`] and one of the review traits. This crate holds all nine
 //! traits (`Provider`, `Catalog`, `Tool`, `ContextPack`, `Profile`, `Guard`, `FindingFilter`,
 //! `Sink` and `Observer`), the handle traits ([`HttpTransport`], [`RepoFiles`], [`RepoHistory`],
-//! [`GitHubPrReader`] and [`SandboxExec`]), and the run-event types beside `Observer`. Every trait
+//! [`GitHubPrReader`], [`SandboxExec`] and [`TextSearch`]), and the run-event types beside
+//! `Observer`. Every trait
 //! is dyn compatible, uses [`BoxFuture`] for async work, takes context arguments that never hold a
 //! token value, and marks every public type `#[non_exhaustive]`.
 
@@ -2642,6 +2643,214 @@ pub trait SandboxExec: Send + Sync {
     fn exec(&self, request: &ShellRequest) -> Result<ShellResult, SandboxError>;
 }
 
+/// One request to the kernel-owned hardened ripgrep search service.
+///
+/// Plugins supply only validated structured fields; the kernel owns the executable, fixed
+/// read-only flags, clean environment, sanitized pinned-HEAD snapshot, byte cap, and timeout.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchRequest {
+    /// Regular expression or fixed string to search for.
+    pub pattern: String,
+    /// Optional repository-relative path prefix inside the pinned PR head tree.
+    pub path: Option<RepoPath>,
+    /// Optional single ripgrep glob filter, passed as `--glob=<value>`.
+    pub glob: Option<String>,
+    /// Match case-insensitively (`--ignore-case`).
+    pub case_insensitive: bool,
+    /// Treat `pattern` as a literal string (`--fixed-strings`).
+    pub fixed_strings: bool,
+    /// Maximum matches to return (at least 1).
+    pub max_matches: usize,
+    /// Maximum UTF-8 output bytes the kernel returns after redaction.
+    pub max_output_bytes: usize,
+}
+
+impl SearchRequest {
+    pub fn new(pattern: impl Into<String>) -> Self {
+        SearchRequest {
+            pattern: pattern.into(),
+            path: None,
+            glob: None,
+            case_insensitive: false,
+            fixed_strings: false,
+            max_matches: 50,
+            max_output_bytes: 16 * 1024,
+        }
+    }
+
+    pub fn with_path(mut self, path: RepoPath) -> Self {
+        self.path = Some(path);
+        self
+    }
+
+    pub fn with_glob(mut self, glob: impl Into<String>) -> Self {
+        self.glob = Some(glob.into());
+        self
+    }
+
+    pub fn with_case_insensitive(mut self, case_insensitive: bool) -> Self {
+        self.case_insensitive = case_insensitive;
+        self
+    }
+
+    pub fn with_fixed_strings(mut self, fixed_strings: bool) -> Self {
+        self.fixed_strings = fixed_strings;
+        self
+    }
+
+    pub fn with_max_matches(mut self, max_matches: usize) -> Self {
+        self.max_matches = max_matches;
+        self
+    }
+
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes;
+        self
+    }
+}
+
+/// One matched line returned by [`TextSearch`], already secret-redacted and bounded.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Repository-relative path in the pinned PR head tree.
+    pub path: String,
+    /// 1-based line number.
+    pub line: u64,
+    /// Matched line text without the trailing newline.
+    pub text: String,
+}
+
+impl SearchMatch {
+    pub fn new(path: impl Into<String>, line: u64, text: impl Into<String>) -> Self {
+        SearchMatch {
+            path: path.into(),
+            line,
+            text: text.into(),
+        }
+    }
+}
+
+/// Bounded result of one kernel-owned search call.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchResult {
+    /// Matches in stable path/line order, capped at the request's `max_matches`.
+    pub matches: Vec<SearchMatch>,
+    /// True when at least one further match existed past `max_matches`.
+    pub matches_capped: bool,
+    /// True when the runner stopped at its output-byte cap.
+    pub output_truncated: bool,
+    /// True when the runner stopped at its time limit and killed the process.
+    pub timed_out: bool,
+    /// The effective time limit applied to this command.
+    pub timeout: Duration,
+    /// Number of candidate files examined while building the snapshot.
+    pub files_scanned: usize,
+    /// Number of candidate files that could not be read while building the snapshot.
+    pub failed_files: usize,
+    /// First snapshot read failure, for a bounded note.
+    pub first_failure: Option<String>,
+    /// Set when snapshot materialization stopped at a file-count or byte cap.
+    pub scan_capped: Option<String>,
+    /// True when the tree listing stopped at the kernel's listing cap.
+    pub listing_truncated: bool,
+}
+
+impl SearchResult {
+    pub fn new(matches: Vec<SearchMatch>) -> Self {
+        SearchResult {
+            matches,
+            matches_capped: false,
+            output_truncated: false,
+            timed_out: false,
+            timeout: Duration::ZERO,
+            files_scanned: 0,
+            failed_files: 0,
+            first_failure: None,
+            scan_capped: None,
+            listing_truncated: false,
+        }
+    }
+
+    pub fn with_matches_capped(mut self, matches_capped: bool) -> Self {
+        self.matches_capped = matches_capped;
+        self
+    }
+
+    pub fn with_output_truncated(mut self, output_truncated: bool) -> Self {
+        self.output_truncated = output_truncated;
+        self
+    }
+
+    pub fn with_timed_out(mut self, timed_out: bool) -> Self {
+        self.timed_out = timed_out;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_files_scanned(mut self, files_scanned: usize) -> Self {
+        self.files_scanned = files_scanned;
+        self
+    }
+
+    pub fn with_failures(mut self, failed_files: usize, first_failure: Option<String>) -> Self {
+        self.failed_files = failed_files;
+        self.first_failure = first_failure;
+        self
+    }
+
+    pub fn with_scan_capped(mut self, reason: Option<String>) -> Self {
+        self.scan_capped = reason;
+        self
+    }
+
+    pub fn with_listing_truncated(mut self, listing_truncated: bool) -> Self {
+        self.listing_truncated = listing_truncated;
+        self
+    }
+}
+
+/// Why the kernel-owned search service could not run a request.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchError {
+    /// The `rg` binary is not installed in an allowed absolute PATH directory outside the repo.
+    Unavailable(String),
+    /// The request fields failed kernel-side validation.
+    InvalidRequest(String),
+    /// `rg` failed (for example an invalid regular expression) or its snapshot could not be built.
+    Failed(String),
+}
+
+impl fmt::Display for SearchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SearchError::Unavailable(reason)
+            | SearchError::InvalidRequest(reason)
+            | SearchError::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for SearchError {}
+
+/// Handle to the kernel-owned hardened ripgrep search service.
+///
+/// Only the built-in `grep` tool receives this handle in its [`ToolCtx`]. The plugin cannot choose
+/// the program, environment, working directory, or raw flags; the kernel resolves `rg` from an
+/// allowlisted absolute `PATH` outside the repository, searches only a sanitized snapshot of the
+/// pinned PR head tree with fixed read-only flags, and returns bounded, secret-redacted results.
+pub trait TextSearch: Send + Sync {
+    /// Runs one validated search request through the kernel's `rg` boundary.
+    fn search(&self, request: &SearchRequest) -> Result<SearchResult, SearchError>;
+}
+
 /// What a [`Tool`] call returns to the kernel before the kernel applies its output bound.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2685,6 +2894,7 @@ pub struct ToolCtx {
     history: Option<Arc<dyn RepoHistory>>,
     github_pr: Option<Arc<dyn GitHubPrReader>>,
     sandbox: Option<Arc<dyn SandboxExec>>,
+    search: Option<Arc<dyn TextSearch>>,
     output_redactor: Option<Arc<dyn OutputRedactor>>,
     output_bound: u64,
 }
@@ -2696,6 +2906,7 @@ impl ToolCtx {
             history: None,
             github_pr: None,
             sandbox: None,
+            search: None,
             output_redactor: None,
             output_bound,
         }
@@ -2718,6 +2929,11 @@ impl ToolCtx {
 
     pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxExec>) -> Self {
         self.sandbox = Some(sandbox);
+        self
+    }
+
+    pub fn with_search(mut self, search: Arc<dyn TextSearch>) -> Self {
+        self.search = Some(search);
         self
     }
 
@@ -2746,6 +2962,12 @@ impl ToolCtx {
         self.sandbox.as_deref()
     }
 
+    /// The hardened ripgrep search handle for the built-in `grep` tool, or `None` for every other
+    /// tool and when no repository is open.
+    pub fn search(&self) -> Option<&dyn TextSearch> {
+        self.search.as_deref()
+    }
+
     /// The kernel-owned bounded output redactor, or `None` in standalone plugin tests.
     pub fn output_redactor(&self) -> Option<&dyn OutputRedactor> {
         self.output_redactor.as_deref()
@@ -2764,6 +2986,7 @@ impl fmt::Debug for ToolCtx {
             .field("has_history", &self.history.is_some())
             .field("has_github_pr", &self.github_pr.is_some())
             .field("has_sandbox", &self.sandbox.is_some())
+            .field("has_search", &self.search.is_some())
             .field("has_output_redactor", &self.output_redactor.is_some())
             .field("output_bound", &self.output_bound)
             .finish()
@@ -3066,6 +3289,7 @@ mod tests {
         fn sink(_: Option<Box<dyn Sink>>) {}
         fn observer(_: Option<Box<dyn Observer>>) {}
         fn transport(_: Option<Box<dyn HttpTransport>>) {}
+        fn text_search(_: Option<Arc<dyn TextSearch>>) {}
         provider(None);
         tool(None);
         context_pack(None);
@@ -3079,6 +3303,7 @@ mod tests {
         sink(None);
         observer(None);
         transport(None);
+        text_search(None);
     }
 
     #[test]

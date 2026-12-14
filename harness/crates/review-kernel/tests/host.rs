@@ -1,6 +1,9 @@
 //! Plugin host checks with fixture plugins. The fixtures live here, in the kernel's tests, so no
 //! plugin crate becomes a kernel dependency.
 
+#[path = "support/git_fixture.rs"]
+mod git_fixture;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,8 +16,8 @@ use plugin_api::{
     ShellRequest, ShellResult, Sink, SinkCtx, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
     ToolStatus,
 };
-use review_kernel::config::{self, ModelCatalog, PluginIds, Sources};
-use review_kernel::{Host, LoadError, PluginSlot, Registered, RunError};
+use review_kernel::config::{self, ModelCatalog, PluginIds, RepoConfigSource, Sources};
+use review_kernel::{Git, Host, LoadError, PluginSlot, Registered, Repo, RunError};
 
 struct Fixture {
     manifest: Manifest,
@@ -363,6 +366,90 @@ fn ff_0003_12_only_built_in_shell_gets_sandboxed_exec_and_handle() {
     let outcomes = &seen_outcomes.lock().unwrap()[1];
     assert_eq!(outcomes[0].output, "no-sandbox");
     assert_eq!(outcomes[1].output, "ran:probe");
+}
+
+/// Only the built-in `grep` tool receives the kernel-owned ripgrep search handle in its
+/// `ToolCtx`; every other built-in tool receives `ctx.search().is_none()`.
+#[test]
+fn only_built_in_grep_receives_text_search_handle() {
+    struct InspectSearchTool {
+        manifest: Manifest,
+        saw_search: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl Plugin for InspectSearchTool {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl Tool for InspectSearchTool {
+        fn call<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _call: &'a ToolCall,
+        ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
+            let saw = ctx.search().is_some();
+            *self.saw_search.lock().unwrap() = Some(saw);
+            Box::pin(async move { Ok(ToolOutput::ok(if saw { "search" } else { "no-search" })) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    git_fixture::init(&repo_dir);
+    let sha = git_fixture::commit(&repo_dir, &[("src/a.txt", Some("needle\n"))], "base");
+    let pinned = Repo::resolve(Git::open(&repo_dir).unwrap(), &sha, &sha).unwrap();
+
+    let grep_saw = Arc::new(Mutex::new(None));
+    let other_saw = Arc::new(Mutex::new(None));
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![
+                ToolCall::new("c-grep", "grep", "{}"),
+                ToolCall::new("c-other", "inspector", "{}"),
+            ]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&outcomes),
+    };
+    let host = Host::load(vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(InspectSearchTool {
+                manifest: Manifest::new("grep", API_VERSION, []),
+                saw_search: Arc::clone(&grep_saw),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(InspectSearchTool {
+                manifest: Manifest::new("inspector", API_VERSION, []),
+                saw_search: Arc::clone(&other_saw),
+            })),
+        ),
+    ])
+    .expect("built-in tools load without effects")
+    .with_repo(&pinned, RepoConfigSource::Base);
+
+    host.review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    assert_eq!(
+        *grep_saw.lock().unwrap(),
+        Some(true),
+        "built-in grep must receive the search handle"
+    );
+    assert_eq!(
+        *other_saw.lock().unwrap(),
+        Some(false),
+        "non-grep built-in tool must not receive the search handle"
+    );
+    let recorded = &outcomes.lock().unwrap()[1];
+    assert_eq!(recorded[0].output, "search");
+    assert_eq!(recorded[1].output, "no-search");
 }
 
 #[test]

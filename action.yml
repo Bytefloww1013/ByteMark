@@ -6,7 +6,7 @@ branding:
 
 inputs:
   engine:
-    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode".
+    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode". Under "harness", ripgrep (`rg`) must be installed on the runner; Ubuntu GitHub-hosted runners include it.
     required: false
     default: "opencode"
   opencode-version:

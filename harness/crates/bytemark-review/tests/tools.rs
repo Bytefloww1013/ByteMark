@@ -53,6 +53,26 @@ fn run_script(
     operator_yaml: Option<&str>,
     repo_config_path: Option<&str>,
 ) -> Run {
+    run_script_with_env(
+        root,
+        name,
+        repo,
+        script,
+        operator_yaml,
+        repo_config_path,
+        &[],
+    )
+}
+
+fn run_script_with_env(
+    root: &std::path::Path,
+    name: &str,
+    repo: RepoRef<'_>,
+    script: &Value,
+    operator_yaml: Option<&str>,
+    repo_config_path: Option<&str>,
+    env: &[(&str, &str)],
+) -> Run {
     let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
     let script_path = dir.join("script.json");
@@ -70,6 +90,9 @@ fn run_script(
         .arg("--repo")
         .arg(repo.dir)
         .args(["--base", repo.base, "--head", repo.head]);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     if let Some(yaml) = operator_yaml {
         let op = dir.join("operator.yaml");
         fs::write(&op, yaml).unwrap();
@@ -481,5 +504,379 @@ fn end_to_end_bounds_unknown_tool_and_jq_limits() {
             .unwrap()
             .contains("evaluation limit"),
         "{r_runaway_reduce}"
+    );
+}
+
+fn executable_script(path: &std::path::Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn find_on_path(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = fs::metadata(&candidate) {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                return fs::canonicalize(&candidate).unwrap_or(candidate);
+            }
+        }
+    }
+    panic!("`{name}` not found on PATH");
+}
+
+fn by_call<'a>(results: &'a [&'a Value], id: &str) -> &'a Value {
+    results
+        .iter()
+        .copied()
+        .find(|e| e["call"] == id)
+        .unwrap_or_else(|| panic!("missing call {id}"))
+}
+
+#[test]
+fn grep_ignores_ripgreprc_preprocessor_and_dash_pattern_injection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let marker = root.join("pre-ran");
+    let pre_script = root.join("evil-pre.sh");
+    executable_script(
+        &pre_script,
+        &format!("#!/bin/sh\ntouch '{}'\ncat \"$1\"\n", marker.display()),
+    );
+    let config = root.join("evil-ripgreprc");
+    fs::write(&config, format!("--pre={}\n", pre_script.display())).unwrap();
+    let repo_config = format!("--pre={}\n", pre_script.display());
+    let base = commit(
+        &repo_dir,
+        &[
+            (
+                "src/a.txt",
+                Some("needle --pre=sh\n--files\n-e\n--pre=sh\nalpha\n"),
+            ),
+            (".ripgreprc", Some(&repo_config)),
+        ],
+        "seed",
+    );
+
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-needle", "tool": "grep", "arguments": r#"{"pattern":"needle"}"#},
+                    {"id": "c-files", "tool": "grep", "arguments": r#"{"pattern":"--files"}"#},
+                    {"id": "c-e", "tool": "grep", "arguments": r#"{"pattern":"-e"}"#},
+                    {"id": "c-pre", "tool": "grep", "arguments": r#"{"pattern":"--pre=sh"}"#}
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let config_str = config.to_string_lossy().into_owned();
+    let run = run_script_with_env(
+        &root,
+        "ripgreprc",
+        RepoRef {
+            dir: &repo_dir,
+            base: &base,
+            head: &base,
+        },
+        &script,
+        None,
+        None,
+        &[("RIPGREP_CONFIG_PATH", &config_str)],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert!(
+        !marker.exists(),
+        "RIPGREP_CONFIG_PATH --pre preprocessor executed"
+    );
+    let results = run.tool_results();
+    assert_eq!(results.len(), 4, "{results:?}");
+
+    let needle = by_call(&results, "c-needle");
+    assert_eq!(needle["status"], "ok", "{needle}");
+    assert_eq!(
+        needle["result"].as_str().unwrap(),
+        "src/a.txt:1: needle --pre=sh"
+    );
+    let files = by_call(&results, "c-files");
+    assert_eq!(files["status"], "ok", "{files}");
+    assert_eq!(files["result"].as_str().unwrap(), "src/a.txt:2: --files");
+    let e = by_call(&results, "c-e");
+    assert_eq!(e["status"], "ok", "{e}");
+    assert_eq!(e["result"].as_str().unwrap(), "src/a.txt:3: -e");
+    let pre = by_call(&results, "c-pre");
+    assert_eq!(pre["status"], "ok", "{pre}");
+    assert!(
+        pre["result"]
+            .as_str()
+            .unwrap()
+            .contains("src/a.txt:4: --pre=sh"),
+        "{pre}"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn grep_resolves_rg_outside_the_repo_and_reports_missing_rg() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let base = commit(&repo_dir, &[("src/a.txt", Some("needle\n"))], "seed");
+    let marker = root.join("planted-rg-ran");
+    let body = format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display());
+    executable_script(&repo_dir.join("rg"), &body);
+    executable_script(&repo_dir.join("bin/rg"), &body);
+
+    let script = json!({
+        "turns": [
+            {"tool_calls": [
+                {"id": "c-grep", "tool": "grep", "arguments": r#"{"pattern":"needle"}"#}
+            ]},
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let no_shell = "version: 1\nplugins:\n  tools:\n    disable: [shell]\n";
+
+    // Missing rg: PATH has git (so the repo opens) but no rg anywhere.
+    let safe_bin = root.join("safe-bin");
+    fs::create_dir_all(&safe_bin).unwrap();
+    let real_git = find_on_path("git");
+    std::os::unix::fs::symlink(&real_git, safe_bin.join("git")).unwrap();
+    let safe_path = safe_bin.to_string_lossy().into_owned();
+    let missing = run_script_with_env(
+        &root,
+        "missing-rg",
+        RepoRef {
+            dir: &repo_dir,
+            base: &base,
+            head: &base,
+        },
+        &script,
+        Some(no_shell),
+        None,
+        &[("PATH", &safe_path)],
+    );
+    assert_eq!(missing.code(), Some(0), "{}", missing.stderr());
+    let missing_results = missing.tool_results();
+    let result = by_call(&missing_results, "c-grep");
+    assert_eq!(result["status"], "error", "{result}");
+    let text = result["result"].as_str().unwrap();
+    assert!(text.contains("ripgrep"), "{text}");
+    assert!(text.contains("not installed"), "{text}");
+    assert!(
+        !marker.exists(),
+        "repo-planted rg executed without system rg"
+    );
+
+    // Repo-planted rg dirs come first on PATH, before the real git/rg directories.
+    let real_rg = find_on_path("rg");
+    let planted_path = format!(
+        "{}:{}:{}:{}",
+        repo_dir.display(),
+        repo_dir.join("bin").display(),
+        real_git.parent().unwrap().display(),
+        real_rg.parent().unwrap().display(),
+    );
+    let planted = run_script_with_env(
+        &root,
+        "planted-rg",
+        RepoRef {
+            dir: &repo_dir,
+            base: &base,
+            head: &base,
+        },
+        &script,
+        Some(no_shell),
+        None,
+        &[("PATH", &planted_path)],
+    );
+    assert_eq!(planted.code(), Some(0), "{}", planted.stderr());
+    let planted_results = planted.tool_results();
+    let result = by_call(&planted_results, "c-grep");
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["result"].as_str().unwrap(), "src/a.txt:1: needle");
+    assert!(!marker.exists(), "repo-planted rg binary executed");
+}
+
+#[test]
+fn grep_redacts_secrets_in_content_paths_errors_and_at_byte_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let secret = "sk-grep-secret-value-89";
+    let secret_file = format!("src/{secret}.txt");
+    let base = commit(
+        &repo_dir,
+        &[
+            (
+                "src/app.txt",
+                Some(&format!("prefix {secret} tail\nneedle\n")),
+            ),
+            (&secret_file, Some("needle in path\n")),
+        ],
+        "seed",
+    );
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-content", "tool": "grep", "arguments": r#"{"pattern":"prefix"}"#},
+                    {"id": "c-path", "tool": "grep", "arguments": r#"{"pattern":"needle"}"#},
+                    {"id": "c-error", "tool": "grep", "arguments": format!(r#"{{"pattern":"[{}"}}"#, secret)}
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run = run_script_with_env(
+        &root,
+        "secret-redaction",
+        RepoRef {
+            dir: &repo_dir,
+            base: &base,
+            head: &base,
+        },
+        &script,
+        None,
+        None,
+        &[("OPENCODE_API_KEY", secret)],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let results = run.tool_results();
+    assert_eq!(results.len(), 3, "{results:?}");
+
+    let content = by_call(&results, "c-content");
+    assert_eq!(content["status"], "ok", "{content}");
+    assert_eq!(
+        content["result"].as_str().unwrap(),
+        "src/app.txt:1: prefix [REDACTED] tail"
+    );
+    let path = by_call(&results, "c-path");
+    assert_eq!(path["status"], "ok", "{path}");
+    assert!(
+        path["result"].as_str().unwrap().contains("[REDACTED]"),
+        "{path}"
+    );
+    let error = by_call(&results, "c-error");
+    assert_eq!(error["status"], "error", "{error}");
+    assert!(
+        error["result"].as_str().unwrap().contains("[REDACTED]"),
+        "{error}"
+    );
+    let serialized = format!("{:?}", run.events);
+    assert!(
+        !serialized.contains(secret),
+        "secret leaked in events: {serialized}"
+    );
+    assert!(!run.stderr().contains(secret), "secret leaked in stderr");
+
+    // A small output bound cuts the secret path mid-secret; lookahead redaction must not leak
+    // any prefix of the held secret into the result, events, or stderr.
+    let small_script = json!({
+        "turns": [
+            {"tool_calls": [
+                {"id": "c-cap", "tool": "grep", "arguments": r#"{"pattern":"needle"}"#}
+            ]},
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let capped = run_script_with_env(
+        &root,
+        "secret-cap",
+        RepoRef {
+            dir: &repo_dir,
+            base: &base,
+            head: &base,
+        },
+        &small_script,
+        Some("version: 1\nsettings:\n  output-bounds:\n    grep: 12\n"),
+        None,
+        &[("OPENCODE_API_KEY", secret)],
+    );
+    assert_eq!(capped.code(), Some(0), "{}", capped.stderr());
+    let capped_results = capped.tool_results();
+    let result = by_call(&capped_results, "c-cap");
+    let result_text = result["result"].as_str().unwrap();
+    assert!(
+        !result_text.contains(&secret[..8]),
+        "secret prefix leaked at byte cap: {result_text}"
+    );
+    let serialized = format!("{:?}", capped.events);
+    assert!(!serialized.contains(&secret[..8]), "{serialized}");
+    assert!(!capped.stderr().contains(&secret[..8]));
+}
+
+#[test]
+fn grep_blocks_symlink_escapes_and_path_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let outside_file = root.join("outside.txt");
+    fs::write(&outside_file, "OUTSIDE_SECRET_NEEDLE\n").unwrap();
+    let outside_dir = root.join("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("leak.txt"), "OUTSIDE_SECRET_NEEDLE\n").unwrap();
+    std::os::unix::fs::symlink(&outside_file, repo_dir.join("escape.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, repo_dir.join("escape-dir")).unwrap();
+    let base = commit(&repo_dir, &[("src/a.txt", Some("inside needle\n"))], "seed");
+    fs::write(repo_dir.join("untracked.txt"), "OUTSIDE_SECRET_NEEDLE\n").unwrap();
+
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-escape", "tool": "grep", "arguments": r#"{"pattern":"OUTSIDE_SECRET_NEEDLE"}"#},
+                    {"id": "c-escape-path", "tool": "grep", "arguments": r#"{"pattern":"OUTSIDE_SECRET_NEEDLE","path":"escape.txt"}"#},
+                    {"id": "c-traversal", "tool": "grep", "arguments": r#"{"pattern":"x","path":"../outside.txt"}"#},
+                    {"id": "c-abs", "tool": "grep", "arguments": r#"{"pattern":"x","path":"/etc/passwd"}"#},
+                    {"id": "c-git", "tool": "grep", "arguments": r#"{"pattern":"x","path":".git/config"}"#},
+                    {"id": "c-inside", "tool": "grep", "arguments": r#"{"pattern":"inside"}"#}
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run = run_script(
+        &root,
+        "symlink-traversal",
+        RepoRef {
+            dir: &repo_dir,
+            base: &base,
+            head: &base,
+        },
+        &script,
+        None,
+        None,
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let results = run.tool_results();
+    assert_eq!(results.len(), 6, "{results:?}");
+    for id in ["c-escape", "c-escape-path"] {
+        let result = by_call(&results, id);
+        assert_eq!(result["status"], "ok", "{id}: {result}");
+        let text = result["result"].as_str().unwrap();
+        assert!(!text.contains("OUTSIDE_SECRET_NEEDLE"), "{id}: {text}");
+        assert_eq!(text, "no matches found", "{id}: {text}");
+    }
+    for id in ["c-traversal", "c-abs", "c-git"] {
+        let result = by_call(&results, id);
+        assert_eq!(result["status"], "error", "{id}: {result}");
+    }
+    let inside = by_call(&results, "c-inside");
+    assert_eq!(inside["status"], "ok", "{inside}");
+    assert_eq!(
+        inside["result"].as_str().unwrap(),
+        "src/a.txt:1: inside needle"
     );
 }

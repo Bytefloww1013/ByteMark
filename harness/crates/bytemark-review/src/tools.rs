@@ -5,7 +5,10 @@
 //! FF-0003-1 assertion and runtime registration read this single table. The named test
 //! `tools::ff_0003_1_built_in_tools_declare_no_write_exec_or_net` checks that every registered
 //! built-in tool's live manifest matches its table row and that a fixture built-in tool declaring
-//! `Effect::Write` fails `Host::load` with `LoadError::ForbiddenEffect`.
+//! `Effect::Write` fails `Host::load` with `LoadError::ForbiddenEffect`. The built-in `grep`
+//! tool's hardened ripgrep capability is a kernel-owned `ToolCtx` search handle (only injected for
+//! built-in `grep`, checked in `review-kernel/tests/host.rs`), not an effect; `grep` declares no
+//! effects.
 
 use plugin_api::{Effect, Form, Tool};
 use review_kernel::{PluginSlot, Registered};
@@ -158,6 +161,10 @@ fn ff_0003_1_built_in_tools_declare_no_write_exec_or_net() {
     }
 
     // (a) Every registered built-in tool's live manifest matches its table row.
+    assert!(
+        plugin_grep::EFFECTS.is_empty(),
+        "FF-0003-1: `grep`'s kernel-owned search handle must not declare an effect"
+    );
     let registered = built_in_tools();
     assert_eq!(
         registered.len(),

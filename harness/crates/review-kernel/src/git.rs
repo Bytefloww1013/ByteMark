@@ -152,6 +152,8 @@ impl From<GitError> for ReadError {
 #[derive(Clone, Debug)]
 pub struct Git {
     git_dir: PathBuf,
+    /// The canonical directory passed to [`Git::open`]: the work tree or bare repository root.
+    root: PathBuf,
     /// The git program: an absolute path that [`find_git`] chose.
     program: PathBuf,
     /// The `PATH` that git gets: the harness's absolute entries outside the repository.
@@ -184,9 +186,15 @@ impl Git {
             .ok_or_else(|| GitError::new("git cannot open the directory as a repository"))?;
         Ok(Git {
             git_dir,
+            root: dir,
             program,
             path_env,
         })
+    }
+
+    /// The canonical checkout root outside which helper binaries must be resolved.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     /// A git command on this repository, with the allowlisted environment and fixed config.
@@ -906,6 +914,11 @@ impl Repo {
         &self.head
     }
 
+    /// The canonical repository root outside which helper binaries must be resolved.
+    pub(crate) fn checkout_root(&self) -> &Path {
+        self.git.root()
+    }
+
     /// Reads a repo file at the base commit. Profiles, prompts and repo plugins load through
     /// this method, so they always come from the base commit.
     pub fn read_base_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, ReadError> {
@@ -1265,6 +1278,18 @@ fn resolve_outside(path: &Path, repo: &Path) -> Option<PathBuf> {
 /// at a time and are rejected if any component or intermediate symlink target enters `repo`,
 /// fails to resolve, or loops.
 fn find_git(path_env: Option<&OsStr>, repo: &Path) -> Option<(PathBuf, OsString)> {
+    find_program("git", path_env, repo)
+}
+
+/// Finds an executable program once: the first executable `name` in an absolute `PATH` directory
+/// outside `repo`, resolving both directories and candidates one component at a time so a
+/// repository cannot plant or redirect the program. Returns the resolved path and the sanitized
+/// `PATH` holding only the resolved directories outside the repository.
+pub(crate) fn find_program(
+    name: &str,
+    path_env: Option<&OsStr>,
+    repo: &Path,
+) -> Option<(PathBuf, OsString)> {
     let repo = std::fs::canonicalize(repo).ok()?;
     let dirs: Vec<PathBuf> = std::env::split_paths(path_env?)
         .filter_map(|dir| resolve_outside(&dir, &repo))
@@ -1272,7 +1297,7 @@ fn find_git(path_env: Option<&OsStr>, repo: &Path) -> Option<(PathBuf, OsString)
         .collect();
     let program = dirs
         .iter()
-        .map(|dir| dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
+        .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
         .filter_map(|path| resolve_outside(&path, &repo))
         .find(|path| is_executable_file(path))?;
     let path_env = std::env::join_paths(&dirs).ok()?;
@@ -2038,6 +2063,33 @@ mod tests {
         assert_eq!(passed, [not_executable, link_dir, root.join("good")]);
         assert!(find_git(None, &repo).is_none());
         assert!(find_git(Some(OsStr::new(".:")), &repo).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_program_resolution_skips_repo_planted_binaries_and_reports_missing_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let repo_bin = repo.join("bin");
+        let safe_bin = root.join("safe-bin");
+        for dir in [&repo, &repo_bin, &safe_bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for path in [repo.join("rg"), repo_bin.join("rg"), safe_bin.join("rg")] {
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path =
+            std::env::join_paths([Path::new(""), Path::new("."), &repo, &repo_bin, &safe_bin])
+                .unwrap();
+        let (found, path_env) = find_program("rg", Some(&path), &repo).unwrap();
+        assert_eq!(found, safe_bin.join("rg"));
+        let passed: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
+        assert_eq!(passed, [safe_bin]);
+        assert!(find_program("rg-not-installed", Some(&path), &repo).is_none());
+        assert!(find_program("rg", None, &repo).is_none());
     }
 
     #[test]
