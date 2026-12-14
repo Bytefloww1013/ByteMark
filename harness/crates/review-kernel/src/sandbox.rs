@@ -268,6 +268,8 @@ pub struct SandboxConfig {
     probe_timeout: Duration,
     staging_parent: Option<PathBuf>,
     protected_scan_limit: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    ipc_paths: Option<Vec<PathBuf>>,
 }
 
 impl SandboxConfig {
@@ -292,6 +294,8 @@ impl SandboxConfig {
             probe_timeout: PROBE_TIMEOUT,
             staging_parent: None,
             protected_scan_limit: DEFAULT_PROTECTED_SCAN_ENTRIES,
+            #[cfg(any(test, feature = "test-support"))]
+            ipc_paths: None,
         }
     }
 
@@ -358,6 +362,14 @@ impl SandboxConfig {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_protected_scan_limit(mut self, limit: usize) -> Self {
         self.protected_scan_limit = limit;
+        self
+    }
+
+    /// Overrides host IPC paths in tests so host-specific directories (such as systemd
+    /// `/run/user/<uid>/systemd/inaccessible/dir`) do not mask specific link-detection checks.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_ipc_paths(mut self, paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
+        self.ipc_paths = Some(paths.into_iter().map(Into::into).collect());
         self
     }
 }
@@ -465,6 +477,18 @@ impl Sandbox {
 
         let mut private_paths = config.harness_private_paths;
         private_paths.push(staging_path.clone());
+        #[cfg(any(test, feature = "test-support"))]
+        let protected = match config.ipc_paths.as_deref() {
+            Some(ipc_paths) => protected_paths_with_ipc(
+                &host_env,
+                &checkout,
+                Some(&layout),
+                &private_paths,
+                ipc_paths,
+            ),
+            None => protected_paths(&host_env, &checkout, Some(&layout), &private_paths),
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
         let protected = protected_paths(&host_env, &checkout, Some(&layout), &private_paths);
 
         check_workspace_holds_no_protected_path(&checkout, &protected, Some(&layout))?;
@@ -958,10 +982,21 @@ pub fn protected_paths<V: AsRef<OsStr>>(
     layout: Option<&GitLayout>,
     harness_private_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
+    let default_ipc: Vec<PathBuf> = HOST_IPC_PATHS.iter().map(PathBuf::from).collect();
+    protected_paths_with_ipc(env, checkout, layout, harness_private_paths, &default_ipc)
+}
+
+fn protected_paths_with_ipc<V: AsRef<OsStr>>(
+    env: &BTreeMap<String, V>,
+    checkout: &Path,
+    layout: Option<&GitLayout>,
+    harness_private_paths: &[PathBuf],
+    ipc_paths: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut raw: Vec<PathBuf> = Vec::new();
     raw.push(checkout.to_path_buf());
-    for ipc in HOST_IPC_PATHS {
-        raw.push(PathBuf::from(ipc));
+    for ipc in ipc_paths {
+        raw.push(ipc.clone());
     }
     for key in ["RUNNER_TEMP", "HOME"]
         .into_iter()
@@ -2046,10 +2081,14 @@ fn copy_git_metadata(
     Ok(())
 }
 
+/// Maximum raw byte size accepted when snapshotting `.git/config` for allowlisted key extraction.
+#[cfg(unix)]
+const MAX_GIT_CONFIG_SNAPSHOT_BYTES: u64 = 256 * 1024;
+
 /// Verifies `config_src` with `O_NOFOLLOW | O_NONBLOCK`, confirms it does not alias any
-/// independently protected file, copies bytes from that open descriptor into a private temporary
-/// snapshot outside the staged workspace, and extracts allowlisted Git config keys from the
-/// snapshot.
+/// independently protected file, copies up to [`MAX_GIT_CONFIG_SNAPSHOT_BYTES`] from that open
+/// descriptor into a private temporary snapshot outside the staged workspace, and extracts
+/// allowlisted Git config keys from the snapshot.
 #[cfg(unix)]
 fn copy_allowed_git_config(
     config_src: &Path,
@@ -2057,6 +2096,7 @@ fn copy_allowed_git_config(
     git: &HardenedGit,
     ctx: &mut CopyContext<'_>,
 ) -> Result<(), SetupError> {
+    use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -2099,6 +2139,12 @@ fn copy_allowed_git_config(
             config_src.display()
         )));
     }
+    if meta.len() > MAX_GIT_CONFIG_SNAPSHOT_BYTES {
+        return Err(SetupError::workspace_copy(format!(
+            "git config '{}' exceeds the {MAX_GIT_CONFIG_SNAPSHOT_BYTES}-byte snapshot limit",
+            config_src.display()
+        )));
+    }
 
     let mut snapshot = tempfile::Builder::new()
         .prefix("git-config-snapshot-")
@@ -2106,9 +2152,30 @@ fn copy_allowed_git_config(
         .map_err(|err| {
             SetupError::workspace_copy(format!("cannot create git config snapshot: {err}"))
         })?;
-    io::copy(&mut src_file, snapshot.as_file_mut()).map_err(|err| {
-        SetupError::workspace_copy(format!("could not copy '{}': {err}", config_src.display()))
-    })?;
+    let mut copied: u64 = 0;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        budget_left(ctx.deadline)?;
+        let n = src_file.read(&mut buf).map_err(|err| {
+            SetupError::workspace_copy(format!("could not read '{}': {err}", config_src.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > MAX_GIT_CONFIG_SNAPSHOT_BYTES {
+            return Err(SetupError::workspace_copy(format!(
+                "git config '{}' exceeds the {MAX_GIT_CONFIG_SNAPSHOT_BYTES}-byte snapshot limit",
+                config_src.display()
+            )));
+        }
+        snapshot.as_file_mut().write_all(&buf[..n]).map_err(|err| {
+            SetupError::workspace_copy(format!(
+                "could not write git config snapshot for '{}': {err}",
+                config_src.display()
+            ))
+        })?;
+    }
     snapshot.as_file_mut().flush().map_err(|err| {
         SetupError::workspace_copy(format!("could not flush git config snapshot: {err}"))
     })?;

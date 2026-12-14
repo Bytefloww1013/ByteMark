@@ -1662,10 +1662,14 @@ fn sandbox_copy_fails_closed_when_protected_scan_hits_entry_cap() {
     fs::write(&hook_file, "HOOK_SECRET_MARKER").unwrap();
     fs::hard_link(&hook_file, repo.join("linked-hook.txt")).unwrap();
 
+    let ipc_dir = root.join("ipc");
+    fs::create_dir_all(&ipc_dir).unwrap();
+
     let err = Sandbox::setup(
         SandboxConfig::new(&repo, NO_CREDENTIALS)
             .with_bwrap_path(&fake_bwrap)
             .with_host_env(env)
+            .with_ipc_paths([&ipc_dir])
             .with_staging_parent(&staging_parent)
             .with_protected_scan_limit(4),
     )
@@ -1704,6 +1708,8 @@ fn sandbox_copy_fails_closed_when_protected_dir_is_unreadable() {
 
     let staging_parent = root.join("staging-root");
     fs::create_dir_all(&staging_parent).unwrap();
+    let ipc_dir = root.join("ipc");
+    fs::create_dir_all(&ipc_dir).unwrap();
 
     // Case A: `.git/hooks` is unreadable (`0o000`), and a hook file is hard-linked into the tree.
     {
@@ -1727,10 +1733,16 @@ fn sandbox_copy_fails_closed_when_protected_dir_is_unreadable() {
             SandboxConfig::new(&repo, NO_CREDENTIALS)
                 .with_bwrap_path(&fake_bwrap)
                 .with_host_env(env.clone())
+                .with_ipc_paths([&ipc_dir])
                 .with_staging_parent(&staging_parent),
         )
         .expect_err("unreadable .git/hooks must fail closed");
         assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+        assert!(
+            err.message.contains("cannot scan protected directory")
+                && err.message.contains("hooks"),
+            "error must cite unreadable .git/hooks rather than unrelated host path: {err}"
+        );
         let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
         assert!(
             leftover.is_empty(),
@@ -1760,10 +1772,16 @@ fn sandbox_copy_fails_closed_when_protected_dir_is_unreadable() {
             SandboxConfig::new(&repo, NO_CREDENTIALS)
                 .with_bwrap_path(&fake_bwrap)
                 .with_host_env(env)
+                .with_ipc_paths([&ipc_dir])
                 .with_staging_parent(&staging_parent),
         )
         .expect_err("unreadable protected HOME subdir must fail closed");
         assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+        assert!(
+            err.message.contains("cannot scan protected directory")
+                && err.message.contains("locked"),
+            "error must cite unreadable HOME/locked dir rather than unrelated host path: {err}"
+        );
         let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
         assert!(
             leftover.is_empty(),
@@ -1788,6 +1806,8 @@ fn sandbox_copy_protects_non_selected_common_dir_index_in_linked_worktree() {
 
     let staging_parent = root.join("staging-root");
     fs::create_dir_all(&staging_parent).unwrap();
+    let ipc_dir = root.join("ipc");
+    fs::create_dir_all(&ipc_dir).unwrap();
 
     let main_repo = root.join("main-repo");
     init(&main_repo);
@@ -1809,15 +1829,20 @@ fn sandbox_copy_protects_non_selected_common_dir_index_in_linked_worktree() {
     let common_index = main_repo.join(".git/index");
     assert!(common_index.is_file(), "main checkout must have .git/index");
 
-    // Control: the clean linked worktree sets up without error.
+    // Control: a benign multiply-linked file inside the linked worktree exercises the full
+    // protected-directory inode scan and must still set up cleanly.
+    let benign_peer = root.join("benign-unprotected-peer.txt");
+    fs::write(&benign_peer, "benign\n").unwrap();
+    fs::hard_link(&benign_peer, wt_repo.join("benign-hardlink.txt")).unwrap();
     {
         let sandbox = Sandbox::setup(
             SandboxConfig::new(&wt_repo, NO_CREDENTIALS)
                 .with_bwrap_path(&fake_bwrap)
                 .with_host_env(env.clone())
+                .with_ipc_paths([&ipc_dir])
                 .with_staging_parent(&staging_parent),
         )
-        .expect("clean linked worktree must set up");
+        .expect("linked worktree with benign multiply-linked file must set up");
         drop(sandbox);
     }
 
@@ -1827,10 +1852,16 @@ fn sandbox_copy_protects_non_selected_common_dir_index_in_linked_worktree() {
         SandboxConfig::new(&wt_repo, NO_CREDENTIALS)
             .with_bwrap_path(&fake_bwrap)
             .with_host_env(env)
+            .with_ipc_paths([&ipc_dir])
             .with_staging_parent(&staging_parent),
     )
     .expect_err("hard link to non-selected common_dir/index must be refused");
     assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+    assert!(
+        err.message.contains("linked-main-index")
+            && err.message.contains("is linked to a protected file"),
+        "error must identify the non-selected index hard link: {err}"
+    );
     let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
     assert!(
         leftover.is_empty(),
@@ -1840,7 +1871,8 @@ fn sandbox_copy_protects_non_selected_common_dir_index_in_linked_worktree() {
 
 /// Issue #85 (finding 3): `.git/config` must be checked against independently protected paths
 /// (explicit symlinked operator inputs and protected git/HOME directories) before extracting
-/// allowlisted keys from a verified snapshot.
+/// allowlisted keys from a verified snapshot, while benign multiply-linked configs still succeed
+/// and oversized config snapshots are rejected cleanly.
 #[test]
 fn sandbox_copy_refuses_hard_linked_git_config_to_protected_input() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1854,6 +1886,36 @@ fn sandbox_copy_refuses_hard_linked_git_config_to_protected_input() {
 
     let staging_parent = root.join("staging-root");
     fs::create_dir_all(&staging_parent).unwrap();
+    let ipc_dir = root.join("ipc");
+    fs::create_dir_all(&ipc_dir).unwrap();
+
+    // Control: `.git/config` hard-linked to an unprotected peer file triggers the lazy scan and
+    // must still succeed with deterministic IPC roots.
+    {
+        let repo = root.join("repo-config-benign-hl");
+        init(&repo);
+        commit(&repo, &[("a.txt", Some("benign\n"))], "init");
+
+        let benign_config = root.join("benign-config-peer.ini");
+        fs::write(
+            &benign_config,
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[extensions]\n\tfixture = BENIGN_MARKER\n",
+        )
+        .unwrap();
+        let dot_git_config = repo.join(".git/config");
+        fs::remove_file(&dot_git_config).unwrap();
+        fs::hard_link(&benign_config, &dot_git_config).unwrap();
+
+        let sandbox = Sandbox::setup(
+            SandboxConfig::new(&repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env.clone())
+                .with_ipc_paths([&ipc_dir])
+                .with_staging_parent(&staging_parent),
+        )
+        .expect("benign multiply-linked .git/config must set up");
+        drop(sandbox);
+    }
 
     // Case A: symlinked protected operator input points to a synthetic Git-format file
     // hard-linked as `.git/config` with an allowlisted key (`extensions.fixture`).
@@ -1879,11 +1941,16 @@ fn sandbox_copy_refuses_hard_linked_git_config_to_protected_input() {
             SandboxConfig::new(&repo, NO_CREDENTIALS)
                 .with_bwrap_path(&fake_bwrap)
                 .with_host_env(env.clone())
+                .with_ipc_paths([&ipc_dir])
                 .with_harness_private_paths([symlinked_input])
                 .with_staging_parent(&staging_parent),
         )
         .expect_err(".git/config hard-linked to symlinked protected input must be refused");
         assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+        assert!(
+            err.message.contains("config") && err.message.contains("is linked to a protected file"),
+            "error must cite the hard-linked git config: {err}"
+        );
         let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
         assert!(
             leftover.is_empty(),
@@ -1913,15 +1980,73 @@ fn sandbox_copy_refuses_hard_linked_git_config_to_protected_input() {
         let err = Sandbox::setup(
             SandboxConfig::new(&repo, NO_CREDENTIALS)
                 .with_bwrap_path(&fake_bwrap)
-                .with_host_env(env)
+                .with_host_env(env.clone())
+                .with_ipc_paths([&ipc_dir])
                 .with_staging_parent(&staging_parent),
         )
         .expect_err(".git/config hard-linked to .git/hooks file must be refused");
         assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+        assert!(
+            err.message.contains("config") && err.message.contains("is linked to a protected file"),
+            "error must cite the hard-linked git config: {err}"
+        );
         let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
         assert!(
             leftover.is_empty(),
             "staging dir must be empty after hook-config refusal"
+        );
+    }
+
+    // Case C: comment-heavy `.git/config` at the 256 KiB snapshot limit succeeds, and 1 byte over
+    // the limit fails closed with staging cleanup.
+    {
+        const LIMIT: usize = 256 * 1024;
+        let repo = root.join("repo-config-size-limit");
+        init(&repo);
+        commit(&repo, &[("a.txt", Some("benign\n"))], "init");
+
+        let header = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n# ";
+        let mut at_limit = String::with_capacity(LIMIT);
+        at_limit.push_str(header);
+        while at_limit.len() + 1 < LIMIT {
+            at_limit.push('c');
+        }
+        at_limit.push('\n');
+        assert_eq!(at_limit.len(), LIMIT);
+
+        let dot_git_config = repo.join(".git/config");
+        fs::write(&dot_git_config, &at_limit).unwrap();
+        let sandbox = Sandbox::setup(
+            SandboxConfig::new(&repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env.clone())
+                .with_ipc_paths([&ipc_dir])
+                .with_staging_parent(&staging_parent),
+        )
+        .expect("256 KiB comment-heavy .git/config must set up");
+        drop(sandbox);
+
+        let mut over_limit = at_limit;
+        over_limit.push('x');
+        assert_eq!(over_limit.len(), LIMIT + 1);
+        fs::write(&dot_git_config, &over_limit).unwrap();
+        let err = Sandbox::setup(
+            SandboxConfig::new(&repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env)
+                .with_ipc_paths([&ipc_dir])
+                .with_staging_parent(&staging_parent),
+        )
+        .expect_err("256 KiB + 1 .git/config must be rejected before parsing");
+        assert_eq!(err.kind, SetupFailureKind::WorkspaceCopy, "{err}");
+        assert!(
+            err.message.contains("snapshot limit"),
+            "error must report snapshot limit: {err}"
+        );
+        let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
+        assert!(
+            leftover.is_empty(),
+            "staging dir must be empty after oversized config rejection"
         );
     }
 }
