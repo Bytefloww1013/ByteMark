@@ -13,6 +13,8 @@ mod bus;
 pub mod config;
 pub mod git;
 pub mod github;
+#[cfg(any(test, feature = "github-fixture"))]
+mod github_fixture;
 pub mod http;
 pub mod sandbox;
 mod secrets;
@@ -47,6 +49,8 @@ use bus::Bus;
 pub use bus::{log_warning, log_warning_to, panic_message};
 pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
 pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrConfig, GitHubPrHandle, GitHubRepo};
+#[cfg(any(test, feature = "github-fixture"))]
+pub use github_fixture::GitHubPrFixture;
 pub use http::KernelHttpTransport;
 pub use sandbox::{Sandbox, SandboxConfig, SetupError, SetupFailureKind};
 pub use secrets::{BoundedRedactedText, REDACTED, Secrets, StreamEnd, bound_text, clean_text};
@@ -457,11 +461,28 @@ pub const IN_DIFF_MAX_BYTES: u64 = 1024 * 1024;
 enum GitHubPrSource {
     /// Live origin-bound handle built from [`Host::secrets`] on every review run.
     Live(GitHubPrConfig),
-    /// Caller-supplied reader override (for tests and recorded fixtures).
-    Reader(Arc<dyn GitHubPrReader>),
+    /// Inert recorded data for the binary's `--github-fixture` test mode. It holds no credential
+    /// and no caller-supplied reader.
+    #[cfg(any(test, feature = "github-fixture"))]
+    Fixture(Arc<GitHubPrFixture>),
 }
 
 /// The loaded plugins and the secret values that the kernel holds.
+///
+/// A caller cannot supply an arbitrary [`GitHubPrReader`]. The host either builds a live handle
+/// from its own [`Secrets`] store or serves inert recorded fixture data in a test build, so a
+/// reader that carries one review's credential cannot be reused in another:
+///
+/// ```compile_fail,E0599
+/// use std::sync::Arc;
+///
+/// use plugin_api::GitHubPrReader;
+/// use review_kernel::Host;
+///
+/// fn reuse_reader(host: Host, reader: Arc<dyn GitHubPrReader>) -> Host {
+///     host.with_github_pr_reader(reader)
+/// }
+/// ```
 pub struct Host {
     providers: Vec<LoadedProvider>,
     catalog_rows: Vec<CatalogRow>,
@@ -849,11 +870,14 @@ impl Host {
         self
     }
 
-    /// Overrides the GitHub PR reader handed to tools and context packs (for tests and recorded
-    /// fixtures). Live GitHub API access uses [`Host::with_github_pr`], which builds its handle
-    /// from the host's own [`Secrets`] store when the review starts.
-    pub fn with_github_pr_reader(mut self, github_pr: Arc<dyn GitHubPrReader>) -> Self {
-        self.github_pr = Some(GitHubPrSource::Reader(github_pr));
+    /// Serves recorded GitHub PR data to tools and context packs during a review (for the
+    /// binary's `--github-fixture` test mode). The fixture holds no credential, secret store or
+    /// caller-supplied reader, so it cannot carry an authenticated reader from another review.
+    /// Live GitHub API access uses [`Host::with_github_pr`], which builds its handle from the
+    /// host's own [`Secrets`] store when the review starts.
+    #[cfg(any(test, feature = "github-fixture"))]
+    pub fn with_github_pr_fixture(mut self, fixture: GitHubPrFixture) -> Self {
+        self.github_pr = Some(GitHubPrSource::Fixture(Arc::new(fixture)));
         self
     }
 
@@ -864,7 +888,8 @@ impl Host {
             GitHubPrSource::Live(config) => {
                 Some(Arc::new(GitHubPrHandle::new(config, &self.secrets)) as Arc<dyn GitHubPrReader>)
             }
-            GitHubPrSource::Reader(reader) => Some(Arc::clone(reader)),
+            #[cfg(any(test, feature = "github-fixture"))]
+            GitHubPrSource::Fixture(fixture) => Some(github_fixture::reader(Arc::clone(fixture))),
         }
     }
 

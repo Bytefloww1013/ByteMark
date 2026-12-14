@@ -567,7 +567,7 @@ fn has_github_context(args: &Args) -> bool {
 fn attach_github_pr(host: Host, args: &Args, reviewed_head: Option<&str>) -> Result<Host, String> {
     #[cfg(feature = "test-provider")]
     if let Some(dir) = &args.fake.github_fixture {
-        return Ok(host.with_github_pr_reader(github_fixture::FixtureGitHubPr::open(dir)?));
+        return Ok(host.with_github_pr_fixture(github_fixture::load(dir)?));
     }
     let Some(gh) = &args.github else {
         return Ok(host);
@@ -1949,7 +1949,7 @@ mod pr_context_prompt_tests {
 
         let fx_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/github-pr/tests/fixtures");
-        let gh = github_fixture::FixtureGitHubPr::open(&fx_dir).unwrap();
+        let gh = github_fixture::load(&fx_dir).unwrap();
 
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let mut registry = tools::built_in_tools();
@@ -1976,7 +1976,7 @@ mod pr_context_prompt_tests {
         let host = Host::load(registry)
             .unwrap()
             .with_repo(&repo, RepoConfigSource::Base)
-            .with_github_pr_reader(gh);
+            .with_github_pr_fixture(gh);
         host.review("capture", &Request::default(), &root.join("out"))
             .unwrap();
 

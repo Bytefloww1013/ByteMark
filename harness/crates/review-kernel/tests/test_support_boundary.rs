@@ -4,6 +4,10 @@
 //! in-process FF-0003-11 case. Cargo never builds a dev-dependency's features into a default
 //! build, and CI checks the binary's feature tree for `test-support`. A release build of the
 //! binary has no route around the commit that `Operator::read_repo` selects.
+//!
+//! The recorded GitHub PR fixture follows the same boundary: it exists under `cfg(test)` or the
+//! kernel's `github-fixture` feature, which only `test-support` and the binary's `test-provider`
+//! mode turn on. The host exposes no caller-supplied `GitHubPrReader` override.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -105,5 +109,36 @@ fn only_a_dev_dependency_turns_on_test_support() {
     assert!(
         offenders.is_empty(),
         "these manifest sections name test-support: {offenders:?}"
+    );
+}
+
+#[test]
+fn github_fixture_is_gated_and_no_reader_override_exists() {
+    let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    let source = fs::read_to_string(kernel.join("src/lib.rs")).unwrap();
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    let at = lines
+        .iter()
+        .position(|line| *line == "mod github_fixture;")
+        .expect("review-kernel declares the github_fixture module");
+    let attributes: Vec<&str> = lines[..at]
+        .iter()
+        .rev()
+        .take_while(|line| line.starts_with("#[") || line.starts_with("///"))
+        .copied()
+        .collect();
+    assert!(
+        attributes.contains(&r#"#[cfg(any(test, feature = "github-fixture"))]"#),
+        "github_fixture is not gated to the fixture feature: {attributes:?}"
+    );
+    assert!(
+        !source.contains("pub fn with_github_pr_reader("),
+        "Host must not expose a caller-supplied GitHubPrReader override"
+    );
+    assert!(
+        !source.contains("GitHubPrSource::Reader"),
+        "Host must not store a caller-supplied GitHubPrReader"
     );
 }
