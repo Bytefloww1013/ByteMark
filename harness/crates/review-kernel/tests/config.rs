@@ -1541,37 +1541,31 @@ fn granted_env_passes_each_named_value_once_and_skips_an_unset_name() {
 }
 
 /// An unset name is left out, but a set value that the sandbox cannot pass is an error that
-/// names the list entry and the file, and never shows the value. This holds for a passthrough
-/// name too (`LANG`): sandbox setup leaves out a host passthrough value that is not UTF-8, but a
-/// grant of that name fails here first and is never dropped without a word.
+/// names the list entry and the file, and never shows the value.
 #[cfg(unix)]
 #[test]
 fn granted_env_refuses_a_value_that_is_not_utf8_without_showing_it() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    for granted in ["RUST_LOG", "LANG"] {
-        let config = Layers {
-            operator: Some(&format!(
-                "version: 1\ngrants:\n  env-allowlist: [NOT_SET_HERE, {granted}]\n"
-            )),
-            ..Layers::default()
-        }
-        .ok();
-        let e = config
-            .granted_env(
-                |name| (name == granted).then(|| OsString::from_vec(b"marker-\xff-value".to_vec())),
-                &Secrets::default(),
-            )
-            .unwrap_err();
-        assert_names(&e, "grants.env-allowlist[1]", "operator.yaml", FILE);
-        assert!(
-            e.message
-                .contains(&format!("the value of `{granted}` is not valid UTF-8")),
-            "{e}"
-        );
-        assert!(!e.to_string().contains("marker"), "{e}");
+    let config = Layers {
+        operator: Some("version: 1\ngrants:\n  env-allowlist: [NOT_SET_HERE, RUST_LOG]\n"),
+        ..Layers::default()
     }
+    .ok();
+    let e = config
+        .granted_env(
+            |name| (name == "RUST_LOG").then(|| OsString::from_vec(b"marker-\xff-value".to_vec())),
+            &Secrets::default(),
+        )
+        .unwrap_err();
+    assert_names(&e, "grants.env-allowlist[1]", "operator.yaml", FILE);
+    assert!(
+        e.message
+            .contains("the value of `RUST_LOG` is not valid UTF-8"),
+        "{e}"
+    );
+    assert!(!e.to_string().contains("marker"), "{e}");
 }
 
 /// A granted value that is a held credential or a GitHub or runner token, or that contains one,

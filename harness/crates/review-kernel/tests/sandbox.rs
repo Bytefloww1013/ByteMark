@@ -247,10 +247,8 @@ fn host_env_names_cover_every_name_setup_uses() {
     }
 }
 
-/// A bound credential name never supplies a host value to the sandbox, even when it is a
-/// passthrough name (`CI`), the user name source or `PATH`. A grant of a bound name never gets
-/// this far: the config loader refuses it, as
-/// `a_grant_refuses_secret_and_token_names_and_warns_for_each_name` in `tests/config.rs` shows.
+/// A bound credential name never supplies a sandbox value, even when it is a passthrough name
+/// (`CI`), the user name source or `PATH`, or an operator `extra_env` grant.
 #[test]
 fn bound_credential_names_never_enter_the_shell_environment() {
     let host: BTreeMap<String, String> = [
@@ -263,12 +261,18 @@ fn bound_credential_names_never_enter_the_shell_environment() {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    let bound: Vec<String> = ["CI", "USER", "PATH"]
+    let bound: Vec<String> = ["CI", "USER", "PATH", "GRANTED"]
         .into_iter()
         .map(String::from)
         .collect();
-    let env = build_shell_env(&host, &runtime_mounts(&[]), &[], &bound);
+    let env = build_shell_env(
+        &host,
+        &runtime_mounts(&[]),
+        &[("GRANTED".into(), "granted-value".into())],
+        &bound,
+    );
     assert!(!env.contains_key("CI"), "{env:?}");
+    assert!(!env.contains_key("GRANTED"), "{env:?}");
     assert_eq!(env.get("USER").map(String::as_str), Some("login-name"));
     assert_eq!(
         env.get("PATH").map(String::as_str),
