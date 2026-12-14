@@ -30,7 +30,7 @@ class GraphError(Exception):
     """`cargo metadata` failed, or its output does not describe the harness workspace."""
 
 
-def load_metadata(manifest_path: Path) -> dict[str, Any]:
+def load_metadata(manifest_path: Path, *, locked: bool = False) -> dict[str, Any]:
     cmd = [
         "cargo",
         "metadata",
@@ -40,6 +40,8 @@ def load_metadata(manifest_path: Path) -> dict[str, Any]:
         "--manifest-path",
         str(manifest_path),
     ]
+    if locked:
+        cmd.append("--locked")
     try:
         proc = subprocess.run(cmd, capture_output=True, check=False)
     except OSError as exc:
@@ -139,9 +141,14 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parent.parent / "Cargo.toml",
         help="the workspace Cargo.toml (default: the harness workspace)",
     )
+    parser.add_argument(
+        "--locked",
+        action="store_true",
+        help="pass --locked to cargo metadata so stale Cargo.lock files fail instead of updating",
+    )
     args = parser.parse_args(argv)
     try:
-        violations, summary = check(load_metadata(args.manifest_path))
+        violations, summary = check(load_metadata(args.manifest_path, locked=args.locked))
     except GraphError as exc:
         print(f"check_crate_graph: {exc}", file=sys.stderr)
         return 2

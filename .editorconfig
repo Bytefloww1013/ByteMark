@@ -13,3 +13,6 @@ indent_size = 4
 
 [*.rs]
 indent_size = 4
+
+[**/truncated_body.json]
+insert_final_newline = false

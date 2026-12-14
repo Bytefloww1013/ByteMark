@@ -19,6 +19,35 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "harness-release.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
+# Reviewed actions/attest v4+ commit SHAs (verified against upstream tags).
+VERIFIED_ATTEST_V4_PLUS_SHAS = frozenset(
+    {
+        "1e69f48acb82d1966a394da916b4c1698aa569d6",  # v4
+    }
+)
+
+
+def assert_verified_attest_v4_plus(test_case: unittest.TestCase, attest_uses: str, raw_workflow: str) -> None:
+    if re.fullmatch(r"actions/attest@v([4-9]|[1-9][0-9]+)", attest_uses):
+        return
+    sha_match = re.fullmatch(r"actions/attest@([0-9a-f]{40})", attest_uses)
+    test_case.assertIsNotNone(
+        sha_match,
+        f"automatic provenance requires actions/attest@v4+ or a reviewed v4+ SHA pin, got {attest_uses!r}",
+    )
+    assert sha_match is not None
+    sha = sha_match.group(1)
+    test_case.assertIn(
+        sha,
+        VERIFIED_ATTEST_V4_PLUS_SHAS,
+        f"actions/attest SHA {sha!r} is not in VERIFIED_ATTEST_V4_PLUS_SHAS; verify upstream v4+ tag before pinning",
+    )
+    test_case.assertRegex(
+        raw_workflow,
+        rf"uses:\s*{re.escape(attest_uses)}\s+#\s*v([4-9]|[1-9][0-9]+)(\.\d+\.\d+)?\b",
+        f"SHA-pinned {attest_uses!r} must carry a # v4+ version comment",
+    )
+
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
 class HarnessReleaseWorkflowTests(unittest.TestCase):
@@ -150,18 +179,7 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
 
         attest_step = steps[idx_attest]
         attest_uses = str(attest_step.get("uses", ""))
-        self.assertRegex(
-            attest_uses,
-            r"^actions/attest@([0-9a-f]{40}|v([4-9]|[1-9][0-9]+))$",
-            f"automatic provenance requires actions/attest@v4+ (or full SHA pin), got {attest_uses!r}",
-        )
-        if re.fullmatch(r"actions/attest@[0-9a-f]{40}", attest_uses):
-            raw_workflow = WORKFLOW.read_text(encoding="utf-8")
-            self.assertRegex(
-                raw_workflow,
-                rf"uses:\s*{re.escape(attest_uses)}\s+#\s*v([4-9]|[1-9][0-9]+)(\.\d+\.\d+)?\b",
-                f"SHA-pinned {attest_uses!r} must carry a # v4+ version comment",
-            )
+        assert_verified_attest_v4_plus(self, attest_uses, WORKFLOW.read_text(encoding="utf-8"))
         attest_subjects = attest_step["with"]["subject-path"]
         for asset in (
             "bytemark-review-linux-x64",
@@ -179,6 +197,22 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("gh release list --limit", latest_run)
         self.assertNotIn("| python3 harness/scripts/check_release_tag.py", latest_run)
         self.assertIn('"$RELEASES_JSON"', latest_run)
+
+    def test_attest_pin_guard_rejects_v3_and_unreviewed_shas(self) -> None:
+        v3_sha = "daf44fb950173508f38bd2406030372c1d1162b1"
+        zero_sha = "0" * 40
+        for bad_uses, raw in (
+            ("actions/attest@v3", "uses: actions/attest@v3"),
+            (f"actions/attest@{v3_sha}", f"uses: actions/attest@{v3_sha} # v4"),
+            (f"actions/attest@{zero_sha}", f"uses: actions/attest@{zero_sha} # v4"),
+            (
+                "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
+                "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v3",
+            ),
+        ):
+            with self.subTest(bad_uses=bad_uses):
+                with self.assertRaises(AssertionError):
+                    assert_verified_attest_v4_plus(self, bad_uses, raw)
 
     def test_interrupted_graphql_pagination_fails_latest_step_and_parser(self) -> None:
         publish = self.workflow["jobs"]["publish"]

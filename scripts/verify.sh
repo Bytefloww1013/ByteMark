@@ -32,7 +32,7 @@ done
 
 step "python-compileall" python3 -m compileall -q bytemark scripts skills tests .github/scripts harness/scripts
 step "layout-ff-0002" python3 .github/scripts/check_layout.py
-step "crate-graph-ff-0003" python3 harness/scripts/check_crate_graph.py
+step "crate-graph-ff-0003" python3 harness/scripts/check_crate_graph.py --locked
 
 if [[ $FAST == 0 ]]; then
   step "python-unittest" python3 -m unittest discover -s tests -t .
