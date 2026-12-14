@@ -24,7 +24,9 @@ use plugin_api::{CatalogRow, WireFormat};
 use crate::git::{ReadError, Repo, RepoPath};
 
 pub use catalog::PluginIds;
-pub use merge::{Config, KindSets, Retry, ShellSettings, Sourced};
+pub use merge::{
+    Config, GITHUB_TOKEN_ENVS, KindSets, RUNNER_TOKEN_ENVS, Retry, ShellSettings, Sourced,
+};
 pub use rules::{
     LoadedRulesResult, MAX_CHECK_BYTES, MAX_CHECKS_PER_FILE, MAX_FILTERS_PER_FILE, MAX_GLOB_BYTES,
     MAX_GLOBS_PER_RULE, MAX_ID_BYTES, MAX_RULES_FILES,

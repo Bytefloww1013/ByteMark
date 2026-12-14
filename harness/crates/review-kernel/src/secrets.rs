@@ -167,6 +167,18 @@ impl Secrets {
         {
             return true;
         }
+        if !text.contains('\\') && !needs_json_escaping(text) {
+            return false;
+        }
+        if needs_json_escaping(text)
+            && let Some(encoded) = json_string_interior(text)
+            && self
+                .values
+                .iter()
+                .any(|value| encoded.contains(value.as_str()))
+        {
+            return true;
+        }
         if !text.contains('\\') {
             return false;
         }
@@ -245,6 +257,16 @@ impl Secrets {
     fn redact_finding(&self, finding: &mut Finding) {
         self.redact_string(&mut finding.id);
         self.redact_string(&mut finding.file);
+        let line_leaks = finding
+            .line
+            .is_some_and(|n| self.contains_secret(&n.to_string()));
+        let end_line_leaks = finding
+            .end_line
+            .is_some_and(|n| self.contains_secret(&n.to_string()));
+        if line_leaks || end_line_leaks {
+            finding.line = None;
+            finding.end_line = None;
+        }
         self.redact_string(&mut finding.title);
         self.redact_string(&mut finding.summary);
         if let Some(evidence) = &mut finding.evidence {
@@ -263,13 +285,19 @@ impl Secrets {
                     *value = serde_json::Value::String(redacted);
                 }
             }
+            serde_json::Value::Bool(b) => {
+                let rendered = if *b { "true" } else { "false" };
+                if let Cow::Owned(redacted) = self.redact(rendered) {
+                    *value = serde_json::Value::String(redacted);
+                }
+            }
             serde_json::Value::Array(items) => {
                 for item in items {
                     self.redact_json_value(item)?;
                 }
             }
             serde_json::Value::Object(map) => self.redact_json_map(map)?,
-            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+            serde_json::Value::Null => {}
         }
         Ok(())
     }
@@ -365,6 +393,19 @@ impl Secrets {
             return Vec::new();
         }
         let mut spans = self.find_literal_spans(text);
+        if needs_json_escaping(text) {
+            let (encoded, encoded_spans) = encode_json_interior_with_spans(text);
+            for (enc_start, enc_end) in self.find_literal_spans(&encoded) {
+                let orig_start = encoded_spans[enc_start].0;
+                let orig_end = encoded_spans[enc_end - 1].1;
+                debug_assert!(
+                    text.is_char_boundary(orig_start)
+                        && text.is_char_boundary(orig_end)
+                        && orig_start < orig_end
+                );
+                spans.push((orig_start, orig_end));
+            }
+        }
         if text.contains('\\') {
             let mut current = text.to_string();
             let mut current_spans = initial_char_spans(text);
@@ -443,6 +484,44 @@ fn json_string_interior(value: &str) -> Option<String> {
     } else {
         Some(interior.to_string())
     }
+}
+
+fn needs_json_escaping(text: &str) -> bool {
+    text.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
+}
+
+/// Encodes `src` to its canonical `serde_json` string interior while mapping every emitted UTF-8
+/// byte back to its original `(start, end)` byte span in `src`.
+fn encode_json_interior_with_spans(src: &str) -> (String, Vec<(usize, usize)>) {
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut spans = Vec::with_capacity(src.len() + 8);
+    for (idx, ch) in src.char_indices() {
+        let orig = (idx, idx + ch.len_utf8());
+        let escaped: Cow<'static, str> = match ch {
+            '"' => Cow::Borrowed("\\\""),
+            '\\' => Cow::Borrowed("\\\\"),
+            '\u{0008}' => Cow::Borrowed("\\b"),
+            '\u{000C}' => Cow::Borrowed("\\f"),
+            '\n' => Cow::Borrowed("\\n"),
+            '\r' => Cow::Borrowed("\\r"),
+            '\t' => Cow::Borrowed("\\t"),
+            c if (c as u32) < 0x20 => Cow::Owned(format!("\\u{:04x}", c as u32)),
+            _ => {
+                let mut buf = [0u8; 4];
+                let enc = ch.encode_utf8(&mut buf);
+                out.push_str(enc);
+                for _ in 0..enc.len() {
+                    spans.push(orig);
+                }
+                continue;
+            }
+        };
+        out.push_str(&escaped);
+        for _ in 0..escaped.len() {
+            spans.push(orig);
+        }
+    }
+    (out, spans)
 }
 
 fn initial_char_spans(text: &str) -> Vec<(usize, usize)> {
@@ -1142,5 +1221,92 @@ mod tests {
             started.elapsed()
         );
         assert!(err.contains("colliding redacted"), "{err}");
+    }
+
+    #[test]
+    fn json_serialization_recreated_credentials_and_finding_coords_are_redacted() {
+        use plugin_api::Severity;
+        use serde_json::json;
+
+        // Verify span-tracking JSON interior encoder matches serde_json byte-for-byte.
+        let mut all_ascii = String::new();
+        for b in 0u8..=127u8 {
+            all_ascii.push(b as char);
+        }
+        all_ascii.push_str("é😀");
+        let (encoded, spans) = encode_json_interior_with_spans(&all_ascii);
+        let serde_encoded = serde_json::to_string(&all_ascii).unwrap();
+        let serde_interior = serde_encoded
+            .strip_prefix('"')
+            .unwrap()
+            .strip_suffix('"')
+            .unwrap();
+        assert_eq!(encoded, serde_interior);
+        assert_eq!(spans.len(), encoded.len());
+
+        // Held credentials containing literal JSON escape sequences (`\n`, `\"`, `\u0001`) must
+        // never be recreated when serde_json serializes a decoded newline, quote, or control byte.
+        let wire_nl = r"token89\nend89";
+        let wire_quote = r#"q\"89"#;
+        let wire_ctrl = r"c\u000189";
+        let numeric_secret = "819347562091837";
+        let numeric_u64: u64 = numeric_secret.parse().unwrap();
+        let secrets = Secrets::new([
+            wire_nl.to_string(),
+            wire_quote.to_string(),
+            wire_ctrl.to_string(),
+            numeric_secret.to_string(),
+            "true".to_string(),
+        ]);
+
+        let mut f_line = Finding::new(
+            "F-1",
+            "src/lib.rs",
+            Severity::High,
+            "Title with q\"89",
+            "Before token89\nend89 and c\u{0001}89 after",
+        );
+        f_line.line = Some(numeric_u64);
+        f_line.end_line = Some(numeric_u64 + 1);
+
+        let mut f_end = Finding::new("F-2", "src/lib.rs", Severity::Low, "Other", "Clean.");
+        f_end.line = Some(10);
+        f_end.end_line = Some(numeric_u64);
+
+        let mut result = ReviewResult::new(3);
+        result.blast_radius = Some(
+            json!({
+                "bool_echo": true,
+                "k\nend": "val"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        result.findings = Some(vec![f_line, f_end]);
+
+        let mut review = Review::new("Prose token89\nend89", result);
+        secrets.redact_review(&mut review).unwrap();
+
+        let serialized = serde_json::to_string(&review.result).unwrap();
+        for forbidden in [wire_nl, wire_quote, wire_ctrl, numeric_secret] {
+            assert!(
+                !serialized.contains(forbidden),
+                "serialized result recreated `{forbidden}`: {serialized}"
+            );
+        }
+        assert!(
+            !review.markdown.contains("token89\nend89"),
+            "{}",
+            review.markdown
+        );
+        assert_eq!(review.result.findings()[0].line, None);
+        assert_eq!(review.result.findings()[0].end_line, None);
+        assert_eq!(review.result.findings()[1].line, None);
+        assert_eq!(review.result.findings()[1].end_line, None);
+        assert_eq!(
+            review.result.blast_radius.as_ref().unwrap()["bool_echo"].as_str(),
+            Some(REDACTED)
+        );
     }
 }

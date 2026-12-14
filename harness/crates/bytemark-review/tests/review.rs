@@ -1986,3 +1986,103 @@ fn embedded_json_numeric_and_separator_spanning_secrets_in_cli_outputs() {
         Some("[REDACTED]")
     );
 }
+
+#[test]
+fn kernel_token_inventory_line_coords_and_wire_recreated_secrets_in_cli_outputs() {
+    use review_kernel::config::{GITHUB_TOKEN_ENVS, RUNNER_TOKEN_ENVS};
+
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer_file = dir.join("answer.md");
+    let events_file = dir.join("events.jsonl");
+
+    // Exercise every variable in the kernel's token inventory without PR flags.
+    let mut env_pairs: Vec<(&str, String)> = Vec::new();
+    let numeric_secret = "819347562091837";
+    let numeric_u64: u64 = numeric_secret.parse().unwrap();
+    let wire_secret = r"token89\nend89";
+
+    for (idx, name) in GITHUB_TOKEN_ENVS
+        .iter()
+        .chain(RUNNER_TOKEN_ENVS.iter())
+        .enumerate()
+    {
+        let value = match *name {
+            "ACTIONS_RUNTIME_TOKEN" => numeric_secret.to_string(),
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN" => wire_secret.to_string(),
+            _ => format!("inv-secret-{idx}-{name}-89"),
+        };
+        env_pairs.push((*name, value));
+    }
+    let all_inventory_prose = env_pairs
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let block = serde_json::json!({
+        "merge_risk": 3,
+        "max_severity": "medium",
+        "verdict": all_inventory_prose,
+        "findings": [
+            {
+                "id": "F-LINE",
+                "file": "src/a.rs",
+                "line": numeric_u64,
+                "severity": "medium",
+                "title": "Line coord + wire",
+                "summary": "Real newline: token89\nend89"
+            },
+            {
+                "id": "F-END",
+                "file": "src/b.rs",
+                "line": 5,
+                "end_line": numeric_u64,
+                "severity": "low",
+                "title": "End-line coord",
+                "summary": all_inventory_prose
+            }
+        ]
+    });
+    let answer = format!(
+        "## Summary\n{all_inventory_prose}\ntoken89\nend89\n\n\
+         ```opencode-review-result\n{block}\n```\n"
+    );
+    fs::write(&answer_file, &answer).unwrap();
+
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--fake-events")
+        .arg(&events_file)
+        .envs(env_pairs.iter().map(|(k, v)| (*k, v.as_str())))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let body = fs::read_to_string(out.join("review-body.md")).unwrap();
+    let result_raw = fs::read_to_string(out.join("result.json")).unwrap();
+    let events_raw = fs::read_to_string(&events_file).unwrap();
+    let parsed_result: Value = serde_json::from_str(&result_raw).unwrap();
+
+    for (label, text) in [
+        ("review-body.md", body.as_str()),
+        ("result.json", result_raw.as_str()),
+        ("events.jsonl", events_raw.as_str()),
+    ] {
+        for (name, value) in &env_pairs {
+            assert!(
+                !text.contains(value.as_str()),
+                "{label} leaked inventory secret {name} (`{value}`):\n{text}"
+            );
+        }
+    }
+    assert!(parsed_result["findings"][0].get("line").is_none());
+    assert!(parsed_result["findings"][0].get("end_line").is_none());
+    assert!(parsed_result["findings"][1].get("line").is_none());
+    assert!(parsed_result["findings"][1].get("end_line").is_none());
+}

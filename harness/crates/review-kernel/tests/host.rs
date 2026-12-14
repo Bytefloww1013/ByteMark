@@ -3690,3 +3690,178 @@ fn nested_unicode_slash_and_numeric_secrets_never_reach_sinks_events_or_subagent
         }
     }
 }
+
+#[test]
+fn numeric_finding_coords_and_wire_recreated_secrets_never_reach_sinks_events_or_subagents() {
+    use plugin_api::{CatalogRow, Door, ReviewPass, WireFormat};
+    use review_kernel::Secrets;
+    use serde_json::json;
+
+    struct RecordingSink {
+        manifest: Manifest,
+        reviews: Arc<Mutex<Vec<Review>>>,
+    }
+    impl Plugin for RecordingSink {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Sink for RecordingSink {
+        fn write<'a>(
+            &'a self,
+            _ctx: &'a SinkCtx,
+            review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.reviews.lock().unwrap().push(review.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct RecordingObserver {
+        manifest: Manifest,
+        events: Arc<Mutex<Vec<RunEvent>>>,
+    }
+    impl Plugin for RecordingObserver {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Observer for RecordingObserver {
+        fn level(&self) -> Level {
+            Level::Full
+        }
+        fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+            self.events.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    struct CaptureProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<String>>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl Plugin for CaptureProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for CaptureProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.seen_prompts.lock().unwrap().push(req.prompt.clone());
+            let text = self.responses.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(Response::new(text)) })
+        }
+    }
+
+    let numeric_secret = "819347562091837";
+    let numeric_u64: u64 = numeric_secret.parse().unwrap();
+    let wire_secret = r"token89\nend89";
+    let secrets = Secrets::new([numeric_secret.to_string(), wire_secret.to_string()]);
+
+    let block = json!({
+        "merge_risk": 3,
+        "max_severity": "high",
+        "findings": [
+            {
+                "id": "F-LINE",
+                "file": "src/a.rs",
+                "line": numeric_u64,
+                "severity": "high",
+                "title": "Line coord leak",
+                "summary": "Real newline: token89\nend89"
+            },
+            {
+                "id": "F-END",
+                "file": "src/b.rs",
+                "line": 12,
+                "end_line": numeric_u64,
+                "severity": "medium",
+                "title": "End-line coord leak",
+                "summary": "Clean summary."
+            }
+        ]
+    });
+    let answer = format!("## Summary\nLine and wire.\n\n```opencode-review-result\n{block}\n```\n");
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for use_chain in [false, true] {
+        let sink_reviews = Arc::new(Mutex::new(Vec::new()));
+        let observed_events = Arc::new(Mutex::new(Vec::new()));
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = CaptureProvider {
+            manifest: Manifest::new("coord-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([answer.clone(), answer.clone()])),
+            seen_prompts: Arc::clone(&seen_prompts),
+        };
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(RecordingSink {
+                    manifest: Manifest::new("rec-sink", API_VERSION, []),
+                    reviews: Arc::clone(&sink_reviews),
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Observer(Box::new(RecordingObserver {
+                    manifest: Manifest::new("rec-obs", API_VERSION, []),
+                    events: Arc::clone(&observed_events),
+                })),
+            ),
+        ])
+        .unwrap()
+        .with_secrets(secrets.clone());
+
+        let req = Request::new("Review.");
+        let sub = ReviewPass::new("docs", "sys", "Verify.", "default", Door::TwoWayDoor);
+        if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("coord-provider"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap();
+        } else {
+            host.review_with_subagents("coord-provider", &req, &[sub], Path::new("unused"))
+                .unwrap();
+        }
+
+        let reviews = sink_reviews.lock().unwrap();
+        let sink_raw = serde_json::to_string(&reviews[0].result).unwrap();
+        let prompts = seen_prompts.lock().unwrap();
+        let sub_prompt = &prompts[1];
+        let events = observed_events.lock().unwrap();
+        let events_raw = serde_json::to_string(&*events).unwrap();
+
+        for (label, text) in [
+            ("sink result", sink_raw.as_str()),
+            ("subagent prompt", sub_prompt.as_str()),
+            ("events", events_raw.as_str()),
+        ] {
+            assert!(
+                !text.contains(numeric_secret),
+                "{label} leaked numeric coord: {text}"
+            );
+            assert!(
+                !text.contains(wire_secret),
+                "{label} recreated wire secret: {text}"
+            );
+        }
+        assert_eq!(reviews[0].result.findings()[0].line, None);
+        assert_eq!(reviews[0].result.findings()[0].end_line, None);
+        assert_eq!(reviews[0].result.findings()[1].line, None);
+        assert_eq!(reviews[0].result.findings()[1].end_line, None);
+    }
+}

@@ -1117,7 +1117,7 @@ impl Host {
             &format!("starting subagent pass `{sub_name}`"),
         )?;
         let mut sub_req = sub.to_request();
-        append_prior_pass_context(&mut sub_req, prior);
+        append_prior_pass_context(&mut sub_req, prior, &self.secrets);
         Self::emit_skills(bus, &sub_req);
         let allowlist: Option<BTreeSet<String>> = sub
             .tool_allowlist
@@ -1711,11 +1711,12 @@ fn deadline_expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
 }
 
-fn append_prior_pass_context(request: &mut Request, prior: &Review) {
+fn append_prior_pass_context(request: &mut Request, prior: &Review, secrets: &Secrets) {
     let payload = serde_json::to_string(&prior.result)
         .unwrap_or_else(|_| "{}".to_string())
         .replace('`', "\\u0060")
         .replace("</", "<\\/");
+    let payload = secrets.redact(&payload);
     if !request.prompt.is_empty() {
         if !request.prompt.ends_with('\n') {
             request.prompt.push('\n');
