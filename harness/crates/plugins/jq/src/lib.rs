@@ -1302,10 +1302,20 @@ fn eval_jq(
                 };
             }
         };
+        let val_to_write = match redactor {
+            Some(redactor) => {
+                let mut json_val = jaq_val_to_json(&val.0).map_err(BudgetError::message)?;
+                redactor
+                    .redact_json(&mut json_val)
+                    .map_err(|err| format!("jq output redaction failed: {err}"))?;
+                json_to_jaq_val(json_val)
+            }
+            None => val.0,
+        };
         if count > 0 && writer.push_byte(b'\n').is_err() {
             break;
         }
-        if write::write(&mut writer, &pp, 0, &val.0).is_err() {
+        if write::write(&mut writer, &pp, 0, &val_to_write).is_err() {
             break;
         }
         count += 1;
@@ -1340,6 +1350,75 @@ fn eval_jq(
         out.push_str(&format!("[max_outputs limit of {max_outputs} reached]"));
     }
     Ok(out)
+}
+
+fn jaq_val_to_json(val: &Val) -> Result<serde_json::Value, BudgetError> {
+    check_step()?;
+    Ok(match val {
+        Val::Null => serde_json::Value::Null,
+        Val::Bool(b) => serde_json::Value::Bool(*b),
+        Val::Num(n) => match n {
+            Num::Int(i) => serde_json::Value::Number(serde_json::Number::from(*i)),
+            Num::Float(f) => serde_json::Number::from_f64(*f)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            Num::Dec(s) => serde_json::from_str::<serde_json::Value>(s)
+                .unwrap_or_else(|_| serde_json::Value::String(s.to_string())),
+            Num::BigInt(bi) => {
+                let s = bi.to_string();
+                serde_json::from_str::<serde_json::Value>(&s)
+                    .unwrap_or(serde_json::Value::String(s))
+            }
+        },
+        Val::TStr(b) | Val::BStr(b) => {
+            serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
+        }
+        Val::Arr(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(jaq_val_to_json(item)?);
+            }
+            serde_json::Value::Array(out)
+        }
+        Val::Obj(obj) => {
+            let mut out = serde_json::Map::with_capacity(obj.len());
+            for (k, v) in obj.iter() {
+                let key = match k {
+                    Val::TStr(b) | Val::BStr(b) => String::from_utf8_lossy(b).into_owned(),
+                    other => other.to_string(),
+                };
+                out.insert(key, jaq_val_to_json(v)?);
+            }
+            serde_json::Value::Object(out)
+        }
+    })
+}
+
+fn json_to_jaq_val(val: serde_json::Value) -> Val {
+    match val {
+        serde_json::Value::Null => Val::Null,
+        serde_json::Value::Bool(b) => Val::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64().and_then(|v| isize::try_from(v).ok()) {
+                Val::Num(Num::Int(i))
+            } else {
+                Val::from_num(&n.to_string()).unwrap_or(Val::Null)
+            }
+        }
+        serde_json::Value::String(s) => Val::from(s),
+        serde_json::Value::Array(items) => Val::Arr(
+            items
+                .into_iter()
+                .map(json_to_jaq_val)
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        serde_json::Value::Object(map) => Val::Obj(
+            map.into_iter()
+                .map(|(k, v)| (Val::from(k), json_to_jaq_val(v)))
+                .collect::<jaq_json::Map<_, _>>()
+                .into(),
+        ),
+    }
 }
 
 struct BoundedWriter {

@@ -912,6 +912,35 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
         "expected redacted stats tail in packed prompt"
     );
 
+    // Medium 3: positively assert every expected tool call_id appears in the recorded provider
+    // `tool_results` before asserting zero secret prefixes across events and provider requests.
+    let expected_calls = [
+        "c-diff",
+        "c-diff-multi",
+        "c-log",
+        "c-blame",
+        "c-read-line2",
+        "c-read-line3",
+        "c-grep",
+        "c-jq-escaped",
+        "c-jq-literal",
+        "c-jq-synth",
+    ];
+    let provider_tool_results: Vec<&Value> = run
+        .requests
+        .iter()
+        .filter_map(|req| req.get("tool_results").and_then(Value::as_array))
+        .flatten()
+        .collect();
+    for call in expected_calls {
+        assert!(
+            provider_tool_results
+                .iter()
+                .any(|item| item["call"].as_str() == Some(call)),
+            "provider tool_results must record call `{call}`: {provider_tool_results:?}"
+        );
+    }
+
     // Every serialized event AND every recorded provider request (packed prompt + tool outcomes)
     // must contain NO prefix of any planted secret.
     let forbidden = [big_prefix, path_prefix, multiline_first, multiline_second];
@@ -988,12 +1017,11 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
             "{call}"
         );
     }
-    // Synthesized `.a + .b` (7,010 raw bytes) straddled `jq`'s internal 4,224-byte collection
-    // cap; `OutputRedactor` redacted the straddling secret without admitting lookahead bytes past
-    // `collect_cap`.
+    // Synthesized `.a + .b` (7,008 raw bytes) is redacted through `OutputRedactor::redact_json`
+    // before serialization, yielding a complete redacted JSON string without truncation.
     assert_eq!(
         run.by_call("c-jq-synth")["result"].as_str().unwrap(),
-        "\"[REDACTED]"
+        "\"[REDACTED]\""
     );
 }
 
@@ -1060,8 +1088,8 @@ fn issue_83_in_diff_and_jq_preserve_contracts_when_tokens_match_paths_or_json() 
     );
     assert_eq!(control.code(), Some(0), "{}", control.stderr());
 
-    // H1: `in-diff` keeps the exact same finding on `123456.txt` line 1 with and without a
-    // matching credential.
+    // H1 + #89: `in-diff` keeps the finding on `123456.txt` line 1 with and without a matching
+    // credential, while #89's sink redaction masks `finding.file` in the persisted result.
     let matching_result: Value =
         serde_json::from_str(&fs::read_to_string(matching.out_dir.join("result.json")).unwrap())
             .unwrap();
@@ -1069,11 +1097,21 @@ fn issue_83_in_diff_and_jq_preserve_contracts_when_tokens_match_paths_or_json() 
         serde_json::from_str(&fs::read_to_string(control.out_dir.join("result.json")).unwrap())
             .unwrap();
     assert_eq!(
-        matching_result["findings"], control_result["findings"],
-        "H1 regression: matching token changed in-diff membership"
+        matching_result["findings"].as_array().unwrap().len(),
+        1,
+        "H1 regression: matching token dropped in-diff finding"
     );
-    assert_eq!(matching_result["findings"].as_array().unwrap().len(), 1);
-    assert_eq!(matching_result["findings"][0]["file"], "123456.txt");
+    assert_eq!(control_result["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        matching_result["findings"][0]["id"],
+        control_result["findings"][0]["id"]
+    );
+    assert_eq!(
+        matching_result["findings"][0]["line"],
+        control_result["findings"][0]["line"]
+    );
+    assert_eq!(matching_result["findings"][0]["file"], "[REDACTED].txt");
+    assert_eq!(control_result["findings"][0]["file"], "123456.txt");
 
     // Display outputs (`diff`, `pr-context` in packed prompt) still redact `123456`.
     let diff_out = matching.by_call("c-diff")["result"].as_str().unwrap();
@@ -1095,4 +1133,218 @@ fn issue_83_in_diff_and_jq_preserve_contracts_when_tokens_match_paths_or_json() 
     assert_eq!(matching.by_call("c-jq-key")["status"], "ok");
     assert_eq!(matching.by_call("c-jq-key")["result"], "\"[REDACTED]\"");
     assert_eq!(control.by_call("c-jq-ok")["result"], "true");
+}
+
+#[test]
+fn issue_83_jq_synthesized_escapes_multiline_short_lines_and_json_key_collisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+
+    // High 1: 7,008-byte key with embedded quote (`"`), backslash (`\`), newline (`\n`), and
+    // control char (`\u{0001}`) past byte 5,000, split across JSON fields so `jq` synthesizes it.
+    let mut quoted_secret = format!("PLANTED-{}", "Q".repeat(7_000));
+    quoted_secret.replace_range(5_100..5_104, "\"\\\n\u{0001}");
+    assert_eq!(quoted_secret.len(), 7_008);
+    let quoted_prefix = "PLANTED-QQQQQQQQ";
+
+    // Medium 1: multiline secret whose first line `"E"` is short and collides with `[REDACTED]`.
+    let short_multi_secret = "E\n\nSECOND_TOKEN_456";
+
+    let nest_json = json!([
+        { quoted_secret.clone(): [quoted_secret.clone()] },
+        { "a": &quoted_secret[..100], "b": &quoted_secret[100..] }
+    ])
+    .to_string()
+    .replace("PLANTED-", r"\u0050LANTED-");
+
+    // Medium 2: colliding JSON keys in both key orders + nested object collisions.
+    let collision_a = r#"{"[REDACTED]":"safe","xyzxyz":"other","ok":true,"nested":{"[REDACTED]":"inner-safe","xyzxyz":"inner-other"}}"#;
+    let collision_b = r#"{"xyzxyz":"other","[REDACTED]":"safe","ok":true,"nested":{"xyzxyz":"inner-other","[REDACTED]":"inner-safe"}}"#;
+
+    let base = commit(&repo, &[("base.txt", Some("base\n"))], "base");
+    let head = commit(
+        &repo,
+        &[
+            ("nest.json", Some(&nest_json)),
+            ("collision_a.json", Some(collision_a)),
+            ("collision_b.json", Some(collision_b)),
+            ("unrelated.txt", Some("REAL_LINE_3\n")),
+            ("multi.txt", Some("E\n\nSECOND_TOKEN_456\nREAL_LINE_4\n")),
+        ],
+        "head",
+    );
+
+    let op_config = root.join("operator-config.yaml");
+    fs::write(
+        &op_config,
+        "version: 1\nsettings:\n  output-bounds:\n    jq: 128\n    read: 64\n    grep: 64\n",
+    )
+    .unwrap();
+
+    let answer = "## Summary\nChecked.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": [{\"id\": \"F1\", \"file\": \"unrelated.txt\", \"line\": 1, \"severity\": \"low\", \"title\": \"Keep unrelated\", \"summary\": \"Unrelated line stays intact.\"}]}\n```\n";
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-jq-0", "tool": "jq", "arguments": r#"{"path":"nest.json","filter":".[0]"}"#},
+                    {"id": "c-jq-concat", "tool": "jq", "arguments": r#"{"path":"nest.json","filter":".[1].a + .[1].b"}"#},
+                    {"id": "c-jq-nested-val", "tool": "jq", "arguments": r#"{"path":"nest.json","filter":"[{val: (.[1].a + .[1].b)}]"}"#},
+                    {"id": "c-jq-nested-key", "tool": "jq", "arguments": r#"{"path":"nest.json","filter":"{((.[1].a + .[1].b)): \"v\"}"}"#},
+                    {"id": "c-jq-col-a", "tool": "jq", "arguments": r#"{"path":"collision_a.json","filter":"."}"#},
+                    {"id": "c-jq-col-b", "tool": "jq", "arguments": r#"{"path":"collision_b.json","filter":"."}"#},
+                    {"id": "c-read-unrel", "tool": "read", "arguments": r#"{"path":"unrelated.txt"}"#},
+                    {"id": "c-grep-unrel", "tool": "grep", "arguments": r#"{"path":"unrelated.txt","pattern":"REAL_LINE"}"#},
+                    {"id": "c-diff-unrel", "tool": "diff", "arguments": r#"{"path":"unrelated.txt"}"#},
+                    {"id": "c-read-multi", "tool": "read", "arguments": r#"{"path":"multi.txt"}"#},
+                    {"id": "c-diff-multi", "tool": "diff", "arguments": r#"{"path":"multi.txt"}"#}
+                ]
+            },
+            {"text": answer}
+        ]
+    });
+
+    let fixtures = fixtures_dir();
+    let run = run_script(
+        &root,
+        "jq-escapes-multiline-collision",
+        &script,
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head,
+            "--github-fixture",
+            fixtures.to_str().unwrap(),
+            "--operator-config",
+            op_config.to_str().unwrap(),
+        ],
+        None,
+        &[
+            ("BYTEMARK_FAKE_PROVIDER_KEY", &quoted_secret),
+            ("GH_TOKEN", short_multi_secret),
+            ("GITHUB_TOKEN", "xyzxyz"),
+        ],
+    );
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+
+    let expected_calls = [
+        "c-jq-0",
+        "c-jq-concat",
+        "c-jq-nested-val",
+        "c-jq-nested-key",
+        "c-jq-col-a",
+        "c-jq-col-b",
+        "c-read-unrel",
+        "c-grep-unrel",
+        "c-diff-unrel",
+        "c-read-multi",
+        "c-diff-multi",
+    ];
+    let provider_tool_results: Vec<&Value> = run
+        .requests
+        .iter()
+        .filter_map(|req| req.get("tool_results").and_then(Value::as_array))
+        .flatten()
+        .collect();
+    for call in expected_calls {
+        assert!(
+            provider_tool_results
+                .iter()
+                .any(|item| item["call"].as_str() == Some(call)),
+            "provider tool_results must record call `{call}`: {provider_tool_results:?}"
+        );
+    }
+
+    // High 1: zero leaked prefixes in BOTH events.jsonl AND recorded provider tool_results.
+    let forbidden = [quoted_prefix, "SECOND_TOKEN_456", "xyzxyz"];
+    for event in &run.events {
+        let s = event.to_string();
+        for prefix in forbidden {
+            assert!(!s.contains(prefix), "leaked `{prefix}` in event: {s}");
+        }
+    }
+    for req in &run.requests {
+        let s = req.to_string();
+        for prefix in forbidden {
+            assert!(!s.contains(prefix), "leaked `{prefix}` in request: {s}");
+        }
+    }
+    for call in [
+        "c-jq-0",
+        "c-jq-concat",
+        "c-jq-nested-val",
+        "c-jq-nested-key",
+    ] {
+        let res = run.by_call(call);
+        assert_eq!(res["status"], "ok", "{call}: {res}");
+        assert!(
+            res["result"].as_str().unwrap().contains("[REDACTED]"),
+            "{call}: {res}"
+        );
+    }
+
+    // Medium 1: unrelated file stays intact across read, grep, diff, and in-diff.
+    assert_eq!(
+        run.by_call("c-read-unrel")["result"].as_str().unwrap(),
+        "1: REAL_LINE_3"
+    );
+    assert_eq!(
+        run.by_call("c-grep-unrel")["result"].as_str().unwrap(),
+        "unrelated.txt:1: REAL_LINE_3"
+    );
+    assert!(
+        run.by_call("c-diff-unrel")["result"]
+            .as_str()
+            .unwrap()
+            .contains("+REAL_LINE_3"),
+        "c-diff-unrel: {}",
+        run.by_call("c-diff-unrel")
+    );
+    let result_json: Value =
+        serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result_json["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(result_json["findings"][0]["file"], "unrelated.txt");
+
+    // Medium 1: real multiline match (`E\n\nSECOND_TOKEN_456`) is redacted in both read and diff
+    // while keeping `REAL_LINE_4` intact.
+    let read_multi = run.by_call("c-read-multi")["result"].as_str().unwrap();
+    assert!(
+        read_multi.contains("1: [REDACTED]"),
+        "read_multi: {read_multi}"
+    );
+    assert!(
+        read_multi.contains("3: [REDACTED]"),
+        "read_multi: {read_multi}"
+    );
+    assert!(
+        read_multi.contains("4: REAL_LINE_4"),
+        "read_multi: {read_multi}"
+    );
+    let diff_multi = run.by_call("c-diff-multi")["result"].as_str().unwrap();
+    assert!(
+        diff_multi.contains("+[REDACTED]\n+\n+[REDACTED]\n+REAL_LINE_4"),
+        "diff_multi: {diff_multi}"
+    );
+
+    // Medium 2: colliding JSON keys in both orders + nested object preserve every entry.
+    for call in ["c-jq-col-a", "c-jq-col-b"] {
+        let parsed: Value =
+            serde_json::from_str(run.by_call(call)["result"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["[REDACTED]"], "safe", "{call}: {parsed}");
+        assert_eq!(parsed["[REDACTED]#2"], "other", "{call}: {parsed}");
+        assert_eq!(parsed["ok"], true, "{call}: {parsed}");
+        assert_eq!(
+            parsed["nested"]["[REDACTED]"], "inner-safe",
+            "{call}: {parsed}"
+        );
+        assert_eq!(
+            parsed["nested"]["[REDACTED]#2"], "inner-other",
+            "{call}: {parsed}"
+        );
+    }
 }

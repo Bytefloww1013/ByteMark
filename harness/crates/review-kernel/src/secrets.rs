@@ -743,7 +743,8 @@ impl Secrets {
 
     /// Matches held multiline secrets across raw line breaks (`\r\n`, `\n`, `\r`) and optional Git
     /// line decorations (`+`, `-`, `\t`, or 1..=4 spaces for `git diff`, `git blame --porcelain`,
-    /// and `git log`).
+    /// and `git log`). Emits one span per non-empty secret line so Git diff/blame/log line
+    /// decorations and blank lines remain intact.
     fn find_multiline_spans(&self, bytes: &[u8]) -> Vec<(usize, usize)> {
         if self.multiline_secrets.is_empty() || bytes.is_empty() {
             return Vec::new();
@@ -755,14 +756,16 @@ impl Secrets {
             }
             let first = lines[0].as_bytes();
             if first.is_empty() {
-                if let Some(end) = match_multiline_tail(bytes, 0, &lines[1..]) {
-                    spans.push((0, end));
+                let mut matched = Vec::new();
+                if match_multiline_tail(bytes, 0, &lines[1..], &mut matched) {
+                    spans.extend(matched);
                 }
                 let mut i = 0;
                 while i < bytes.len() {
                     if let Some(after_nl) = match_line_break(bytes, i) {
-                        if let Some(end) = match_multiline_tail(bytes, after_nl, &lines[1..]) {
-                            spans.push((after_nl, end));
+                        let mut matched = Vec::new();
+                        if match_multiline_tail(bytes, after_nl, &lines[1..], &mut matched) {
+                            spans.extend(matched);
                         }
                         i = after_nl;
                     } else {
@@ -774,8 +777,10 @@ impl Secrets {
                 while let Some(found) = find_bytes(&bytes[from..], first) {
                     let start = from + found;
                     let after_first = start + first.len();
-                    if let Some(end) = match_multiline_tail(bytes, after_first, &lines[1..]) {
-                        spans.push((start, end));
+                    let mut matched = Vec::with_capacity(lines.len());
+                    matched.push((start, after_first));
+                    if match_multiline_tail(bytes, after_first, &lines[1..], &mut matched) {
+                        spans.extend(matched);
                     }
                     from = start + 1;
                 }
@@ -922,11 +927,18 @@ fn match_line_break(bytes: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
-fn match_multiline_tail(bytes: &[u8], pos: usize, rest: &[String]) -> Option<usize> {
+fn match_multiline_tail(
+    bytes: &[u8],
+    pos: usize,
+    rest: &[String],
+    out: &mut Vec<(usize, usize)>,
+) -> bool {
     let Some((line, tail)) = rest.split_first() else {
-        return Some(pos);
+        return true;
     };
-    let after_nl = match_line_break(bytes, pos)?;
+    let Some(after_nl) = match_line_break(bytes, pos) else {
+        return false;
+    };
     let needle = line.as_bytes();
 
     let mut candidates = [0usize; 5];
@@ -957,15 +969,17 @@ fn match_multiline_tail(bytes: &[u8], pos: usize, rest: &[String]) -> Option<usi
     for &start in &candidates[..count] {
         if bytes[start..].starts_with(needle) {
             let after_line = start + needle.len();
-            if tail.is_empty() {
-                return Some(after_line);
+            let saved_len = out.len();
+            if !needle.is_empty() {
+                out.push((start, after_line));
             }
-            if let Some(end) = match_multiline_tail(bytes, after_line, tail) {
-                return Some(end);
+            if tail.is_empty() || match_multiline_tail(bytes, after_line, tail, out) {
+                return true;
             }
+            out.truncate(saved_len);
         }
     }
-    None
+    false
 }
 
 /// Drops at most 3 trailing bytes if they form an incomplete UTF-8 scalar value.
@@ -2079,5 +2093,75 @@ mod tests {
         assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
         assert_eq!(parsed["key"], serde_json::Value::String(REDACTED.into()));
         assert_eq!(parsed[REDACTED], serde_json::Value::String(REDACTED.into()));
+    }
+
+    #[test]
+    fn multiline_short_marker_colliding_line_preserves_unrelated_text_and_redacts_decorated_matches()
+     {
+        let secrets = Secrets::new(["E\n\nSECOND_TOKEN_456".to_string()]);
+
+        // Unrelated text containing `E` must stay 100% intact (never cleared).
+        assert_eq!(secrets.redact("REAL_LINE_3\n"), "REAL_LINE_3\n");
+        assert_eq!(
+            secrets.redact_bytes(b"REAL_LINE_3\n").as_ref(),
+            b"REAL_LINE_3\n"
+        );
+        let bounded = secrets.finalize_bounded_bytes(b"REAL_LINE_3\n", 128, StreamEnd::Complete);
+        assert_eq!(bounded.text, "REAL_LINE_3\n");
+
+        // Raw and Git-decorated multiline matches are redacted while preserving decorations and
+        // line breaks.
+        assert_eq!(
+            secrets
+                .redact_bytes(b"E\n\nSECOND_TOKEN_456\nREAL_LINE_3\n")
+                .as_ref(),
+            b"[REDACTED]\n\n[REDACTED]\nREAL_LINE_3\n"
+        );
+        assert_eq!(
+            secrets
+                .redact_bytes(b"+E\n+\n+SECOND_TOKEN_456\n+REAL_LINE_3\n")
+                .as_ref(),
+            b"+[REDACTED]\n+\n+[REDACTED]\n+REAL_LINE_3\n"
+        );
+        assert_eq!(
+            secrets
+                .redact_bytes(b"    E\n    \n    SECOND_TOKEN_456\n    REAL_LINE_3\n")
+                .as_ref(),
+            b"    [REDACTED]\n    \n    [REDACTED]\n    REAL_LINE_3\n"
+        );
+        assert_eq!(
+            secrets
+                .redact_bytes(b"\tE\n\t\n\tSECOND_TOKEN_456\n\tREAL_LINE_3\n")
+                .as_ref(),
+            b"\t[REDACTED]\n\t\n\t[REDACTED]\n\tREAL_LINE_3\n"
+        );
+
+        // Long standalone line component still redacts when a cap cuts inside line 1 before line 2
+        // arrives.
+        let long_multi = Secrets::new(["FIRST_TOKEN_123\nSECOND_TOKEN_456".to_string()]);
+        let capped = long_multi.finalize_bounded_bytes(
+            b"FIRST_TOKEN_123\nSECOND_TOKEN_456",
+            10,
+            StreamEnd::Truncated,
+        );
+        assert!(!capped.text.contains("FIRST_TO"));
+        assert!(capped.text.contains("[RE"));
+    }
+
+    #[test]
+    fn output_redactor_redact_json_preserves_colliding_keys_in_both_orders_and_nested() {
+        let secrets = Secrets::new(["xyzxyz".to_string()]);
+        for raw in [
+            r#"{"[REDACTED]":"safe","xyzxyz":"other","ok":true,"nested":{"[REDACTED]":"in-safe","xyzxyz":"in-other"}}"#,
+            r#"{"xyzxyz":"other","[REDACTED]":"safe","ok":true,"nested":{"xyzxyz":"in-other","[REDACTED]":"in-safe"}}"#,
+        ] {
+            let mut val: serde_json::Value = serde_json::from_str(raw).unwrap();
+            OutputRedactor::redact_json(&secrets, &mut val).unwrap();
+            assert_eq!(val["[REDACTED]"], "safe", "{raw} -> {val}");
+            assert_eq!(val["[REDACTED]#2"], "other", "{raw} -> {val}");
+            assert_eq!(val["ok"], true, "{raw} -> {val}");
+            assert_eq!(val["nested"]["[REDACTED]"], "in-safe", "{raw} -> {val}");
+            assert_eq!(val["nested"]["[REDACTED]#2"], "in-other", "{raw} -> {val}");
+        }
     }
 }
