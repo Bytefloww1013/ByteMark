@@ -9,11 +9,11 @@ use std::time::Duration;
 use plugin_api::{
     API_VERSION, Answer, BoxFuture, ContextPack, ContextPackCtx, Effect, Event, FilterCtx, Finding,
     FindingFilter, Form, Level, Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx,
-    Request, Response, Review, RunEvent, SandboxError, SandboxExec, SendError, Severity,
+    Request, Response, Review, RunEvent, RunStatus, SandboxError, SandboxExec, SendError, Severity,
     ShellRequest, ShellResult, Sink, SinkCtx, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput,
     ToolStatus,
 };
-use review_kernel::config::{self, Catalog, Sources};
+use review_kernel::config::{self, ModelCatalog, PluginIds, Sources};
 use review_kernel::{Host, LoadError, PluginSlot, Registered, RunError};
 
 struct Fixture {
@@ -651,10 +651,10 @@ fn filter_run_order(operator: &str) -> Vec<String> {
         order_filter("second"),
         Registered::new(Form::BuiltIn, PluginSlot::Sink(Box::new(sink))),
     ];
-    let mut catalog = Catalog::default();
+    let mut plugin_ids = PluginIds::default();
     for entry in &registry {
         if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
-            catalog.add(kind, id);
+            plugin_ids.add(kind, id);
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -664,7 +664,7 @@ fn filter_run_order(operator: &str) -> Vec<String> {
         operator_file: Some(file),
         ..Sources::default()
     };
-    let config = config::load(&sources, None, &catalog)
+    let config = config::load(&sources, None, &plugin_ids, &ModelCatalog::empty())
         .config
         .unwrap_or_else(|e| panic!("{e}"));
     let host = Host::load(review_kernel::active(registry, &config)).unwrap();
@@ -717,10 +717,10 @@ fn a_filter_order_moves_only_the_filters() {
             PluginSlot::Provider(Box::new(Fixture::answering("unused"))),
         ),
     ];
-    let mut catalog = Catalog::default();
+    let mut plugin_ids = PluginIds::default();
     for entry in &registry {
         if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
-            catalog.add(kind, id);
+            plugin_ids.add(kind, id);
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -734,7 +734,7 @@ fn a_filter_order_moves_only_the_filters() {
         operator_file: Some(file),
         ..Sources::default()
     };
-    let config = config::load(&sources, None, &catalog)
+    let config = config::load(&sources, None, &plugin_ids, &ModelCatalog::empty())
         .config
         .unwrap_or_else(|e| panic!("{e}"));
     let ids: Vec<String> = review_kernel::active(registry, &config)
@@ -1171,4 +1171,1244 @@ fn context_packs_run_before_first_request_scrub_secrets_and_bound_prompt_text() 
     .unwrap();
     host2.review("cap", &req, Path::new("/unused")).unwrap();
     assert_eq!(prompts2.lock().unwrap().as_slice(), &["Review this PR."]);
+}
+
+#[test]
+fn guard_refusal_on_token_budget_sets_refused_by_and_stops_run() {
+    use plugin_api::{
+        Event, Guard, Level, Observer, PlannedCall, RunCounters, RunEvent, ToolCall, ToolStatus,
+        Usage, Verdict,
+    };
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    struct TokenGuard(Manifest);
+    impl Plugin for TokenGuard {
+        fn manifest(&self) -> &Manifest {
+            &self.0
+        }
+    }
+    impl Guard for TokenGuard {
+        fn gate(&self, _call: &PlannedCall, counters: &RunCounters) -> Verdict {
+            if let Some(limit) = counters.token_limit
+                && let Some(used) = counters.total_tokens()
+                && used >= limit
+            {
+                return Verdict::refuse(format!(
+                    "token budget exceeded: used {used} tokens against the {limit} token limit"
+                ));
+            }
+            Verdict::allow()
+        }
+    }
+
+    struct ToolCaller {
+        manifest: Manifest,
+        turns: Mutex<VecDeque<Response>>,
+    }
+    impl Plugin for ToolCaller {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for ToolCaller {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            _req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            let resp = self.turns.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(resp) })
+        }
+    }
+
+    struct Capture(Manifest, Arc<Mutex<Vec<RunEvent>>>);
+    impl Plugin for Capture {
+        fn manifest(&self) -> &Manifest {
+            &self.0
+        }
+    }
+    impl Observer for Capture {
+        fn level(&self) -> Level {
+            Level::Full
+        }
+        fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+            self.1.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = ToolCaller {
+        manifest: Manifest::new("caller", API_VERSION, []),
+        turns: Mutex::new(VecDeque::from([Response::new("")
+            .with_tool_calls(vec![ToolCall::new("c1", "read", "{}")])
+            .with_usage(Usage::new(Some(80), Some(30), None))])),
+    };
+    let host = Host::load(vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Guard(Box::new(TokenGuard(Manifest::new(
+                "budget",
+                API_VERSION,
+                [],
+            )))),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(Capture(
+                Manifest::new("cap", API_VERSION, []),
+                Arc::clone(&events),
+            ))),
+        ),
+    ])
+    .unwrap()
+    .with_token_limit(Some(100));
+
+    let err = host
+        .review("caller", &Request::new("review"), Path::new("unused"))
+        .unwrap_err();
+    assert!(
+        matches!(&err, RunError::BudgetSpent(msg) if msg.contains("token budget")),
+        "{err}"
+    );
+    let recorded = events.lock().unwrap();
+    let refused = recorded.iter().find_map(|e| match &e.event {
+        Event::ToolResult {
+            status: ToolStatus::Refused,
+            refused_by,
+            result,
+            ..
+        } => Some((refused_by.clone(), result.clone())),
+        _ => None,
+    });
+    let (refused_by, result) = refused.expect("expected refused ToolResult event");
+    assert_eq!(refused_by.as_deref(), Some("budget"));
+    assert!(result.unwrap().contains("token budget"));
+}
+
+#[test]
+fn pending_provider_is_cancelled_when_whole_run_deadline_expires() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    struct PendingFuture {
+        dropped: Arc<AtomicBool>,
+    }
+    impl Future for PendingFuture {
+        type Output = Result<Response, SendError>;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Pending
+        }
+    }
+    impl Drop for PendingFuture {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct StalledProvider {
+        manifest: Manifest,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Plugin for StalledProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for StalledProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            _req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            Box::pin(PendingFuture {
+                dropped: Arc::clone(&self.dropped),
+            })
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let sink: &'static Fixture =
+        Box::leak(Box::new(Fixture::new("stalled-sink", API_VERSION, &[])));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(StalledProvider {
+                manifest: Manifest::new("stalled", API_VERSION, []),
+                dropped: Arc::clone(&dropped),
+            })),
+        ),
+        Registered::new(Form::BuiltIn, PluginSlot::Sink(Box::new(sink))),
+    ])
+    .unwrap()
+    .with_run_time(Duration::from_millis(30));
+
+    let started = Instant::now();
+    let err = host
+        .review("stalled", &Request::new("review"), Path::new("unused"))
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(&err, RunError::BudgetSpent(_)),
+        "expected BudgetSpent, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stalled future took too long to cancel: {elapsed:?}"
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "pending provider future was not dropped on cancellation"
+    );
+    assert!(sink.sink_calls.lock().unwrap().is_empty());
+    assert_eq!(host.last_attempts().len(), 1);
+}
+
+#[test]
+fn late_returning_provider_past_deadline_never_reaches_filters_or_sinks() {
+    use std::time::Duration;
+
+    struct LateProvider {
+        manifest: Manifest,
+        delay: Duration,
+        answer: String,
+    }
+    impl Plugin for LateProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for LateProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            _req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            let delay = self.delay;
+            let answer = self.answer.clone();
+            Box::pin(async move {
+                std::thread::sleep(delay);
+                Ok(Response::new(answer))
+            })
+        }
+    }
+
+    static LATE_FILTER_CALLS: Mutex<usize> = Mutex::new(0);
+    let sink: &'static Fixture = Box::leak(Box::new(Fixture::new("late-sink", API_VERSION, &[])));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(LateProvider {
+                manifest: Manifest::new("late", API_VERSION, []),
+                delay: Duration::from_millis(60),
+                answer: answer_with(r#"{"merge_risk":1}"#),
+            })),
+        ),
+        filter("late-filter", None, &LATE_FILTER_CALLS),
+        Registered::new(Form::BuiltIn, PluginSlot::Sink(Box::new(sink))),
+    ])
+    .unwrap()
+    .with_run_time(Duration::from_millis(20));
+
+    let err = host
+        .review("late", &Request::new("review"), Path::new("unused"))
+        .unwrap_err();
+    assert!(
+        matches!(&err, RunError::BudgetSpent(_)),
+        "expected BudgetSpent, got {err:?}"
+    );
+    assert_eq!(
+        *LATE_FILTER_CALLS.lock().unwrap(),
+        0,
+        "late response reached a filter"
+    );
+    assert!(
+        sink.sink_calls.lock().unwrap().is_empty(),
+        "late response reached a sink"
+    );
+}
+
+#[test]
+fn transient_failure_hitting_token_limit_refuses_resend_and_sends_one_request() {
+    use plugin_api::{Guard, PlannedCall, RunCounters, Usage, Verdict};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct TokenGuard(Manifest);
+    impl Plugin for TokenGuard {
+        fn manifest(&self) -> &Manifest {
+            &self.0
+        }
+    }
+    impl Guard for TokenGuard {
+        fn gate(&self, _call: &PlannedCall, counters: &RunCounters) -> Verdict {
+            if let Some(limit) = counters.token_limit
+                && let Some(used) = counters.total_tokens()
+                && used >= limit
+            {
+                return Verdict::refuse(format!(
+                    "token budget exceeded: used {used} tokens against the {limit} token limit"
+                ));
+            }
+            Verdict::allow()
+        }
+    }
+
+    struct CountingTransient {
+        manifest: Manifest,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Plugin for CountingTransient {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for CountingTransient {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            _req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(
+                    SendError::new(PluginError::Transient("503".into())).with_usage(Usage::new(
+                        Some(100),
+                        None,
+                        None,
+                    )),
+                )
+            })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(CountingTransient {
+                manifest: Manifest::new("transient-only", API_VERSION, []),
+                calls: Arc::clone(&calls),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Guard(Box::new(TokenGuard(Manifest::new(
+                "budget",
+                API_VERSION,
+                [],
+            )))),
+        ),
+    ])
+    .unwrap()
+    .with_token_limit(Some(100))
+    .with_retry_limits(review_core::RetryLimits::new(
+        2,
+        6,
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+        Duration::from_secs(60),
+    ));
+
+    let err = host
+        .review(
+            "transient-only",
+            &Request::new("review"),
+            Path::new("unused"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "provider saw more than one request after token budget was exhausted"
+    );
+    assert!(
+        matches!(&err, RunError::BudgetSpent(msg) if msg.contains("token budget") && msg.contains("100")),
+        "{err}"
+    );
+}
+
+#[test]
+fn quota_code_matching_is_scoped_to_the_active_catalog_row() {
+    use plugin_api::{CatalogRow, FailureDetail, WireFormat};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct QueueProvider {
+        manifest: Manifest,
+        calls: Arc<AtomicUsize>,
+        queue: Mutex<VecDeque<Result<Response, SendError>>>,
+    }
+    impl Plugin for QueueProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for QueueProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            _req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let next = self.queue.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { next })
+        }
+    }
+
+    let make_err = || {
+        Err(
+            SendError::new(PluginError::Transient("limit".into())).with_detail(
+                FailureDetail::new()
+                    .with_status(429)
+                    .with_provider_code("FreeUsageLimitError")
+                    .with_should_retry(true),
+            ),
+        )
+    };
+
+    // 1. WITH catalog declaration: prevents resend even when x-should-retry: true.
+    let calls_declared = Arc::new(AtomicUsize::new(0));
+    let host_declared = Host::load(vec![Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Provider(Box::new(QueueProvider {
+            manifest: Manifest::new("q", API_VERSION, []),
+            calls: Arc::clone(&calls_declared),
+            queue: Mutex::new(VecDeque::from([
+                make_err(),
+                Ok(Response::new(answer_with(r#"{"merge_risk":1}"#))),
+            ])),
+        })),
+    )])
+    .unwrap()
+    .with_retry_limits(review_core::RetryLimits::new(
+        2,
+        6,
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+        Duration::from_secs(60),
+    ));
+    let declared_row = CatalogRow::new("custom/declared", WireFormat::OpenAiChat, "https://c.test")
+        .with_quota_codes(["FreeUsageLimitError"]);
+    let err = host_declared
+        .review_chain(
+            &[declared_row],
+            Some("q"),
+            &Request::new("review"),
+            Path::new("unused"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, RunError::AllModelsFailed { .. }), "{err}");
+    assert_eq!(
+        calls_declared.load(Ordering::SeqCst),
+        1,
+        "declared quota code must prevent resend even with x-should-retry: true"
+    );
+
+    // 2. WITHOUT catalog declaration: treated as transient and retried to success.
+    let calls_undeclared = Arc::new(AtomicUsize::new(0));
+    let host_undeclared = Host::load(vec![Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Provider(Box::new(QueueProvider {
+            manifest: Manifest::new("q", API_VERSION, []),
+            calls: Arc::clone(&calls_undeclared),
+            queue: Mutex::new(VecDeque::from([
+                make_err(),
+                Ok(Response::new(answer_with(r#"{"merge_risk":1}"#))),
+            ])),
+        })),
+    )])
+    .unwrap()
+    .with_retry_limits(review_core::RetryLimits::new(
+        2,
+        6,
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+        Duration::from_secs(60),
+    ));
+    let undeclared_row = CatalogRow::new(
+        "custom/undeclared",
+        WireFormat::OpenAiChat,
+        "https://c.test",
+    );
+    let res = host_undeclared
+        .review_chain(
+            &[undeclared_row],
+            Some("q"),
+            &Request::new("review"),
+            Path::new("unused"),
+        )
+        .unwrap();
+    assert_eq!(res.merge_risk, 1);
+    assert_eq!(
+        calls_undeclared.load(Ordering::SeqCst),
+        2,
+        "undeclared code must be treated as transient and retried"
+    );
+}
+
+#[test]
+fn a_chain_review_packs_the_prompt_once_for_every_model() {
+    use plugin_api::{CatalogRow, FailureDetail, WireFormat};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingProvider {
+        manifest: Manifest,
+        prompts: Arc<Mutex<Vec<String>>>,
+        queue: Mutex<VecDeque<Result<Response, SendError>>>,
+    }
+    impl Plugin for RecordingProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for RecordingProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.prompts.lock().unwrap().push(req.prompt.clone());
+            let next = self.queue.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { next })
+        }
+    }
+
+    struct CountingPack {
+        manifest: Manifest,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Plugin for CountingPack {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl ContextPack for CountingPack {
+        fn collect<'a>(
+            &'a self,
+            _ctx: &'a ContextPackCtx,
+        ) -> BoxFuture<'a, Result<String, PluginError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok("pr_title: chain context".to_string()) })
+        }
+    }
+
+    // The first model refuses with a quota code that its catalog row declares, so the chain
+    // moves to the second model without a resend.
+    let quota = SendError::new(PluginError::Transient("limit".into())).with_detail(
+        FailureDetail::new()
+            .with_status(429)
+            .with_provider_code("FreeUsageLimitError"),
+    );
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let pack_calls = Arc::new(AtomicUsize::new(0));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(RecordingProvider {
+                manifest: Manifest::new("rec", API_VERSION, []),
+                prompts: Arc::clone(&prompts),
+                queue: Mutex::new(VecDeque::from([
+                    Err(quota),
+                    Ok(Response::new(answer_with(r#"{"merge_risk":1}"#))),
+                ])),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::ContextPack(Box::new(CountingPack {
+                manifest: Manifest::new("pr-context", API_VERSION, []),
+                calls: Arc::clone(&pack_calls),
+            })),
+        ),
+    ])
+    .unwrap();
+    let chain = [
+        CatalogRow::new("custom/first", WireFormat::OpenAiChat, "https://a.test")
+            .with_quota_codes(["FreeUsageLimitError"]),
+        CatalogRow::new("custom/second", WireFormat::OpenAiChat, "https://b.test"),
+    ];
+    let result = host
+        .review_chain(
+            &chain,
+            Some("rec"),
+            &Request::new("Review this PR."),
+            Path::new("unused"),
+        )
+        .unwrap();
+    assert_eq!(result.merge_risk, 1);
+    assert_eq!(pack_calls.load(Ordering::SeqCst), 1);
+    let expected = "Review this PR.\n\npr_title: chain context";
+    assert_eq!(prompts.lock().unwrap().as_slice(), &[expected, expected]);
+}
+
+/// A provider that counts its requests and accepts the first one.
+struct CountingProvider {
+    manifest: Manifest,
+    sent: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for CountingProvider {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Provider for CountingProvider {
+    fn send<'a>(
+        &'a self,
+        _ctx: &'a ProviderCtx,
+        _req: &'a Request,
+    ) -> BoxFuture<'a, Result<Response, SendError>> {
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(Response::new(answer_with(r#"{"merge_risk":1}"#))) })
+    }
+}
+
+/// A context pack that blocks for `delay` before it returns, so it finishes on its first poll.
+struct SlowPack {
+    manifest: Manifest,
+    delay: Duration,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for SlowPack {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl ContextPack for SlowPack {
+    fn collect<'a>(
+        &'a self,
+        _ctx: &'a ContextPackCtx,
+    ) -> BoxFuture<'a, Result<String, PluginError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        Box::pin(async { Ok("pr_title: slow context".to_string()) })
+    }
+}
+
+/// Runs one review on the single-model path, or on the chain path, against a host whose run
+/// deadline the caller fixed. Returns the result, the requests sent and the pack calls.
+fn review_with_deadline(
+    chain: bool,
+    deadline: std::time::Instant,
+    pack_delay: Duration,
+) -> (Result<(), RunError>, usize, usize) {
+    use plugin_api::{CatalogRow, WireFormat};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(CountingProvider {
+                manifest: Manifest::new("counting", API_VERSION, []),
+                sent: Arc::clone(&sent),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::ContextPack(Box::new(SlowPack {
+                manifest: Manifest::new("pr-context", API_VERSION, []),
+                delay: pack_delay,
+                calls: Arc::clone(&calls),
+            })),
+        ),
+    ])
+    .unwrap()
+    .with_run_time(SHORT_RUN)
+    .with_run_deadline(deadline);
+    let request = Request::new("Review this PR.");
+    let result = if chain {
+        let rows = [CatalogRow::new(
+            "custom/model",
+            WireFormat::OpenAiChat,
+            "https://a.test",
+        )];
+        host.review_chain(&rows, Some("counting"), &request, Path::new("unused"))
+    } else {
+        host.review("counting", &request, Path::new("unused"))
+    };
+    (
+        result.map(|_| ()),
+        sent.load(Ordering::SeqCst),
+        calls.load(Ordering::SeqCst),
+    )
+}
+
+#[test]
+fn setup_that_spends_the_run_time_stops_the_review_before_its_context_or_request() {
+    for chain in [false, true] {
+        // The caller's setup used the whole budget: the deadline has passed.
+        let past = std::time::Instant::now() - Duration::from_millis(1);
+        let (result, sent, calls) = review_with_deadline(chain, past, Duration::ZERO);
+        expect_budget_spent(result, "before collecting context");
+        assert_eq!((sent, calls), (0, 0), "chain: {chain}");
+
+        // Setup left a little time, and a context pack used the rest.
+        let soon = std::time::Instant::now() + SHORT_RUN;
+        let (result, sent, calls) =
+            review_with_deadline(chain, soon, SHORT_RUN + Duration::from_millis(100));
+        let expected = if chain {
+            "before starting model `custom/model`"
+        } else {
+            "before sending the first request"
+        };
+        expect_budget_spent(result, expected);
+        assert_eq!((sent, calls), (0, 1), "chain: {chain}");
+
+        // A deadline that the setup left room for lets the review finish.
+        let later = std::time::Instant::now() + SHORT_RUN;
+        let (result, sent, calls) = review_with_deadline(chain, later, Duration::ZERO);
+        result.unwrap();
+        assert_eq!((sent, calls), (1, 1), "chain: {chain}");
+    }
+}
+
+/// Runs `review` on its own thread, so a wait that ignores the run deadline fails the test in
+/// bounded time instead of hanging it. Returns the result and how long the review took.
+fn within_limit<T: Send + 'static>(
+    review: impl FnOnce() -> T + Send + 'static,
+) -> (T, std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let start = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let _ = tx.send(review());
+    });
+    let out = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the review waited past its run-time deadline");
+    (out, start.elapsed())
+}
+
+/// The run deadline in the pending-plugin tests: long enough that the plugin starts before it.
+const SHORT_RUN: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn expect_budget_spent(result: Result<(), RunError>, expected: &str) {
+    match result {
+        Err(RunError::BudgetSpent(message)) => {
+            assert!(message.contains(expected), "`{message}` lacks `{expected}`")
+        }
+        other => panic!("expected BudgetSpent, got {other:?}"),
+    }
+}
+
+/// A tool whose call never finishes.
+struct PendingTool {
+    manifest: Manifest,
+    entered: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for PendingTool {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Tool for PendingTool {
+    fn call<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _call: &'a ToolCall,
+    ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
+        self.entered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+#[test]
+fn a_pending_tool_stops_the_run_at_its_deadline() {
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (tool_entered, sent, seen_events) = (
+        Arc::clone(&entered),
+        Arc::clone(&seen_outcomes),
+        Arc::clone(&events),
+    );
+    let (result, elapsed) = within_limit(move || {
+        let provider = TurnProvider {
+            manifest: Manifest::new("turn-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([
+                Response::new("").with_tool_calls(vec![
+                    ToolCall::new("c1", "pending", "{}"),
+                    ToolCall::new("c2", "pending", "{}"),
+                ]),
+                Response::new(answer_with(r#"{"merge_risk":1}"#)),
+            ])),
+            seen_outcomes: sent,
+        };
+        let registry = vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(PendingTool {
+                    manifest: Manifest::new("pending", API_VERSION, []),
+                    entered: tool_entered,
+                })),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Observer(Box::new(EventCollector {
+                    manifest: Manifest::new("collector", API_VERSION, []),
+                    events: seen_events,
+                })),
+            ),
+        ];
+        Host::load(registry)
+            .unwrap()
+            .with_run_time(SHORT_RUN)
+            .review("turn-provider", &Request::default(), Path::new("unused"))
+            .map(|_| ())
+    });
+
+    expect_budget_spent(result, "while running tool `pending`");
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    // The first call started and timed out; the second call never started.
+    assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // No provider request follows the expired tool call.
+    assert_eq!(seen_outcomes.lock().unwrap().len(), 1);
+    let results: Vec<(String, ToolStatus, Option<String>)> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolResult {
+                call,
+                status,
+                result,
+                ..
+            } => Some((call.clone(), *status, result.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].0, "c1");
+    assert_eq!(results[0].1, ToolStatus::Error);
+    let text = results[0].2.as_deref().unwrap_or_default();
+    assert!(text.contains("run-time budget exceeded"), "{text}");
+}
+
+/// A sink whose write never finishes.
+struct PendingSink {
+    manifest: Manifest,
+    entered: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for PendingSink {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Sink for PendingSink {
+    fn write<'a>(
+        &'a self,
+        _ctx: &'a SinkCtx,
+        _review: &'a Review,
+    ) -> BoxFuture<'a, Result<(), PluginError>> {
+        self.entered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+#[test]
+fn a_pending_sink_stops_the_run_at_its_deadline_before_the_next_sink() {
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink_entered = Arc::clone(&entered);
+    let recorder: &'static Fixture =
+        Box::leak(Box::new(Fixture::new("recording-sink", API_VERSION, &[])));
+    let (result, elapsed) = within_limit(move || {
+        let registry = vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(Fixture::answering(&answer_with(
+                    r#"{"merge_risk":1}"#,
+                )))),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(PendingSink {
+                    manifest: Manifest::new("pending-sink", API_VERSION, []),
+                    entered: sink_entered,
+                })),
+            ),
+            Registered::new(Form::BuiltIn, PluginSlot::Sink(Box::new(recorder))),
+        ];
+        Host::load(registry)
+            .unwrap()
+            .with_run_time(SHORT_RUN)
+            .review("fixture-provider", &Request::default(), Path::new("unused"))
+            .map(|_| ())
+    });
+
+    expect_budget_spent(result, "while writing review to sink `pending-sink`");
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(recorder.sink_calls.lock().unwrap().is_empty());
+}
+
+/// A filter that blocks its caller for `delay` before it returns a ready future.
+struct SlowFilter {
+    manifest: Manifest,
+    delay: std::time::Duration,
+}
+
+impl Plugin for SlowFilter {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl FindingFilter for SlowFilter {
+    fn filter<'a>(
+        &'a self,
+        _ctx: &'a FilterCtx,
+        answer: Answer,
+    ) -> BoxFuture<'a, Result<Answer, PluginError>> {
+        std::thread::sleep(self.delay);
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+#[test]
+fn no_filter_starts_after_the_run_deadline() {
+    static SECOND_CALLS: Mutex<usize> = Mutex::new(0);
+    let (host, sink) = host_with_filters(
+        &answer_with(r#"{"merge_risk":1}"#),
+        vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::FindingFilter(Box::new(SlowFilter {
+                    manifest: Manifest::new("slow", API_VERSION, []),
+                    delay: SHORT_RUN * 2,
+                })),
+            ),
+            filter("second", None, &SECOND_CALLS),
+        ],
+    );
+    let result = host
+        .with_run_time(SHORT_RUN)
+        .review("fixture-provider", &Request::default(), Path::new("unused"))
+        .map(|_| ());
+
+    expect_budget_spent(result, "before running filter `second`");
+    assert_eq!(*SECOND_CALLS.lock().unwrap(), 0);
+    assert!(sink.sink_calls.lock().unwrap().is_empty());
+}
+
+/// An observer that blocks for `delay` on the first event named `on` while `armed`, and records
+/// every event.
+struct SlowObserver {
+    manifest: Manifest,
+    on: &'static str,
+    delay: Duration,
+    armed: std::sync::atomic::AtomicBool,
+    events: Arc<Mutex<Vec<RunEvent>>>,
+}
+
+impl Plugin for SlowObserver {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Observer for SlowObserver {
+    fn level(&self) -> Level {
+        Level::Full
+    }
+
+    fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+        use std::sync::atomic::Ordering;
+        if event.name() == self.on && self.armed.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(self.delay);
+        }
+        self.events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+}
+
+/// A host with the counting provider, an observer that blocks once for longer than
+/// [`SHORT_RUN`] on the first event named `on`, and a run time of [`SHORT_RUN`]. Returns the
+/// host, the requests sent and the events.
+fn host_with_slow_observer(
+    on: &'static str,
+    extra: Vec<Registered>,
+) -> (
+    Host,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<Mutex<Vec<RunEvent>>>,
+) {
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(CountingProvider {
+                manifest: Manifest::new("counting", API_VERSION, []),
+                sent: Arc::clone(&sent),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(SlowObserver {
+                manifest: Manifest::new("slow-observer", API_VERSION, []),
+                on,
+                delay: SHORT_RUN + Duration::from_millis(100),
+                armed: std::sync::atomic::AtomicBool::new(true),
+                events: Arc::clone(&events),
+            })),
+        ),
+    ];
+    registry.extend(extra);
+    let host = Host::load(registry).unwrap().with_run_time(SHORT_RUN);
+    (host, sent, events)
+}
+
+/// One review on the single-model path, or on the chain path through the counting provider.
+fn review_on(host: &Host, chain: bool) -> Result<(), RunError> {
+    use plugin_api::{CatalogRow, WireFormat};
+    let request = Request::new("Review this PR.");
+    let result = if chain {
+        let rows = [CatalogRow::new(
+            "custom/model",
+            WireFormat::OpenAiChat,
+            "https://a.test",
+        )];
+        host.review_chain(&rows, Some("counting"), &request, Path::new("unused"))
+    } else {
+        host.review("counting", &request, Path::new("unused"))
+    };
+    result.map(|_| ())
+}
+
+fn count(events: &Mutex<Vec<RunEvent>>, name: &str) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.name() == name)
+        .count()
+}
+
+fn run_finished_status(events: &Mutex<Vec<RunEvent>>) -> Option<RunStatus> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|event| match &event.event {
+            Event::RunFinished { status, .. } => Some(*status),
+            _ => None,
+        })
+}
+
+#[test]
+fn a_slow_startup_observer_spends_the_budget_and_the_next_review_gets_a_fresh_one() {
+    use std::sync::atomic::Ordering;
+    for chain in [false, true] {
+        let (host, sent, events) = host_with_slow_observer("run_started", Vec::new());
+        expect_budget_spent(review_on(&host, chain), "before collecting context");
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "chain: {chain}");
+        assert_eq!(
+            run_finished_status(&events),
+            Some(RunStatus::BudgetSpent),
+            "chain: {chain}"
+        );
+
+        // The observer blocks only once, so the second review on the same host runs in time.
+        review_on(&host, chain).unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "chain: {chain}");
+    }
+}
+
+#[test]
+fn a_caller_deadline_never_gives_a_review_more_than_its_run_time() {
+    use std::sync::atomic::Ordering;
+    for chain in [false, true] {
+        let (host, sent, _) = host_with_slow_observer("run_started", Vec::new());
+        let host = host.with_run_deadline(std::time::Instant::now() + Duration::from_secs(60));
+        expect_budget_spent(review_on(&host, chain), "before collecting context");
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "chain: {chain}");
+    }
+}
+
+#[test]
+fn an_observer_that_spends_the_budget_on_request_sent_stops_before_the_provider() {
+    use std::sync::atomic::Ordering;
+    for chain in [false, true] {
+        let (host, sent, events) = host_with_slow_observer("request_sent", Vec::new());
+        expect_budget_spent(review_on(&host, chain), "before sending request");
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "chain: {chain}");
+        assert_eq!(count(&events, "request_sent"), 1, "chain: {chain}");
+        assert_eq!(count(&events, "response_received"), 1, "chain: {chain}");
+        assert_eq!(
+            run_finished_status(&events),
+            Some(RunStatus::BudgetSpent),
+            "chain: {chain}"
+        );
+    }
+}
+
+/// A sink that blocks its caller for `delay` and then returns a ready future, so it finishes on
+/// its first poll.
+struct SlowSink {
+    manifest: Manifest,
+    delay: Duration,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for SlowSink {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Sink for SlowSink {
+    fn write<'a>(
+        &'a self,
+        _ctx: &'a SinkCtx,
+        _review: &'a Review,
+    ) -> BoxFuture<'a, Result<(), PluginError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn a_last_sink_that_returns_after_the_deadline_fails_the_run() {
+    use std::sync::atomic::Ordering;
+    for chain in [false, true] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Sink(Box::new(SlowSink {
+                manifest: Manifest::new("slow-sink", API_VERSION, []),
+                delay: SHORT_RUN + Duration::from_millis(100),
+                calls: Arc::clone(&calls),
+            })),
+        );
+        // The observer waits on an event that never comes, so only the sink is slow.
+        let (host, sent, events) = host_with_slow_observer("never", vec![sink]);
+        expect_budget_spent(
+            review_on(&host, chain),
+            "while writing review to sink `slow-sink`",
+        );
+        assert_eq!(
+            (sent.load(Ordering::SeqCst), calls.load(Ordering::SeqCst)),
+            (1, 1),
+            "chain: {chain}"
+        );
+        assert_eq!(
+            run_finished_status(&events),
+            Some(RunStatus::BudgetSpent),
+            "chain: {chain}"
+        );
+    }
+}
+
+#[test]
+fn a_sink_sees_the_run_deadline() {
+    struct DeadlineSink(Manifest, Arc<Mutex<Vec<bool>>>);
+    impl Plugin for DeadlineSink {
+        fn manifest(&self) -> &Manifest {
+            &self.0
+        }
+    }
+    impl Sink for DeadlineSink {
+        fn write<'a>(
+            &'a self,
+            ctx: &'a SinkCtx,
+            _review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.1.lock().unwrap().push(ctx.expired());
+            std::thread::sleep(SHORT_RUN + Duration::from_millis(100));
+            self.1.lock().unwrap().push(ctx.expired());
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Sink(Box::new(DeadlineSink(
+            Manifest::new("deadline-sink", API_VERSION, []),
+            Arc::clone(&seen),
+        ))),
+    );
+    let (host, _, _) = host_with_slow_observer("never", vec![sink]);
+    expect_budget_spent(review_on(&host, false), "deadline-sink");
+    assert_eq!(*seen.lock().unwrap(), [false, true]);
+}
+
+#[test]
+fn a_slow_finding_observer_with_no_sinks_fails_the_run_on_expiry() {
+    use plugin_api::{CatalogRow, WireFormat};
+    let answer = answer_with(
+        r#"{"merge_risk":1,"findings":[{"id":"F1","file":"a.rs","severity":"low","title":"T1","summary":"S1."},{"id":"F2","file":"b.rs","severity":"low","title":"T2","summary":"S2."}]}"#,
+    );
+    for chain in [false, true] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::load(vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(Fixture::answering(&answer))),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Observer(Box::new(SlowObserver {
+                    manifest: Manifest::new("slow-finding", API_VERSION, []),
+                    on: "finding_produced",
+                    delay: SHORT_RUN + Duration::from_millis(100),
+                    armed: std::sync::atomic::AtomicBool::new(true),
+                    events: Arc::clone(&events),
+                })),
+            ),
+        ])
+        .unwrap()
+        .with_run_time(SHORT_RUN);
+
+        let request = Request::new("Review this PR.");
+        let result = if chain {
+            let rows = [CatalogRow::new(
+                "custom/model",
+                WireFormat::OpenAiChat,
+                "https://a.test",
+            )];
+            host.review_chain(
+                &rows,
+                Some("fixture-provider"),
+                &request,
+                Path::new("unused"),
+            )
+        } else {
+            host.review("fixture-provider", &request, Path::new("unused"))
+        };
+
+        expect_budget_spent(result.map(|_| ()), "while reporting findings");
+        assert_eq!(
+            count(&events, "finding_produced"),
+            1,
+            "second finding was delivered after expiry (chain: {chain})"
+        );
+        assert_eq!(
+            run_finished_status(&events),
+            Some(RunStatus::BudgetSpent),
+            "chain: {chain}"
+        );
+    }
 }

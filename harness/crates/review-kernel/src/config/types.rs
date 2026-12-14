@@ -549,14 +549,14 @@ checked_string!(
 );
 
 checked_string!(
-    /// A model id as the catalog names it, such as `opencode/some-model`.
+    /// A model id as the catalog names it, such as `opencode/some-model` or `anthropic/claude-sonnet-5-5#high`.
     ModelId,
-    "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
-    "a model id: letters, digits and `.`, `_`, `:`, `/` or `-`, starting with a letter or digit",
+    "^[A-Za-z0-9][A-Za-z0-9._:/#-]*$",
+    "a model id: letters, digits and `.`, `_`, `:`, `/`, `#` or `-`, starting with a letter or digit",
     |v| {
         let mut chars = v.chars();
         chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-            && chars.all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c))
+            && chars.all(|c| c.is_ascii_alphanumeric() || "._:/#-".contains(c))
     }
 );
 
@@ -739,6 +739,20 @@ mod tests {
             "https://host:+80",
         ] {
             assert!(Origin::try_from(bad.to_string()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn model_ids_allow_effort_suffixes() {
+        for good in [
+            "opencode/glm-5.3",
+            "anthropic/claude-sonnet-5-5#high",
+            "openai/gpt-5:2026#medium",
+        ] {
+            assert!(ModelId::try_from(good.to_string()).is_ok(), "{good}");
+        }
+        for bad in ["", "#high", "bad model", "a?b"] {
+            assert!(ModelId::try_from(bad.to_string()).is_err(), "{bad}");
         }
     }
 }

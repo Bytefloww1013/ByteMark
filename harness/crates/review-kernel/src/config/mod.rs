@@ -14,13 +14,15 @@ mod render;
 mod types;
 mod yaml;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use plugin_api::{CatalogRow, WireFormat};
+
 use crate::git::{ReadError, Repo, RepoPath};
 
-pub use catalog::Catalog;
+pub use catalog::PluginIds;
 pub use merge::{Config, KindSets, Retry, ShellSettings, Sourced};
 pub use types::{
     Chain, Duration, EnvName, FilterSets, LoadEntry, ModelId, Origin, PluginId, PluginKind,
@@ -238,6 +240,95 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// The model catalog rows loaded from `Catalog` plugins, together with the wire formats that the
+/// binary's registered providers support.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelCatalog {
+    rows: BTreeMap<String, CatalogRow>,
+    supported_formats: BTreeSet<WireFormat>,
+}
+
+impl ModelCatalog {
+    pub fn new(
+        rows: impl IntoIterator<Item = CatalogRow>,
+        supported_formats: impl IntoIterator<Item = WireFormat>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        for row in rows {
+            map.insert(row.model.clone(), row);
+        }
+        ModelCatalog {
+            rows: map,
+            supported_formats: supported_formats.into_iter().collect(),
+        }
+    }
+
+    /// A model catalog that accepts all three v1 wire formats (used when routing through a test
+    /// double such as the fake provider, or in config tests).
+    pub fn with_all_formats(rows: impl IntoIterator<Item = CatalogRow>) -> Self {
+        Self::new(rows, WireFormat::ALL)
+    }
+
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Looks up `model_id` directly, or by stripping a `#effort` suffix when no exact entry
+    /// exists.
+    pub fn lookup(&self, model_id: &str) -> Option<&CatalogRow> {
+        if let Some(row) = self.rows.get(model_id) {
+            return Some(row);
+        }
+        let base = model_id.split_once('#').map(|(base, _)| base)?;
+        self.rows.get(base)
+    }
+
+    pub fn supports(&self, format: WireFormat) -> bool {
+        self.supported_formats.contains(&format)
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = &CatalogRow> {
+        self.rows.values()
+    }
+}
+
+/// The file that a `plugins.load` catalog `path` names: an absolute path as it is, a relative one
+/// beside the file of the layer that declares it.
+pub fn resolve_catalog_path(path: &Path, layer_source: &Source) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(parent) = layer_source.file().and_then(Path::parent) {
+        parent.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Reads and validates an operator-layer declarative catalog file (YAML or JSON).
+pub fn load_catalog_file(
+    path: &Path,
+    layer_source: &Source,
+) -> Result<Vec<CatalogRow>, ConfigError> {
+    let resolved = resolve_catalog_path(path, layer_source);
+    let file_source = match layer_source {
+        Source::ActionInputs(_) => Source::ActionInputs(resolved),
+        Source::OperatorFile(_) => Source::OperatorFile(resolved),
+        Source::Repo(_) => Source::Repo(resolved),
+        Source::Defaults => Source::OperatorFile(resolved),
+    };
+    yaml::parse_catalog_file(&file_source)
+}
+
+/// What [`Operator::load_catalogs`] found.
+#[derive(Debug, Default)]
+pub struct LoadedCatalogs {
+    /// The rows of every catalog that loaded.
+    pub rows: Vec<CatalogRow>,
+    /// The resolved file of every declared catalog, whether it loaded or not. Each one is an
+    /// operator file, so the shell sandbox must never expose it.
+    pub paths: Vec<PathBuf>,
+}
+
 /// What [`load`] found.
 #[derive(Debug)]
 pub struct Loaded {
@@ -247,27 +338,45 @@ pub struct Loaded {
     pub config: Result<Config, ConfigError>,
 }
 
-/// Reads each given file and merges the layers over the defaults that `catalog` gives. The
-/// first error stops the load. A caller that must know the credential bindings before it builds
-/// the catalog calls [`read_operator`] and [`Operator::merge`] instead.
-pub fn load(sources: &Sources, repo: Option<RepoLayer>, catalog: &Catalog) -> Loaded {
+/// Reads each given file and merges the layers over the defaults that `plugin_ids` gives, checking
+/// every `models.chains` entry against `models`. The first error stops the load. A caller that
+/// must know the credential bindings before it builds the registry calls [`read_operator`] and
+/// [`Operator::merge`] instead.
+pub fn load(
+    sources: &Sources,
+    repo: Option<RepoLayer>,
+    plugin_ids: &PluginIds,
+    models: &ModelCatalog,
+) -> Loaded {
     let operator = read_operator(sources);
     Loaded {
-        credential_envs: operator.credential_envs.clone(),
-        config: operator.merge(catalog, repo),
+        credential_envs: operator.effective_credential_envs(models),
+        config: operator.merge(plugin_ids, models, repo),
     }
 }
 
 /// The operator layer, read before anything else. Repo config is not read yet.
 #[derive(Debug)]
 pub struct Operator {
-    /// The credential variables that the operator file and the Action inputs bind, from each of
-    /// the two that is readable YAML, even when its strict parse or a later step fails, or the
-    /// operator file's `providers` replaces the inputs' list. Only these trusted sources name
-    /// credentials: repo config never does. The caller reads these variables to remove their
-    /// values from every line it prints.
+    /// The credential variables that the operator file and the Action inputs bind explicitly,
+    /// from each of the two that is readable YAML, even when its strict parse or a later step
+    /// fails, or the operator file's `providers` replaces the inputs' list. Only these trusted
+    /// sources name credentials: repo config never does. Call [`Operator::effective_credential_envs`]
+    /// once catalogs are loaded to include catalog-default credentials for providers that omit
+    /// `credential-env`.
     pub credential_envs: Vec<EnvName>,
+    /// Operator-configured provider origins whose entry omitted `credential-env`, so catalog rows
+    /// for those origins can supply default credential variables.
+    provider_origins_without_env: Vec<String>,
     files: Vec<(Source, Result<ReviewFile, ConfigError>)>,
+    /// The `plugins.load` catalogs that an operator file which failed its strict parse declares,
+    /// recovered by a lenient scan so their credentials can still be discovered.
+    failed_file_catalogs: Vec<(Source, String)>,
+    /// Whether a failed operator file may declare catalogs that the lenient scan could not list.
+    unlisted_catalogs: bool,
+    /// The first catalog that [`Operator::load_catalogs`] could not load, with its path and raw
+    /// diagnostic hidden.
+    catalog_error: Option<ConfigError>,
 }
 
 /// Reads the operator layer's two files, each once, and learns their credential bindings. Repo
@@ -275,7 +384,10 @@ pub struct Operator {
 pub fn read_operator(sources: &Sources) -> Operator {
     // The Action inputs go first, so the operator file merges over them and wins.
     let mut credential_envs = Vec::new();
+    let mut provider_origins_without_env = Vec::new();
     let mut discovery_incomplete = false;
+    let mut failed_file_catalogs = Vec::new();
+    let mut unlisted_catalogs = false;
     let mut files: Vec<(Source, Result<ReviewFile, ConfigError>, bool)> = [
         sources.action_inputs.clone().map(Source::ActionInputs),
         sources.operator_file.clone().map(Source::OperatorFile),
@@ -286,17 +398,29 @@ pub fn read_operator(sources: &Sources) -> Operator {
         yaml::OperatorRead::Ok(text) => {
             let parsed = yaml::parse_review_file(&text, &source);
             match &parsed {
-                Ok(file) => credential_envs.extend(
-                    file.providers
-                        .iter()
-                        .flatten()
-                        .filter_map(|p| p.credential_env.clone()),
-                ),
+                Ok(file) => {
+                    for p in file.providers.iter().flatten() {
+                        match &p.credential_env {
+                            Some(env) => credential_envs.push(env.clone()),
+                            None => {
+                                provider_origins_without_env.push(p.origin.as_str().to_string())
+                            }
+                        }
+                    }
+                }
                 Err(_) => {
-                    let (found, complete) = yaml::credential_envs(&text);
+                    let (found, origins, complete) = yaml::scan_provider_bindings(&text);
                     credential_envs.extend(found);
+                    provider_origins_without_env.extend(origins);
                     if !complete {
                         discovery_incomplete = true;
+                    }
+                    // A scan that cannot list the file's catalogs leaves discovery incomplete,
+                    // never empty.
+                    match yaml::scan_catalog_paths(&text) {
+                        Some(paths) => failed_file_catalogs
+                            .extend(paths.into_iter().map(|path| (source.clone(), path))),
+                        None => unlisted_catalogs = true,
                     }
                 }
             }
@@ -308,11 +432,13 @@ pub fn read_operator(sources: &Sources) -> Operator {
             error,
         } => {
             if !prefix.is_empty() {
-                let (found, _) = yaml::credential_envs(&prefix);
+                let (found, origins, _) = yaml::scan_provider_bindings(&prefix);
                 credential_envs.extend(found);
+                provider_origins_without_env.extend(origins);
             }
             if incomplete {
                 discovery_incomplete = true;
+                unlisted_catalogs = true;
             }
             (source, Err(error), incomplete)
         }
@@ -321,48 +447,180 @@ pub fn read_operator(sources: &Sources) -> Operator {
     if discovery_incomplete {
         for (_, file, already_safe) in &mut files {
             if !*already_safe && let Err(error) = file {
-                *error = ConfigError::file(
-                    &error.source.redacted_path(),
-                    safe_incomplete_reason(&error.message),
-                );
+                *error = hidden_error(error, HIDDEN_UNSCANNED);
             }
         }
     }
     credential_envs.sort();
     credential_envs.dedup();
+    provider_origins_without_env.sort();
+    provider_origins_without_env.dedup();
     Operator {
         credential_envs,
+        provider_origins_without_env,
         files: files
             .into_iter()
             .map(|(source, file, _)| (source, file))
             .collect(),
+        failed_file_catalogs,
+        unlisted_catalogs,
+        catalog_error: None,
     }
 }
 
-fn safe_incomplete_reason(message: &str) -> &'static str {
-    if message == "the file holds more than one YAML document; keep one" {
+/// The reason an operator-layer error shows when an operator file could not be fully scanned.
+const HIDDEN_UNSCANNED: &str = "cannot load the file; details hidden because an operator file could not be fully scanned for credentials";
+/// The reason an operator-layer error shows when a declared catalog's credentials are unknown.
+const HIDDEN_CATALOGS: &str = "cannot load the file; details are hidden because not every catalog's credentials could be read";
+/// The reason a catalog error shows: the catalog may name a credential that is not registered.
+const HIDDEN_CATALOG: &str =
+    "cannot load the catalog file; details are hidden because its credentials could not be read";
+
+/// The reason to show for `error` while credential discovery is incomplete: a fixed message that
+/// holds no file text, or `hidden`.
+fn safe_reason<'a>(error: &'a ConfigError, hidden: &'static str) -> &'a str {
+    if error.path.is_none()
+        && (error.message.starts_with("cannot open the file: ")
+            || error.message.starts_with("cannot read the file: ")
+            || error.message.starts_with("the file is larger than the ")
+            || error.message == "the file is not valid UTF-8")
+    {
+        error.message.as_str()
+    } else if error.message == "the file holds more than one YAML document; keep one" {
         "the file holds more than one YAML document; keep one"
-    } else if message.starts_with("the file is over the loader's parse budget (") {
+    } else if error
+        .message
+        .starts_with("the file is over the loader's parse budget (")
+    {
         "the file is over the loader's parse budget"
     } else {
-        "cannot load the file; details hidden because an operator file could not be fully scanned for credentials"
+        hidden
     }
+}
+
+/// `error` with its path replaced by a placeholder and its raw diagnostic hidden.
+fn hidden_error(error: &ConfigError, hidden: &'static str) -> ConfigError {
+    ConfigError::file(&error.source.redacted_path(), safe_reason(error, hidden))
+}
+
+/// A catalog load error for the operator-layer file at `layer_source`, without the catalog's path
+/// or raw diagnostic: a catalog that failed to load may bind a credential that is not registered.
+fn hidden_catalog_error(layer_source: &Source, error: &ConfigError) -> ConfigError {
+    let placeholder = PathBuf::from("<catalog>");
+    let source = match layer_source {
+        Source::ActionInputs(_) => Source::ActionInputs(placeholder),
+        Source::Repo(_) => Source::Repo(placeholder),
+        Source::OperatorFile(_) | Source::Defaults => Source::OperatorFile(placeholder),
+    };
+    ConfigError::file(&source, safe_reason(error, HIDDEN_CATALOG))
 }
 
 impl Operator {
     /// Returns the first read or parse error from the operator layer, if any. Call this before
     /// plugin setup or repository reads so an incomplete operator read stops before other paths
     /// can be printed.
+    ///
+    /// After [`Operator::load_catalogs`], a catalog that failed to load is an error too, reported
+    /// after any operator file error. While discovery is incomplete both hide their paths and raw
+    /// diagnostics.
     pub fn check(&self) -> Result<(), ConfigError> {
         if let Some((_, Err(e))) = self.files.iter().find(|(_, file)| file.is_err()) {
+            return Err(e.clone());
+        }
+        if let Some(e) = &self.catalog_error {
             return Err(e.clone());
         }
         Ok(())
     }
 
-    /// Merges the operator layer and `repo` over the defaults that `catalog` gives. The first
-    /// error stops the merge.
-    pub fn merge(self, catalog: &Catalog, repo: Option<RepoLayer>) -> Result<Config, ConfigError> {
+    /// Loads every custom catalog that the operator layer declares, so that their credentials are
+    /// known before any operator or catalog error is printed: the effective `plugins.load` list
+    /// ([`Operator::catalog_load_paths`]), plus the catalogs that an operator file which failed
+    /// its strict parse declares. Rows from a failed file only serve credential discovery, since
+    /// [`Operator::check`] then fails.
+    ///
+    /// Discovery is incomplete when a catalog fails to load or a failed operator file's catalog
+    /// list cannot be read. Every operator-layer error then hides its path and raw diagnostic, the
+    /// same way a catalog error always does.
+    pub fn load_catalogs(&mut self) -> LoadedCatalogs {
+        let mut loaded = LoadedCatalogs::default();
+        let mut complete = !self.unlisted_catalogs;
+        let paths: Vec<(Source, String)> = self
+            .catalog_load_paths()
+            .into_iter()
+            .chain(self.failed_file_catalogs.iter().cloned())
+            .collect();
+        for (source, path) in paths {
+            let resolved = resolve_catalog_path(Path::new(&path), &source);
+            if !loaded.paths.contains(&resolved) {
+                loaded.paths.push(resolved);
+            }
+            match load_catalog_file(Path::new(&path), &source) {
+                Ok(found) => loaded.rows.extend(found),
+                Err(error) => {
+                    complete = false;
+                    if self.catalog_error.is_none() {
+                        self.catalog_error = Some(hidden_catalog_error(&source, &error));
+                    }
+                }
+            }
+        }
+        if !complete {
+            for (_, file) in &mut self.files {
+                // An error whose source is already a placeholder was hidden when the file was read.
+                if let Err(error) = file
+                    && error.source != error.source.redacted_path()
+                {
+                    *error = hidden_error(error, HIDDEN_CATALOGS);
+                }
+            }
+        }
+        loaded
+    }
+
+    /// Any `plugins.load` catalog paths declared in the effective operator layer (the operator
+    /// file's `plugins.load` replaces the Action inputs' list when set).
+    fn catalog_load_paths(&self) -> Vec<(Source, String)> {
+        let mut effective: Vec<(Source, String)> = Vec::new();
+        for (source, file) in &self.files {
+            if let Ok(file) = file
+                && let Some(load) = file.plugins.as_ref().and_then(|p| p.load.as_ref())
+            {
+                effective = load
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        LoadEntry::Catalog(path) => Some((source.clone(), path.clone())),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
+        effective
+    }
+
+    /// Returns every effective credential environment variable bound by the operator layer and
+    /// matched catalog rows in `models`: explicit `providers[].credential-env` bindings plus any
+    /// catalog-default `credential_env` for an operator provider origin that omitted
+    /// `credential-env`.
+    pub fn effective_credential_envs(&self, models: &ModelCatalog) -> Vec<EnvName> {
+        let mut envs = self.credential_envs.clone();
+        for origin in &self.provider_origins_without_env {
+            envs.extend(merge::catalog_credential_envs_for_origin(origin, models));
+        }
+        envs.sort();
+        envs.dedup();
+        envs
+    }
+
+    /// Merges the operator layer and `repo` over the defaults that `plugin_ids` gives, validating
+    /// `models.chains` against `models`. The first error stops the merge.
+    pub fn merge(
+        self,
+        plugin_ids: &PluginIds,
+        models: &ModelCatalog,
+        repo: Option<RepoLayer>,
+    ) -> Result<Config, ConfigError> {
+        let effective_creds = self.effective_credential_envs(models);
         let mut operator_files = Vec::with_capacity(self.files.len());
         for (source, file) in self.files {
             operator_files.push((source, file?));
@@ -389,10 +647,10 @@ impl Operator {
         if let Some(file) = selected {
             files.push(file);
         }
-        let mut config = merge::merge(files, catalog, &self.credential_envs)?;
+        let mut config = merge::merge(files, plugin_ids, models, &effective_creds)?;
         if let Some((source, file)) = base_to_validate {
             operator_files.push((source, *file));
-            let _ = merge::merge(operator_files, catalog, &self.credential_envs)
+            let _ = merge::merge(operator_files, plugin_ids, models, &effective_creds)
                 .map_err(annotate_base_copy)?;
         }
         config.repo_notes = notes;

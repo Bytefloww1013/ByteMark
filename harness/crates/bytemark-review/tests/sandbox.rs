@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use git_fixture::{commit, git, init};
 use plugin_api::{Form, Request};
-use review_kernel::config::{self, Catalog, Sources};
+use review_kernel::config::{self, ModelCatalog, PluginIds, Sources};
 use review_kernel::{
     Host, PluginSlot, Registered, SandboxConfig, Secrets, SetupFailureKind, prepare_shell_sandbox,
 };
@@ -158,6 +158,27 @@ fn run_binary(
     repo_config: Option<&str>,
     extra_env: &[(&str, String)],
 ) -> Run {
+    run_binary_with_args(
+        dir,
+        repo,
+        script,
+        operator_yaml,
+        repo_config,
+        extra_env,
+        &[],
+    )
+}
+
+/// [`run_binary`] with `extra_args` added to the command line.
+fn run_binary_with_args(
+    dir: &Path,
+    repo: RepoRef<'_>,
+    script: &Value,
+    operator_yaml: Option<&str>,
+    repo_config: Option<&str>,
+    extra_env: &[(&str, String)],
+    extra_args: &[&std::ffi::OsStr],
+) -> Run {
     fs::create_dir_all(dir).unwrap();
     let script_path = dir.join("script.json");
     fs::write(&script_path, script.to_string()).unwrap();
@@ -185,6 +206,7 @@ fn run_binary(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    cmd.args(extra_args);
 
     let output = cmd.output().unwrap();
     let events = fs::read_to_string(&events_path)
@@ -1169,13 +1191,13 @@ fn probe_failure_reaches_the_json_file_as_a_sandbox_denial(root: &Path) {
             )),
         ),
     ];
-    let mut catalog = Catalog::default();
+    let mut catalog = PluginIds::default();
     for entry in &registry {
         if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
             catalog.add(kind, id);
         }
     }
-    let config = config::load(&Sources::default(), None, &catalog)
+    let config = config::load(&Sources::default(), None, &catalog, &ModelCatalog::empty())
         .config
         .unwrap();
 
@@ -1455,5 +1477,123 @@ fn a_granted_value_holding_an_ff_0003_10_dummy_fails_before_launch() {
             !root.join(format!("run-{name}/out/result.json")).exists(),
             "{name}"
         );
+    }
+}
+
+/// FF-0003-10 for the private files that only the CLI knows. A custom catalog that the operator
+/// file loads, or an explicit `--attempt-summary` target, inside the checkout is a protected path:
+/// sandbox setup refuses it, the binary logs one warning, leaves the shell out and the review goes
+/// on. The control keeps both files outside the checkout and the shell on. Each case asserts the
+/// setup reason only with bwrap: without it setup fails earlier, at the bwrap check, and the shell
+/// is off in every case. `BYTEMARK_REQUIRE_SANDBOX=1` fails the test when bwrap is missing.
+#[test]
+fn ff_0003_10_a_catalog_or_attempt_summary_in_the_checkout_turns_the_shell_off() {
+    const CATALOG: &str = "models:\n  - model: custom/model\n    wire-format: openai-chat\n    origin: https://custom.example.test\n    credential-env: FF_0003_10_CATALOG_KEY\n";
+    let sandbox = bwrap_available();
+    assert!(
+        sandbox || !require_sandbox(),
+        "FF-0003-10: BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+    );
+    if !sandbox {
+        eprintln!(
+            "FF-0003-10 private files: {BWRAP} is not installed, so only the shared checks run"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    // (case, catalog inside the checkout, summary inside the checkout)
+    for (name, catalog_inside, summary_inside) in [
+        ("catalog-in-checkout", true, false),
+        ("summary-in-checkout", false, true),
+        ("both-outside", false, false),
+    ] {
+        let dir = root.join(name);
+        let repo = dir.join("repo");
+        init(&repo);
+        let sha = commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        // The operator file sits in `run_dir`, and a catalog path is relative to it.
+        let (catalog_path, catalog_entry) = if catalog_inside {
+            (repo.join("models.yaml"), "../repo/models.yaml")
+        } else {
+            (run_dir.join("models.yaml"), "models.yaml")
+        };
+        fs::write(&catalog_path, CATALOG).unwrap();
+        let summary = if summary_inside {
+            repo.join("summary.md")
+        } else {
+            dir.join("summary.md")
+        };
+        let operator = format!("version: 1\nplugins:\n  load:\n    - catalog: {catalog_entry}\n");
+        let script = json!({
+            "turns": [
+                {"tool_calls": [
+                    {"id": "c1", "tool": "shell", "arguments": r#"{"command":"echo ff-0003-10"}"#}
+                ]},
+                {"text": FINAL_ANSWER}
+            ]
+        });
+        let run = run_binary_with_args(
+            &run_dir,
+            RepoRef {
+                dir: &repo,
+                base: &sha,
+                head: &sha,
+            },
+            &script,
+            Some(&operator),
+            None,
+            &[],
+            &["--attempt-summary".as_ref(), summary.as_os_str()],
+        );
+        let stderr = run.stderr();
+        assert_eq!(
+            run.code(),
+            Some(0),
+            "{name}: the review must go on:\n{stderr}"
+        );
+        let result: Value =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("out/result.json")).unwrap())
+                .unwrap();
+        assert!(summary.is_file(), "{name}: the attempt summary is written");
+
+        let shell_off: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("the shell tool is off for this run"))
+            .collect();
+        let loaded = run.loaded_plugins().iter().any(|e| e["plugin"] == "shell");
+        let outcome = run.tool_results()[0];
+        let protected = catalog_inside || summary_inside;
+        if protected || !sandbox {
+            assert_eq!(shell_off.len(), 1, "{name}:\n{stderr}");
+            assert!(!loaded, "{name}: shell must not load");
+            assert_eq!(outcome["status"], "error", "{name}: {outcome}");
+            assert_eq!(
+                result["shell"],
+                json!({"state": "denied", "reason": "sandbox"}),
+                "{name}: {result}"
+            );
+        }
+        if protected && sandbox {
+            let file = if catalog_inside {
+                &catalog_path
+            } else {
+                &summary
+            };
+            let warning = shell_off[0];
+            assert!(
+                warning.contains("contains protected path")
+                    && warning.contains(&file.display().to_string()),
+                "{name}: {warning}"
+            );
+        }
+        if !protected && sandbox {
+            assert!(shell_off.is_empty(), "{name}:\n{stderr}");
+            assert!(loaded, "{name}: shell must load:\n{stderr}");
+            assert_eq!(outcome["status"], "ok", "{name}: {outcome}");
+            assert_eq!(result["shell"], json!({"state": "on"}), "{name}: {result}");
+        }
     }
 }

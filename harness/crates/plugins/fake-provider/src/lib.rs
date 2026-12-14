@@ -1,25 +1,33 @@
 //! A `Provider` that returns scripted answers in order, and the observers that tests register.
 //! Built for tests only: the binary links this crate only under its `test-provider` feature.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use plugin_api::{
-    API_VERSION, BoxFuture, Level, Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx,
-    Request, Response, RunEvent, SendError, Skill, Source, ToolCall, Usage,
+    API_VERSION, BoxFuture, FailureDetail, Level, Manifest, Observer, Plugin, PluginError,
+    Provider, ProviderCtx, Request, Response, RunEvent, SendError, Skill, Source, ToolCall, Usage,
 };
 use serde::Deserialize;
 
 pub const ID: &str = "fake";
 
-/// Returns each scripted answer once, in order. A request after the last one fails as a request
-/// error, so a test never gets an answer it did not script.
+struct ScriptedAnswer {
+    outcome: Result<Response, SendError>,
+    expect_repair: Option<bool>,
+}
+
+/// Returns each scripted answer once, in order. Supports both a global queue and optional
+/// per-model queues (keyed by `CatalogRow::model`). A request after the last answer fails as a
+/// request error, so a test never gets an answer it did not script.
 pub struct FakeProvider {
     manifest: Manifest,
-    answers: Mutex<VecDeque<Result<Response, SendError>>>,
+    answers: Mutex<VecDeque<ScriptedAnswer>>,
+    by_model: Mutex<BTreeMap<String, VecDeque<ScriptedAnswer>>>,
 }
 
 impl FakeProvider {
@@ -37,7 +45,16 @@ impl FakeProvider {
     ) -> Self {
         FakeProvider {
             manifest: Manifest::new(ID, API_VERSION, []),
-            answers: Mutex::new(responses.into_iter().collect()),
+            answers: Mutex::new(
+                responses
+                    .into_iter()
+                    .map(|outcome| ScriptedAnswer {
+                        outcome,
+                        expect_repair: None,
+                    })
+                    .collect(),
+            ),
+            by_model: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -51,32 +68,56 @@ impl Plugin for FakeProvider {
 impl Provider for FakeProvider {
     fn send<'a>(
         &'a self,
-        _ctx: &'a ProviderCtx,
-        _req: &'a Request,
+        ctx: &'a ProviderCtx,
+        req: &'a Request,
     ) -> BoxFuture<'a, Result<Response, SendError>> {
-        let next = self
-            .answers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pop_front();
+        let next = ctx
+            .model
+            .as_ref()
+            .and_then(|row| {
+                let mut map = self
+                    .by_model
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                map.get_mut(&row.model).and_then(VecDeque::pop_front)
+            })
+            .or_else(|| {
+                self.answers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pop_front()
+            });
+        let has_repair = req.repair.is_some();
         Box::pin(async move {
-            next.unwrap_or_else(|| {
-                Err(PluginError::Request(
+            let Some(answer) = next else {
+                return Err(PluginError::Request(
                     "the fake provider has no scripted answer left".to_string(),
                 )
-                .into())
-            })
+                .into());
+            };
+            if let Some(expected) = answer.expect_repair
+                && expected != has_repair
+            {
+                return Err(PluginError::Request(format!(
+                    "the fake script expected repair={expected}, got repair={has_repair}"
+                ))
+                .into());
+            }
+            answer.outcome
         })
     }
 }
 
-/// A scripted review: the skills the pass loads and one entry per provider turn.
+/// A scripted review: the skills the pass loads, global turns, and optional per-model turns.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Script {
     #[serde(default)]
     skills: Vec<ScriptSkill>,
+    #[serde(default)]
     turns: Vec<ScriptTurn>,
+    #[serde(default)]
+    models: BTreeMap<String, Vec<ScriptTurn>>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +137,8 @@ struct ScriptTurn {
     tool_calls: Vec<ScriptCall>,
     usage: Option<ScriptUsage>,
     error: Option<ScriptError>,
+    #[serde(default)]
+    expect_repair: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -119,30 +162,48 @@ struct ScriptUsage {
 struct ScriptError {
     class: String,
     message: String,
+    #[serde(default)]
+    status: Option<u16>,
+    #[serde(default)]
+    provider_code: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    retry_after_ms: Option<u64>,
+    #[serde(default)]
+    should_retry: Option<bool>,
 }
 
-/// Reads a script: the skills for the request, and the provider that plays its turns.
-///
-/// A turn with `error` fails with that class and message, and with its usage when it has one.
-/// Any other turn answers with its text, its tool calls and its usage.
-pub fn from_script(text: &str) -> Result<(Vec<Skill>, FakeProvider), String> {
-    let script: Script =
-        serde_json::from_str(text).map_err(|e| format!("the fake script is invalid: {e}"))?;
-    let skills = script
-        .skills
-        .into_iter()
-        .map(|s| Skill::new(s.profile, s.name, Source::BuiltIn, s.text))
-        .collect();
-    let mut turns = Vec::new();
-    for turn in script.turns {
+fn build_turns(raw: Vec<ScriptTurn>) -> Result<VecDeque<ScriptedAnswer>, String> {
+    let mut turns = VecDeque::with_capacity(raw.len());
+    for turn in raw {
         let usage = turn
             .usage
             .map(|u| Usage::new(u.input_tokens, u.output_tokens, u.cost));
-        turns.push(match turn.error {
+        let outcome = match turn.error {
             Some(error) => {
                 let mut failure = SendError::new(plugin_error(&error.class, error.message)?);
                 if let Some(usage) = usage {
                     failure = failure.with_usage(usage);
+                }
+                let mut detail = FailureDetail::new();
+                if let Some(status) = error.status {
+                    detail = detail.with_status(status);
+                }
+                if let Some(code) = error.provider_code {
+                    detail = detail.with_provider_code(code);
+                }
+                if let Some(id) = error.request_id {
+                    detail = detail.with_request_id(id);
+                }
+                if let Some(ms) = error.retry_after_ms {
+                    detail = detail.with_retry_after(Duration::from_millis(ms));
+                }
+                if let Some(should_retry) = error.should_retry {
+                    detail = detail.with_should_retry(should_retry);
+                }
+                if !detail.is_empty() {
+                    failure = failure.with_detail(detail);
                 }
                 Err(failure)
             }
@@ -158,9 +219,40 @@ pub fn from_script(text: &str) -> Result<(Vec<Skill>, FakeProvider), String> {
                 }
                 Ok(response)
             }
+        };
+        turns.push_back(ScriptedAnswer {
+            outcome,
+            expect_repair: turn.expect_repair,
         });
     }
-    Ok((skills, FakeProvider::with_responses(turns)))
+    Ok(turns)
+}
+
+/// Reads a script: the skills for the request, and the provider that plays its turns.
+///
+/// A turn with `error` fails with that class and message, and with its usage and failure detail
+/// when present. Any other turn answers with its text, its tool calls and its usage.
+pub fn from_script(text: &str) -> Result<(Vec<Skill>, FakeProvider), String> {
+    let script: Script =
+        serde_json::from_str(text).map_err(|e| format!("the fake script is invalid: {e}"))?;
+    let skills = script
+        .skills
+        .into_iter()
+        .map(|s| Skill::new(s.profile, s.name, Source::BuiltIn, s.text))
+        .collect();
+    let answers = build_turns(script.turns)?;
+    let mut by_model = BTreeMap::new();
+    for (model, model_turns) in script.models {
+        by_model.insert(model, build_turns(model_turns)?);
+    }
+    Ok((
+        skills,
+        FakeProvider {
+            manifest: Manifest::new(ID, API_VERSION, []),
+            answers: Mutex::new(answers),
+            by_model: Mutex::new(by_model),
+        },
+    ))
 }
 
 fn plugin_error(class: &str, message: String) -> Result<PluginError, String> {

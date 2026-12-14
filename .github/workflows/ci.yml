@@ -217,7 +217,11 @@ jobs:
           cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
             --test sandbox -- --exact ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network \
             | tee "$RUNNER_TEMP/ff-0003-10.txt"
-          [[ $(<"$RUNNER_TEMP/ff-0003-10.txt") == *"test result: ok. 1 passed"* ]]
+          [[ $(<"$RUNNER_TEMP/ff-0003-10.txt") == *"test result: ok. 1 passed"* ]] || exit 1
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --test sandbox -- --exact ff_0003_10_a_catalog_or_attempt_summary_in_the_checkout_turns_the_shell_off \
+            | tee "$RUNNER_TEMP/ff-0003-10-private.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-10-private.txt") == *"test result: ok. 1 passed"* ]]
 
       - name: Record the kernel's shell state for every sink (FF-0003-11)
         if: steps.selector.outputs.run == 'true'

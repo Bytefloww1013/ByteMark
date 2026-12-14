@@ -158,15 +158,21 @@ fn log_failure(secrets: &Secrets, id: &str, failure: &str) {
     );
 }
 
-/// Writes one warning to `out`, with secrets removed and the text bounded. A log that cannot be
-/// written is ignored, so it never changes the run.
+/// Writes one warning to `out`, with secrets removed, control characters escaped, and the text
+/// bounded. A log that cannot be written is ignored, so it never changes the run.
+///
+/// Secrets come out of the raw text first, so a cut never splits one. Escaping can then spell a
+/// held value (a newline becomes the two characters `\n`) and can double the length, so the
+/// escaped text is redacted and bounded again before it is written.
 pub fn log_warning_to(out: &mut dyn Write, secrets: &Secrets, message: &str) {
-    let (message, _) = clean_text(secrets, message, EVENT_TEXT_LIMIT_BYTES);
+    let raw = secrets.redact(message);
+    let escaped = crate::config::escape(&raw);
+    let (message, _) = clean_text(secrets, &escaped, EVENT_TEXT_LIMIT_BYTES);
     let _ = writeln!(out, "bytemark-review: warning: {message}");
 }
 
-/// Writes one warning to the run log, with secrets removed and the text bounded. A log that
-/// cannot be written is ignored, so it never changes the run.
+/// Writes one warning to the run log, with secrets removed, control characters escaped, and the
+/// text bounded. A log that cannot be written is ignored, so it never changes the run.
 pub fn log_warning(secrets: &Secrets, message: &str) {
     log_warning_to(&mut io::stderr(), secrets, message);
 }
@@ -261,27 +267,99 @@ mod tests {
             assert_eq!(builds, subscribers.len());
             let mut usage = UsageTotals::default();
             let output_bounds = std::collections::BTreeMap::new();
+            let mut dropped = std::collections::BTreeMap::new();
+            let mut attempts = Vec::new();
+            let mut requests = 0u64;
+            let mut rng_state = 1u64;
             let mut turns = KernelTurns {
                 bus: &mut bus,
                 usage: &mut usage,
+                dropped: &mut dropped,
+                attempts: &mut attempts,
+                secrets: &secrets,
+                guards: &[],
+                filters: &[],
                 provider: "fake",
                 tools: &[],
-                secrets: &secrets,
                 output_bounds: &output_bounds,
                 repo: None,
                 history: None,
                 github_pr: None,
                 sandbox: None,
-                requests: 0,
+                model: None,
+                wire_format: None,
+                next_model: None,
+                quota_codes: &[],
+                requests: &mut requests,
                 started: None,
+                in_flight_started: None,
+                current_turn: 0,
+                current_attempt: 0,
+                run_start: std::time::Instant::now(),
+                deadline: None,
+                run_time_limit: crate::DEFAULT_RUN_TIME,
+                token_limit: None,
+                turns_completed: 0,
+                resends_in_run: 0,
+                rng_state: &mut rng_state,
+                accepted_review: None,
+                last_run_error: None,
+                budget_exceeded: None,
             };
-            turns.request_sent(1, &Request::new("test"));
+            turns.request_sent(1, 1, &Request::new("test"));
             assert!(turns.started.is_none());
-            assert_eq!(turns.requests, 0);
-            turns.response_received(&Err(SendError::new(PluginError::Quota("busy".into()))
-                .with_usage(Usage::new(Some(10), None, None))));
-            assert_eq!(usage.usage().input_tokens, None);
+            assert_eq!(*turns.requests, 0);
+            turns.response_received(
+                1,
+                false,
+                &Err(
+                    SendError::new(PluginError::Quota("busy".into())).with_usage(Usage::new(
+                        Some(10),
+                        None,
+                        None,
+                    )),
+                ),
+            );
+            // Usage totals are tracked for the budget Guard even when no observer is active.
+            assert_eq!(usage.usage().input_tokens, Some(10));
         }
+    }
+
+    /// The payload of the one warning line `log_warning_to` writes.
+    fn warning_payload(secrets: &Secrets, message: &str) -> String {
+        let mut out = Vec::new();
+        log_warning_to(&mut out, secrets, message);
+        let line = String::from_utf8(out).expect("the warning is UTF-8");
+        let line = line.strip_suffix('\n').expect("the warning ends its line");
+        assert!(
+            !line.contains('\n'),
+            "the warning stays on one line: {line:?}"
+        );
+        line.strip_prefix("bytemark-review: warning: ")
+            .expect("the warning has its prefix")
+            .to_string()
+    }
+
+    #[test]
+    fn warning_redacts_a_held_value_in_either_spelling() {
+        // The held value is a backslash and `n`, as a catalog credential may be.
+        let held = r"sample\nvalue";
+        let secrets = Secrets::new([held.to_string()]);
+        for message in [held, "sample\nvalue"] {
+            let payload = warning_payload(&secrets, &format!("attempt failed: {message}"));
+            assert!(
+                !payload.contains(held),
+                "{message:?} logged the held value: {payload}"
+            );
+            assert_eq!(payload, "attempt failed: [REDACTED]", "{message:?}");
+        }
+    }
+
+    #[test]
+    fn warning_payload_stays_within_the_event_text_limit_after_escaping() {
+        let payload = warning_payload(&Secrets::default(), &"\n".repeat(EVENT_TEXT_LIMIT_BYTES));
+        assert_eq!(payload.len(), EVENT_TEXT_LIMIT_BYTES);
+        assert!(payload.chars().all(|c| !c.is_control()));
     }
 
     #[test]

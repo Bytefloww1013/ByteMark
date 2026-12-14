@@ -2,6 +2,7 @@
 //! passes.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -19,6 +20,9 @@ pub struct Secrets {
     // One of `values`. The kernel's GitHub reader is built from the store, so it can only send a
     // token that the store also removes from text.
     github: Option<GitHubCredential>,
+    // Normalized `https://` origin (no trailing `/`) -> credential value, also one of `values`.
+    // Never printed in Debug.
+    origin_credentials: BTreeMap<String, String>,
 }
 
 /// The GitHub token that the kernel's GitHub reader sends. Only this crate can read the value, and
@@ -57,6 +61,13 @@ impl Secrets {
         self
     }
 
+    /// The store with more values added. An empty value is ignored. The GitHub credential and
+    /// the origin credentials stay as they are.
+    pub fn with_values(mut self, values: impl IntoIterator<Item = String>) -> Self {
+        self.add(values);
+        self
+    }
+
     /// The credential for the kernel's GitHub reader, when the store holds a GitHub token.
     pub(crate) fn github_credential(&self) -> Option<&GitHubCredential> {
         self.github.as_ref()
@@ -76,6 +87,37 @@ impl Secrets {
         self.values
             .iter()
             .any(|value| contains_bytes(bytes, value.as_bytes()))
+    }
+
+    /// Binds a credential value to an operator-configured `https://` origin and registers both the
+    /// raw and control-escaped forms for redaction. An empty credential is ignored.
+    pub fn with_origin_credential(
+        mut self,
+        origin: impl AsRef<str>,
+        credential: impl Into<String>,
+    ) -> Self {
+        let credential = credential.into();
+        if credential.is_empty() {
+            return self;
+        }
+        self.add([escape(&credential), credential.clone()]);
+        let key = normalize_origin(origin.as_ref());
+        self.origin_credentials.insert(key, credential);
+        self
+    }
+
+    /// Whether a credential is bound to `origin`. Never exposes the credential value.
+    pub fn has_origin_credential(&self, origin: &str) -> bool {
+        self.origin_credentials
+            .contains_key(&normalize_origin(origin))
+    }
+
+    /// Returns the credential bound to `origin` for kernel-owned HTTP transport.
+    #[allow(dead_code)]
+    pub(crate) fn credential_for_origin(&self, origin: &str) -> Option<&str> {
+        self.origin_credentials
+            .get(&normalize_origin(origin))
+            .map(String::as_str)
     }
 
     /// `text` with every secret value replaced by [`REDACTED`].
@@ -133,7 +175,7 @@ impl Secrets {
 }
 
 impl fmt::Debug for Secrets {
-    // Never prints a value.
+    // Never prints a value or an origin credential.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Secrets({} values)", self.values.len())
     }
@@ -145,6 +187,10 @@ pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack
             .windows(needle.len())
             .any(|window| window == needle)
+}
+
+pub(crate) fn normalize_origin(origin: &str) -> String {
+    origin.trim_end_matches('/').to_string()
 }
 
 /// Cuts `text` to at most `limit` bytes at a UTF-8 character boundary. Returns the bytes cut.
@@ -254,5 +300,39 @@ mod tests {
         let (text, cut) = clean_text(&secrets, "ab secret-value", 6);
         assert_eq!(text, "ab [RE");
         assert_eq!(cut, 7);
+    }
+
+    #[test]
+    fn origin_credentials_are_bound_redacted_and_hidden_from_debug() {
+        let token = "dummy-origin-token-61";
+        let secrets =
+            Secrets::default().with_origin_credential("https://opencode.ai/inference/", token);
+        assert!(secrets.has_origin_credential("https://opencode.ai/inference"));
+        assert_eq!(
+            secrets.credential_for_origin("https://opencode.ai/inference"),
+            Some(token)
+        );
+        assert_eq!(secrets.redact(&format!("auth {token}")), "auth [REDACTED]");
+        let debug = format!("{secrets:?}");
+        assert!(!debug.contains(token), "{debug}");
+        assert!(!debug.contains("opencode.ai"), "{debug}");
+    }
+
+    #[test]
+    fn one_store_holds_bound_github_and_origin_credentials() {
+        let secrets = Secrets::new(["bound-key-value".to_string()])
+            .with_github_tokens([Some("ghp_one_store".to_string())])
+            .with_origin_credential("https://models.example.test/", "catalog-origin-key");
+        let secrets = secrets.with_values(["catalog-row-key".to_string()]);
+        let credential = secrets.github_credential().map(GitHubCredential::value);
+        assert_eq!(credential, Some("ghp_one_store"));
+        assert_eq!(
+            secrets.credential_for_origin("https://models.example.test"),
+            Some("catalog-origin-key")
+        );
+        assert_eq!(
+            secrets.redact("bound-key-value ghp_one_store catalog-origin-key catalog-row-key"),
+            "[REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+        );
     }
 }

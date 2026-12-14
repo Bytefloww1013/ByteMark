@@ -115,21 +115,52 @@ fn publish(file: NamedTempFile, path: &Path) -> Result<(), PluginError> {
         })
 }
 
+fn budget_expired_error() -> PluginError {
+    PluginError::Transient(
+        "the run-time budget ran out before the review was published".to_string(),
+    )
+}
+
 /// Stage both files before publishing either. Publish the result last so an interrupted
-/// write cannot leave a partial result under the name that the Action reads.
-fn write_files(out_dir: &Path, review: &Review, shell: ShellState) -> Result<(), PluginError> {
-    let document = result_document(review, shell)?;
+/// write cannot leave a partial result under the name that the Action reads. When the run's
+/// deadline passes before or during publication, remove only files this run created and fail
+/// so a consumer never reads output from an expired review.
+fn write_files_with(
+    ctx: &SinkCtx,
+    review: &Review,
+    mut publish_fn: impl FnMut(NamedTempFile, &Path) -> Result<(), PluginError>,
+) -> Result<(), PluginError> {
+    let out_dir = ctx.out_dir();
+    let document = result_document(review, ctx.shell())?;
     let mut json = serde_json::to_string(&document)
         .map_err(|e| PluginError::BadResult(format!("cannot encode the review result: {e}")))?;
     json.push('\n');
     fs::create_dir_all(out_dir).map_err(|e| io_error("create", out_dir, e))?;
     let body = out_dir.join(BODY_FILE);
+    let result = out_dir.join(RESULT_FILE);
     let body_file = stage(out_dir, review.markdown.as_bytes())?;
     let result_file = stage(out_dir, json.as_bytes())?;
-    publish(body_file, &body)?;
-    publish(result_file, &out_dir.join(RESULT_FILE)).inspect_err(|_| {
+    if ctx.expired() {
+        return Err(budget_expired_error());
+    }
+    publish_fn(body_file, &body)?;
+    if ctx.expired() {
         let _ = fs::remove_file(&body);
-    })
+        return Err(budget_expired_error());
+    }
+    publish_fn(result_file, &result).inspect_err(|_| {
+        let _ = fs::remove_file(&body);
+    })?;
+    if ctx.expired() {
+        let _ = fs::remove_file(&result);
+        let _ = fs::remove_file(&body);
+        return Err(budget_expired_error());
+    }
+    Ok(())
+}
+
+fn write_files(ctx: &SinkCtx, review: &Review) -> Result<(), PluginError> {
+    write_files_with(ctx, review, publish)
 }
 
 impl Sink for JsonFileSink {
@@ -138,7 +169,7 @@ impl Sink for JsonFileSink {
         ctx: &'a SinkCtx,
         review: &'a Review,
     ) -> BoxFuture<'a, Result<(), PluginError>> {
-        Box::pin(async move { write_files(ctx.out_dir(), review, ctx.shell()) })
+        Box::pin(async move { write_files(ctx, review) })
     }
 }
 
@@ -173,7 +204,7 @@ mod tests {
         // `result.json` appears after that check.
         let dir = scratch("rollback");
         fs::write(dir.join(RESULT_FILE), "earlier").unwrap();
-        let err = write_files(&dir, &review(), ShellState::On).unwrap_err();
+        let err = write_files(&SinkCtx::new(&dir, ShellState::On), &review()).unwrap_err();
         assert!(
             err.message().contains("Use a fresh output directory"),
             "{err}"
@@ -190,9 +221,64 @@ mod tests {
     fn an_existing_body_is_kept_and_no_result_is_written() {
         let dir = scratch("body");
         fs::write(dir.join(BODY_FILE), "earlier").unwrap();
-        assert!(write_files(&dir, &review(), ShellState::On).is_err());
+        assert!(write_files(&SinkCtx::new(&dir, ShellState::On), &review()).is_err());
         assert_eq!(names(&dir), [BODY_FILE]);
         assert_eq!(fs::read_to_string(dir.join(BODY_FILE)).unwrap(), "earlier");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_review_past_the_run_deadline_publishes_nothing() {
+        let dir = scratch("late");
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let ctx = SinkCtx::new(&dir, ShellState::On).with_deadline(Some(past));
+        let err = write_files(&ctx, &review()).unwrap_err();
+        assert!(err.message().contains("run-time budget"), "{err}");
+        assert!(names(&dir).is_empty(), "{:?}", names(&dir));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn expiry_during_body_publication_removes_the_body_and_skips_the_result() {
+        use std::time::{Duration, Instant};
+        let dir = scratch("late-body");
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let ctx = SinkCtx::new(&dir, ShellState::On).with_deadline(Some(deadline));
+        let mut published = Vec::new();
+        let err = write_files_with(&ctx, &review(), |file, path| {
+            published.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            publish(file, path)?;
+            if path.ends_with(BODY_FILE) {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.message().contains("run-time budget"), "{err}");
+        assert_eq!(published, [BODY_FILE]);
+        assert!(names(&dir).is_empty(), "{:?}", names(&dir));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn expiry_during_result_publication_cleans_up_both_files() {
+        use std::time::{Duration, Instant};
+        let dir = scratch("late-result");
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let ctx = SinkCtx::new(&dir, ShellState::On).with_deadline(Some(deadline));
+        let mut published = Vec::new();
+        let err = write_files_with(&ctx, &review(), |file, path| {
+            published.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            publish(file, path)?;
+            if path.ends_with(RESULT_FILE) {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.message().contains("run-time budget"), "{err}");
+        assert_eq!(published, [BODY_FILE, RESULT_FILE]);
+        assert!(names(&dir).is_empty(), "{:?}", names(&dir));
         fs::remove_dir_all(dir).unwrap();
     }
 

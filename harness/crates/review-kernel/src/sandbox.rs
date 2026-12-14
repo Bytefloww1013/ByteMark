@@ -255,9 +255,9 @@ pub struct SandboxConfig {
     pub harness_private_paths: Vec<PathBuf>,
     /// Extra operator-granted environment variables (seam for #65 `grants.env-allowlist`).
     pub extra_env: Vec<(String, String)>,
-    /// The credential variables that the operator layer binds, from both of its sources. The
-    /// sandbox environment never takes a value from one of these names, even a passthrough name
-    /// such as `CI`.
+    /// The credential variables that the operator layer binds, from both of its sources, and the
+    /// credential variable of each loaded catalog row. The sandbox environment never takes a value
+    /// from one of these names, even a passthrough name such as `CI`.
     pub credential_envs: Vec<String>,
     host_env: Option<BTreeMap<String, OsString>>,
     bwrap_path: PathBuf,
@@ -266,8 +266,9 @@ pub struct SandboxConfig {
 }
 
 impl SandboxConfig {
-    /// `credential_envs` names every credential variable that the operator layer binds. It is a
-    /// required argument so that no caller can forget it and leak a bound value into the shell.
+    /// `credential_envs` names every credential variable that the operator layer binds or a loaded
+    /// catalog row names. It is a required argument so that no caller can forget it and leak a
+    /// bound value into the shell.
     pub fn new(
         checkout: impl Into<PathBuf>,
         credential_envs: impl IntoIterator<Item = impl Into<String>>,

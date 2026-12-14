@@ -514,7 +514,7 @@ impl Observer for Counting {
 
 #[test]
 fn a_run_reads_each_plugin_manifest_once_across_all_slots_and_failures() {
-    use review_kernel::config::{Catalog, Config, PluginKind};
+    use review_kernel::config::{Config, PluginIds, PluginKind};
     use std::sync::atomic::Ordering;
 
     // Normal run: provider lookup/send, filter drop counting, sink write, observer recording.
@@ -533,14 +533,13 @@ fn a_run_reads_each_plugin_manifest_once_across_all_slots_and_failures() {
     // An observer whose manifest panics has no id. `active` keeps it, and the host skips it.
     let (broken, broken_seen) = observer("broken", Level::Full, Mode::PanicOnManifest);
     assert_eq!(broken.id(), None);
-
-    let mut catalog = Catalog::default();
+    let mut plugin_ids = PluginIds::default();
     for entry in [&filter_entry, &sink_entry, &obs_entry, &recorder] {
         let (kind, id) = entry.config_kind().zip(entry.id()).unwrap();
-        catalog.add(kind, id);
+        plugin_ids.add(kind, id);
     }
     assert_eq!(obs_entry.config_kind(), Some(PluginKind::Observers));
-    let config = Config::defaults(&catalog);
+    let config = Config::defaults(&plugin_ids);
     let registry = review_kernel::active(
         vec![
             provider_entry,

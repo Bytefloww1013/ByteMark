@@ -1022,11 +1022,7 @@ fn a_later_load_list_and_filter_order_replace_the_earlier_ones() {
 #[test]
 fn a_reserved_plugin_prints_as_not_built() {
     let run = review_with_config(
-        &[(
-            "--operator-config",
-            "operator.yaml",
-            "version: 1\nplugins:\n  filters:\n    disable: [in-diff]\n",
-        )],
+        &[("--operator-config", "operator.yaml", "version: 1\n")],
         &[],
     );
     let stderr = run.stderr();
@@ -1035,11 +1031,10 @@ fn a_reserved_plugin_prints_as_not_built() {
     assert_eq!(line.len(), 1, "{stderr}");
     let line = &line[0];
     // A reserved plugin that config leaves on is on the line.
-    assert!(line.contains("guards.budget"), "{line}");
-    // A reserved plugin that config disables is not, and neither are built-in tools, context
-    // packs, filters, sinks and observers, which run.
+    assert!(line.contains("filters.in-diff"), "{line}");
+    // Built-in tools, context packs, guards, filters, sinks and observers run and are not on the
+    // line.
     for id in [
-        "filters.in-diff",
         "tools.shell",
         "tools.read",
         "tools.grep",
@@ -1050,12 +1045,29 @@ fn a_reserved_plugin_prints_as_not_built() {
         "tools.git-blame",
         "tools.github-pr",
         "context-packs.pr-context",
+        "guards.budget",
         "filters.schema",
         "sinks.json-file",
         "observers.usage-log",
     ] {
         assert!(!line.contains(id), "{line}");
     }
+    // A reserved plugin that config disables is not on the line, so with `in-diff` off no
+    // reserved plugin is left to name.
+    let run = review_with_config(
+        &[(
+            "--operator-config",
+            "operator.yaml",
+            "version: 1\nplugins:\n  filters:\n    disable: [in-diff]\n",
+        )],
+        &[],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    assert!(
+        lines_with(&run, "not built into this binary yet").is_empty(),
+        "{stderr}"
+    );
 }
 
 /// A config run with the event recorder on, for the given answer. Returns the run and its

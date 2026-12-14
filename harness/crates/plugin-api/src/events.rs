@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::{Confidence, Effect, Form, Plugin, PluginError, Severity};
+use crate::{Confidence, Effect, Form, Plugin, PluginError, SendError, Severity};
 
 /// The version of the run-event schema. Every event carries it as `schema_version`.
 pub const EVENT_SCHEMA_VERSION: u32 = 1;
@@ -137,14 +137,28 @@ pub enum RunStatus {
     Ok,
     /// The run stopped with no review written.
     Failed,
+    /// Every model in the model chain failed to produce a valid review.
+    AllModelsFailed,
+    /// The run's time, turn or token budget was spent before a review finished.
+    BudgetSpent,
 }
 
-/// A failed request: its error class and message.
+/// A failed request: its error class, message, and any structured provider detail.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EventError {
     pub class: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
 }
 
 impl EventError {
@@ -152,7 +166,51 @@ impl EventError {
         EventError {
             class: class.into(),
             message: message.into(),
+            status: None,
+            provider_code: None,
+            request_id: None,
+            retry_after_ms: None,
+            attempt: None,
         }
+    }
+
+    pub fn from_send_error(failure: &SendError, attempt: Option<u32>) -> Self {
+        let mut error = EventError::from(&failure.error);
+        error.attempt = attempt;
+        if let Some(detail) = &failure.detail {
+            error.status = detail.status;
+            error.provider_code = detail.provider_code.clone();
+            error.request_id = detail.request_id.clone();
+            error.retry_after_ms = detail
+                .retry_after
+                .map(|d| d.as_millis().try_into().unwrap_or(u64::MAX));
+        }
+        error
+    }
+
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    pub fn with_provider_code(mut self, code: impl Into<String>) -> Self {
+        self.provider_code = Some(code.into());
+        self
+    }
+
+    pub fn with_request_id(mut self, id: impl Into<String>) -> Self {
+        self.request_id = Some(id.into());
+        self
+    }
+
+    pub fn with_retry_after_ms(mut self, retry_after_ms: u64) -> Self {
+        self.retry_after_ms = Some(retry_after_ms);
+        self
+    }
+
+    pub fn with_attempt(mut self, attempt: u32) -> Self {
+        self.attempt = Some(attempt);
+        self
     }
 }
 
@@ -220,6 +278,12 @@ pub enum Event {
     #[non_exhaustive]
     ResponseReceived {
         request: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         input_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -353,6 +417,22 @@ impl Event {
         }
     }
 
+    pub fn request_sent_for(
+        request: u64,
+        provider: impl Into<String>,
+        model: Option<String>,
+        wire_format: Option<String>,
+        turn: u32,
+    ) -> Self {
+        Event::RequestSent {
+            request,
+            provider: provider.into(),
+            model,
+            wire_format,
+            turn,
+        }
+    }
+
     pub fn response_received(
         request: u64,
         usage: Option<&crate::Usage>,
@@ -361,6 +441,31 @@ impl Event {
     ) -> Self {
         Event::ResponseReceived {
             request,
+            model: None,
+            attempt: None,
+            moved_to: None,
+            input_tokens: usage.and_then(|u| u.input_tokens),
+            output_tokens: usage.and_then(|u| u.output_tokens),
+            cost: usage.and_then(|u| u.cost),
+            duration_ms,
+            error,
+        }
+    }
+
+    pub fn response_received_for(
+        request: u64,
+        model: Option<String>,
+        attempt: Option<u32>,
+        moved_to: Option<String>,
+        usage: Option<&crate::Usage>,
+        duration_ms: u64,
+        error: Option<EventError>,
+    ) -> Self {
+        Event::ResponseReceived {
+            request,
+            model,
+            attempt,
+            moved_to,
             input_tokens: usage.and_then(|u| u.input_tokens),
             output_tokens: usage.and_then(|u| u.output_tokens),
             cost: usage.and_then(|u| u.cost),
@@ -388,6 +493,26 @@ impl Event {
         bytes: u64,
         bytes_cut: u64,
         refused_by: Option<String>,
+        result: Option<String>,
+    ) -> Self {
+        Event::ToolResult {
+            call: call.into(),
+            status,
+            refused_by,
+            duration_ms,
+            bytes,
+            bytes_cut,
+            result,
+        }
+    }
+
+    pub fn tool_result_full(
+        call: impl Into<String>,
+        status: ToolStatus,
+        refused_by: Option<String>,
+        duration_ms: u64,
+        bytes: u64,
+        bytes_cut: u64,
         result: Option<String>,
     ) -> Self {
         Event::ToolResult {
@@ -509,15 +634,31 @@ impl Event {
             }
             Event::ResponseReceived {
                 request: _,
+                model,
+                attempt: _,
+                moved_to,
                 input_tokens: _,
                 output_tokens: _,
                 cost: _,
                 duration_ms: _,
                 error,
             } => {
-                if let Some(EventError { class, message }) = error {
+                opt("model", model, f);
+                opt("moved_to", moved_to, f);
+                if let Some(EventError {
+                    class,
+                    message,
+                    status: _,
+                    provider_code,
+                    request_id,
+                    retry_after_ms: _,
+                    attempt: _,
+                }) = error
+                {
                     f("error.class", class);
                     f("error.message", message);
+                    opt("error.provider_code", provider_code, f);
+                    opt("error.request_id", request_id, f);
                 }
             }
             Event::ToolCalled {
@@ -646,7 +787,22 @@ mod tests {
             loaded,
             Event::skill_loaded(p(), p(), Source::Repo, Some(p()), 3),
             sent,
-            Event::response_received(1, None, 4, Some(EventError::new(p(), p()))),
+            Event::response_received_for(
+                1,
+                Some(p()),
+                Some(2),
+                Some(p()),
+                None,
+                4,
+                Some(
+                    EventError::new(p(), p())
+                        .with_status(429)
+                        .with_provider_code(p())
+                        .with_request_id(p())
+                        .with_retry_after_ms(1000)
+                        .with_attempt(2),
+                ),
+            ),
             Event::tool_called(p(), p(), Some(p())),
             tool_result,
             Event::finding_produced(&finding, true),
