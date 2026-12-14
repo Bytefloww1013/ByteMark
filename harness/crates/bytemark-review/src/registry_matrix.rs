@@ -3,7 +3,8 @@
 //!
 //! The matrix reads the same `setup()` and `plugin_ids()` that a run uses, so each plugin joins it
 //! when it joins the registry. `PluginSlot::config_kind` matches every slot, so a new kind of
-//! plugin cannot skip it. Providers and catalogs have no `plugins` block, so they are not rows.
+//! plugin cannot skip it. Providers, catalogs and profiles have no `plugins` block, so they are
+//! not rows.
 //!
 //! A required plugin cannot be turned off. For each one in the catalog (the built-in defaults
 //! require the `budget` Guard and the `schema` filter), a disable from each source must fail the
@@ -47,6 +48,8 @@ impl Case {
             out_dir: self.out(),
             provider: Some(plugin_fake_provider::ID.to_string()),
             tier: None,
+            route: None,
+            bundle_dir: None,
             attempt_summary: None,
             config,
             repo: None,
@@ -55,6 +58,7 @@ impl Case {
                 answer: Some(self.answer.clone()),
                 script: None,
                 events: None,
+                requests: None,
                 observers: None,
                 github_fixture: None,
             },

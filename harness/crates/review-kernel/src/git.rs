@@ -499,6 +499,11 @@ impl Repo {
         self.git.read_file(&self.base, path, cap)
     }
 
+    /// Lists entries in the pinned base commit's tree, optionally narrowed to `prefix`.
+    pub fn list_base_tree(&self, prefix: Option<&RepoPath>) -> Result<RepoListing, GitError> {
+        self.git.list_tree(&self.base, prefix)
+    }
+
     /// Reads a file at the PR head. Only the config loader (for `repo-config-source: head`) and
     /// [`HeadTreeHandle`]'s [`RepoFiles`] implementation for code-inspection file tools call it.
     pub(crate) fn read_head_file(

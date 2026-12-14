@@ -2412,3 +2412,116 @@ fn a_slow_finding_observer_with_no_sinks_fails_the_run_on_expiry() {
         );
     }
 }
+
+#[test]
+fn profile_slot_enforces_api_version_and_tool_allowlist() {
+    use plugin_api::{Door, Profile, ReviewPass, RouteInput};
+
+    struct StubProfile {
+        manifest: Manifest,
+    }
+
+    impl Plugin for StubProfile {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl Profile for StubProfile {
+        fn pass(&self, route: &RouteInput) -> Result<ReviewPass, PluginError> {
+            Ok(ReviewPass::new(
+                &route.primary_workflow,
+                "sys",
+                "prompt",
+                &route.model_tier,
+                route.door,
+            )
+            .with_tool_allowlist(vec!["allowed-tool".to_string()]))
+        }
+    }
+
+    // 1. Mismatched `api` on a Profile plugin fails Host::load naming the plugin and both numbers.
+    let err = Host::load(vec![Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Profile(Box::new(StubProfile {
+            manifest: Manifest::new("bad-profile", API_VERSION + 3, []),
+        })),
+    )])
+    .err()
+    .expect("mismatched profile API must fail");
+    assert_eq!(
+        err,
+        LoadError::ApiMismatch {
+            plugin: "bad-profile".into(),
+            declared: API_VERSION + 3,
+            supported: API_VERSION,
+        }
+    );
+
+    // 2. Profile pass tool allowlist allows listed tools and refuses unlisted tools without calling them.
+    let allowed_bound = Arc::new(Mutex::new(None));
+    let denied_bound = Arc::new(Mutex::new(None));
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![
+                ToolCall::new("c1", "allowed-tool", "{}"),
+                ToolCall::new("c2", "denied-tool", "{}"),
+            ]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&seen_outcomes),
+    };
+    let host = Host::load(vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Profile(Box::new(StubProfile {
+                manifest: Manifest::new("stub-profile", API_VERSION, []),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(EchoTool {
+                manifest: Manifest::new("allowed-tool", API_VERSION, []),
+                payload: "ok-from-allowed".into(),
+                ask_max_bytes: None,
+                fail_with_plugin_error: false,
+                seen_bound: Arc::clone(&allowed_bound),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(EchoTool {
+                manifest: Manifest::new("denied-tool", API_VERSION, []),
+                payload: "should-never-run".into(),
+                ask_max_bytes: None,
+                fail_with_plugin_error: false,
+                seen_bound: Arc::clone(&denied_bound),
+            })),
+        ),
+    ])
+    .unwrap();
+
+    let pass = host
+        .profile_pass(
+            "stub-profile",
+            &RouteInput::new("default", Door::TwoWayDoor, "default"),
+        )
+        .unwrap();
+    let host = host.with_tool_allowlist(pass.tool_allowlist.clone());
+    host.review("turn-provider", &pass.to_request(), Path::new("unused"))
+        .unwrap();
+
+    assert!(allowed_bound.lock().unwrap().is_some());
+    assert!(
+        denied_bound.lock().unwrap().is_none(),
+        "denied tool must never be invoked"
+    );
+    let outcomes = &seen_outcomes.lock().unwrap()[1];
+    assert_eq!(outcomes[0].status, ToolStatus::Ok);
+    assert_eq!(outcomes[0].output, "ok-from-allowed");
+    assert_eq!(outcomes[1].status, ToolStatus::Refused);
+    assert!(outcomes[1].output.contains("denied-tool"));
+}

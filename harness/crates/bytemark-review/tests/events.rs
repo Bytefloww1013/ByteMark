@@ -262,7 +262,8 @@ fn a_scripted_review_emits_the_nine_events_in_seq_order() {
             "json-file",
             "usage-log",
             "fake",
-            "fake-event-recorder"
+            "fake-event-recorder",
+            "markdown"
         ]
     );
     for plugin in plugins {

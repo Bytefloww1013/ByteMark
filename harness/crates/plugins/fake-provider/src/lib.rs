@@ -12,7 +12,7 @@ use plugin_api::{
     API_VERSION, BoxFuture, FailureDetail, Level, Manifest, Observer, Plugin, PluginError,
     Provider, ProviderCtx, Request, Response, RunEvent, SendError, Skill, Source, ToolCall, Usage,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const ID: &str = "fake";
 
@@ -28,6 +28,7 @@ pub struct FakeProvider {
     manifest: Manifest,
     answers: Mutex<VecDeque<ScriptedAnswer>>,
     by_model: Mutex<BTreeMap<String, VecDeque<ScriptedAnswer>>>,
+    request_log: Option<Mutex<BufWriter<File>>>,
 }
 
 impl FakeProvider {
@@ -55,8 +56,40 @@ impl FakeProvider {
                     .collect(),
             ),
             by_model: Mutex::new(BTreeMap::new()),
+            request_log: None,
         }
     }
+
+    /// Records every incoming [`Request`] as one JSON line in `path`.
+    pub fn with_request_log(mut self, path: &Path) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("cannot create the request log {}: {e}", path.display()))?;
+        self.request_log = Some(Mutex::new(BufWriter::new(file)));
+        Ok(self)
+    }
+}
+
+#[derive(Serialize)]
+struct RecordedRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_prompt: Option<&'a str>,
+    prompt: &'a str,
+    skills: Vec<RecordedSkill<'a>>,
+}
+
+#[derive(Serialize)]
+struct RecordedSkill<'a> {
+    profile: &'a str,
+    name: &'a str,
+    source: Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha: Option<&'a str>,
+    text: &'a str,
 }
 
 impl Plugin for FakeProvider {
@@ -71,6 +104,28 @@ impl Provider for FakeProvider {
         ctx: &'a ProviderCtx,
         req: &'a Request,
     ) -> BoxFuture<'a, Result<Response, SendError>> {
+        if let Some(log) = &self.request_log {
+            let record = RecordedRequest {
+                model: ctx.model.as_ref().map(|m| m.model.as_str()),
+                system_prompt: req.system_prompt.as_deref(),
+                prompt: &req.prompt,
+                skills: req
+                    .skills
+                    .iter()
+                    .map(|s| RecordedSkill {
+                        profile: &s.profile,
+                        name: &s.name,
+                        source: s.source,
+                        sha: s.sha.as_deref(),
+                        text: &s.text,
+                    })
+                    .collect(),
+            };
+            if let Ok(line) = serde_json::to_string(&record) {
+                let mut out = log.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+            }
+        }
         let next = ctx
             .model
             .as_ref()
@@ -251,6 +306,7 @@ pub fn from_script(text: &str) -> Result<(Vec<Skill>, FakeProvider), String> {
             manifest: Manifest::new(ID, API_VERSION, []),
             answers: Mutex::new(answers),
             by_model: Mutex::new(by_model),
+            request_log: None,
         },
     ))
 }

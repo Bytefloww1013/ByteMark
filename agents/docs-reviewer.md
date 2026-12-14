@@ -1,4 +1,5 @@
 ---
+api: 1
 description: Documentation drift PR reviewer using the precomputed docs manifest, word-for-word quote verification, and the independent docs-refuter subagent.
 mode: primary
 tools:

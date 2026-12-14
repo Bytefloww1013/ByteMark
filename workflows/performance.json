@@ -1,4 +1,5 @@
 {
+  "api": 1,
   "name": "performance",
   "priority": 70,
   "labels": ["performance", "perf", "optimization"],

@@ -29,12 +29,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use plugin_api::{
-    Catalog, CatalogRow, EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Request,
-    SandboxExec,
+    Catalog, CatalogRow, Door, EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Profile,
+    Request, RouteInput, SandboxExec, Skill, Source,
 };
 use review_kernel::config::{
-    self, Config, EnvName, ModelCatalog, Origin, PluginIds, PluginKind, PullRequest,
-    RepoConfigSource, RepoLayer, Sources, escape,
+    self, Config, DeclarativeKind, EnvName, ModelCatalog, Origin, PluginIds, PluginKind,
+    PullRequest, RepoConfigSource, RepoLayer, Sources, escape,
 };
 use review_kernel::git::RepoPath;
 use review_kernel::{
@@ -47,7 +47,7 @@ const EXIT_INVALID_INPUT: u8 = 2;
 
 fn usage() -> String {
     let fake = if cfg!(feature = "test-provider") {
-        "\n\x20                      [--fake-answer <file> | --fake-script <file>] [--fake-events <file>]\n\x20                      [--fake-observers <mode>] [--github-fixture <dir>]"
+        "\n\x20                      [--fake-answer <file> | --fake-script <file>] [--fake-events <file>]\n\x20                      [--fake-requests <file>] [--fake-observers <mode>] [--github-fixture <dir>]"
     } else {
         ""
     };
@@ -57,6 +57,8 @@ fn usage() -> String {
          \x20 --fake-events <file>  Write every run event, at the full level, to <file> as JSON lines.\n\
          \x20                       If <file> exists or is a review output file, the review\n\
          \x20                       runs without recording events.\n\
+         \x20 --fake-requests <file>\n\
+         \x20                       Write each request received by the fake provider to <file> as JSON lines.\n\
          \x20 --fake-observers <mode>\n\
          \x20                       none: register no observer. panic or error: add an observer\n\
          \x20                       that fails that way on its first event.\n\
@@ -68,12 +70,14 @@ fn usage() -> String {
     };
     format!(
         "Usage: bytemark-review --out-dir <dir> [--provider <id>] [--tier <tier>]\n\
+         \x20                      [--route <file>] [--bundle-dir <path>]\n\
          \x20                      [--operator-config <file>] [--action-inputs <file>]\n\
          \x20                      [--attempt-summary <file>]\n\
          \x20                      [--repo <dir> --base <rev> --head <rev> [--repo-config <path>]\n\
          \x20                       [--pr-author <trust>] [--pr-from <origin>]]\n\
          \x20                      [--pr <number> --github-repo <owner/name>\n\
-         \x20                       [--github-api-url <https-origin>]]{fake}\n\n\
+         \x20                       [--github-api-url <https-origin>]]{fake}\n\
+         \x20      bytemark-review --check-bundle --bundle-dir <path>\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
@@ -81,6 +85,11 @@ fn usage() -> String {
          \x20 --provider <id>       The provider plugin to send the review to.\n\
          \x20 --tier <tier>         The model chain tier under `models.chains` (defaults to `default`\n\
          \x20                       when configured).\n\
+         \x20 --route <file>        The JSON route file written by `bytemark/route.py`. Reads\n\
+         \x20                       `primary_workflow`, `door`, `model_tier` and `skip`.\n\
+         \x20 --bundle-dir <path>   Action bundle root holding `workflows/`, `agents/` and `skills/`.\n\
+         \x20 --check-bundle        Validate every bundled profile, reviewer and skill under\n\
+         \x20                       `--bundle-dir` and exit.\n\
          \x20 --operator-config <file>\n\
          \x20                       The operator's review.yaml. It wins over the Action inputs.\n\
          \x20 --action-inputs <file>\n\
@@ -112,6 +121,8 @@ struct Args {
     out_dir: PathBuf,
     provider: Option<String>,
     tier: Option<String>,
+    route: Option<PathBuf>,
+    bundle_dir: Option<PathBuf>,
     attempt_summary: Option<PathBuf>,
     config: Sources,
     repo: Option<RepoArgs>,
@@ -142,12 +153,14 @@ struct FakeArgs {
     answer: Option<PathBuf>,
     script: Option<PathBuf>,
     events: Option<PathBuf>,
+    requests: Option<PathBuf>,
     observers: Option<String>,
     github_fixture: Option<PathBuf>,
 }
 
 enum Parsed {
     Run(Box<Args>),
+    CheckBundle(PathBuf),
     Help,
 }
 
@@ -155,6 +168,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut out_dir = None;
     let mut provider = None;
     let mut tier = None;
+    let mut route = None;
+    let mut bundle_dir = None;
+    let mut check_bundle = false;
     let mut attempt_summary = None;
     let mut operator_config = None;
     let mut action_inputs = None;
@@ -170,6 +186,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut fake_answer = None;
     let mut fake_script = None;
     let mut fake_events = None;
+    let mut fake_requests = None;
     let mut fake_observers = None;
     let mut github_fixture = None;
     // Parsing precedes credential discovery. Identify an invalid argument by its position.
@@ -178,11 +195,20 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         let arg = arg
             .into_string()
             .map_err(|_| format!("argument {} is not valid UTF-8", index + 1))?;
+        if arg == "--check-bundle" {
+            if check_bundle {
+                return Err("`--check-bundle` is given twice".to_string());
+            }
+            check_bundle = true;
+            continue;
+        }
         let slot = match arg.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
             "--out-dir" => &mut out_dir,
             "--provider" => &mut provider,
             "--tier" => &mut tier,
+            "--route" => &mut route,
+            "--bundle-dir" => &mut bundle_dir,
             "--attempt-summary" => &mut attempt_summary,
             "--operator-config" => &mut operator_config,
             "--action-inputs" => &mut action_inputs,
@@ -198,6 +224,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "--fake-answer" if cfg!(feature = "test-provider") => &mut fake_answer,
             "--fake-script" if cfg!(feature = "test-provider") => &mut fake_script,
             "--fake-events" if cfg!(feature = "test-provider") => &mut fake_events,
+            "--fake-requests" if cfg!(feature = "test-provider") => &mut fake_requests,
             "--fake-observers" if cfg!(feature = "test-provider") => &mut fake_observers,
             "--github-fixture" if cfg!(feature = "test-provider") => &mut github_fixture,
             _ => return Err(format!("unknown argument at position {}", index + 1)),
@@ -208,6 +235,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         if slot.replace(value).is_some() {
             return Err(format!("`{arg}` is given twice"));
         }
+    }
+    if check_bundle {
+        let dir = bundle_dir.ok_or("`--check-bundle` needs `--bundle-dir`")?;
+        return Ok(Parsed::CheckBundle(PathBuf::from(dir)));
     }
     let provider = provider
         .map(|p| {
@@ -221,8 +252,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
                 .map_err(|_| "tier name is not valid UTF-8".to_string())
         })
         .transpose()?;
-    if provider.is_none() && tier.is_none() {
-        return Err("`--provider` or `--tier` is required".to_string());
+    if provider.is_none() && tier.is_none() && route.is_none() {
+        return Err("`--provider`, `--tier` or `--route` is required".to_string());
     }
     let repo = parse_repo(repo, base, head, repo_config, pr_author, pr_from)?;
     let has_fixture = github_fixture.is_some();
@@ -247,6 +278,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             answer: fake_answer.map(PathBuf::from),
             script: fake_script.map(PathBuf::from),
             events: fake_events.map(PathBuf::from),
+            requests: fake_requests.map(PathBuf::from),
             observers,
             github_fixture: github_fixture.map(PathBuf::from),
         }
@@ -256,6 +288,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         fake_answer,
         fake_script,
         fake_events,
+        fake_requests,
         fake_observers,
         github_fixture,
     );
@@ -263,6 +296,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         out_dir: out_dir.ok_or("`--out-dir` is required")?.into(),
         provider,
         tier,
+        route: route.map(PathBuf::from),
+        bundle_dir: bundle_dir.map(PathBuf::from),
         attempt_summary: attempt_summary.map(PathBuf::from),
         config: Sources {
             operator_file: operator_config.map(PathBuf::from),
@@ -557,7 +592,10 @@ fn add_test_plugins(args: &Args, secrets: &Secrets, setup: &mut Setup) -> Result
     } else {
         None
     };
-    if let Some(provider) = provider {
+    if let Some(mut provider) = provider {
+        if let Some(path) = &args.fake.requests {
+            provider = provider.with_request_log(path)?;
+        }
         setup.registry.push(Registered::new(
             Form::BuiltIn,
             PluginSlot::Provider(Box::new(provider)),
@@ -894,17 +932,428 @@ fn read_repo(
     Ok(Some((repo, Some(layer))))
 }
 
+/// Maximum size of a `--route <file>` JSON input (1 MiB).
+const MAX_ROUTE_FILE_BYTES: u64 = 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct RawRoute {
+    #[serde(default)]
+    skip: bool,
+    #[serde(default)]
+    primary_workflow: Option<String>,
+    #[serde(default)]
+    door: Option<String>,
+    #[serde(default)]
+    model_tier: Option<String>,
+}
+
+/// Reads the Action's route JSON file (`bytemark/route.py`). Only `primary_workflow`, `door`,
+/// `model_tier`, and `skip` are read; all other fields are ignored (M1/M2).
+fn read_route_file(path: &Path) -> Result<RouteInput, String> {
+    use std::io::Read;
+
+    let pre_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect route file {}: {e}", path.display()))?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to follow symlink at route path {}",
+            path.display()
+        ));
+    }
+    if !pre_meta.is_file() {
+        return Err(format!(
+            "route path {} is not a regular file",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return format!(
+                "refusing to follow symlink at route path {}",
+                path.display()
+            );
+        }
+        format!("cannot open route file {}: {e}", path.display())
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect route file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "route path {} is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_ROUTE_FILE_BYTES {
+        return Err(format!(
+            "route file {} is larger than the {MAX_ROUTE_FILE_BYTES}-byte cap",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_ROUTE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read route file {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_ROUTE_FILE_BYTES {
+        return Err(format!(
+            "route file {} is larger than the {MAX_ROUTE_FILE_BYTES}-byte cap",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| format!("route file {} is not valid UTF-8", path.display()))?;
+    let raw: RawRoute = serde_json::from_str(&text)
+        .map_err(|e| format!("route file {} is not valid JSON: {e}", path.display()))?;
+    if raw.skip {
+        return Ok(RouteInput::new("", Door::Unspecified, "").with_skip(true));
+    }
+    let primary_workflow = raw
+        .primary_workflow
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "route file {} lacks a non-empty `primary_workflow`",
+                path.display()
+            )
+        })?
+        .to_string();
+    let door = match raw.door.as_deref().map(str::trim) {
+        None | Some("") => Door::Unspecified,
+        Some(value) => Door::parse(value).ok_or_else(|| {
+            format!(
+                "route file {} has unknown `door` value `{value}` (expected one-way-door, two-way-door or unspecified)",
+                path.display()
+            )
+        })?,
+    };
+    let model_tier = raw
+        .model_tier
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    Ok(RouteInput::new(primary_workflow, door, model_tier))
+}
+
+/// Loads the trusted Action bundle for a review run. When `--bundle-dir` (or any external
+/// symlink leading to it) enters the reviewed `--repo` checkout, resolves symlinks one hop at
+/// a time and stops the instant the path hits `canon_repo` so checkout-controlled deletions or
+/// directory symlinks never redirect a bundle (ADR-0003 invariant 7).
+fn load_bundle_for_run(
+    bundle_dir: &Path,
+    repo: Option<(&Repo, &Path)>,
+) -> Result<plugin_markdown::Bundle, String> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    if let Some((repo, repo_dir)) = repo {
+        let canon_repo = fs::canonicalize(repo_dir)
+            .map_err(|e| format!("cannot resolve repo dir {}: {e}", repo_dir.display()))?;
+        let abs_bundle = if bundle_dir.is_absolute() {
+            bundle_dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("cannot read current directory: {e}"))?
+                .join(bundle_dir)
+        };
+
+        let mut cur = PathBuf::new();
+        let mut hops = 0usize;
+
+        enum Step {
+            Root(std::ffi::OsString),
+            Parent,
+            Normal(std::ffi::OsString),
+        }
+
+        let push_path_front = |queue: &mut std::collections::VecDeque<Step>, path: &Path| {
+            let steps: Vec<Step> = path
+                .components()
+                .filter_map(|c| match c {
+                    Component::Prefix(p) => Some(Step::Root(p.as_os_str().to_os_string())),
+                    Component::RootDir => Some(Step::Root(c.as_os_str().to_os_string())),
+                    Component::CurDir => None,
+                    Component::ParentDir => Some(Step::Parent),
+                    Component::Normal(n) => Some(Step::Normal(n.to_os_string())),
+                })
+                .collect();
+            for step in steps.into_iter().rev() {
+                queue.push_front(step);
+            }
+        };
+
+        let mut queue: std::collections::VecDeque<Step> = std::collections::VecDeque::new();
+        push_path_front(&mut queue, &abs_bundle);
+
+        while let Some(step) = queue.pop_front() {
+            match step {
+                Step::Root(root) => {
+                    cur.push(root);
+                }
+                Step::Parent => {
+                    if cur == canon_repo {
+                        return Err(format!(
+                            "bundle path {} traverses out of the reviewed repository {}",
+                            bundle_dir.display(),
+                            repo_dir.display()
+                        ));
+                    }
+                    if !cur.pop() {
+                        return Err(format!(
+                            "bundle path {} cannot be resolved",
+                            bundle_dir.display()
+                        ));
+                    }
+                }
+                Step::Normal(part) => {
+                    cur.push(&part);
+                    if cur == canon_repo {
+                        // Stop touching the working tree immediately: every remaining step is
+                        // resolved strictly against the pinned base commit.
+                        let mut repo_rel_parts = Vec::new();
+                        while let Some(rest) = queue.pop_front() {
+                            match rest {
+                                Step::Normal(seg) => {
+                                    let s = seg.to_str().ok_or_else(|| {
+                                        format!(
+                                            "bundle path {} contains non-UTF-8 component",
+                                            bundle_dir.display()
+                                        )
+                                    })?;
+                                    repo_rel_parts.push(s.to_string());
+                                }
+                                Step::Parent | Step::Root(_) => {
+                                    return Err(format!(
+                                        "bundle path {} must not traverse inside the reviewed repository {}",
+                                        bundle_dir.display(),
+                                        repo_dir.display()
+                                    ));
+                                }
+                            }
+                        }
+                        let prefix = repo_rel_parts.join("/");
+                        return load_bundle_from_base_commit(repo, &prefix);
+                    }
+
+                    let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                        format!("cannot resolve bundle dir {}: {e}", bundle_dir.display())
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(format!(
+                                "bundle dir {} exceeded symlink hop limit",
+                                bundle_dir.display()
+                            ));
+                        }
+                        let target = fs::read_link(&cur).map_err(|e| {
+                            format!(
+                                "cannot read symlink in bundle dir {}: {e}",
+                                bundle_dir.display()
+                            )
+                        })?;
+                        if target.is_absolute() {
+                            cur.clear();
+                        } else {
+                            cur.pop();
+                        }
+                        push_path_front(&mut queue, &target);
+                    }
+                }
+            }
+        }
+
+        if cur == canon_repo {
+            return load_bundle_from_base_commit(repo, "");
+        }
+        if cur.starts_with(&canon_repo) {
+            return Err(format!(
+                "bundle dir {} resolves inside the reviewed repository {}",
+                bundle_dir.display(),
+                repo_dir.display()
+            ));
+        }
+        if canon_repo.starts_with(&cur) {
+            return Err(format!(
+                "bundle dir {} must not be an ancestor of the reviewed repository {}",
+                bundle_dir.display(),
+                repo_dir.display()
+            ));
+        }
+        return plugin_markdown::load_all_bundled(&cur).map_err(|e| e.to_string());
+    }
+    plugin_markdown::load_all_bundled(bundle_dir).map_err(|e| e.to_string())
+}
+
+fn load_bundle_from_base_commit(
+    repo: &Repo,
+    prefix: &str,
+) -> Result<plugin_markdown::Bundle, String> {
+    let join_repo = |sub: &str| -> String {
+        if prefix.is_empty() {
+            sub.to_string()
+        } else {
+            format!("{prefix}/{sub}")
+        }
+    };
+    let read_base_utf8 = |path_str: &str| -> Result<String, String> {
+        let repo_path = RepoPath::new(path_str)?;
+        let bytes = repo
+            .read_base_file(&repo_path, plugin_markdown::MAX_BUNDLE_FILE_BYTES)
+            .map_err(|e| format!("{path_str}: base commit {}: {e}", repo.base().short()))?
+            .ok_or_else(|| {
+                format!(
+                    "{path_str}: was not found in the base commit {}",
+                    repo.base().short()
+                )
+            })?;
+        String::from_utf8(bytes).map_err(|_| {
+            format!(
+                "{path_str}: the copy in the base commit {} is not valid UTF-8",
+                repo.base().short()
+            )
+        })
+    };
+
+    let wf_dir = join_repo("workflows");
+    let wf_prefix = RepoPath::new(&wf_dir)?;
+    let wf_listing = repo
+        .list_base_tree(Some(&wf_prefix))
+        .map_err(|e| format!("{wf_dir}: {e}"))?;
+    let mut wf_paths: Vec<String> = wf_listing
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            let rel = entry.path.strip_prefix(&format!("{wf_dir}/"))?;
+            if !rel.contains('/') && rel.ends_with(".json") {
+                Some(entry.path)
+            } else {
+                None
+            }
+        })
+        .collect();
+    wf_paths.sort();
+    let mut workflows = Vec::with_capacity(wf_paths.len());
+    for path in wf_paths {
+        let text = read_base_utf8(&path)?;
+        workflows.push((path, text));
+    }
+
+    let ag_dir = join_repo("agents");
+    let ag_prefix = RepoPath::new(&ag_dir)?;
+    let ag_listing = repo
+        .list_base_tree(Some(&ag_prefix))
+        .map_err(|e| format!("{ag_dir}: {e}"))?;
+    let mut ag_paths: Vec<String> = ag_listing
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            let rel = entry.path.strip_prefix(&format!("{ag_dir}/"))?;
+            if !rel.contains('/') && rel.ends_with(".md") {
+                Some(entry.path)
+            } else {
+                None
+            }
+        })
+        .collect();
+    ag_paths.sort();
+    let mut reviewers = Vec::with_capacity(ag_paths.len());
+    for path in ag_paths {
+        let name = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("{path}: reviewer filename is not valid UTF-8"))?
+            .to_string();
+        let text = read_base_utf8(&path)?;
+        reviewers.push((path, name, text));
+    }
+
+    let sk_dir = join_repo("skills");
+    let sk_prefix = RepoPath::new(&sk_dir)?;
+    let sk_listing = repo
+        .list_base_tree(Some(&sk_prefix))
+        .map_err(|e| format!("{sk_dir}: {e}"))?;
+    let mut sk_entries: Vec<(String, String)> = sk_listing
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            let rel = entry.path.strip_prefix(&format!("{sk_dir}/"))?;
+            let (dir_name, file_name) = rel.split_once('/')?;
+            if !dir_name.is_empty() && file_name == "SKILL.md" {
+                let dir_name = dir_name.to_string();
+                Some((entry.path, dir_name))
+            } else {
+                None
+            }
+        })
+        .collect();
+    sk_entries.sort();
+    let mut skills = Vec::with_capacity(sk_entries.len());
+    for (path, dir_name) in sk_entries {
+        let text = read_base_utf8(&path)?;
+        skills.push((path, Some(dir_name), text));
+    }
+
+    plugin_markdown::Bundle::load_from_parts(
+        &wf_dir,
+        &ag_dir,
+        &sk_dir,
+        workflows,
+        reviewers,
+        skills,
+        Source::Repo,
+        Some(repo.base().to_string()),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Validates every bundled review profile, reviewer, and skill under `bundle_dir` and verifies
+/// each profile builds a valid pass against the shared result-block schema (FF-0002-6).
+fn check_bundle(bundle_dir: &Path) -> Result<String, String> {
+    let bundle = plugin_markdown::load_all_bundled(bundle_dir).map_err(|e| e.to_string())?;
+    let profile_count = bundle.profiles.len();
+    let reviewer_count = bundle.reviewers.len();
+    let skill_count = bundle.skills.len();
+    let profile_specs: Vec<(String, String)> = bundle
+        .profiles
+        .values()
+        .map(|p| (p.name.clone(), p.model_tier.clone()))
+        .collect();
+    let plugin = plugin_markdown::MarkdownProfile::new(bundle, plugin_schema::SCHEMA_TEXT)
+        .map_err(|e| e.to_string())?;
+    for (name, tier) in profile_specs {
+        plugin
+            .pass(&RouteInput::new(&name, Door::OneWayDoor, &tier))
+            .map_err(|e| format!("profile `{name}` failed pass construction: {e}"))?;
+    }
+    Ok(format!(
+        "bundle ok: {profile_count} profiles, {reviewer_count} reviewers, {skill_count} skills"
+    ))
+}
+
 /// What a finished review wrote.
 enum Wrote {
     Files,
     /// No sink is on, so the review wrote nothing.
     Nothing,
+    /// Route marked the pull request as skipped; no model ran and nothing was written.
+    Skipped,
 }
 
 /// Collects the harness's own private paths that the shell sandbox must never mount or expose:
-/// the output directory, the operator layer's files, the custom catalogs it declares
-/// (`catalog_paths`, as resolved for loading), and an explicit `--attempt-summary` target.
-fn harness_private_paths(args: &Args, catalog_paths: &[PathBuf]) -> Vec<PathBuf> {
+/// the output directory, the operator layer's files, the custom catalogs and operator declarative
+/// files (including resolved companion prompts) it declares, `--route`, and an explicit
+/// `--attempt-summary` target.
+fn harness_private_paths(args: &Args, extra_operator_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = vec![args.out_dir.clone()];
     if let Some(path) = &args.config.operator_file {
         paths.push(path.clone());
@@ -912,7 +1361,10 @@ fn harness_private_paths(args: &Args, catalog_paths: &[PathBuf]) -> Vec<PathBuf>
     if let Some(path) = &args.config.action_inputs {
         paths.push(path.clone());
     }
-    paths.extend(catalog_paths.iter().cloned());
+    if let Some(path) = &args.route {
+        paths.push(path.clone());
+    }
+    paths.extend(extra_operator_paths.iter().cloned());
     if let Some(path) = &args.attempt_summary {
         paths.push(path.clone());
     }
@@ -925,6 +1377,9 @@ fn harness_private_paths(args: &Args, catalog_paths: &[PathBuf]) -> Vec<PathBuf>
             paths.push(path.clone());
         }
         if let Some(path) = &args.fake.events {
+            paths.push(path.clone());
+        }
+        if let Some(path) = &args.fake.requests {
             paths.push(path.clone());
         }
     }
@@ -983,12 +1438,23 @@ fn run(
     operator
         .check()
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
+    // Read `--route` early so `skip: true` exits cleanly without touching `--out-dir`, resolving
+    // chains, or calling any provider.
+    let route = args
+        .route
+        .as_deref()
+        .map(read_route_file)
+        .transpose()
+        .map_err(|e| invalid(format!("invalid input: {e}")))?;
+    if route.as_ref().is_some_and(|r| r.skip) {
+        return Ok(Wrote::Skipped);
+    }
     // Refuse a reused output directory before the review starts, so a failed run cannot leave
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
 
-    let setup = setup(args, secrets_slot, custom_rows).map_err(invalid)?;
+    let mut setup = setup(args, secrets_slot, custom_rows).map_err(invalid)?;
     let repo = read_repo(args, &operator, log, secrets_slot)?;
     let model_catalog = build_model_catalog(args, &setup.registry);
     // Every credential variable named so far: the operator layer's bindings from both sources and
@@ -1015,26 +1481,75 @@ fn run(
         .granted_env(|name| std::env::var_os(name), secrets_slot)
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
     print_config(log, secrets_slot, &config, &setup.registry);
-    let selected_tier = args.tier.as_deref().or_else(|| {
-        config
-            .chains
-            .keys()
-            .any(|t| t.as_str() == "default")
-            .then_some("default")
-    });
-    let resolved_chain = if let Some(tier) = selected_tier {
-        let (chain, warnings) = config
-            .resolve_chain(tier, &model_catalog, |env| {
-                std::env::var(env).is_ok_and(|v| !v.is_empty())
-            })
-            .map_err(|e| invalid(format!("invalid config: {e}")))?;
-        for warning in warnings {
-            say(log, secrets_slot, "bytemark-review: warning: ", &warning);
+
+    let repo_ref = repo.as_ref().map(|(r, _)| r);
+    let declarative = config
+        .read_declarative_entries(repo_ref)
+        .map_err(|e| invalid(format!("invalid config: {e}")))?;
+    let mut private_operator_paths = catalog_paths;
+    for entry in &declarative {
+        if let Some(local) = &entry.local_path {
+            private_operator_paths.push(local.clone());
         }
-        Some(chain)
-    } else {
-        None
+    }
+
+    let repo_dir_ref = args.repo.as_ref().map(|r| r.dir.as_path());
+    let mut bundle = match &args.bundle_dir {
+        Some(dir) => load_bundle_for_run(dir, repo_ref.zip(repo_dir_ref))
+            .map_err(|e| invalid(format!("invalid bundle: {e}")))?,
+        None => plugin_markdown::Bundle::empty(),
     };
+    for entry in &declarative {
+        match entry.kind {
+            DeclarativeKind::Profile => {
+                bundle
+                    .add_profile_text(
+                        &entry.path,
+                        &entry.text,
+                        entry.source,
+                        entry.sha.clone(),
+                        |rel| {
+                            if let Some(local) =
+                                config::resolve_declarative_companion_local_path(entry, rel)
+                            {
+                                private_operator_paths.push(local);
+                            }
+                            config::read_declarative_companion(entry, rel, repo_ref)
+                        },
+                    )
+                    .map_err(|e| invalid(format!("invalid profile: {e}")))?;
+            }
+            DeclarativeKind::Skill => {
+                bundle
+                    .add_skill_text(&entry.path, &entry.text, entry.source, entry.sha.clone())
+                    .map_err(|e| invalid(format!("invalid skill: {e}")))?;
+            }
+        }
+    }
+    let loaded_extra_skills: Vec<Skill> = if route.is_none() {
+        bundle
+            .extra_skills
+            .iter()
+            .filter_map(|name| bundle.skills.get(name))
+            .map(|spec| {
+                let mut skill = Skill::new("default", &spec.name, spec.source, &spec.body);
+                if let Some(sha) = &spec.sha {
+                    skill = skill.with_sha(sha.clone());
+                }
+                skill
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let markdown_profile =
+        plugin_markdown::MarkdownProfile::new(bundle, plugin_schema::SCHEMA_TEXT)
+            .map_err(|e| invalid(format!("invalid profile: {e}")))?;
+    setup.registry.push(Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Profile(Box::new(markdown_profile)),
+    ));
+
     let mut registry = review_kernel::active(setup.registry, &config);
     if !observers_on(args) {
         registry.retain(|e| e.config_kind() != Some(PluginKind::Observers));
@@ -1053,7 +1568,7 @@ fn run(
                 config.shell.max_command_timeout.value.as_std(),
             )
             .with_output_bound(shell_bound)
-            .with_harness_private_paths(harness_private_paths(args, &catalog_paths))
+            .with_harness_private_paths(harness_private_paths(args, &private_operator_paths))
             .with_extra_env(granted_env);
         match run_deadline {
             Some(deadline) => sandbox_config.with_run_deadline(deadline),
@@ -1096,19 +1611,80 @@ fn run(
     {
         host = host.with_github_pr(github_pr);
     }
+
+    let (request, selected_tier): (Request, Option<String>) = if let Some(route) = &route {
+        let pass = host
+            .profile_pass(plugin_markdown::ID, route)
+            .map_err(|e| invalid(format!("invalid profile or route: {e}")))?;
+        if let Some(allowlist) = pass.tool_allowlist.clone() {
+            host = host.with_tool_allowlist(Some(allowlist));
+        }
+        if !pass.tool_denylist.is_empty() {
+            host = host.with_tool_denylist(pass.tool_denylist.clone());
+        }
+        if let Some(pass_run_time) = pass.budget.run_time {
+            let tighter = config.run_time.value.as_std().min(pass_run_time);
+            host = host.with_run_time(tighter);
+            if let Some(tighter_deadline) = run_started.checked_add(tighter) {
+                host = host.with_run_deadline(tighter_deadline);
+            }
+        }
+        if let Some(token_limit) = pass.budget.token_limit {
+            host = host.with_token_limit(Some(token_limit));
+        }
+        let tier = if let Some(cli_tier) = &args.tier {
+            Some(cli_tier.clone())
+        } else if !pass.model_tier.is_empty()
+            && pass.model_tier != "none"
+            && (!config.chains.is_empty() || args.provider.is_none())
+        {
+            Some(pass.model_tier.clone())
+        } else if args.provider.is_none() {
+            return Err(invalid(
+                "invalid route: route lacks a usable `model_tier` and neither `--tier` nor `--provider` was set"
+                    .to_string(),
+            ));
+        } else {
+            None
+        };
+        (pass.to_request(), tier)
+    } else {
+        let mut req = setup.request;
+        if !loaded_extra_skills.is_empty() {
+            req.skills.extend(loaded_extra_skills);
+        }
+        let tier = args.tier.clone().or_else(|| {
+            config
+                .chains
+                .keys()
+                .any(|t| t.as_str() == "default")
+                .then(|| "default".to_string())
+        });
+        (req, tier)
+    };
+
+    let resolved_chain = if let Some(tier) = selected_tier.as_deref() {
+        let (chain, warnings) = config
+            .resolve_chain(tier, &model_catalog, |env| {
+                std::env::var(env).is_ok_and(|v| !v.is_empty())
+            })
+            .map_err(|e| invalid(format!("invalid config: {e}")))?;
+        for warning in warnings {
+            say(log, secrets_slot, "bytemark-review: warning: ", &warning);
+        }
+        Some(chain)
+    } else {
+        None
+    };
+
     let outcome = if let Some(chain) = &resolved_chain {
-        host.review_chain(
-            chain,
-            args.provider.as_deref(),
-            &setup.request,
-            &args.out_dir,
-        )
+        host.review_chain(chain, args.provider.as_deref(), &request, &args.out_dir)
     } else {
         let provider = args
             .provider
             .as_deref()
-            .expect("parse_args requires --provider or --tier");
-        host.review(provider, &setup.request, &args.out_dir)
+            .expect("parse_args requires --provider, --tier or --route");
+        host.review(provider, &request, &args.out_dir)
     };
     let summary_target = args.attempt_summary.clone().or_else(|| {
         std::env::var_os("GITHUB_STEP_SUMMARY")
@@ -1183,6 +1759,23 @@ fn main() -> ExitCode {
     // A closed log stream must not change the status of the review.
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(Parsed::Run(args)) => args,
+        Ok(Parsed::CheckBundle(bundle_dir)) => {
+            return match check_bundle(&bundle_dir) {
+                Ok(summary) => {
+                    say(&mut io::stdout(), &early, "bytemark-review: ", &summary);
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    say(
+                        &mut io::stderr(),
+                        &early,
+                        "bytemark-review: ",
+                        &format!("invalid bundle: {message}"),
+                    );
+                    ExitCode::from(EXIT_INVALID_INPUT)
+                }
+            };
+        }
         Ok(Parsed::Help) => {
             let _ = writeln!(io::stdout(), "{}", usage());
             return ExitCode::SUCCESS;
@@ -1225,6 +1818,15 @@ fn main() -> ExitCode {
                 &secrets,
                 "bytemark-review: ",
                 "the review finished, but no sink is on, so it wrote no file",
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Wrote::Skipped) => {
+            say(
+                &mut io::stdout(),
+                &secrets,
+                "bytemark-review: ",
+                "route marks this pull request as skipped; no model called and no review written",
             );
             ExitCode::SUCCESS
         }
@@ -1414,6 +2016,52 @@ mod private_path_tests {
         assert_eq!(catalogs, [root.join("operator/models.yaml")]);
         assert!(private.contains(&summary_outside), "{private:?}");
         workspace_check(&checkout, &private).expect("no private file in the checkout");
+
+        // `--route` inside the checkout is a protected path.
+        let route_in_checkout = checkout.join("route.json");
+        fs::write(&route_in_checkout, r#"{"primary_workflow":"default"}"#).unwrap();
+        let argv = [
+            OsString::from("--provider"),
+            OsString::from("fake"),
+            OsString::from("--route"),
+            route_in_checkout.clone().into_os_string(),
+            OsString::from("--out-dir"),
+            root.join("out").into_os_string(),
+        ];
+        let Ok(Parsed::Run(args)) = parse_args(argv) else {
+            panic!("route arguments parse");
+        };
+        let private = harness_private_paths(&args, &[]);
+        assert!(private.contains(&route_in_checkout), "{private:?}");
+        let err = workspace_check(&checkout, &private).expect_err("route in the checkout");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+
+        // A resolved operator companion prompt inside the checkout is a protected path.
+        let companion_in_checkout = checkout.join("companion.md");
+        fs::write(&companion_in_checkout, "---\napi: 1\n---\nPrompt.\n").unwrap();
+        let entry = config::LoadedDeclarative {
+            kind: DeclarativeKind::Profile,
+            path: root.join("operator/profile.md").display().to_string(),
+            source: Source::Operator,
+            sha: None,
+            local_path: Some(root.join("operator/profile.md")),
+            text: "---\napi: 1\nprompt: ../checkout/companion.md\n---\n".to_string(),
+        };
+        let resolved_companion =
+            config::resolve_declarative_companion_local_path(&entry, "../checkout/companion.md")
+                .expect("operator companion resolves a local path");
+        let argv = [
+            OsString::from("--provider"),
+            OsString::from("fake"),
+            OsString::from("--out-dir"),
+            root.join("out").into_os_string(),
+        ];
+        let Ok(Parsed::Run(args)) = parse_args(argv) else {
+            panic!("base arguments parse");
+        };
+        let private = harness_private_paths(&args, &[resolved_companion]);
+        let err = workspace_check(&checkout, &private).expect_err("companion in the checkout");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
     }
 }
 
@@ -2012,6 +2660,8 @@ mod provider_dispatch_tests {
             },
             repo: None,
             github: None,
+            route: None,
+            bundle_dir: None,
             #[cfg(feature = "test-provider")]
             fake: FakeArgs {
                 answer: None,
@@ -2019,6 +2669,7 @@ mod provider_dispatch_tests {
                 events: None,
                 observers: Some("none".to_string()),
                 github_fixture: None,
+                requests: None,
             },
         };
         let setup_out = setup(&args, &Secrets::default(), vec![]).unwrap();

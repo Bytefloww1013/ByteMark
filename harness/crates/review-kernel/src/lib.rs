@@ -35,10 +35,10 @@ use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Catalog, CatalogRow, ConfigSource, ContextPack, ContextPackCtx, Effect,
     Event, EventError, FilterCtx, FindingFilter, Form, GitHubPrReader, Guard, HttpTransport,
-    Manifest, Observer, PlannedCall, PluginError, Point, Provider, ProviderCtx, RepoFiles,
-    RepoHistory, Request, Response, Review, ReviewResult, RunCounters, RunStatus, SandboxExec,
-    SendError, ShellDenial, ShellState, Sink, SinkCtx, Source, Tool, ToolCall, ToolCtx,
-    ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
+    Manifest, Observer, PlannedCall, PluginError, Point, Profile, Provider, ProviderCtx, RepoFiles,
+    RepoHistory, Request, Response, Review, ReviewPass, ReviewResult, RouteInput, RunCounters,
+    RunStatus, SandboxExec, SendError, ShellDenial, ShellState, Sink, SinkCtx, Source, Tool,
+    ToolCall, ToolCtx, ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
@@ -61,6 +61,7 @@ pub enum PluginSlot {
     Catalog(Box<dyn Catalog>),
     Tool(Box<dyn Tool>),
     ContextPack(Box<dyn ContextPack>),
+    Profile(Box<dyn Profile>),
     Guard(Box<dyn Guard>),
     FindingFilter(Box<dyn FindingFilter>),
     Sink(Box<dyn Sink>),
@@ -77,6 +78,7 @@ impl PluginSlot {
             PluginSlot::Catalog(c) => Some(c.manifest().clone()),
             PluginSlot::Tool(t) => Some(t.manifest().clone()),
             PluginSlot::ContextPack(c) => Some(c.manifest().clone()),
+            PluginSlot::Profile(p) => Some(p.manifest().clone()),
             PluginSlot::Guard(g) => Some(g.manifest().clone()),
             PluginSlot::FindingFilter(f) => Some(f.manifest().clone()),
             PluginSlot::Sink(s) => Some(s.manifest().clone()),
@@ -92,6 +94,7 @@ impl PluginSlot {
             PluginSlot::Catalog(_) => Point::Catalog,
             PluginSlot::Tool(_) => Point::Tool,
             PluginSlot::ContextPack(_) => Point::ContextPack,
+            PluginSlot::Profile(_) => Point::Profile,
             PluginSlot::Guard(_) => Point::Guard,
             PluginSlot::FindingFilter(_) => Point::FindingFilter,
             PluginSlot::Sink(_) => Point::Sink,
@@ -99,12 +102,14 @@ impl PluginSlot {
         }
     }
 
-    /// The `plugins` block that turns this plugin on and off, or `None` for a provider or catalog.
-    /// The match is exhaustive, so a new slot cannot skip the config or the FF-0003-7 matrix.
+    /// The `plugins` block that turns this plugin on and off, or `None` for a provider, catalog
+    /// or profile. The match is exhaustive, so a new slot cannot skip the config or the FF-0003-7
+    /// matrix.
     pub fn config_kind(&self) -> Option<PluginKind> {
         match self {
             PluginSlot::Provider(_) => None,
             PluginSlot::Catalog(_) => None,
+            PluginSlot::Profile(_) => None,
             PluginSlot::Tool(_) => Some(PluginKind::Tools),
             PluginSlot::ContextPack(_) => Some(PluginKind::ContextPacks),
             PluginSlot::Guard(_) => Some(PluginKind::Guards),
@@ -323,6 +328,12 @@ struct LoadedContextPack {
     pack: Box<dyn ContextPack>,
 }
 
+/// A loaded profile plugin and its checked manifest id.
+struct LoadedProfile {
+    id: String,
+    profile: Box<dyn Profile>,
+}
+
 /// A loaded filter and its checked manifest id.
 pub(crate) struct LoadedFilter {
     pub(crate) id: String,
@@ -444,6 +455,7 @@ pub struct Host {
     catalog_rows: Vec<CatalogRow>,
     tools: Vec<LoadedTool>,
     context_packs: Vec<LoadedContextPack>,
+    profiles: Vec<LoadedProfile>,
     guards: Vec<LoadedGuard>,
     filters: Vec<LoadedFilter>,
     sinks: Vec<LoadedSink>,
@@ -452,6 +464,8 @@ pub struct Host {
     secrets: Secrets,
     grants: Vec<String>,
     output_bounds: BTreeMap<String, u64>,
+    tool_allowlist: Option<BTreeSet<String>>,
+    tool_denylist: BTreeSet<String>,
     commits: Option<Commits>,
     repo: Option<Arc<dyn RepoFiles>>,
     history: Option<Arc<dyn RepoHistory>>,
@@ -535,6 +549,7 @@ impl Host {
             catalog_rows: Vec::new(),
             tools: Vec::new(),
             context_packs: Vec::new(),
+            profiles: Vec::new(),
             guards: Vec::new(),
             filters: Vec::new(),
             sinks: Vec::new(),
@@ -543,6 +558,8 @@ impl Host {
             secrets: Secrets::default(),
             grants: Vec::new(),
             output_bounds: BTreeMap::new(),
+            tool_allowlist: None,
+            tool_denylist: BTreeSet::new(),
             commits: None,
             repo: None,
             history: None,
@@ -581,6 +598,10 @@ impl Host {
                 PluginSlot::ContextPack(pack) => host.context_packs.push(LoadedContextPack {
                     id: manifest.id,
                     pack,
+                }),
+                PluginSlot::Profile(profile) => host.profiles.push(LoadedProfile {
+                    id: manifest.id,
+                    profile,
                 }),
                 PluginSlot::Guard(guard) => host.guards.push(LoadedGuard {
                     id: manifest.id,
@@ -696,6 +717,39 @@ impl Host {
     pub fn with_output_bounds(mut self, bounds: BTreeMap<String, u64>) -> Self {
         self.output_bounds = bounds;
         self
+    }
+
+    /// Restricts tool calls during subsequent runs to the manifest ids in `allowlist`.
+    /// `None` allows every active registered tool unless denied by `tool_denylist`.
+    pub fn with_tool_allowlist(mut self, allowlist: Option<Vec<String>>) -> Self {
+        self.tool_allowlist = allowlist.map(|list| list.into_iter().collect());
+        self
+    }
+
+    /// Explicitly denies tool calls whose manifest id appears in `denylist`.
+    pub fn with_tool_denylist(mut self, denylist: Vec<String>) -> Self {
+        self.tool_denylist = denylist.into_iter().collect();
+        self
+    }
+
+    /// Builds a [`ReviewPass`] from the loaded [`Profile`] plugin with id `profile_id`.
+    pub fn profile_pass(
+        &self,
+        profile_id: &str,
+        route: &RouteInput,
+    ) -> Result<ReviewPass, RunError> {
+        let loaded = self
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| RunError::UnknownProfile(profile_id.to_string()))?;
+        loaded
+            .profile
+            .pass(route)
+            .map_err(|error| RunError::Plugin {
+                plugin: loaded.id.clone(),
+                error,
+            })
     }
 
     /// Gives the kernel the repository's resolved commits, the read-only repository file and
@@ -912,6 +966,12 @@ impl Host {
             packed_request.tools = self
                 .tools
                 .iter()
+                .filter(|loaded| {
+                    self.tool_allowlist
+                        .as_ref()
+                        .is_none_or(|allowlist| allowlist.contains(&loaded.id))
+                        && !self.tool_denylist.contains(&loaded.id)
+                })
                 .map(|loaded| loaded.tool.definition())
                 .collect();
         }
@@ -1015,6 +1075,8 @@ impl Host {
             filters: &self.filters,
             provider: provider_id,
             tools: &self.tools,
+            tool_allowlist: self.tool_allowlist.as_ref(),
+            tool_denylist: &self.tool_denylist,
             output_bounds: &self.output_bounds,
             repo: self.repo.as_ref(),
             history: self.history.as_ref(),
@@ -1157,6 +1219,8 @@ impl Host {
                 filters: &self.filters,
                 provider: &provider.id,
                 tools: &self.tools,
+                tool_allowlist: self.tool_allowlist.as_ref(),
+                tool_denylist: &self.tool_denylist,
                 output_bounds: &self.output_bounds,
                 repo: self.repo.as_ref(),
                 history: self.history.as_ref(),
@@ -1409,6 +1473,8 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) filters: &'h [LoadedFilter],
     pub(crate) provider: &'a str,
     pub(crate) tools: &'h [LoadedTool],
+    pub(crate) tool_allowlist: Option<&'h BTreeSet<String>>,
+    pub(crate) tool_denylist: &'h BTreeSet<String>,
     pub(crate) output_bounds: &'h BTreeMap<String, u64>,
     pub(crate) repo: Option<&'h Arc<dyn RepoFiles>>,
     pub(crate) history: Option<&'h Arc<dyn RepoHistory>>,
@@ -1455,6 +1521,53 @@ impl KernelTurns<'_, '_> {
                 &Decision::Stop(StopReason::BudgetSpent),
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bounded_tool_outcome(
+        &mut self,
+        call_id: &str,
+        status: ToolStatus,
+        raw_text: &str,
+        limit: u64,
+        started: Option<Instant>,
+        refused_by: Option<String>,
+        truncation_label: Option<Option<&str>>,
+    ) -> ToolOutcome {
+        let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+        let redacted = self.secrets.redact(raw_text);
+        let bytes = redacted.len() as u64;
+        let mut text = redacted.into_owned();
+        let bytes_cut = bound_text(&mut text, limit_bytes);
+        if bytes_cut > 0
+            && let Some(trusted_tool_name) = truncation_label
+        {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            match trusted_tool_name {
+                Some(name) => text.push_str(&format!(
+                    "[output truncated for `{name}` at the {limit}-byte bound; {bytes_cut} bytes omitted]"
+                )),
+                None => text.push_str(&format!(
+                    "[output truncated at the {limit}-byte bound; {bytes_cut} bytes omitted]"
+                )),
+            }
+        }
+
+        let outcome = ToolOutcome::new(call_id, status, text);
+        self.bus.emit(|full| {
+            Event::tool_result(
+                call_id,
+                outcome.status,
+                elapsed_ms(started),
+                bytes,
+                bytes_cut,
+                refused_by.clone(),
+                full.then(|| outcome.output.clone()),
+            )
+        });
+        outcome
     }
 }
 
@@ -1695,6 +1808,26 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             .copied()
             .unwrap_or(config::DEFAULT_OUTPUT_BOUND);
 
+        let profile_denied = self
+            .tool_allowlist
+            .is_some_and(|allowlist| !allowlist.contains(&call.tool))
+            || self.tool_denylist.contains(&call.tool);
+        if profile_denied {
+            let reason = format!(
+                "tool `{}` is not allowed by the active review profile",
+                call.tool
+            );
+            return self.emit_bounded_tool_outcome(
+                &call.id,
+                ToolStatus::Refused,
+                &reason,
+                effective_bound,
+                started,
+                Some("profile".to_string()),
+                None,
+            );
+        }
+
         let (output, trusted_tool_name) = match self.tools.iter().find(|t| t.id == call.tool) {
             Some(loaded) => {
                 if deadline_expired(self.deadline) {
@@ -1749,38 +1882,15 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         };
 
         let limit = effective_bound.min(output.max_bytes.unwrap_or(effective_bound));
-        let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-        let redacted = self.secrets.redact(&output.text);
-        let bytes = redacted.len() as u64;
-        let mut text = redacted.into_owned();
-        let bytes_cut = bound_text(&mut text, limit_bytes);
-        if bytes_cut > 0 {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            match trusted_tool_name {
-                Some(name) => text.push_str(&format!(
-                    "[output truncated for `{name}` at the {limit}-byte bound; {bytes_cut} bytes omitted]"
-                )),
-                None => text.push_str(&format!(
-                    "[output truncated at the {limit}-byte bound; {bytes_cut} bytes omitted]"
-                )),
-            }
-        }
-
-        let outcome = ToolOutcome::new(&call.id, output.status, text);
-        self.bus.emit(|full| {
-            Event::tool_result(
-                &call.id,
-                outcome.status,
-                elapsed_ms(started),
-                bytes,
-                bytes_cut,
-                None,
-                full.then(|| outcome.output.clone()),
-            )
-        });
-        outcome
+        self.emit_bounded_tool_outcome(
+            &call.id,
+            output.status,
+            &output.text,
+            limit,
+            started,
+            None,
+            Some(trusted_tool_name),
+        )
     }
 
     fn check_final(&mut self, text: &str) -> FinalCheck {
@@ -1875,6 +1985,7 @@ fn elapsed_ms(started: Option<Instant>) -> u64 {
 #[derive(Debug, PartialEq)]
 pub enum RunError {
     UnknownProvider(String),
+    UnknownProfile(String),
     Plugin { plugin: String, error: PluginError },
     Contract(String),
     NoResult,
@@ -1886,6 +1997,7 @@ impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RunError::UnknownProvider(id) => write!(f, "no provider has the id `{id}`"),
+            RunError::UnknownProfile(id) => write!(f, "no profile plugin has the id `{id}`"),
             RunError::Plugin { plugin, error } => write!(f, "plugin `{plugin}`: {error}"),
             RunError::Contract(reason) => {
                 write!(f, "a finding breaks the Finding contract: {reason}")

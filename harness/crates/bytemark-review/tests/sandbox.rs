@@ -1596,4 +1596,112 @@ fn ff_0003_10_a_catalog_or_attempt_summary_in_the_checkout_turns_the_shell_off()
             assert_eq!(result["shell"], json!({"state": "on"}), "{name}: {result}");
         }
     }
+
+    // Finding 7: `--route` or a resolved operator companion prompt inside the checkout also turns
+    // the shell off as a protected path.
+    for (name, route_inside, companion_inside) in [
+        ("route-in-checkout", true, false),
+        ("companion-in-checkout", false, true),
+        ("route-and-companion-outside", false, false),
+    ] {
+        let dir = root.join(name);
+        let repo = dir.join("repo");
+        init(&repo);
+        let sha = commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let route_path = if route_inside {
+            repo.join("route.json")
+        } else {
+            run_dir.join("route.json")
+        };
+        fs::write(
+            &route_path,
+            r#"{"skip":false,"primary_workflow":"default","door":"two-way-door","model_tier":"default"}"#,
+        )
+        .unwrap();
+        let (companion_path, companion_rel) = if companion_inside {
+            (repo.join("companion.md"), "../repo/companion.md")
+        } else {
+            (run_dir.join("companion.md"), "companion.md")
+        };
+        fs::write(&companion_path, "---\napi: 1\n---\nCompanion prompt.\n").unwrap();
+        fs::write(
+            run_dir.join("profile.md"),
+            format!("---\napi: 1\nname: default\nprompt: {companion_rel}\n---\n"),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("merge-risk.md"),
+            "---\napi: 1\nname: merge-risk\n---\nRisk rules.\n",
+        )
+        .unwrap();
+        let operator = "version: 1\nplugins:\n  load:\n    - profile: profile.md\n    - skill: merge-risk.md\n";
+        let script = json!({
+            "turns": [
+                {"tool_calls": [
+                    {"id": "c1", "tool": "shell", "arguments": r#"{"command":"echo ff-0003-10"}"#}
+                ]},
+                {"text": FINAL_ANSWER}
+            ]
+        });
+        let run = run_binary_with_args(
+            &run_dir,
+            RepoRef {
+                dir: &repo,
+                base: &sha,
+                head: &sha,
+            },
+            &script,
+            Some(operator),
+            None,
+            &[],
+            &["--route".as_ref(), route_path.as_os_str()],
+        );
+        let stderr = run.stderr();
+        assert_eq!(
+            run.code(),
+            Some(0),
+            "{name}: the review must go on:\n{stderr}"
+        );
+        let result: Value =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("out/result.json")).unwrap())
+                .unwrap();
+        let shell_off: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("the shell tool is off for this run"))
+            .collect();
+        let loaded = run.loaded_plugins().iter().any(|e| e["plugin"] == "shell");
+        let outcome = run.tool_results()[0];
+        let protected = route_inside || companion_inside;
+        if protected || !sandbox {
+            assert_eq!(shell_off.len(), 1, "{name}:\n{stderr}");
+            assert!(!loaded, "{name}: shell must not load");
+            assert_eq!(outcome["status"], "error", "{name}: {outcome}");
+            assert_eq!(
+                result["shell"],
+                json!({"state": "denied", "reason": "sandbox"}),
+                "{name}: {result}"
+            );
+        }
+        if protected && sandbox {
+            let file = if route_inside {
+                &route_path
+            } else {
+                &companion_path
+            };
+            let warning = shell_off[0];
+            assert!(
+                warning.contains("contains protected path")
+                    && warning.contains(&file.display().to_string()),
+                "{name}: {warning}"
+            );
+        }
+        if !protected && sandbox {
+            assert!(shell_off.is_empty(), "{name}:\n{stderr}");
+            assert!(loaded, "{name}: shell must load:\n{stderr}");
+            assert_eq!(outcome["status"], "ok", "{name}: {outcome}");
+            assert_eq!(result["shell"], json!({"state": "on"}), "{name}: {result}");
+        }
+    }
 }

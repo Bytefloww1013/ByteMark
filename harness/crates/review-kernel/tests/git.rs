@@ -202,6 +202,132 @@ fn ff_0003_5_repo_files_and_config_come_from_the_base_commit() {
         assert!(note.ends_with(&want), "{label}: `{note}` lacks `{want}`");
         assert!(config.warnings().contains(note), "{label}");
     }
+
+    // FF-0003-5 profile and prompt extension (66.R12, 66.D10): PR-head edits to a repo profile,
+    // prompt, or skill file do not apply under either `base` (default) or `repo-config-source: head`,
+    // and a head-only profile path fails to load from the base commit.
+    let prof_dir = tempfile::tempdir().unwrap();
+    let prof_root = fs::canonicalize(prof_dir.path()).unwrap();
+    let prof_repo = prof_root.join("prof-repo");
+    init(&prof_repo);
+    let base_sha = commit(
+        &prof_repo,
+        &[
+            (
+                "review.yaml",
+                Some(
+                    "version: 1\nmodels: {retry: {resends-per-request: 1}}\nplugins:\n  load:\n    - profile: profiles/custom.json\n    - skill: skills/custom/SKILL.md\n",
+                ),
+            ),
+            (
+                "profiles/custom.json",
+                Some(
+                    r#"{"api": 1, "name": "default", "prompt": "prompts/reviewer.md", "focus": "BASE-PROFILE-FOCUS"}"#,
+                ),
+            ),
+            (
+                "prompts/reviewer.md",
+                Some("---\napi: 1\n---\nBASE-PROMPT-BODY\n"),
+            ),
+            (
+                "skills/custom/SKILL.md",
+                Some("---\napi: 1\nname: custom\n---\nBASE-SKILL-BODY\n"),
+            ),
+        ],
+        "base profile and prompt",
+    );
+    let head_sha = commit(
+        &prof_repo,
+        &[
+            (
+                "review.yaml",
+                Some(
+                    "version: 1\nmodels: {retry: {resends-per-request: 0}}\nplugins:\n  load:\n    - profile: profiles/custom.json\n    - skill: skills/custom/SKILL.md\n",
+                ),
+            ),
+            (
+                "profiles/custom.json",
+                Some(
+                    r#"{"api": 1, "name": "default", "prompt": "prompts/reviewer.md", "focus": "HEAD-PROFILE-FOCUS"}"#,
+                ),
+            ),
+            (
+                "prompts/reviewer.md",
+                Some("---\napi: 1\n---\nHEAD-PROMPT-BODY\n"),
+            ),
+            (
+                "skills/custom/SKILL.md",
+                Some("---\napi: 1\nname: custom\n---\nHEAD-SKILL-BODY\n"),
+            ),
+        ],
+        "head edits profile, prompt, and skill",
+    );
+    let head_only_sha = commit(
+        &prof_repo,
+        &[
+            (
+                "review.yaml",
+                Some("version: 1\nplugins:\n  load:\n    - profile: profiles/head-only.json\n"),
+            ),
+            (
+                "profiles/head-only.json",
+                Some(r#"{"api": 1, "name": "default", "focus": "HEAD-ONLY"}"#),
+            ),
+        ],
+        "head-only profile",
+    );
+
+    for (mode, op_text) in [("base", None), ("head", Some(HEAD_MODE))] {
+        let pinned = repo(&prof_repo, &base_sha, &head_sha);
+        let op = operator(&prof_root, op_text);
+        let layer = op
+            .read_repo(&pinned, &path("review.yaml"), TRUSTED_SAME_REPO)
+            .unwrap();
+        let config = op
+            .merge(&plugin_ids(), &ModelCatalog::empty(), Some(layer))
+            .unwrap();
+        let loaded = config.read_declarative_entries(Some(&pinned)).unwrap();
+        assert_eq!(loaded.len(), 2, "{mode}: {loaded:?}");
+        assert_eq!(loaded[0].sha.as_deref(), Some(base_sha.as_str()), "{mode}");
+        assert!(loaded[0].text.contains("BASE-PROFILE-FOCUS"), "{mode}");
+        assert!(!loaded[0].text.contains("HEAD-PROFILE-FOCUS"), "{mode}");
+        let companion =
+            config::read_declarative_companion(&loaded[0], "prompts/reviewer.md", Some(&pinned))
+                .unwrap()
+                .unwrap();
+        assert!(
+            companion.contains("BASE-PROMPT-BODY"),
+            "{mode}: {companion}"
+        );
+        assert!(
+            !companion.contains("HEAD-PROMPT-BODY"),
+            "{mode}: {companion}"
+        );
+        assert!(loaded[1].text.contains("BASE-SKILL-BODY"), "{mode}");
+        assert!(!loaded[1].text.contains("HEAD-SKILL-BODY"), "{mode}");
+    }
+
+    // Under `head`, pointing `plugins.load` at a file that exists only in the PR head fails.
+    let pinned_only = repo(&prof_repo, &base_sha, &head_only_sha);
+    let op = operator(&prof_root, Some(HEAD_MODE));
+    let layer = op
+        .read_repo(&pinned_only, &path("review.yaml"), TRUSTED_SAME_REPO)
+        .unwrap();
+    let config = op
+        .merge(&plugin_ids(), &ModelCatalog::empty(), Some(layer))
+        .unwrap();
+    let err = config
+        .read_declarative_entries(Some(&pinned_only))
+        .unwrap_err();
+    assert_eq!(
+        err.path.as_deref(),
+        Some("plugins.load[0].profile"),
+        "{err}"
+    );
+    assert!(
+        err.message.contains("was not found in the base commit"),
+        "{err}"
+    );
 }
 
 #[test]

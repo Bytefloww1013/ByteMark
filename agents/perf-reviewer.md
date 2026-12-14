@@ -1,4 +1,5 @@
 ---
+api: 1
 description: Performance PR reviewer checking algorithmic complexity, I/O and memory regressions, caching correctness, and measured evidence.
 mode: primary
 tools:

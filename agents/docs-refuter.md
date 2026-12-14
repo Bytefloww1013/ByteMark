@@ -1,4 +1,5 @@
 ---
+api: 1
 description: Independent documentation drift refuter that checks whether candidate doc-vs-code mismatches are disproved by the real codebase.
 mode: subagent
 tools:

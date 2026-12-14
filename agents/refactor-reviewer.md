@@ -1,4 +1,5 @@
 ---
+api: 1
 description: Refactor PR reviewer verifying behavioral equivalence, legacy caller cleanup, reduced complexity, and preserved test invariants.
 mode: primary
 tools:

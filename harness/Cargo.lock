@@ -168,6 +168,7 @@ dependencies = [
  "plugin-grep",
  "plugin-jq",
  "plugin-json-file",
+ "plugin-markdown",
  "plugin-openai-chat",
  "plugin-openai-responses",
  "plugin-opencode",
@@ -178,6 +179,7 @@ dependencies = [
  "plugin-shell",
  "plugin-usage-log",
  "review-kernel",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -933,6 +935,17 @@ name = "plugin-json-file"
 version = "0.1.0"
 dependencies = [
  "plugin-api",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "plugin-markdown"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "plugin-api",
+ "serde",
  "serde_json",
  "tempfile",
 ]

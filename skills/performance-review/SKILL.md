@@ -1,4 +1,5 @@
 ---
+api: 1
 name: performance-review
 description: Review a performance PR for real bottleneck fixes, algorithmic and I/O regressions, cache/concurrency correctness, and measured proof.
 ---

@@ -1,4 +1,5 @@
 ---
+api: 1
 name: merge-risk
 description: Compute a calibrated Merge Risk score from 1 to 5 for every PR using Blast Radius, finding severity, reversibility (one-way-door vs two-way-door), verification strength, and scope alignment.
 ---

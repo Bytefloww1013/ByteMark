@@ -1,0 +1,1329 @@
+//! Built-in `markdown` [`Profile`] plugin.
+//!
+//! Reads the ByteMark Action's declarative review profiles (`workflows/*.json`), reviewers
+//! (`agents/*.md`), and skills (`skills/*/SKILL.md`), plus operator- or base-commit-loaded
+//! declarative profiles and skills. Enforces `api == API_VERSION` on every declarative file kind,
+//! ignores inert `scans/` subdirectories without executing anything from them, and builds the
+//! review prompt directly from the shared result-block JSON Schema.
+
+mod frontmatter;
+mod prompt;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use plugin_api::{
+    API_VERSION, Manifest, Plugin, PluginError, Profile, ReviewPass, RouteInput, Skill, Source,
+};
+use serde_json::Value;
+
+use frontmatter::parse_markdown_front_matter;
+pub use prompt::{door_guidance, render_result_block_section};
+
+/// Plugin id of the built-in `markdown` profile plugin.
+pub const ID: &str = "markdown";
+
+/// Skill always included in every bundled review pass (M2).
+pub const MERGE_RISK_SKILL: &str = "merge-risk";
+
+/// Upper bound in bytes when reading any bundled declarative file.
+pub const MAX_BUNDLE_FILE_BYTES: u64 = 128 * 1024;
+
+/// Why loading or parsing a declarative profile, reviewer, or skill failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkdownError {
+    ApiMismatch {
+        path: String,
+        declared: u32,
+        supported: u32,
+    },
+    MissingApi {
+        path: String,
+        supported: u32,
+    },
+    InvalidApi {
+        path: String,
+        found: String,
+        supported: u32,
+    },
+    ForbiddenDeclaration {
+        path: String,
+        key: String,
+        reason: String,
+    },
+    Unreadable {
+        path: String,
+        reason: String,
+    },
+    Parse {
+        path: String,
+        reason: String,
+    },
+    MissingReference {
+        path: String,
+        kind: &'static str,
+        name: String,
+    },
+}
+
+impl fmt::Display for MarkdownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MarkdownError::ApiMismatch {
+                path,
+                declared,
+                supported,
+            } => write!(
+                f,
+                "{path}: declares api {declared}, but this harness supports api {supported}"
+            ),
+            MarkdownError::MissingApi { path, supported } => write!(
+                f,
+                "{path}: missing required `api` version (expected api {supported})"
+            ),
+            MarkdownError::InvalidApi {
+                path,
+                found,
+                supported,
+            } => write!(
+                f,
+                "{path}: invalid `api` value `{found}` (expected api {supported})"
+            ),
+            MarkdownError::ForbiddenDeclaration { path, key, reason } => write!(
+                f,
+                "{path}: `{key}` {reason}; declarative files are data only"
+            ),
+            MarkdownError::Unreadable { path, reason } => {
+                write!(f, "{path}: cannot read file: {reason}")
+            }
+            MarkdownError::Parse { path, reason } => write!(f, "{path}: {reason}"),
+            MarkdownError::MissingReference { path, kind, name } => {
+                write!(f, "{path}: references unknown {kind} `{name}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MarkdownError {}
+
+impl From<MarkdownError> for PluginError {
+    fn from(err: MarkdownError) -> Self {
+        PluginError::Config(err.to_string())
+    }
+}
+
+pub(crate) fn forbidden_key_reason(key: &str) -> Option<&'static str> {
+    match key {
+        "process" => Some("names a process plugin"),
+        "library" => Some("names a dynamic library"),
+        "command" => Some("registers or runs a command"),
+        _ => None,
+    }
+}
+
+/// Tool access restrictions declared by a profile, companion prompt, or reviewer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolRestrictions {
+    pub allowlist: Option<Vec<String>>,
+    pub denylist: Vec<String>,
+}
+
+impl ToolRestrictions {
+    pub fn is_unrestricted(&self) -> bool {
+        self.allowlist.is_none() && self.denylist.is_empty()
+    }
+
+    /// Combines two restriction sets without ever widening access: allowlists intersect and
+    /// denylists union.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let allowlist = match (&self.allowlist, &other.allowlist) {
+            (Some(a), Some(b)) => Some(a.iter().filter(|t| b.contains(t)).cloned().collect()),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        let mut denylist = self.denylist.clone();
+        for tool in &other.denylist {
+            if !denylist.contains(tool) {
+                denylist.push(tool.clone());
+            }
+        }
+        ToolRestrictions {
+            allowlist,
+            denylist,
+        }
+    }
+}
+
+/// One loaded review profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileSpec {
+    pub name: String,
+    pub agent: String,
+    pub prompt_override: Option<String>,
+    pub model_tier: String,
+    pub skills: Vec<String>,
+    pub focus: String,
+    pub tool_restrictions: ToolRestrictions,
+    pub source: Source,
+    pub sha: Option<String>,
+}
+
+/// One loaded reviewer definition (`agents/*.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerSpec {
+    pub name: String,
+    pub mode: Option<String>,
+    pub description: Option<String>,
+    pub tool_restrictions: ToolRestrictions,
+    pub body: String,
+    pub source: Source,
+    pub sha: Option<String>,
+}
+
+/// One loaded skill (`skills/*/SKILL.md` or declarative `LoadEntry::Skill`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillSpec {
+    pub name: String,
+    pub description: Option<String>,
+    pub body: String,
+    pub source: Source,
+    pub sha: Option<String>,
+}
+
+/// All profiles, reviewers, and skills loaded from the Action bundle and any declarative
+/// `plugins.load` entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bundle {
+    pub profiles: BTreeMap<String, ProfileSpec>,
+    pub reviewers: BTreeMap<String, ReviewerSpec>,
+    pub skills: BTreeMap<String, SkillSpec>,
+    /// Extra skills loaded explicitly via `plugins.load` (`skill:`), always appended to the pass.
+    pub extra_skills: Vec<String>,
+}
+
+/// Loads and validates every bundled review profile (`workflows/*.json`), reviewer
+/// (`agents/*.md`), and skill (`skills/*/SKILL.md`) under `bundle_dir` (FF-0002-6).
+pub fn load_all_bundled(bundle_dir: &Path) -> Result<Bundle, MarkdownError> {
+    Bundle::load_dir(bundle_dir)
+}
+
+impl Bundle {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Loads every bundled profile, reviewer, and skill under `bundle_dir`, checks `api: 1` on
+    /// every file, rejects symlinks and non-regular files (including FIFOs) anywhere inside the
+    /// bundle, ignores any `scans/` directories without executing anything from them, and
+    /// validates that every profile's reviewer and skills resolve.
+    pub fn load_dir(bundle_dir: &Path) -> Result<Self, MarkdownError> {
+        let bundle_root = fs::canonicalize(bundle_dir).map_err(|e| MarkdownError::Unreadable {
+            path: bundle_dir.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if !bundle_root.is_dir() {
+            return Err(MarkdownError::Unreadable {
+                path: bundle_dir.display().to_string(),
+                reason: "bundle path is not a directory".to_string(),
+            });
+        }
+
+        let workflows_dir = ensure_contained_dir(&bundle_root, &bundle_dir.join("workflows"))?;
+        let agents_dir = ensure_contained_dir(&bundle_root, &bundle_dir.join("agents"))?;
+        let skills_dir = ensure_contained_dir(&bundle_root, &bundle_dir.join("skills"))?;
+
+        let workflow_paths = list_files_with_ext(&workflows_dir, "json", &bundle_root)?;
+        let mut workflows = Vec::with_capacity(workflow_paths.len());
+        for path in workflow_paths {
+            let display = path.display().to_string();
+            let text = read_bounded_file(&path, &bundle_root)?;
+            workflows.push((display, text));
+        }
+
+        let agent_paths = list_files_with_ext(&agents_dir, "md", &bundle_root)?;
+        let mut reviewers = Vec::with_capacity(agent_paths.len());
+        for path in agent_paths {
+            let display = path.display().to_string();
+            let text = read_bounded_file(&path, &bundle_root)?;
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| MarkdownError::Parse {
+                    path: display.clone(),
+                    reason: "reviewer filename is not valid UTF-8".to_string(),
+                })?
+                .to_string();
+            reviewers.push((display, name, text));
+        }
+
+        let skill_dirs = list_subdirs(&skills_dir, &bundle_root)?;
+        let mut skills = Vec::with_capacity(skill_dirs.len());
+        for dir in skill_dirs {
+            let dir_name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| MarkdownError::Parse {
+                    path: dir.display().to_string(),
+                    reason: "skill directory name is not valid UTF-8".to_string(),
+                })?
+                .to_string();
+            // Read ONLY `SKILL.md`. Any sibling `scans/` directory is strictly inert and never
+            // traversed or executed.
+            let skill_file = dir.join("SKILL.md");
+            let display = skill_file.display().to_string();
+            let text = read_bounded_file(&skill_file, &bundle_root)?;
+            skills.push((display, Some(dir_name), text));
+        }
+
+        Self::load_from_parts(
+            &workflows_dir.display().to_string(),
+            &agents_dir.display().to_string(),
+            &skills_dir.display().to_string(),
+            workflows,
+            reviewers,
+            skills,
+            Source::BuiltIn,
+            None,
+        )
+    }
+
+    /// Parses and validates a complete bundle whose files were already read from a trusted source
+    /// (such as a separate Action directory or the pinned base commit of the reviewed repository).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_parts(
+        workflows_label: &str,
+        agents_label: &str,
+        skills_label: &str,
+        workflows: Vec<(String, String)>,
+        reviewers: Vec<(String, String, String)>,
+        skills: Vec<(String, Option<String>, String)>,
+        source: Source,
+        sha: Option<String>,
+    ) -> Result<Self, MarkdownError> {
+        let mut bundle = Bundle::default();
+
+        if workflows.is_empty() {
+            return Err(MarkdownError::Parse {
+                path: workflows_label.to_string(),
+                reason: "no workflow profile `*.json` files found".to_string(),
+            });
+        }
+        let mut profile_sources: Vec<(String, String)> = Vec::new();
+        for (display, text) in workflows {
+            let spec = parse_profile_json(&display, &text, source, sha.clone(), true, &mut |_| {
+                Ok(None)
+            })?;
+            if bundle.profiles.contains_key(&spec.name) {
+                return Err(MarkdownError::Parse {
+                    path: display,
+                    reason: format!("duplicate review profile `{}`", spec.name),
+                });
+            }
+            profile_sources.push((spec.name.clone(), display));
+            bundle.profiles.insert(spec.name.clone(), spec);
+        }
+
+        if reviewers.is_empty() {
+            return Err(MarkdownError::Parse {
+                path: agents_label.to_string(),
+                reason: "no reviewer `*.md` files found".to_string(),
+            });
+        }
+        for (display, name, text) in reviewers {
+            let spec = parse_reviewer_markdown(&display, &name, &text, source, sha.clone())?;
+            bundle.reviewers.insert(spec.name.clone(), spec);
+        }
+
+        if skills.is_empty() {
+            return Err(MarkdownError::Parse {
+                path: skills_label.to_string(),
+                reason: "no skill subdirectories found".to_string(),
+            });
+        }
+        for (display, fallback_name, text) in skills {
+            let spec = parse_skill_markdown(
+                &display,
+                fallback_name.as_deref(),
+                &text,
+                source,
+                sha.clone(),
+            )?;
+            if bundle.skills.contains_key(&spec.name) {
+                return Err(MarkdownError::Parse {
+                    path: display,
+                    reason: format!("duplicate skill `{}`", spec.name),
+                });
+            }
+            bundle.skills.insert(spec.name.clone(), spec);
+        }
+
+        if !bundle.skills.contains_key(MERGE_RISK_SKILL) {
+            return Err(MarkdownError::MissingReference {
+                path: skills_label.to_string(),
+                kind: "skill",
+                name: MERGE_RISK_SKILL.to_string(),
+            });
+        }
+
+        for (profile_name, profile_path) in &profile_sources {
+            let profile = &bundle.profiles[profile_name];
+            if profile.prompt_override.is_none() && !bundle.reviewers.contains_key(&profile.agent) {
+                return Err(MarkdownError::MissingReference {
+                    path: profile_path.clone(),
+                    kind: "reviewer",
+                    name: profile.agent.clone(),
+                });
+            }
+            for skill in &profile.skills {
+                if !bundle.skills.contains_key(skill) {
+                    return Err(MarkdownError::MissingReference {
+                        path: profile_path.clone(),
+                        kind: "skill",
+                        name: skill.clone(),
+                    });
+                }
+            }
+        }
+
+        Ok(bundle)
+    }
+
+    /// Parses and overlays a declarative profile (`.json` or `.md`) read from an operator file or
+    /// the pinned base commit.
+    ///
+    /// When the profile declares a `prompt` path, `read_companion` fetches that file's text from
+    /// the same trusted source (base commit for repo entries, operator directory for operator
+    /// entries). The companion prompt file is also checked for `api: 1` and forbidden keys.
+    pub fn add_profile_text(
+        &mut self,
+        path: &str,
+        text: &str,
+        source: Source,
+        sha: Option<String>,
+        mut read_companion: impl FnMut(&str) -> Result<Option<String>, String>,
+    ) -> Result<String, MarkdownError> {
+        let mut spec = if path.ends_with(".json") {
+            parse_profile_json(path, text, source, sha, false, &mut read_companion)?
+        } else {
+            parse_profile_markdown(path, text, source, sha, &mut read_companion)?
+        };
+        // If overlaying an existing bundled profile and the declarative file omitted optional
+        // fields such as `agent` or `skills`, inherit the bundled defaults while applying the
+        // declarative override.
+        if let Some(existing) = self.profiles.get(&spec.name) {
+            if spec.agent.is_empty() {
+                spec.agent = existing.agent.clone();
+            }
+            if spec.model_tier.is_empty() {
+                spec.model_tier = existing.model_tier.clone();
+            }
+            if spec.skills.is_empty() && !existing.skills.is_empty() {
+                spec.skills = existing.skills.clone();
+            }
+            if spec.focus.is_empty() && !existing.focus.is_empty() {
+                spec.focus = existing.focus.clone();
+            }
+            if spec.tool_restrictions.is_unrestricted() {
+                spec.tool_restrictions = existing.tool_restrictions.clone();
+            } else {
+                spec.tool_restrictions = existing
+                    .tool_restrictions
+                    .intersect(&spec.tool_restrictions);
+            }
+        }
+        let name = spec.name.clone();
+        self.profiles.insert(name.clone(), spec);
+        Ok(name)
+    }
+
+    /// Parses and overlays a declarative skill Markdown file read from an operator file or the
+    /// pinned base commit.
+    pub fn add_skill_text(
+        &mut self,
+        path: &str,
+        text: &str,
+        source: Source,
+        sha: Option<String>,
+    ) -> Result<String, MarkdownError> {
+        let fallback_name = skill_name_from_path(path);
+        let spec = parse_skill_markdown(path, fallback_name.as_deref(), text, source, sha)?;
+        let name = spec.name.clone();
+        self.skills.insert(name.clone(), spec);
+        if !self.extra_skills.contains(&name) {
+            self.extra_skills.push(name.clone());
+        }
+        Ok(name)
+    }
+}
+
+/// Built-in `markdown` [`Profile`] plugin.
+pub struct MarkdownProfile {
+    manifest: Manifest,
+    bundle: Bundle,
+    schema_text: String,
+}
+
+impl MarkdownProfile {
+    /// Builds a `markdown` profile plugin from a loaded [`Bundle`] and the shared result-block
+    /// JSON Schema text (`schemas/review-result.schema.json`).
+    pub fn new(bundle: Bundle, schema_text: impl Into<String>) -> Result<Self, MarkdownError> {
+        let schema_text = schema_text.into();
+        // Validate the schema text eagerly so malformed schema files fail at load.
+        let _ = render_result_block_section(&schema_text)?;
+        Ok(MarkdownProfile {
+            manifest: Manifest::new(ID, API_VERSION, []),
+            bundle,
+            schema_text,
+        })
+    }
+
+    pub fn bundle(&self) -> &Bundle {
+        &self.bundle
+    }
+}
+
+impl Plugin for MarkdownProfile {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Profile for MarkdownProfile {
+    fn pass(&self, route: &RouteInput) -> Result<ReviewPass, PluginError> {
+        let profile = self
+            .bundle
+            .profiles
+            .get(&route.primary_workflow)
+            .ok_or_else(|| {
+                PluginError::Config(format!(
+                    "unknown review profile `{}` (available: {})",
+                    route.primary_workflow,
+                    if self.bundle.profiles.is_empty() {
+                        "none; pass `--bundle-dir <path>` or load a profile via `plugins.load`"
+                            .to_string()
+                    } else {
+                        self.bundle
+                            .profiles
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                ))
+            })?;
+
+        let (reviewer_name, system_prompt, reviewer_restrictions) =
+            if let Some(body) = &profile.prompt_override {
+                let name = if profile.agent.is_empty() {
+                    profile.name.as_str()
+                } else {
+                    profile.agent.as_str()
+                };
+                (name, body.clone(), ToolRestrictions::default())
+            } else {
+                let reviewer = self.bundle.reviewers.get(&profile.agent).ok_or_else(|| {
+                    PluginError::Config(format!(
+                        "profile `{}` references unknown reviewer `{}`",
+                        profile.name, profile.agent
+                    ))
+                })?;
+                (
+                    reviewer.name.as_str(),
+                    reviewer.body.clone(),
+                    reviewer.tool_restrictions.clone(),
+                )
+            };
+
+        // M2: take skills from the profile named by `primary_workflow` plus `merge-risk`, plus any
+        // extra skills explicitly loaded via `plugins.load`. Never trust `route.skills`.
+        // `merge-risk` is always required on routed passes (`docs/harness-v1-spec.md`).
+        let mut skill_names: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for name in profile.skills.iter().chain(self.bundle.extra_skills.iter()) {
+            if seen.insert(name.clone()) {
+                skill_names.push(name.clone());
+            }
+        }
+        if seen.insert(MERGE_RISK_SKILL.to_string()) {
+            skill_names.push(MERGE_RISK_SKILL.to_string());
+        }
+
+        let mut skills = Vec::with_capacity(skill_names.len());
+        for name in &skill_names {
+            let spec = self.bundle.skills.get(name).ok_or_else(|| {
+                if name == MERGE_RISK_SKILL {
+                    PluginError::Config(format!(
+                        "profile `{}` requires skill `{MERGE_RISK_SKILL}`, which is not loaded (pass `--bundle-dir <path>` or load it via `plugins.load`)",
+                        profile.name
+                    ))
+                } else {
+                    PluginError::Config(format!(
+                        "profile `{}` references unknown skill `{name}`",
+                        profile.name
+                    ))
+                }
+            })?;
+            let mut skill = Skill::new(&profile.name, &spec.name, spec.source, &spec.body);
+            if let Some(sha) = &spec.sha {
+                skill = skill.with_sha(sha.clone());
+            }
+            skills.push(skill);
+        }
+
+        let prompt_text = prompt::build_review_prompt(
+            profile,
+            reviewer_name,
+            &skill_names,
+            route.door,
+            &self.schema_text,
+        )?;
+        let tier = if route.model_tier.is_empty() {
+            profile.model_tier.clone()
+        } else {
+            route.model_tier.clone()
+        };
+        let mut pass = ReviewPass::new(&profile.name, system_prompt, prompt_text, tier, route.door)
+            .with_skills(skills);
+        let restrictions = profile.tool_restrictions.intersect(&reviewer_restrictions);
+        if let Some(allowlist) = restrictions.allowlist {
+            pass = pass.with_tool_allowlist(allowlist);
+        }
+        if !restrictions.denylist.is_empty() {
+            pass = pass.with_tool_denylist(restrictions.denylist);
+        }
+        Ok(pass)
+    }
+}
+
+fn parse_profile_json(
+    path: &str,
+    text: &str,
+    source: Source,
+    sha: Option<String>,
+    require_bundle_fields: bool,
+    read_companion: &mut impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<ProfileSpec, MarkdownError> {
+    let value: Value = serde_json::from_str(text).map_err(|e| MarkdownError::Parse {
+        path: path.to_string(),
+        reason: format!("invalid JSON: {e}"),
+    })?;
+    let obj = value.as_object().ok_or_else(|| MarkdownError::Parse {
+        path: path.to_string(),
+        reason: "profile JSON root must be an object".to_string(),
+    })?;
+
+    for key in obj.keys() {
+        if let Some(reason) = forbidden_key_reason(key) {
+            return Err(MarkdownError::ForbiddenDeclaration {
+                path: path.to_string(),
+                key: key.clone(),
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    check_json_api(path, obj)?;
+
+    let name = required_nonempty_str(path, obj, "name")?;
+    let prompt_path = optional_nonempty_str(path, obj, "prompt")?;
+    let agent = match obj.get("agent") {
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "`agent` must be a non-empty string".to_string(),
+            })?
+            .to_string(),
+        None if prompt_path.is_some() => String::new(),
+        None => {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "missing required `agent` string".to_string(),
+            });
+        }
+    };
+
+    let (prompt_override, companion_restrictions) = if let Some(rel) = prompt_path {
+        let companion_text = read_companion(&rel)
+            .map_err(|reason| MarkdownError::Unreadable {
+                path: rel.clone(),
+                reason,
+            })?
+            .ok_or_else(|| MarkdownError::MissingReference {
+                path: path.to_string(),
+                kind: "prompt",
+                name: rel.clone(),
+            })?;
+        let doc = parse_markdown_front_matter(&rel, &companion_text)?;
+        let restrictions = doc.tool_restrictions(&rel)?;
+        (Some(doc.body), restrictions)
+    } else {
+        (None, ToolRestrictions::default())
+    };
+
+    let model_tier = match obj.get("model_tier") {
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "`model_tier` must be a non-empty string".to_string(),
+            })?
+            .to_string(),
+        None if require_bundle_fields => {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "missing required `model_tier` string".to_string(),
+            });
+        }
+        None => String::new(),
+    };
+
+    let skills = match obj.get("skills") {
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    MarkdownError::Parse {
+                        path: path.to_string(),
+                        reason: "`skills` entries must be non-empty strings".to_string(),
+                    }
+                })?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "`skills` must be an array of strings".to_string(),
+            });
+        }
+        None if require_bundle_fields => {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "missing required `skills` array".to_string(),
+            });
+        }
+        None => Vec::new(),
+    };
+
+    let focus = match obj.get("focus") {
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "`focus` must be a string".to_string(),
+            });
+        }
+        None => String::new(),
+    };
+
+    let own_restrictions = match obj.get("tools") {
+        None => ToolRestrictions::default(),
+        Some(Value::Array(arr)) => {
+            let mut allowed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    MarkdownError::Parse {
+                        path: path.to_string(),
+                        reason: "`tools` entries must be non-empty strings".to_string(),
+                    }
+                })?;
+                allowed.push(s.to_string());
+            }
+            ToolRestrictions {
+                allowlist: Some(allowed),
+                denylist: Vec::new(),
+            }
+        }
+        Some(Value::Object(map)) => {
+            let mut allowed = Vec::new();
+            let mut denied = Vec::new();
+            for (name, val) in map {
+                match val.as_bool() {
+                    Some(true) => allowed.push(name.clone()),
+                    Some(false) => denied.push(name.clone()),
+                    None => {
+                        return Err(MarkdownError::Parse {
+                            path: path.to_string(),
+                            reason: format!("`tools.{name}` must be a boolean"),
+                        });
+                    }
+                }
+            }
+            ToolRestrictions {
+                allowlist: if allowed.is_empty() {
+                    None
+                } else {
+                    Some(allowed)
+                },
+                denylist: denied,
+            }
+        }
+        Some(_) => {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "`tools` must be an array of tool ids or a boolean object".to_string(),
+            });
+        }
+    };
+    let tool_restrictions = own_restrictions.intersect(&companion_restrictions);
+
+    Ok(ProfileSpec {
+        name,
+        agent,
+        prompt_override,
+        model_tier,
+        skills,
+        focus,
+        tool_restrictions,
+        source,
+        sha,
+    })
+}
+
+fn parse_profile_markdown(
+    path: &str,
+    text: &str,
+    source: Source,
+    sha: Option<String>,
+    read_companion: &mut impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<ProfileSpec, MarkdownError> {
+    let doc = parse_markdown_front_matter(path, text)?;
+    let name = match doc.scalar("name", path)? {
+        Some(s) if !s.is_empty() => s.to_string(),
+        Some(_) => {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "front-matter `name` must not be empty".to_string(),
+            });
+        }
+        None => Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "profile lacks `name` and has no valid file stem".to_string(),
+            })?
+            .to_string(),
+    };
+    let agent = doc.scalar("agent", path)?.unwrap_or_default().to_string();
+    let model_tier = doc
+        .scalar("model_tier", path)?
+        .unwrap_or_default()
+        .to_string();
+    let skills = doc.list("skills", path)?.unwrap_or_default();
+    let focus = doc.scalar("focus", path)?.unwrap_or_default().to_string();
+    let own_restrictions = doc.tool_restrictions(path)?;
+
+    let (prompt_override, companion_restrictions) = if let Some(rel) = doc.scalar("prompt", path)? {
+        if rel.is_empty() {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "front-matter `prompt` path must not be empty".to_string(),
+            });
+        }
+        let companion_text = read_companion(rel)
+            .map_err(|reason| MarkdownError::Unreadable {
+                path: rel.to_string(),
+                reason,
+            })?
+            .ok_or_else(|| MarkdownError::MissingReference {
+                path: path.to_string(),
+                kind: "prompt",
+                name: rel.to_string(),
+            })?;
+        let prompt_doc = parse_markdown_front_matter(rel, &companion_text)?;
+        let restrictions = prompt_doc.tool_restrictions(rel)?;
+        (Some(prompt_doc.body), restrictions)
+    } else if !doc.body.is_empty() {
+        (Some(doc.body), ToolRestrictions::default())
+    } else {
+        (None, ToolRestrictions::default())
+    };
+    let tool_restrictions = own_restrictions.intersect(&companion_restrictions);
+
+    Ok(ProfileSpec {
+        name,
+        agent,
+        prompt_override,
+        model_tier,
+        skills,
+        focus,
+        tool_restrictions,
+        source,
+        sha,
+    })
+}
+
+fn parse_reviewer_markdown(
+    path: &str,
+    name: &str,
+    text: &str,
+    source: Source,
+    sha: Option<String>,
+) -> Result<ReviewerSpec, MarkdownError> {
+    let doc = parse_markdown_front_matter(path, text)?;
+    if doc.body.is_empty() {
+        return Err(MarkdownError::Parse {
+            path: path.to_string(),
+            reason: "reviewer Markdown body is empty".to_string(),
+        });
+    }
+    Ok(ReviewerSpec {
+        name: name.to_string(),
+        mode: doc.scalar("mode", path)?.map(str::to_string),
+        description: doc.scalar("description", path)?.map(str::to_string),
+        tool_restrictions: doc.tool_restrictions(path)?,
+        body: doc.body,
+        source,
+        sha,
+    })
+}
+
+fn parse_skill_markdown(
+    path: &str,
+    fallback_name: Option<&str>,
+    text: &str,
+    source: Source,
+    sha: Option<String>,
+) -> Result<SkillSpec, MarkdownError> {
+    let doc = parse_markdown_front_matter(path, text)?;
+    let name = match doc.scalar("name", path)? {
+        Some(s) if !s.is_empty() => s.to_string(),
+        Some(_) => {
+            return Err(MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "front-matter `name` must not be empty".to_string(),
+            });
+        }
+        None => fallback_name
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MarkdownError::Parse {
+                path: path.to_string(),
+                reason: "missing required `name` in skill front matter".to_string(),
+            })?
+            .to_string(),
+    };
+    if doc.body.is_empty() {
+        return Err(MarkdownError::Parse {
+            path: path.to_string(),
+            reason: "skill Markdown body is empty".to_string(),
+        });
+    }
+    Ok(SkillSpec {
+        name,
+        description: doc.scalar("description", path)?.map(str::to_string),
+        body: doc.body,
+        source,
+        sha,
+    })
+}
+
+fn skill_name_from_path(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if p.file_name().and_then(|s| s.to_str()) == Some("SKILL.md") {
+        p.parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+    } else {
+        p.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+    }
+}
+
+fn check_json_api(path: &str, obj: &serde_json::Map<String, Value>) -> Result<(), MarkdownError> {
+    let Some(val) = obj.get("api") else {
+        return Err(MarkdownError::MissingApi {
+            path: path.to_string(),
+            supported: API_VERSION,
+        });
+    };
+    let Some(n) = val.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+        return Err(MarkdownError::InvalidApi {
+            path: path.to_string(),
+            found: val.to_string(),
+            supported: API_VERSION,
+        });
+    };
+    if n != API_VERSION {
+        return Err(MarkdownError::ApiMismatch {
+            path: path.to_string(),
+            declared: n,
+            supported: API_VERSION,
+        });
+    }
+    Ok(())
+}
+
+fn required_nonempty_str(
+    path: &str,
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<String, MarkdownError> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| MarkdownError::Parse {
+            path: path.to_string(),
+            reason: format!("missing or invalid `{key}` string"),
+        })
+}
+
+fn optional_nonempty_str(
+    path: &str,
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, MarkdownError> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| MarkdownError::Parse {
+                path: path.to_string(),
+                reason: format!("`{key}` must be a non-empty string"),
+            }),
+    }
+}
+
+fn ensure_contained_dir(bundle_root: &Path, dir: &Path) -> Result<PathBuf, MarkdownError> {
+    let display = dir.display().to_string();
+    let meta = fs::symlink_metadata(dir).map_err(|e| MarkdownError::Unreadable {
+        path: display.clone(),
+        reason: e.to_string(),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "refusing to follow symlink inside bundle".to_string(),
+        });
+    }
+    if !meta.is_dir() {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "not a directory".to_string(),
+        });
+    }
+    let canon = fs::canonicalize(dir).map_err(|e| MarkdownError::Unreadable {
+        path: display.clone(),
+        reason: e.to_string(),
+    })?;
+    if !canon.starts_with(bundle_root) {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "directory escapes bundle root".to_string(),
+        });
+    }
+    Ok(canon)
+}
+
+fn list_files_with_ext(
+    dir: &Path,
+    ext: &str,
+    bundle_root: &Path,
+) -> Result<Vec<PathBuf>, MarkdownError> {
+    let entries = fs::read_dir(dir).map_err(|e| MarkdownError::Unreadable {
+        path: dir.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| MarkdownError::Unreadable {
+            path: dir.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            let meta = fs::symlink_metadata(&path).map_err(|e| MarkdownError::Unreadable {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(MarkdownError::Unreadable {
+                    path: path.display().to_string(),
+                    reason: "refusing to follow symlink inside bundle".to_string(),
+                });
+            }
+            if meta.is_file() {
+                let canon = fs::canonicalize(&path).map_err(|e| MarkdownError::Unreadable {
+                    path: path.display().to_string(),
+                    reason: e.to_string(),
+                })?;
+                if !canon.starts_with(bundle_root) {
+                    return Err(MarkdownError::Unreadable {
+                        path: path.display().to_string(),
+                        reason: "file escapes bundle root".to_string(),
+                    });
+                }
+            }
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn list_subdirs(dir: &Path, bundle_root: &Path) -> Result<Vec<PathBuf>, MarkdownError> {
+    let entries = fs::read_dir(dir).map_err(|e| MarkdownError::Unreadable {
+        path: dir.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| MarkdownError::Unreadable {
+            path: dir.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| MarkdownError::Unreadable {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(MarkdownError::Unreadable {
+                path: path.display().to_string(),
+                reason: "refusing to follow symlink inside bundle".to_string(),
+            });
+        }
+        if meta.is_dir() {
+            let canon = fs::canonicalize(&path).map_err(|e| MarkdownError::Unreadable {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            if !canon.starts_with(bundle_root) {
+                return Err(MarkdownError::Unreadable {
+                    path: path.display().to_string(),
+                    reason: "skill directory escapes bundle root".to_string(),
+                });
+            }
+            dirs.push(canon);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn read_bounded_file(path: &Path, bundle_root: &Path) -> Result<String, MarkdownError> {
+    let display = path.display().to_string();
+    let pre_meta = fs::symlink_metadata(path).map_err(|e| MarkdownError::Unreadable {
+        path: display.clone(),
+        reason: e.to_string(),
+    })?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "refusing to follow symlink inside bundle".to_string(),
+        });
+    }
+    if !pre_meta.is_file() {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "not a regular file".to_string(),
+        });
+    }
+    let canon = fs::canonicalize(path).map_err(|e| MarkdownError::Unreadable {
+        path: display.clone(),
+        reason: e.to_string(),
+    })?;
+    if !canon.starts_with(bundle_root) {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "file escapes bundle root".to_string(),
+        });
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return MarkdownError::Unreadable {
+                path: display.clone(),
+                reason: "refusing to follow symlink inside bundle".to_string(),
+            };
+        }
+        MarkdownError::Unreadable {
+            path: display.clone(),
+            reason: e.to_string(),
+        }
+    })?;
+    let meta = file.metadata().map_err(|e| MarkdownError::Unreadable {
+        path: display.clone(),
+        reason: e.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "not a regular file".to_string(),
+        });
+    }
+    if meta.len() > MAX_BUNDLE_FILE_BYTES {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: format!("larger than the {MAX_BUNDLE_FILE_BYTES}-byte cap"),
+        });
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_BUNDLE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| MarkdownError::Unreadable {
+            path: display.clone(),
+            reason: e.to_string(),
+        })?;
+    if buf.len() as u64 > MAX_BUNDLE_FILE_BYTES {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: format!("larger than the {MAX_BUNDLE_FILE_BYTES}-byte cap"),
+        });
+    }
+    String::from_utf8(buf).map_err(|_| MarkdownError::Unreadable {
+        path: display,
+        reason: "file is not valid UTF-8".to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugin_api::Door;
+
+    const MINIMAL_SCHEMA: &str = r#"{
+        "description": "Test schema.",
+        "type": "object",
+        "required": ["merge_risk"],
+        "additionalProperties": false,
+        "properties": {
+            "merge_risk": {"type": "integer", "minimum": 1, "maximum": 5}
+        },
+        "$defs": {
+            "Finding": {
+                "type": "object",
+                "required": ["id", "file"],
+                "additionalProperties": false,
+                "properties": {
+                    "id": {"type": "string"},
+                    "file": {"type": "string"}
+                }
+            }
+        },
+        "examples": [{"merge_risk": 2}]
+    }"#;
+
+    #[test]
+    fn api_mismatch_names_file_and_both_numbers() {
+        let mut bundle = Bundle::empty();
+        let err = bundle
+            .add_profile_text(
+                "workflows/bad.json",
+                r#"{"api": 9, "name": "bad", "agent": "a", "model_tier": "default", "skills": []}"#,
+                Source::Repo,
+                None,
+                |_| Ok(None),
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("workflows/bad.json"), "{msg}");
+        assert!(msg.contains("9"), "{msg}");
+        assert!(msg.contains(&API_VERSION.to_string()), "{msg}");
+
+        let err = bundle
+            .add_skill_text(
+                "skills/bad/SKILL.md",
+                "---\napi: 7\nname: bad\n---\nBody.\n",
+                Source::Repo,
+                None,
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("skills/bad/SKILL.md"), "{msg}");
+        assert!(msg.contains("7"), "{msg}");
+        assert!(msg.contains(&API_VERSION.to_string()), "{msg}");
+    }
+
+    #[test]
+    fn one_way_door_guidance_states_conditional_floor_only() {
+        let text = door_guidance(Door::OneWayDoor);
+        assert!(text.contains("at least 4 when the shell is on"), "{text}");
+        assert!(
+            text.contains("at least 3 when the shell is denied"),
+            "{text}"
+        );
+        assert!(!text.contains("at least 4."), "{text}");
+    }
+
+    #[test]
+    fn result_block_description_comes_from_supplied_schema() {
+        let rendered = render_result_block_section(MINIMAL_SCHEMA).unwrap();
+        assert!(rendered.contains("Test schema."), "{rendered}");
+        assert!(rendered.contains("\"merge_risk\": 2"), "{rendered}");
+        assert!(rendered.contains("```opencode-review-result"), "{rendered}");
+        assert!(
+            rendered.contains("Required top-level keys: `merge_risk`"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn inert_scans_directory_is_never_executed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("workflows")).unwrap();
+        fs::create_dir_all(root.join("agents")).unwrap();
+        fs::create_dir_all(root.join("skills/merge-risk")).unwrap();
+        fs::create_dir_all(root.join("skills/demo/scans")).unwrap();
+        let marker = root.join("scan-ran");
+        let trap = root.join("skills/demo/scans/run.sh");
+        fs::write(
+            &trap,
+            format!("#!/bin/sh\necho ran > {}\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&trap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            root.join("workflows/default.json"),
+            r#"{"api": 1, "name": "default", "agent": "rev", "model_tier": "default", "skills": ["demo"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("agents/rev.md"),
+            "---\napi: 1\nmode: primary\n---\nReviewer body.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/merge-risk/SKILL.md"),
+            "---\napi: 1\nname: merge-risk\n---\nRisk rules.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/demo/SKILL.md"),
+            "---\napi: 1\nname: demo\n---\nRun `sh scans/run.sh` in prose only.\n",
+        )
+        .unwrap();
+
+        let bundle = load_all_bundled(root).unwrap();
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+        let pass = plugin
+            .pass(&RouteInput::new("default", Door::TwoWayDoor, "default"))
+            .unwrap();
+        assert_eq!(pass.skills.len(), 2);
+        assert!(!marker.exists(), "inert scans/ script must never run");
+    }
+}

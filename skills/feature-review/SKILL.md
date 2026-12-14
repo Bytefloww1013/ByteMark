@@ -1,4 +1,5 @@
 ---
+api: 1
 name: feature-review
 description: Review a feature PR for requirement coverage against the linked issue, API and domain design, behavioral test quality, Blast Radius, and documentation drift.
 ---

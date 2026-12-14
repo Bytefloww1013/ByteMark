@@ -1,4 +1,5 @@
 ---
+api: 1
 name: blast-radius
 description: Find what a PR could break outside the diff and prove the key safety fact by running real code or tests. Supplies Blast Radius reach and proof level to Merge Risk.
 ---

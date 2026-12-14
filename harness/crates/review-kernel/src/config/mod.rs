@@ -36,6 +36,9 @@ pub const SUPPORTED_VERSIONS: &[u32] = &[1];
 /// The largest `review.yaml` the loader reads, in bytes. About ten times the full example config.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024;
 
+/// The largest declarative profile, prompt, or skill file the loader reads, in bytes.
+pub const MAX_DECLARATIVE_BYTES: u64 = 128 * 1024;
+
 /// The kernel's output bound for a tool, in bytes, when no operator grant changes it.
 ///
 /// Provisional: no decision sets this number yet (harness v1 spec, "Further notes"), so it may
@@ -838,6 +841,280 @@ fn keys(file: &ReviewFile) -> BTreeMap<String, serde_json::Value> {
         &mut out,
     );
     out
+}
+
+/// Which kind of declarative plugin entry [`Config::read_declarative_entries`] loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclarativeKind {
+    Profile,
+    Skill,
+}
+
+/// One declarative profile or skill file read from the operator layer or the pinned base commit,
+/// ready to pass to a `Profile` plugin such as `plugin-markdown`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedDeclarative {
+    pub kind: DeclarativeKind,
+    /// Display or repository-relative path of the file that was read.
+    pub path: String,
+    /// Where the entry came from (`Operator` or `Repo`).
+    pub source: plugin_api::Source,
+    /// Resolved base commit SHA for `Repo` entries; `None` for operator entries.
+    pub sha: Option<String>,
+    /// Resolved local filesystem path for operator entries; `None` for `Repo` entries.
+    pub local_path: Option<PathBuf>,
+    /// Raw UTF-8 text of the file.
+    pub text: String,
+}
+
+impl Config {
+    /// Reads every declarative `profile` and `skill` entry in the merged `plugins.load` list.
+    ///
+    /// - Repo-layer entries load ONLY from the pinned base commit through [`Repo::read_base_file`],
+    ///   never from the PR head or the local working tree, even under `repo-config-source: head`.
+    /// - Operator-layer entries resolve relative to the operator config file that declared them.
+    /// - `LoadEntry::Rules` is refused with a named load error (deferred to the rules reader).
+    /// - `LoadEntry::Catalog` entries are skipped here because [`Operator::load_catalogs`] loads
+    ///   them before config merge (and repo config forbids them).
+    pub fn read_declarative_entries(
+        &self,
+        repo: Option<&Repo>,
+    ) -> Result<Vec<LoadedDeclarative>, ConfigError> {
+        let Some(load) = &self.load else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (i, entry) in load.value.iter().enumerate() {
+            let key_path = format!("plugins.load[{i}].{}", entry.kind());
+            let kind = match entry {
+                LoadEntry::Catalog(_) => continue,
+                LoadEntry::Rules(path) => {
+                    return Err(ConfigError::at(
+                        &load.source,
+                        key_path,
+                        format!(
+                            "`rules` ({path}) is not supported yet; declarative structural rules and finding-filter rules are deferred, so remove this entry"
+                        ),
+                    ));
+                }
+                LoadEntry::Profile(_) => DeclarativeKind::Profile,
+                LoadEntry::Skill(_) => DeclarativeKind::Skill,
+            };
+            let raw_path = entry.path();
+            if load.source.is_repo() {
+                let Some(repo) = repo else {
+                    return Err(ConfigError::at(
+                        &load.source,
+                        key_path,
+                        "cannot load a repo declarative file without `--repo`",
+                    ));
+                };
+                let (resolved_path, text) =
+                    read_base_declarative(repo, raw_path, kind, &load.source, &key_path)?;
+                out.push(LoadedDeclarative {
+                    kind,
+                    path: resolved_path,
+                    source: plugin_api::Source::Repo,
+                    sha: Some(repo.base().to_string()),
+                    local_path: None,
+                    text,
+                });
+            } else {
+                let mut resolved = resolve_catalog_path(Path::new(raw_path), &load.source);
+                if kind == DeclarativeKind::Skill && resolved.is_dir() {
+                    resolved = resolved.join("SKILL.md");
+                }
+                let text = read_local_declarative(&resolved)
+                    .map_err(|reason| ConfigError::at(&load.source, &key_path, reason))?;
+                out.push(LoadedDeclarative {
+                    kind,
+                    path: resolved.display().to_string(),
+                    source: plugin_api::Source::Operator,
+                    sha: None,
+                    local_path: Some(resolved),
+                    text,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Resolves the local filesystem path for an operator-supplied declarative companion file (such as
+/// a `prompt` path). Returns `None` for repo-sourced entries, which are read from the base commit.
+pub fn resolve_declarative_companion_local_path(
+    entry: &LoadedDeclarative,
+    rel_path: &str,
+) -> Option<PathBuf> {
+    if entry.source == plugin_api::Source::Repo {
+        return None;
+    }
+    let target = if Path::new(rel_path).is_absolute() {
+        PathBuf::from(rel_path)
+    } else if let Some(parent) = entry.local_path.as_deref().and_then(Path::parent) {
+        parent.join(rel_path)
+    } else {
+        PathBuf::from(rel_path)
+    };
+    Some(target)
+}
+
+/// Reads a companion file (such as a `prompt` path referenced by a declarative profile) from the
+/// same trusted source as `entry`: the pinned base commit for repo entries, or relative to the
+/// operator file for operator entries.
+pub fn read_declarative_companion(
+    entry: &LoadedDeclarative,
+    rel_path: &str,
+    repo: Option<&Repo>,
+) -> Result<Option<String>, String> {
+    if entry.source == plugin_api::Source::Repo {
+        let repo =
+            repo.ok_or_else(|| "cannot read repo prompt file without `--repo`".to_string())?;
+        let repo_path = RepoPath::new(rel_path)?;
+        let bytes = repo
+            .read_base_file(&repo_path, MAX_DECLARATIVE_BYTES)
+            .map_err(|e| format!("base commit {}: {e}", repo.base().short()))?;
+        bytes
+            .map(|b| {
+                String::from_utf8(b).map_err(|_| {
+                    format!(
+                        "the copy in the base commit {} is not valid UTF-8",
+                        repo.base().short()
+                    )
+                })
+            })
+            .transpose()
+    } else {
+        let target = resolve_declarative_companion_local_path(entry, rel_path)
+            .expect("operator entry always resolves a local path");
+        match std::fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot inspect `{}`: {e}", target.display())),
+            Ok(_) => {}
+        }
+        read_local_declarative(&target).map(Some)
+    }
+}
+
+fn read_base_declarative(
+    repo: &Repo,
+    raw_path: &str,
+    kind: DeclarativeKind,
+    source: &Source,
+    key_path: &str,
+) -> Result<(String, String), ConfigError> {
+    let repo_path = RepoPath::new(raw_path).map_err(|e| ConfigError::at(source, key_path, e))?;
+    let short = repo.base().short();
+    let (actual_path, bytes) = match repo.read_base_file(&repo_path, MAX_DECLARATIVE_BYTES) {
+        Ok(Some(bytes)) => (repo_path.as_str().to_string(), bytes),
+        Ok(None) => {
+            return Err(ConfigError::at(
+                source,
+                key_path,
+                format!("file `{raw_path}` was not found in the base commit {short}"),
+            ));
+        }
+        Err(ReadError::NotAFile("a directory")) if kind == DeclarativeKind::Skill => {
+            let nested = format!("{}/SKILL.md", raw_path.trim_end_matches('/'));
+            let nested_path =
+                RepoPath::new(&nested).map_err(|e| ConfigError::at(source, key_path, e))?;
+            match repo.read_base_file(&nested_path, MAX_DECLARATIVE_BYTES) {
+                Ok(Some(bytes)) => (nested, bytes),
+                Ok(None) => {
+                    return Err(ConfigError::at(
+                        source,
+                        key_path,
+                        format!("file `{nested}` was not found in the base commit {short}"),
+                    ));
+                }
+                Err(e) => {
+                    return Err(ConfigError::at(
+                        source,
+                        key_path,
+                        format!("cannot read `{nested}` from the base commit {short}: {e}"),
+                    ));
+                }
+            }
+        }
+        Err(ReadError::TooLarge { cap }) => {
+            return Err(ConfigError::at(
+                source,
+                key_path,
+                format!(
+                    "the copy of `{raw_path}` in the base commit {short} is larger than the {cap}-byte cap"
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(ConfigError::at(
+                source,
+                key_path,
+                format!("cannot read `{raw_path}` from the base commit {short}: {e}"),
+            ));
+        }
+    };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        ConfigError::at(
+            source,
+            key_path,
+            format!("the copy of `{actual_path}` in the base commit {short} is not valid UTF-8"),
+        )
+    })?;
+    Ok((actual_path, text))
+}
+
+fn read_local_declarative(path: &Path) -> Result<String, String> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+
+    let pre_meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect `{}`: {e}", path.display()))?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to follow symlink at `{}`",
+            path.display()
+        ));
+    }
+    if !pre_meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return format!("refusing to follow symlink at `{}`", path.display());
+        }
+        format!("cannot open `{}`: {e}", path.display())
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect `{}`: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_DECLARATIVE_BYTES {
+        return Err(format!(
+            "`{}` is larger than the {MAX_DECLARATIVE_BYTES}-byte cap",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_DECLARATIVE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_DECLARATIVE_BYTES {
+        return Err(format!(
+            "`{}` is larger than the {MAX_DECLARATIVE_BYTES}-byte cap",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| format!("`{}` is not valid UTF-8", path.display()))
 }
 
 /// Parses one `review.yaml` text. `source` only labels the errors.

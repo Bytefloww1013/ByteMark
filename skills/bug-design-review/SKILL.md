@@ -1,4 +1,5 @@
 ---
+api: 1
 name: bug-design-review
 description: Review a bug-fix PR for root-cause correctness, software design quality, likely bug hotspots in the diff, and downstream risks exposed by Blast Radius.
 ---

@@ -1,4 +1,5 @@
 ---
+api: 1
 name: refactor-review
 description: Review a refactor PR for behavioral equivalence, legacy cleanup, reduced complexity, and preserved test invariants.
 ---
