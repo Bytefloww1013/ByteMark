@@ -440,6 +440,17 @@ fn to_usage(raw: &RawUsage) -> Usage {
         )
 }
 
+#[derive(Deserialize)]
+struct RawUsageEnvelope {
+    usage: Option<RawUsage>,
+}
+
+fn extract_fallback_usage(body_text: &str) -> Option<Usage> {
+    serde_json::from_str::<RawUsageEnvelope>(body_text)
+        .ok()
+        .and_then(|env| env.usage.as_ref().map(to_usage))
+}
+
 fn attach_usage(err: SendError, usage: Option<Usage>) -> SendError {
     match usage {
         Some(u) => err.with_usage(u),
@@ -468,10 +479,13 @@ fn parse_http_response(row: &CatalogRow, resp: &HttpResponse) -> Result<Response
     }
 
     let parsed: RawChatResponse = serde_json::from_str(body_text).map_err(|e| {
-        SendError::new(PluginError::Transient(bound_message(&format!(
-            "OpenAI Chat returned a truncated or malformed JSON body: {e}"
-        ))))
-        .with_detail(failure_detail_from_http(resp, request_id.clone()))
+        attach_usage(
+            SendError::new(PluginError::Transient(bound_message(&format!(
+                "OpenAI Chat returned a truncated or malformed JSON body: {e}"
+            ))))
+            .with_detail(failure_detail_from_http(resp, request_id.clone())),
+            extract_fallback_usage(body_text),
+        )
     })?;
 
     let usage = parsed.usage.as_ref().map(to_usage);

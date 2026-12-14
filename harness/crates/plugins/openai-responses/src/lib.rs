@@ -325,7 +325,6 @@ struct RawOutputItem {
     status: Option<String>,
     #[serde(default)]
     content: Vec<RawContentPart>,
-    id: Option<String>,
     call_id: Option<String>,
     name: Option<String>,
     arguments: Option<String>,
@@ -383,6 +382,17 @@ fn to_usage(raw: &RawUsage) -> Usage {
         )
 }
 
+#[derive(Deserialize)]
+struct RawUsageEnvelope {
+    usage: Option<RawUsage>,
+}
+
+fn extract_fallback_usage(body_text: &str) -> Option<Usage> {
+    serde_json::from_str::<RawUsageEnvelope>(body_text)
+        .ok()
+        .and_then(|env| env.usage.as_ref().map(to_usage))
+}
+
 fn attach_usage(err: SendError, usage: Option<Usage>) -> SendError {
     match usage {
         Some(u) => err.with_usage(u),
@@ -411,10 +421,13 @@ fn parse_http_response(row: &CatalogRow, resp: &HttpResponse) -> Result<Response
     }
 
     let parsed: RawResponsesBody = serde_json::from_str(body_text).map_err(|e| {
-        SendError::new(PluginError::Transient(bound_message(&format!(
-            "OpenAI Responses returned a truncated or malformed JSON body: {e}"
-        ))))
-        .with_detail(failure_detail_from_http(resp, request_id.clone()))
+        attach_usage(
+            SendError::new(PluginError::Transient(bound_message(&format!(
+                "OpenAI Responses returned a truncated or malformed JSON body: {e}"
+            ))))
+            .with_detail(failure_detail_from_http(resp, request_id.clone())),
+            extract_fallback_usage(body_text),
+        )
     })?;
 
     let usage = parsed.usage.as_ref().map(to_usage);
@@ -472,7 +485,7 @@ fn parse_http_response(row: &CatalogRow, resp: &HttpResponse) -> Result<Response
                         usage,
                     ));
                 }
-                let Some(id) = item.call_id.or(item.id).filter(|s| !s.is_empty()) else {
+                let Some(id) = item.call_id.filter(|s| !s.is_empty()) else {
                     return Err(attach_usage(
                         SendError::new(PluginError::Transient(
                             "OpenAI Responses function_call item lacked a call_id".into(),

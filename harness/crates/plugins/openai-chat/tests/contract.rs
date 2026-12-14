@@ -451,3 +451,47 @@ fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_handles_o
     assert!(matches!(err.error, PluginError::Quota(_)), "{err:?}");
     assert!(err.detail().unwrap().known_quota);
 }
+
+#[test]
+fn wrong_type_tool_arguments_reject_turn_and_preserve_usage_and_retry_hints() {
+    let provider = OpenAiChatProvider::new();
+    let body_wrong_type = r#"{
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": {"path": "a.rs"}}
+                }]
+            }
+        }],
+        "usage": {"prompt_tokens": 77, "completion_tokens": 5}
+    }"#;
+    let transport = MockTransport::new(
+        "https://api.openai.com",
+        vec![Ok(HttpResponse::new(
+            200,
+            vec![
+                ("x-should-retry".into(), "false".into()),
+                ("retry-after".into(), "8".into()),
+            ],
+            body_wrong_type.as_bytes().to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row("openai/gpt-4.1", "https://api.openai.com"))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    let usage = err
+        .usage
+        .as_ref()
+        .expect("usage preserved on typed decode failure");
+    assert_eq!(usage.input_tokens, Some(77));
+    assert_eq!(usage.output_tokens, Some(5));
+    let detail = err.detail().unwrap();
+    assert_eq!(detail.should_retry, Some(false));
+    assert_eq!(detail.retry_after, Some(Duration::from_secs(8)));
+}

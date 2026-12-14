@@ -452,3 +452,72 @@ fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_handles_o
     assert!(matches!(err.error, PluginError::Quota(_)), "{err:?}");
     assert!(err.detail().unwrap().known_quota);
 }
+
+#[test]
+fn missing_call_id_and_wrong_type_arguments_reject_turn_and_preserve_usage() {
+    let provider = OpenAiResponsesProvider::new();
+
+    // 1. Valid first call followed by function_call with only item `id` (missing `call_id`)
+    let body_missing_call_id = r#"{
+        "status": "completed",
+        "output": [
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "status": "completed", "name": "read", "arguments": "{}"},
+            {"type": "function_call", "id": "fc_item", "status": "completed", "name": "read", "arguments": "{}"}
+        ],
+        "usage": {"input_tokens": 77, "output_tokens": 5}
+    }"#;
+    let transport = MockTransport::new(
+        "https://api.openai.com",
+        vec![Ok(HttpResponse::new(
+            200,
+            vec![("x-should-retry".into(), "false".into())],
+            body_missing_call_id.as_bytes().to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row("openai/gpt-5", "https://api.openai.com"))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    let usage = err
+        .usage
+        .as_ref()
+        .expect("usage preserved on missing call_id");
+    assert_eq!(usage.input_tokens, Some(77));
+    assert_eq!(usage.output_tokens, Some(5));
+    assert_eq!(err.detail().unwrap().should_retry, Some(false));
+
+    // 2. Wrong-type `arguments` (JSON object instead of string) still preserves usage and retry hints
+    let body_wrong_type = r#"{
+        "status": "completed",
+        "output": [
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "status": "completed", "name": "read", "arguments": {"path": "a.rs"}}
+        ],
+        "usage": {"input_tokens": 77, "output_tokens": 5}
+    }"#;
+    let transport = MockTransport::new(
+        "https://api.openai.com",
+        vec![Ok(HttpResponse::new(
+            200,
+            vec![
+                ("x-should-retry".into(), "false".into()),
+                ("retry-after".into(), "8".into()),
+            ],
+            body_wrong_type.as_bytes().to_vec(),
+        ))],
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(row("openai/gpt-5", "https://api.openai.com"))
+        .with_transport(transport);
+    let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
+    assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
+    let usage = err
+        .usage
+        .as_ref()
+        .expect("usage preserved on typed decode failure");
+    assert_eq!(usage.input_tokens, Some(77));
+    assert_eq!(usage.output_tokens, Some(5));
+    let detail = err.detail().unwrap();
+    assert_eq!(detail.should_retry, Some(false));
+    assert_eq!(detail.retry_after, Some(Duration::from_secs(8)));
+}

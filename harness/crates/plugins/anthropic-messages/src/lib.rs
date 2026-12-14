@@ -418,6 +418,17 @@ fn to_usage(raw: &RawUsage) -> Usage {
         .with_cached_input_tokens(raw.cache_read_input_tokens)
 }
 
+#[derive(Deserialize)]
+struct RawUsageEnvelope {
+    usage: Option<RawUsage>,
+}
+
+fn extract_fallback_usage(body_text: &str) -> Option<Usage> {
+    serde_json::from_str::<RawUsageEnvelope>(body_text)
+        .ok()
+        .and_then(|env| env.usage.as_ref().map(to_usage))
+}
+
 fn attach_usage(err: SendError, usage: Option<Usage>) -> SendError {
     match usage {
         Some(u) => err.with_usage(u),
@@ -460,10 +471,13 @@ fn parse_http_response(row: &CatalogRow, resp: &HttpResponse) -> Result<Response
     }
 
     let parsed: RawAnthropicResponse = serde_json::from_str(body_text).map_err(|e| {
-        SendError::new(PluginError::Transient(bound_message(&format!(
-            "Anthropic Messages returned a truncated or malformed JSON body: {e}"
-        ))))
-        .with_detail(failure_detail_from_http(resp, request_id.clone()))
+        attach_usage(
+            SendError::new(PluginError::Transient(bound_message(&format!(
+                "Anthropic Messages returned a truncated or malformed JSON body: {e}"
+            ))))
+            .with_detail(failure_detail_from_http(resp, request_id.clone())),
+            extract_fallback_usage(body_text),
+        )
     })?;
 
     let request_id = extract_request_id(resp, parsed.request_id.as_deref());
