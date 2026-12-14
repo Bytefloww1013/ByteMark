@@ -698,6 +698,14 @@ impl BoundedGitOutput {
     }
 }
 
+/// The most lines of hunk context that [`RepoHistory::diff`] returns. A tool can reject a larger
+/// request; the kernel clamps one to this ceiling.
+pub const MAX_DIFF_CONTEXT_LINES: u32 = 20;
+
+/// The most commits that [`RepoHistory::log`] returns. A tool can reject a larger request; the
+/// kernel clamps one to this ceiling.
+pub const MAX_LOG_COUNT: u32 = 100;
+
 /// Origin-bound read-only handle to the repository's commit history and diffs.
 ///
 /// History tools and context packs read diffs, commit logs, and blame through this handle. The
@@ -905,6 +913,10 @@ impl<T> PagedList<T> {
         PagedList { items, truncated }
     }
 }
+
+/// The most pages that one [`GitHubPrReader`] list call reads. A tool can reject a larger request;
+/// the kernel clamps one to this ceiling.
+pub const MAX_GITHUB_PAGES: u32 = 5;
 
 /// Typed GET-only origin-bound handle to one pull request on GitHub.
 ///

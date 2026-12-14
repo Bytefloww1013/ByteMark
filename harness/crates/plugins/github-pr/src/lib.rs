@@ -3,16 +3,15 @@
 //! [`plugin_api::GitHubPrReader`] handle. It never sees a token value and never writes to GitHub.
 
 use plugin_api::{
-    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, Tool, ToolCall, ToolCtx,
-    ToolOutput,
+    API_VERSION, BoxFuture, Effect, MAX_GITHUB_PAGES, Manifest, Plugin, PluginError, Tool,
+    ToolCall, ToolCtx, ToolOutput,
 };
 use serde::Deserialize;
 
 pub const ID: &str = "github-pr";
 pub const EFFECTS: &[Effect] = &[];
 
-pub const DEFAULT_MAX_PAGES: u32 = 5;
-pub const MAX_PAGES: u32 = 5;
+pub const DEFAULT_MAX_PAGES: u32 = MAX_GITHUB_PAGES;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,8 +101,10 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         Err(msg) => return ToolOutput::error(msg),
     };
     let max_pages = args.max_pages.unwrap_or(DEFAULT_MAX_PAGES);
-    if max_pages == 0 || max_pages > MAX_PAGES {
-        return ToolOutput::error(format!("`max_pages` must be between 1 and {MAX_PAGES}"));
+    if max_pages == 0 || max_pages > MAX_GITHUB_PAGES {
+        return ToolOutput::error(format!(
+            "`max_pages` must be between 1 and {MAX_GITHUB_PAGES}"
+        ));
     }
 
     let mut sections: Vec<String> = Vec::new();

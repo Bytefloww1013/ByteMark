@@ -35,7 +35,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 pub use plugin_api::{BoundedGitOutput, RepoPath};
-use plugin_api::{RepoEntry, RepoEntryKind, RepoFiles, RepoHistory, RepoListing, RepoReadError};
+use plugin_api::{
+    MAX_DIFF_CONTEXT_LINES, MAX_LOG_COUNT, RepoEntry, RepoEntryKind, RepoFiles, RepoHistory,
+    RepoListing, RepoReadError,
+};
 
 /// The one environment variable that git inherits from the harness process. Nothing else passes.
 const INHERITED_ENV: &str = "PATH";
@@ -69,12 +72,6 @@ const LIST_OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
 /// The most entries a single recursive tree listing returns.
 const MAX_LIST_ENTRIES: usize = 50_000;
-
-/// The maximum hunk context lines allowed for `git diff`.
-pub const MAX_DIFF_CONTEXT_LINES: u32 = 20;
-
-/// The maximum commit count allowed for `git log`.
-pub const MAX_LOG_COUNT: u32 = 100;
 
 /// Safety flags passed to every `diff`, `log`, and `blame` call so repository config or
 /// attributes cannot execute textconv, external diff, or gpg programs.

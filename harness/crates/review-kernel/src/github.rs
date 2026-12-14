@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use plugin_api::{
-    CheckRuns, GitHubPrReader, PagedList, PluginError, PrCheckRun, PrIssueComment, PrReviewComment,
-    PullRequestInfo,
+    CheckRuns, GitHubPrReader, MAX_GITHUB_PAGES, PagedList, PluginError, PrCheckRun,
+    PrIssueComment, PrReviewComment, PullRequestInfo,
 };
 use serde::Deserialize;
 
@@ -19,9 +19,6 @@ use crate::secrets::{GitHubCredential, Secrets};
 
 /// Default GitHub REST API origin.
 pub const DEFAULT_GITHUB_API_ORIGIN: &str = "https://api.github.com";
-
-/// Hard kernel ceiling on paginated GitHub reads per call.
-pub const MAX_GITHUB_PAGES: u32 = 5;
 
 /// Maximum number of same-origin redirects followed for one GET request.
 const MAX_SAME_ORIGIN_REDIRECTS: u8 = 3;

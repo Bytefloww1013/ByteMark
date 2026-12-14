@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use plugin_api::{
-    CheckRuns, GitHubPrReader, PagedList, PluginError, PrIssueComment, PrReviewComment,
-    PullRequestInfo,
+    CheckRuns, GitHubPrReader, MAX_GITHUB_PAGES, PagedList, PluginError, PrIssueComment,
+    PrReviewComment, PullRequestInfo,
 };
 use review_kernel::github::{
-    MAX_GITHUB_PAGES, parse_check_runs_json, parse_issue_comments_json, parse_pull_request_json,
+    parse_check_runs_json, parse_issue_comments_json, parse_pull_request_json,
     parse_review_comments_json,
 };
 

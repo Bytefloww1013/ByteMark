@@ -2,8 +2,8 @@
 //! the pinned PR head commit, through the kernel's [`plugin_api::RepoHistory`] handle.
 
 use plugin_api::{
-    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, Tool, ToolCall,
-    ToolCtx, ToolOutput,
+    API_VERSION, BoxFuture, Effect, MAX_DIFF_CONTEXT_LINES, Manifest, Plugin, PluginError,
+    RepoPath, Tool, ToolCall, ToolCtx, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -11,7 +11,6 @@ pub const ID: &str = "diff";
 pub const EFFECTS: &[Effect] = &[];
 
 pub const DEFAULT_CONTEXT_LINES: u32 = 3;
-pub const MAX_CONTEXT_LINES: u32 = 20;
 
 /// Extra bytes read past the output bound, so a diff longer than the bound still reaches the
 /// kernel's cut. Redaction can shrink a cut read below the bound, so a read that stops at this
@@ -87,9 +86,9 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         None => None,
     };
     let context = args.context.unwrap_or(DEFAULT_CONTEXT_LINES);
-    if context > MAX_CONTEXT_LINES {
+    if context > MAX_DIFF_CONTEXT_LINES {
         return ToolOutput::error(format!(
-            "`context` must be between 0 and {MAX_CONTEXT_LINES}"
+            "`context` must be between 0 and {MAX_DIFF_CONTEXT_LINES}"
         ));
     }
 

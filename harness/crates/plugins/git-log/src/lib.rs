@@ -2,8 +2,8 @@
 //! kernel's [`plugin_api::RepoHistory`] handle.
 
 use plugin_api::{
-    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, Tool, ToolCall,
-    ToolCtx, ToolOutput,
+    API_VERSION, BoxFuture, Effect, MAX_LOG_COUNT, Manifest, Plugin, PluginError, RepoPath, Tool,
+    ToolCall, ToolCtx, ToolOutput,
 };
 use serde::Deserialize;
 
@@ -11,7 +11,6 @@ pub const ID: &str = "git-log";
 pub const EFFECTS: &[Effect] = &[];
 
 pub const DEFAULT_MAX_COUNT: u32 = 20;
-pub const MAX_LOG_COUNT: u32 = 100;
 
 /// Extra bytes read past the output bound, so a log longer than the bound still reaches the
 /// kernel's cut. Trimming and redaction can shrink a cut read below the bound, so a read that

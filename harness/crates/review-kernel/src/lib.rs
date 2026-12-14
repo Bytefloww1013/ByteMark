@@ -38,7 +38,7 @@ use plugin_api::{
 use bus::Bus;
 pub use bus::{log_warning, panic_message};
 pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
-pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo, MAX_GITHUB_PAGES};
+pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrHandle, GitHubRepo};
 pub use secrets::{REDACTED, Secrets, bound_text, clean_text};
 use totals::{UsageTotals, attempt_usage};
 

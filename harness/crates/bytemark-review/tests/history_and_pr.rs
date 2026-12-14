@@ -613,3 +613,69 @@ fn a_read_cut_that_redaction_shrinks_below_the_bound_still_says_it_is_incomplete
         assert!(text.ends_with(notice), "{call}: {text}");
     }
 }
+
+#[test]
+fn each_registered_tool_takes_the_shared_ceiling_and_rejects_one_more() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let base = commit(&repo, &[("a.txt", Some("a\n"))], "base");
+    let head = commit(&repo, &[("a.txt", Some("b\n"))], "head");
+
+    let max_context = plugin_api::MAX_DIFF_CONTEXT_LINES;
+    let max_count = plugin_api::MAX_LOG_COUNT;
+    let max_pages = plugin_api::MAX_GITHUB_PAGES;
+    let calls = [
+        ("diff", format!(r#"{{"context":{max_context}}}"#), "ok"),
+        (
+            "diff",
+            format!(r#"{{"context":{}}}"#, max_context + 1),
+            "error",
+        ),
+        ("git-log", format!(r#"{{"max_count":{max_count}}}"#), "ok"),
+        (
+            "git-log",
+            format!(r#"{{"max_count":{}}}"#, max_count + 1),
+            "error",
+        ),
+        (
+            "github-pr",
+            format!(r#"{{"section":"comments","max_pages":{max_pages}}}"#),
+            "ok",
+        ),
+        (
+            "github-pr",
+            format!(r#"{{"section":"comments","max_pages":{}}}"#, max_pages + 1),
+            "error",
+        ),
+    ];
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (tool, arguments, _))| json!({"id": format!("c{i}"), "tool": tool, "arguments": arguments}))
+        .collect();
+    let script = json!({"turns": [{"tool_calls": tool_calls}, {"text": FINAL_ANSWER}]});
+    let run = run_script(
+        &root,
+        "ceilings",
+        &script,
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head,
+            "--github-fixture",
+            fixtures_dir().to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    for (i, (tool, arguments, status)) in calls.iter().enumerate() {
+        let result = run.by_call(&format!("c{i}"));
+        assert_eq!(result["status"], *status, "{tool} {arguments}: {result}");
+    }
+}
