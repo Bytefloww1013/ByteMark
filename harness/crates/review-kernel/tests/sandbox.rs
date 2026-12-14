@@ -3,7 +3,7 @@
 //! These tests run locally without `/usr/bin/bwrap` installed (and in CI), exercising bwrap
 //! argument construction, protected-path and mount checks, clean environment scrubbing,
 //! credential-free workspace copies, stubbed probe failure (`D64.4`), process-tree termination on
-//! timeout (`D64.2`), and timeout clamping (`D64.3`).
+//! timeout (`D64.2`), timeout clamping (`D64.3`), and the kernel half of FF-0003-11.
 
 #![cfg(unix)]
 
@@ -22,9 +22,11 @@ use fake_bwrap::{write_executable, write_fake_bwrap};
 use git_fixture::{commit, git, init};
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Event, Form, Level, Manifest, Observer, Plugin, PluginError,
-    Provider, ProviderCtx, Request, Response, RunEvent, SandboxError, SandboxExec, SendError,
-    ShellRequest, Tool, ToolCall, ToolCtx, ToolOutcome, ToolOutput, ToolStatus,
+    Provider, ProviderCtx, Request, Response, Review, RunEvent, SandboxError, SandboxExec,
+    SendError, ShellDenial, ShellRequest, ShellState, Sink, SinkCtx, Tool, ToolCall, ToolCtx,
+    ToolOutcome, ToolOutput, ToolStatus,
 };
+use review_kernel::config::{self, Catalog, RepoLayer, Sources};
 use review_kernel::sandbox::{
     GitLayout, HOST_ENV_NAMES, Mount, RUNNER_FILE_COMMAND_VARS, SHELL_HOME, SHELL_PASSTHROUGH_ENV,
     build_bwrap_args, build_shell_env, check_mount_sources,
@@ -1005,5 +1007,436 @@ fn timeout_reports_the_applied_fractional_limit() {
         let res = sandbox.exec(&ShellRequest::new("sleep 5")).unwrap();
         assert!(res.timed_out, "{res:?}");
         assert_eq!(res.timeout, Duration::from_millis(ms));
+    }
+}
+
+/// Which setup stage an FF-0003-11 case makes fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stub {
+    Nothing,
+    Probe,
+    PrivateCopy,
+    Mounts,
+}
+
+/// One FF-0003-11 case: the config layers, the stub, and what the kernel must record.
+struct ShellCase {
+    name: &'static str,
+    operator: Option<&'static str>,
+    repo: Option<&'static str>,
+    stub: Stub,
+    expected: ShellState,
+    failure: Option<SetupFailureKind>,
+}
+
+/// What an FF-0003-11 case observed.
+struct ShellCaseRun {
+    sink_states: Vec<ShellState>,
+    host_state: ShellState,
+    warnings: Vec<String>,
+    bwrap_calls: usize,
+    shell_calls: u32,
+    sandboxed_commands: u32,
+    shell_loaded: bool,
+    outcomes: Vec<ToolOutcome>,
+}
+
+/// A built-in `shell` stand-in that runs its command through the kernel's sandbox handle, and
+/// counts calls and sandboxed commands.
+struct HandleShell {
+    manifest: Manifest,
+    calls: Arc<Mutex<u32>>,
+    sandboxed: Arc<Mutex<u32>>,
+}
+
+impl Plugin for HandleShell {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Tool for HandleShell {
+    fn call<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _call: &'a ToolCall,
+    ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
+        *self.calls.lock().unwrap() += 1;
+        let output = match ctx.sandbox() {
+            Some(sandbox) => {
+                *self.sandboxed.lock().unwrap() += 1;
+                match sandbox.exec(&ShellRequest::new("echo ff-0003-11-sandboxed")) {
+                    Ok(result) => ToolOutput::ok(result.output),
+                    Err(error) => ToolOutput::error(error.to_string()),
+                }
+            }
+            None => ToolOutput::error("no sandbox handle"),
+        };
+        Box::pin(async move { Ok(output) })
+    }
+}
+
+/// A provider that plans one `shell` call, then answers with `answer`.
+struct ShellCallingProvider {
+    manifest: Manifest,
+    responses: Mutex<VecDeque<Response>>,
+    seen: Arc<Mutex<Vec<Vec<ToolOutcome>>>>,
+}
+
+impl Plugin for ShellCallingProvider {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Provider for ShellCallingProvider {
+    fn send<'a>(
+        &'a self,
+        _ctx: &'a ProviderCtx,
+        req: &'a Request,
+    ) -> BoxFuture<'a, Result<Response, SendError>> {
+        self.seen.lock().unwrap().push(req.tool_results.clone());
+        let next = self.responses.lock().unwrap().pop_front().unwrap();
+        Box::pin(async move { Ok(next) })
+    }
+}
+
+/// A fixture sink that records the shell state from its `SinkCtx`.
+struct StateSink {
+    manifest: Manifest,
+    seen: Arc<Mutex<Vec<ShellState>>>,
+}
+
+impl Plugin for StateSink {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Sink for StateSink {
+    fn write<'a>(
+        &'a self,
+        ctx: &'a SinkCtx,
+        _review: &'a Review,
+    ) -> BoxFuture<'a, Result<(), PluginError>> {
+        self.seen.lock().unwrap().push(ctx.shell());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The opposite claim that the fake model writes in its block and its body.
+fn opposite_claim(expected: ShellState) -> &'static str {
+    match expected {
+        ShellState::On => r#"{"state": "denied", "reason": "operator"}"#,
+        _ => r#"{"state": "on"}"#,
+    }
+}
+
+fn run_shell_case(root: &Path, case: &ShellCase) -> ShellCaseRun {
+    let dir = root.join(case.name);
+    let repo = dir.join("repo");
+    init(&repo);
+    commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+
+    let mut host_env = clean_host_env(&dir);
+    match case.stub {
+        // A FIFO in the checkout is a special file that the private copy refuses.
+        Stub::PrivateCopy => {
+            let status = std::process::Command::new("mkfifo")
+                .arg(repo.join("pipe"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+        }
+        // A protected path inside the checkout means the checkout mount would show it.
+        Stub::Mounts => {
+            let inside = repo.join("runner-temp");
+            fs::create_dir_all(&inside).unwrap();
+            host_env.insert("RUNNER_TEMP".into(), inside.to_string_lossy().into_owned());
+        }
+        Stub::Nothing | Stub::Probe => {}
+    }
+
+    let invoke_log = dir.join("bwrap-invocations.log");
+    fs::write(&invoke_log, "").unwrap();
+    let bwrap = dir.join("bwrap");
+    if case.stub == Stub::Probe {
+        write_executable(
+            &bwrap,
+            &format!(
+                "#!/bin/bash\necho invoked >> '{}'\necho 'bwrap: simulated probe error' >&2\nexit 1\n",
+                invoke_log.display()
+            ),
+        );
+    } else {
+        write_fake_bwrap(&bwrap, Some(&invoke_log));
+    }
+
+    let claim = opposite_claim(case.expected);
+    let answer = format!(
+        "## Summary\nThe shell state was {claim}.\n\n```opencode-review-result\n{{\"merge_risk\": 1, \"shell\": {claim}}}\n```\n"
+    );
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let shell_calls = Arc::new(Mutex::new(0u32));
+    let sandboxed = Arc::new(Mutex::new(0u32));
+    let sink_states = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let registry = vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(ShellCallingProvider {
+                manifest: Manifest::new("fake", API_VERSION, []),
+                responses: Mutex::new(VecDeque::from([
+                    Response::new("").with_tool_calls(vec![ToolCall::new(
+                        "c1",
+                        "shell",
+                        r#"{"command":"echo ff-0003-11"}"#,
+                    )]),
+                    Response::new(answer),
+                ])),
+                seen: Arc::clone(&seen_outcomes),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(HandleShell {
+                manifest: Manifest::new("shell", API_VERSION, [Effect::SandboxedExec]),
+                calls: Arc::clone(&shell_calls),
+                sandboxed: Arc::clone(&sandboxed),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Sink(Box::new(StateSink {
+                manifest: Manifest::new("state-sink", API_VERSION, []),
+                seen: Arc::clone(&sink_states),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(CollectingObserver {
+                manifest: Manifest::new("collector", API_VERSION, []),
+                events: Arc::clone(&events),
+            })),
+        ),
+    ];
+
+    let mut catalog = Catalog::default();
+    for entry in &registry {
+        if let Some((kind, id)) = entry.config_kind().zip(entry.id()) {
+            catalog.add(kind, id);
+        }
+    }
+    let operator_file = case.operator.map(|text| {
+        let path = dir.join("operator.yaml");
+        fs::write(&path, text).unwrap();
+        path
+    });
+    let sources = Sources {
+        operator_file,
+        ..Sources::default()
+    };
+    let repo_layer = case
+        .repo
+        .map(|text| RepoLayer::from_text("review.yaml", text));
+    let config = config::load(&sources, repo_layer, &catalog)
+        .config
+        .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+
+    // The same order as the binary: the config filter, then sandbox setup, then the load.
+    let mut registry = review_kernel::active(registry, &config);
+    let sandbox_config = SandboxConfig::new(&repo, NO_CREDENTIALS)
+        .with_bwrap_path(&bwrap)
+        .with_host_env(host_env);
+    let mut log = Vec::new();
+    let prepared = prepare_shell_sandbox(
+        &mut registry,
+        Some(sandbox_config),
+        &Secrets::default(),
+        &mut log,
+    );
+    match (case.failure, &prepared) {
+        (Some(kind), Err(error)) => assert_eq!(error.kind, kind, "{}: {error}", case.name),
+        (None, Ok(_)) => {}
+        (want, got) => panic!("{}: wanted failure {want:?}, got {got:?}", case.name),
+    }
+    let sandbox = prepared
+        .ok()
+        .flatten()
+        .map(|sandbox| sandbox as Arc<dyn SandboxExec>);
+    let host = Host::load_with_sandbox(registry, sandbox)
+        .unwrap()
+        .with_shell_config(&config);
+    let result = host
+        .review("fake", &Request::default(), &dir.join("out"))
+        .unwrap_or_else(|e| panic!("{}: the review did not complete: {e}", case.name));
+    assert_eq!(result.merge_risk, 1, "{}", case.name);
+
+    let shell_loaded = events.lock().unwrap().iter().any(
+        |e: &RunEvent| matches!(&e.event, Event::PluginLoaded { plugin, .. } if plugin == "shell"),
+    );
+    let outcomes = seen_outcomes.lock().unwrap()[1].clone();
+    let log_text = String::from_utf8(log).unwrap();
+    ShellCaseRun {
+        sink_states: sink_states.lock().unwrap().clone(),
+        host_state: host.shell_state(),
+        warnings: log_text
+            .lines()
+            .filter(|l| l.starts_with("bytemark-review: warning: "))
+            .map(str::to_string)
+            .collect(),
+        bwrap_calls: fs::read_to_string(&invoke_log).unwrap().lines().count(),
+        shell_calls: *shell_calls.lock().unwrap(),
+        sandboxed_commands: *sandboxed.lock().unwrap(),
+        shell_loaded,
+        outcomes,
+    }
+}
+
+/// An observer that keeps every event.
+struct CollectingObserver {
+    manifest: Manifest,
+    events: Arc<Mutex<Vec<RunEvent>>>,
+}
+
+impl Plugin for CollectingObserver {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl Observer for CollectingObserver {
+    fn level(&self) -> Level {
+        Level::Summary
+    }
+
+    fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+        self.events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+}
+
+/// FF-0003-11, kernel half: an operator disable wins over a repo enable, a repo disable records
+/// repo config, both disables record the operator, and a setup that fails at the probe, the
+/// private copy or the mounts denies the shell for the run with one warning and no fallback.
+/// In every case and with the shell on, the fixture sink gets the kernel's state, never the
+/// model's opposite claim.
+#[test]
+fn ff_0003_11_the_kernel_records_the_shell_state_for_every_sink() {
+    const DISABLE: &str = "version: 1\nplugins:\n  tools:\n    disable: [shell]\n";
+    const ENABLE: &str = "version: 1\nplugins:\n  tools:\n    enable: [shell]\n";
+    let cases = [
+        ShellCase {
+            name: "operator-disable-repo-enable",
+            operator: Some(DISABLE),
+            repo: Some(ENABLE),
+            stub: Stub::Nothing,
+            expected: ShellState::Denied(ShellDenial::Operator),
+            failure: None,
+        },
+        ShellCase {
+            name: "repo-disable",
+            operator: None,
+            repo: Some(DISABLE),
+            stub: Stub::Nothing,
+            expected: ShellState::Denied(ShellDenial::RepoConfig),
+            failure: None,
+        },
+        ShellCase {
+            name: "operator-and-repo-disable",
+            operator: Some(DISABLE),
+            repo: Some(DISABLE),
+            stub: Stub::Nothing,
+            expected: ShellState::Denied(ShellDenial::Operator),
+            failure: None,
+        },
+        ShellCase {
+            name: "probe-fails",
+            operator: None,
+            repo: None,
+            stub: Stub::Probe,
+            expected: ShellState::Denied(ShellDenial::Sandbox),
+            failure: Some(SetupFailureKind::Probe),
+        },
+        ShellCase {
+            name: "private-copy-fails",
+            operator: None,
+            repo: None,
+            stub: Stub::PrivateCopy,
+            expected: ShellState::Denied(ShellDenial::Sandbox),
+            failure: Some(SetupFailureKind::WorkspaceCopy),
+        },
+        ShellCase {
+            name: "mounts-show-a-protected-path",
+            operator: None,
+            repo: None,
+            stub: Stub::Mounts,
+            expected: ShellState::Denied(ShellDenial::Sandbox),
+            failure: Some(SetupFailureKind::ProtectedPath),
+        },
+        ShellCase {
+            name: "shell-on",
+            operator: None,
+            repo: None,
+            stub: Stub::Nothing,
+            expected: ShellState::On,
+            failure: None,
+        },
+    ];
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    for case in &cases {
+        let run = run_shell_case(&root, case);
+        let name = case.name;
+        assert_eq!(run.sink_states, [case.expected], "{name}: sink state");
+        assert_eq!(run.host_state, case.expected, "{name}: host state");
+
+        match (case.expected, case.stub) {
+            (ShellState::On, _) => {
+                assert!(run.warnings.is_empty(), "{name}: {:?}", run.warnings);
+                assert!(run.shell_loaded, "{name}: shell must load");
+                assert_eq!(run.shell_calls, 1, "{name}");
+                assert_eq!(run.sandboxed_commands, 1, "{name}");
+                // The probe, then the one command, both through bwrap.
+                assert_eq!(run.bwrap_calls, 2, "{name}");
+                assert_eq!(run.outcomes[0].status, ToolStatus::Ok, "{name}");
+                assert!(
+                    run.outcomes[0].output.contains("ff-0003-11-sandboxed"),
+                    "{name}: {}",
+                    run.outcomes[0].output
+                );
+            }
+            (_, stub) => {
+                // A denied shell never loads and runs no command, in or out of the sandbox.
+                assert!(!run.shell_loaded, "{name}: shell must not load");
+                assert_eq!(run.shell_calls, 0, "{name}: shell must not run");
+                assert_eq!(run.sandboxed_commands, 0, "{name}");
+                assert_eq!(run.outcomes[0].status, ToolStatus::Error, "{name}");
+                assert!(
+                    run.outcomes[0]
+                        .output
+                        .contains("no tool named `shell` is available"),
+                    "{name}: {}",
+                    run.outcomes[0].output
+                );
+                let (warnings, bwrap_calls) = match stub {
+                    // A config switch only tightens: no setup, no warning.
+                    Stub::Nothing => (0, 0),
+                    // The probe is the one bwrap call.
+                    Stub::Probe => (1, 1),
+                    // Setup stops before any bwrap call.
+                    Stub::PrivateCopy | Stub::Mounts => (1, 0),
+                };
+                assert_eq!(run.warnings.len(), warnings, "{name}: {:?}", run.warnings);
+                for warning in &run.warnings {
+                    assert!(
+                        warning.contains("the shell tool is off for this run"),
+                        "{name}: {warning}"
+                    );
+                }
+                assert_eq!(run.bwrap_calls, bwrap_calls, "{name}: bwrap calls");
+            }
+        }
     }
 }

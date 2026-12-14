@@ -1489,3 +1489,23 @@ fn shell_timeout_limits_validate_zero_order_and_layer_rules() {
         assert!(err.to_string().contains("may only lower"), "{err}");
     }
 }
+
+#[test]
+fn granted_env_passes_each_named_value_once_and_skips_an_unset_name() {
+    let config = Layers {
+        operator: Some(
+            "version: 1\ngrants:\n  env-allowlist: [RUST_LOG, NOT_SET_HERE, RUST_LOG]\n",
+        ),
+        ..Layers::default()
+    }
+    .ok();
+    let env = config.granted_env(|name| (name == "RUST_LOG").then(|| "debug".to_string()));
+    assert_eq!(env, [("RUST_LOG".to_string(), "debug".to_string())]);
+
+    let config = Layers {
+        operator: Some("version: 1\n"),
+        ..Layers::default()
+    }
+    .ok();
+    assert!(config.granted_env(|_| Some("value".to_string())).is_empty());
+}

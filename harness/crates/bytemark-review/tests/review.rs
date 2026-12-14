@@ -117,6 +117,7 @@ fn a_review_writes_the_result_and_the_body() {
     let block: Value = serde_json::from_str(GOOD_BLOCK).unwrap();
     let mut without_version = result.as_object().unwrap().clone();
     without_version.remove("schema_version");
+    without_version.remove("shell");
     assert_eq!(
         Value::Object(without_version),
         block,
@@ -132,11 +133,46 @@ fn the_sink_output_passes_the_shared_schema_and_carries_schema_version_1() {
         serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
             .unwrap();
 
-    // The shared schema describes only the model's block, so `schema_version` is checked alone.
+    // The shared schema describes only the model's block, so `schema_version` and `shell` are
+    // checked alone.
     assert_eq!(result["schema_version"], Value::from(1));
     let mut block = result.as_object().unwrap().clone();
     block.remove("schema_version");
+    block.remove("shell");
     assert_eq!(plugin_schema::validate_block(&Value::Object(block)), Ok(()));
+}
+
+/// The kernel's shell state sits beside `schema_version`, as its own case. A run with no
+/// repository has no checkout for the sandbox, so the kernel records the sandbox reason. The
+/// shared block schema does not list the key, and refuses it in a block.
+#[test]
+fn the_sink_output_carries_the_kernel_shell_state_beside_schema_version() {
+    let run = review(&with_block(GOOD_BLOCK));
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["schema_version"], Value::from(1));
+    assert_eq!(
+        result["shell"],
+        serde_json::json!({"state": "denied", "reason": "sandbox"})
+    );
+
+    let schema: Value = serde_json::from_str(
+        &fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../schemas/review-result.schema.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        schema["properties"].get("shell").is_none(),
+        "the shared result-block schema must not list `shell`"
+    );
+    let mut block = result.as_object().unwrap().clone();
+    block.remove("schema_version");
+    assert!(plugin_schema::validate_block(&Value::Object(block)).is_err());
 }
 
 #[test]
@@ -148,7 +184,11 @@ fn a_minimal_block_keeps_only_its_own_keys() {
             .unwrap();
     assert_eq!(
         result,
-        serde_json::json!({"merge_risk": 1, "schema_version": 1})
+        serde_json::json!({
+            "merge_risk": 1,
+            "schema_version": 1,
+            "shell": {"state": "denied", "reason": "sandbox"}
+        })
     );
 }
 

@@ -197,6 +197,21 @@ impl Config {
         self.active_grants().map(|(name, _)| name).collect()
     }
 
+    /// Each `grants.env-allowlist` name with its value from `lookup`, once, for the shell sandbox's
+    /// environment. The loader has already refused secret, credential and token names. A name
+    /// that `lookup` does not find is left out. Nothing else receives these values.
+    pub fn granted_env(&self, lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+        let mut seen = HashSet::new();
+        self.env_allowlist
+            .value
+            .iter()
+            .filter(|name| seen.insert(name.as_str()))
+            .filter_map(|name| {
+                lookup(name.as_str()).map(|value| (name.as_str().to_string(), value))
+            })
+            .collect()
+    }
+
     /// One warning for each active grant: each granted environment variable, and each grant that
     /// raises a kernel bound. Then the warnings about the commit that repo config came from.
     pub fn warnings(&self) -> Vec<String> {

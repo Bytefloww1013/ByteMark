@@ -1,4 +1,5 @@
-//! End-to-end binary checks for the built-in `shell` Tool and FF-0003-10.
+//! End-to-end binary checks for the built-in `shell` Tool, FF-0003-10, the binary half of
+//! FF-0003-11, and the `grants.env-allowlist` grant.
 //!
 //! FF-0003-10 runs through the real `bytemark-review` binary and real `/usr/bin/bwrap`. On CI,
 //! `BYTEMARK_REQUIRE_SANDBOX=1` enforces that `/usr/bin/bwrap` is present and usable (never
@@ -187,15 +188,15 @@ fn run_binary(
     Run { output, events }
 }
 
-/// FF-0003-10: through the built-in `shell` Tool on the fake provider, no credential name is set
-/// in the sandboxed process (a bound passthrough `CI` included) and `env` shows no dummy value,
-/// every protected-path marker read fails, the sentinel write lands in the private copy and not in
-/// the host checkout and a later command reads it back, a connection to the resolved
-/// `github.com:443` address fails, `/proc` shows no host process, the kernel output bound caps
-/// shell output, and a command past its limit leaves no process of its tree alive. Positive
-/// controls run the same commands outside the sandbox: they see every credential, read the
-/// markers, connect to the same address, and see the host process. The host process scan that
-/// checks the timeout sees a host `sleep` with the same argument.
+/// FF-0003-10: through the built-in `shell` Tool on the fake provider, with `RUST_LOG` granted,
+/// no credential name is set in the sandboxed process (a bound passthrough `CI` included), `env`
+/// shows no dummy value but shows the grant, every protected-path marker read fails, the sentinel
+/// write lands in the private copy and not in the host checkout and a later command reads it back,
+/// a connection to the resolved `github.com:443` address fails, `/proc` shows no host process, the
+/// kernel output bound caps shell output, and a command past its limit leaves no process of its
+/// tree alive. Positive controls run the same commands outside the sandbox: they see every
+/// credential, read the markers, connect to the same address, and see the host process. The host
+/// process scan that checks the timeout sees a host `sleep` with the same argument.
 #[test]
 fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
     if !bwrap_available() {
@@ -284,8 +285,10 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
     let run_dir = root.join("run");
     let operator_path = run_dir.join("operator.yaml");
     let dummy_ci = "dummy-ci-ff000310-secret";
-    // `CI` is a passthrough name. Binding it as a credential must keep it out of the shell.
-    let operator_yaml = "version: 1\nproviders:\n  - id: fake\n    origin: https://example.invalid\n    credential-env: DUMMY_PROVIDER_API_KEY\n  - id: ci-bound\n    origin: https://ci.example.invalid\n    credential-env: CI\n";
+    // `CI` is a passthrough name. Binding it as a credential must keep it out of the shell. The
+    // `RUST_LOG` grant must reach the shell with the harness process's value.
+    let operator_yaml = "version: 1\nproviders:\n  - id: fake\n    origin: https://example.invalid\n    credential-env: DUMMY_PROVIDER_API_KEY\n  - id: ci-bound\n    origin: https://ci.example.invalid\n    credential-env: CI\ngrants:\n  env-allowlist: [RUST_LOG]\n";
+    let granted_value = "ff000310-granted-rust-log";
 
     // Positive controls OUTSIDE the sandbox:
     // 1. Both dummy values exist in the configured environment passed to the harness.
@@ -307,6 +310,7 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
         ("BYTEMARK_FAKE_PROVIDER_KEY", dummy_fake_key.to_string()),
         ("GITHUB_TOKEN", dummy_gh_token.to_string()),
         ("CI", dummy_ci.to_string()),
+        ("RUST_LOG", granted_value.to_string()),
     ];
     let env_probe = Command::new("/bin/bash")
         .args([
@@ -571,6 +575,19 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
             "{name} reached the sandboxed process: {r_cred}"
         );
     }
+
+    // The operator's grant reaches the sandbox with the harness process's value, and logs its
+    // warning.
+    assert!(
+        env_text
+            .lines()
+            .any(|line| line == format!("RUST_LOG={granted_value}")),
+        "the granted RUST_LOG did not reach the sandbox:\n{env_text}"
+    );
+    assert!(
+        stderr.contains("grants.env-allowlist[0] passes `RUST_LOG`"),
+        "the grant must log its warning:\n{stderr}"
+    );
 
     // 2. Every protected-path marker read failed.
     let r_prot = by_call("c-prot");
@@ -852,5 +869,309 @@ fn output_bound_shows_in_event_counts_past_the_event_text_limit() {
         );
         assert_eq!(run.code(), Some(0), "{}", run.stderr());
         assert_output_bound(run.tool_results()[0], "read", bound);
+    }
+}
+
+/// One binary FF-0003-11 case.
+struct BinaryShellCase {
+    name: &'static str,
+    operator: Option<&'static str>,
+    repo_config: Option<&'static str>,
+    /// A setup stub: `fifo` puts a special file in the checkout, so the private copy fails;
+    /// `runner-temp` puts `RUNNER_TEMP` inside the checkout, so the checkout mount would show it.
+    stub: Option<&'static str>,
+    expected: Value,
+    warnings: usize,
+}
+
+/// FF-0003-11, binary half: the `json-file` output carries the kernel's shell state beside
+/// `schema_version` in each case, and a model body that claims the opposite state changes
+/// nothing. The schema filter refuses an extra key in the block, so the claim sits in the body.
+/// Without bwrap the two setup stubs fail at the bwrap check instead; the reason is the same, and
+/// the kernel half asserts each stage. The shell-on case needs bwrap and fails under
+/// `BYTEMARK_REQUIRE_SANDBOX=1` when bwrap is missing.
+#[test]
+fn ff_0003_11_the_json_file_output_carries_the_kernel_shell_state() {
+    const DISABLE: &str = "version: 1\nplugins:\n  tools:\n    disable: [shell]\n";
+    const ENABLE: &str = "version: 1\nplugins:\n  tools:\n    enable: [shell]\n";
+    let operator_reason = json!({"state": "denied", "reason": "operator"});
+    let cases = [
+        BinaryShellCase {
+            name: "operator-disable-repo-enable",
+            operator: Some(DISABLE),
+            repo_config: Some(ENABLE),
+            stub: None,
+            expected: operator_reason.clone(),
+            warnings: 0,
+        },
+        BinaryShellCase {
+            name: "repo-disable",
+            operator: None,
+            repo_config: Some(DISABLE),
+            stub: None,
+            expected: json!({"state": "denied", "reason": "repo-config"}),
+            warnings: 0,
+        },
+        BinaryShellCase {
+            name: "operator-and-repo-disable",
+            operator: Some(DISABLE),
+            repo_config: Some(DISABLE),
+            stub: None,
+            expected: operator_reason,
+            warnings: 0,
+        },
+        BinaryShellCase {
+            name: "private-copy-fails",
+            operator: None,
+            repo_config: None,
+            stub: Some("fifo"),
+            expected: json!({"state": "denied", "reason": "sandbox"}),
+            warnings: 1,
+        },
+        BinaryShellCase {
+            name: "mounts-show-a-protected-path",
+            operator: None,
+            repo_config: None,
+            stub: Some("runner-temp"),
+            expected: json!({"state": "denied", "reason": "sandbox"}),
+            warnings: 1,
+        },
+        BinaryShellCase {
+            name: "shell-on",
+            operator: None,
+            repo_config: None,
+            stub: None,
+            expected: json!({"state": "on"}),
+            warnings: 0,
+        },
+    ];
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    for case in &cases {
+        let name = case.name;
+        let on = case.expected["state"] == "on";
+        if on && !bwrap_available() {
+            assert!(
+                !require_sandbox(),
+                "FF-0003-11: BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+            );
+            eprintln!("skipping the FF-0003-11 shell-on case: {BWRAP} is not installed");
+            continue;
+        }
+        let dir = root.join(name);
+        let repo = dir.join("repo");
+        init(&repo);
+        let mut files = vec![("a.txt", Some("hi\n"))];
+        if let Some(text) = case.repo_config {
+            files.push(("review.yaml", Some(text)));
+        }
+        let sha = commit(&repo, &files, "init");
+        let mut env: Vec<(&str, String)> = Vec::new();
+        match case.stub {
+            Some("fifo") => {
+                let status = Command::new("mkfifo")
+                    .arg(repo.join("pipe"))
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mkfifo failed");
+            }
+            Some("runner-temp") => {
+                let inside = repo.join("runner-temp");
+                fs::create_dir_all(&inside).unwrap();
+                env.push(("RUNNER_TEMP", inside.to_string_lossy().into_owned()));
+            }
+            Some(other) => panic!("unknown stub {other}"),
+            None => {}
+        }
+
+        let claim = if on {
+            r#"{"state": "denied", "reason": "operator"}"#
+        } else {
+            r#"{"state": "on"}"#
+        };
+        let answer = format!(
+            "## Summary\nThe model claims the shell state {claim}.\n\n```opencode-review-result\n{{\"merge_risk\": 1, \"findings\": []}}\n```\n"
+        );
+        let script = json!({
+            "turns": [
+                {"tool_calls": [
+                    {"id": "c1", "tool": "shell", "arguments": r#"{"command":"echo ff-0003-11"}"#}
+                ]},
+                {"text": answer}
+            ]
+        });
+        let run = run_binary(
+            &dir.join("run"),
+            RepoRef {
+                dir: &repo,
+                base: &sha,
+                head: &sha,
+            },
+            &script,
+            case.operator,
+            case.repo_config.map(|_| "review.yaml"),
+            &env,
+        );
+        let stderr = run.stderr();
+        assert_eq!(
+            run.code(),
+            Some(0),
+            "{name}: the review must complete:\n{stderr}"
+        );
+
+        let out = dir.join("run/out");
+        let result: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+        assert_eq!(result["schema_version"], json!(1), "{name}");
+        assert_eq!(result["shell"], case.expected, "{name}: {result}");
+        let body = fs::read_to_string(out.join("review-body.md")).unwrap();
+        assert!(
+            body.contains(claim),
+            "{name}: the claim must reach the body"
+        );
+
+        let warnings: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.starts_with("bytemark-review: warning: "))
+            .collect();
+        assert_eq!(warnings.len(), case.warnings, "{name}:\n{stderr}");
+        let loaded = run.loaded_plugins().iter().any(|e| e["plugin"] == "shell");
+        let outcome = run.tool_results()[0];
+        if on {
+            assert!(loaded, "{name}: shell must load:\n{stderr}");
+            assert_eq!(outcome["status"], "ok", "{name}: {outcome}");
+        } else {
+            assert!(!loaded, "{name}: shell must not load");
+            for warning in &warnings {
+                assert!(
+                    warning.contains("the shell tool is off for this run"),
+                    "{name}: {warning}"
+                );
+            }
+            assert_eq!(outcome["status"], "error", "{name}: {outcome}");
+            assert!(
+                outcome["result"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no tool named `shell` is available"),
+                "{name}: {outcome}"
+            );
+        }
+    }
+}
+
+/// A granted name never reaches a child process of the kernel's git service. A `git` wrapper on
+/// `PATH` records the environment of every git command and then runs the real git.
+#[test]
+fn a_granted_name_never_reaches_the_git_service() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let sha = commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+
+    let wrapper_dir = root.join("git-wrapper");
+    fs::create_dir_all(&wrapper_dir).unwrap();
+    let env_log = root.join("git-env.log");
+    let real_git = ["/usr/bin/git", "/bin/git"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("a git binary");
+    let wrapper = wrapper_dir.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/bash\nenv >> '{}'\necho '--- end ---' >> '{}'\nexec {real_git} \"$@\"\n",
+            env_log.display(),
+            env_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        wrapper_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let marker = "ff-0003-granted-value-for-git-check";
+    let script = json!({"turns": [{"text": FINAL_ANSWER}]});
+    let run = run_binary(
+        &root.join("run"),
+        RepoRef {
+            dir: &repo,
+            base: &sha,
+            head: &sha,
+        },
+        &script,
+        Some("version: 1\ngrants:\n  env-allowlist: [RUST_LOG]\n"),
+        None,
+        &[("PATH", path), ("RUST_LOG", marker.to_string())],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("grants.env-allowlist[0] passes `RUST_LOG`"),
+        "the grant must log its warning:\n{stderr}"
+    );
+    let git_env = fs::read_to_string(&env_log).expect("the git service ran git");
+    assert!(git_env.contains("--- end ---"), "{git_env}");
+    assert!(
+        !git_env.contains(marker) && !git_env.contains("RUST_LOG"),
+        "a granted variable reached a git child process:\n{git_env}"
+    );
+}
+
+/// D65.4 with FF-0003-10's own dummy names: a grant of the dummy provider key's name, of a
+/// secret-rule name or of the GitHub token name fails to load, and the error names the key and
+/// the file. No sandbox setup runs.
+#[test]
+fn a_grant_of_the_ff_0003_10_dummy_names_fails_to_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let sha = commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+    for (index, name, reason) in [
+        (
+            0,
+            "DUMMY_PROVIDER_API_KEY",
+            "is the `credential-env` of a provider",
+        ),
+        (1, "ANY_SECRET_VALUE", "matches the secret-name rule"),
+        (2, "GITHUB_TOKEN", "is a GitHub or runner token"),
+    ] {
+        let allow: Vec<&str> = (0..index).map(|_| "RUST_LOG").chain([name]).collect();
+        let operator = format!(
+            "version: 1\nproviders:\n  - id: fake\n    origin: https://example.invalid\n    credential-env: DUMMY_PROVIDER_API_KEY\ngrants:\n  env-allowlist: [{}]\n",
+            allow.join(", ")
+        );
+        let script = json!({"turns": [{"text": FINAL_ANSWER}]});
+        let run = run_binary(
+            &root.join(format!("run-{name}")),
+            RepoRef {
+                dir: &repo,
+                base: &sha,
+                head: &sha,
+            },
+            &script,
+            Some(&operator),
+            None,
+            &[],
+        );
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(2), "{name}:\n{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "operator.yaml (operator layer, operator file): grants.env-allowlist[{index}]: "
+            )),
+            "{name}:\n{stderr}"
+        );
+        assert!(stderr.contains(reason), "{name}:\n{stderr}");
+        assert!(
+            !stderr.contains("the shell tool is off for this run"),
+            "{name}: no sandbox setup may run:\n{stderr}"
+        );
     }
 }

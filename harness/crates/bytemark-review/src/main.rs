@@ -778,6 +778,7 @@ fn run(
             .with_run_deadline(run_started + config.run_time.value.as_std())
             .with_output_bound(shell_bound)
             .with_harness_private_paths(harness_private_paths(args))
+            .with_extra_env(config.granted_env(|name| std::env::var(name).ok()))
     });
     let sandbox: Option<Arc<dyn SandboxExec>> =
         review_kernel::prepare_shell_sandbox(&mut registry, sandbox_config, secrets, log)
@@ -796,6 +797,7 @@ fn run(
         .map_err(|e| invalid(format!("cannot load the plugins: {e}")))?
         .with_secrets(secrets.clone())
         .with_grants(config.grants())
+        .with_shell_config(&config)
         .with_output_bounds(effective_bounds);
     if let Some((repo, layer)) = &repo {
         let side = layer
