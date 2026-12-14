@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Check release tag shapes (FF-0002-3) and the GitHub Latest mark (FF-0002-4).
+
+ADR-0002 invariant 3 allows exactly three tag shapes in this repository:
+  - Harness releases: harness-vX.Y.Z (strict semver, no moving harness tag)
+  - ByteMark Action releases: vX.Y.Z (strict semver) and vX (moving major, X >= 1)
+
+ADR-0002 invariant 4 requires every harness release to publish with --latest=false
+and never hold the GitHub "Latest" release mark.
+
+Exit status: 0 on pass, 1 on a policy violation, 2 on bad input or I/O failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+HARNESS_TAG_RE = re.compile(r"harness-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+ACTION_SEMVER_TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+ACTION_MAJOR_TAG_RE = re.compile(r"v[1-9][0-9]*")
+WORKSPACE_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"\s*(?:#.*)?$')
+
+
+class CheckInputError(Exception):
+    """Raised when an input file, Cargo manifest, or JSON payload cannot be parsed."""
+
+
+def is_harness_tag(tag: str) -> bool:
+    return bool(HARNESS_TAG_RE.fullmatch(tag))
+
+
+def is_action_tag(tag: str) -> bool:
+    return bool(ACTION_SEMVER_TAG_RE.fullmatch(tag) or ACTION_MAJOR_TAG_RE.fullmatch(tag))
+
+
+def is_valid_repo_tag(tag: str) -> bool:
+    return is_harness_tag(tag) or is_action_tag(tag)
+
+
+def harness_version_from_tag(tag: str) -> str | None:
+    match = HARNESS_TAG_RE.fullmatch(tag)
+    if match is None:
+        return None
+    return ".".join(match.groups())
+
+
+def read_workspace_version(cargo_toml: Path) -> str:
+    """Read `[workspace.package].version` from a Cargo.toml without Python 3.11+ tomllib."""
+    try:
+        text = cargo_toml.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CheckInputError(f"cannot read {cargo_toml}: {exc}") from exc
+
+    in_workspace_pkg = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_workspace_pkg = line == "[workspace.package]"
+            continue
+        if in_workspace_pkg:
+            match = WORKSPACE_VERSION_RE.match(line)
+            if match is not None:
+                return match.group(1)
+
+    raise CheckInputError(f"{cargo_toml}: missing [workspace.package] version")
+
+
+def check_harness_tag(tag: str, cargo_toml: Path | None = None) -> list[str]:
+    violations: list[str] = []
+    if not is_harness_tag(tag):
+        violations.append(
+            f"FF-0002-3: harness tag {tag!r} does not match required shape `harness-vX.Y.Z`"
+        )
+        return violations
+
+    if cargo_toml is not None:
+        expected = read_workspace_version(cargo_toml)
+        actual = harness_version_from_tag(tag)
+        if actual != expected:
+            violations.append(
+                f"FF-0002-3: harness tag {tag!r} version {actual!r} does not match "
+                f"{cargo_toml} workspace version {expected!r}"
+            )
+    return violations
+
+
+def check_action_tag(tag: str) -> list[str]:
+    if not is_action_tag(tag):
+        return [
+            f"FF-0002-3: action tag {tag!r} does not match `vX.Y.Z` or moving major `vX`"
+        ]
+    return []
+
+
+def parse_tag_lines(text: str) -> list[str]:
+    if not text:
+        return []
+    # Strip only a single trailing newline as produced by `git tag --list`.
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    if not text:
+        return []
+    return text.split("\n")
+
+
+def check_all_tags(tags: list[str]) -> list[str]:
+    violations: list[str] = []
+    for tag in tags:
+        if not is_valid_repo_tag(tag):
+            violations.append(
+                f"FF-0002-3: repository tag {tag!r} does not match `harness-vX.Y.Z`, `vX.Y.Z`, or `vX`"
+            )
+    return violations
+
+
+def _extract_graphql_release_nodes(page: dict[str, Any]) -> tuple[list[Any], bool]:
+    errors = page.get("errors")
+    if errors:
+        raise CheckInputError(f"GraphQL release query returned errors: {errors!r}")
+    data = page.get("data")
+    if not isinstance(data, dict):
+        raise CheckInputError("GraphQL release page must contain object `data`")
+    repo = data.get("repository")
+    if not isinstance(repo, dict):
+        raise CheckInputError("GraphQL release page must contain object `data.repository`")
+    releases_conn = repo.get("releases")
+    if not isinstance(releases_conn, dict):
+        raise CheckInputError("GraphQL release page must contain object `data.repository.releases`")
+    nodes = releases_conn.get("nodes")
+    if not isinstance(nodes, list):
+        raise CheckInputError("GraphQL release page must contain array `data.repository.releases.nodes`")
+    has_next_page = False
+    page_info = releases_conn.get("pageInfo")
+    if page_info is not None:
+        if not isinstance(page_info, dict):
+            raise CheckInputError("GraphQL release page `pageInfo` must be an object")
+        raw_has_next = page_info.get("hasNextPage", False)
+        if not isinstance(raw_has_next, bool):
+            raise CheckInputError("GraphQL release page `pageInfo.hasNextPage` must be a boolean")
+        has_next_page = raw_has_next
+    return nodes, has_next_page
+
+
+def parse_releases_json(raw: str) -> list[Any]:
+    """Parse release JSON from either `gh release list --json` or `gh api graphql --paginate`.
+
+    Accepts:
+    - a single JSON array of `{tagName, isLatest}` objects,
+    - a stream of JSON arrays (concatenated pages),
+    - one or more GraphQL response objects containing `data.repository.releases.nodes`,
+    - a JSON array of GraphQL response objects (as produced by `gh api --paginate --slurp`).
+    """
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(raw)
+    values: list[Any] = []
+
+    while idx < length:
+        while idx < length and raw[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            value, end = decoder.raw_decode(raw, idx)
+        except ValueError as exc:
+            raise CheckInputError(f"invalid release list JSON: {exc}") from exc
+        values.append(value)
+        idx = end
+
+    if not values:
+        raise CheckInputError("invalid release list JSON: empty input")
+
+    releases: list[Any] = []
+    saw_graphql = False
+    last_has_next_page = False
+    for value in values:
+        if isinstance(value, list):
+            if value and all(
+                isinstance(item, dict) and ("data" in item or "errors" in item)
+                for item in value
+            ):
+                saw_graphql = True
+                for page in value:
+                    nodes, last_has_next_page = _extract_graphql_release_nodes(page)
+                    releases.extend(nodes)
+            else:
+                releases.extend(value)
+        elif isinstance(value, dict) and ("data" in value or "errors" in value):
+            saw_graphql = True
+            nodes, last_has_next_page = _extract_graphql_release_nodes(value)
+            releases.extend(nodes)
+        else:
+            raise CheckInputError(
+                "release list JSON must be a release array or paginated GraphQL response"
+            )
+    if saw_graphql and last_has_next_page:
+        raise CheckInputError(
+            "GraphQL release pagination ended with hasNextPage=true (incomplete stream)"
+        )
+    return releases
+
+
+def check_not_latest(releases: Any, *, tag: str | None = None) -> list[str]:
+    if not isinstance(releases, list):
+        raise CheckInputError("release list JSON must be an array")
+
+    violations: list[str] = []
+    seen_target = False
+
+    if tag is not None and not is_harness_tag(tag):
+        violations.append(
+            f"FF-0002-4: checked tag {tag!r} is not a valid harness tag (`harness-vX.Y.Z`)"
+        )
+
+    for idx, entry in enumerate(releases):
+        if not isinstance(entry, dict):
+            raise CheckInputError(f"release list entry {idx} must be an object")
+        tag_name = entry.get("tagName")
+        is_latest = entry.get("isLatest")
+        if not isinstance(tag_name, str) or not isinstance(is_latest, bool):
+            raise CheckInputError(
+                f"release list entry {idx} must have string `tagName` and boolean `isLatest`"
+            )
+        if tag_name.startswith("harness-v") and is_latest:
+            violations.append(
+                f"FF-0002-4: harness release {tag_name!r} has isLatest=true"
+            )
+        if tag is not None and tag_name == tag:
+            seen_target = True
+            if is_latest and not tag_name.startswith("harness-v"):
+                violations.append(
+                    f"FF-0002-4: release {tag_name!r} has isLatest=true"
+                )
+
+    if tag is not None and not seen_target:
+        violations.append(
+            f"FF-0002-4: published harness release {tag!r} was not found in release list"
+        )
+    return violations
+
+
+def _read_text_source(source: str | None) -> str:
+    if source is None or source == "-":
+        return sys.stdin.read()
+    try:
+        return Path(source).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CheckInputError(f"cannot read {source}: {exc}") from exc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--mode",
+        choices=("harness", "action", "all-tags"),
+        help="FF-0002-3 tag-shape check mode",
+    )
+    parser.add_argument(
+        "--tag",
+        help="tag name to validate (required for --mode harness/action; optional with --check-not-latest)",
+    )
+    parser.add_argument(
+        "--cargo-toml",
+        type=Path,
+        help="optional harness/Cargo.toml path to verify workspace version matches --tag in harness mode",
+    )
+    parser.add_argument(
+        "--tags-file",
+        help="newline-separated tags file for --mode all-tags (default: stdin, or `-` for stdin)",
+    )
+    parser.add_argument(
+        "--check-not-latest",
+        metavar="JSON_FILE_OR_STDIN",
+        help="FF-0002-4: path to `gh release list --json` or `gh api graphql --paginate` output, or `-` for stdin",
+    )
+    args = parser.parse_args(argv)
+
+    if bool(args.mode) == bool(args.check_not_latest):
+        parser.error("specify exactly one of --mode or --check-not-latest")
+
+    try:
+        if args.check_not_latest is not None:
+            raw = _read_text_source(args.check_not_latest)
+            releases = parse_releases_json(raw)
+            violations = check_not_latest(releases, tag=args.tag)
+            if violations:
+                for line in violations:
+                    print(line, file=sys.stderr)
+                return 1
+            scope = f" (verified {args.tag})" if args.tag else ""
+            print(f"FF-0002-4 pass: no harness-v* release is marked Latest{scope}.")
+            return 0
+
+        if args.mode == "harness":
+            if args.tag is None:
+                parser.error("--mode harness requires --tag")
+            violations = check_harness_tag(args.tag, cargo_toml=args.cargo_toml)
+        elif args.mode == "action":
+            if args.tag is None:
+                parser.error("--mode action requires --tag")
+            violations = check_action_tag(args.tag)
+        else:
+            tags = parse_tag_lines(_read_text_source(args.tags_file))
+            violations = check_all_tags(tags)
+    except CheckInputError as exc:
+        print(f"check_release_tag: {exc}", file=sys.stderr)
+        return 2
+
+    if violations:
+        for line in violations:
+            print(line, file=sys.stderr)
+        return 1
+
+    if args.mode == "all-tags":
+        print(f"FF-0002-3 pass: validated {len(tags)} repository tag(s).")
+    else:
+        print(f"FF-0002-3 pass: {args.mode} tag {args.tag!r} is valid.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

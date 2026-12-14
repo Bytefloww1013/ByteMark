@@ -1,0 +1,305 @@
+name: Harness Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Explicit harness release tag (harness-vX.Y.Z)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check-tag:
+    name: Check release tag (FF-0002-3)
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+
+      - name: Fetch all repository tags (FF-0002-3)
+        run: git fetch --no-recurse-submodules --tags origin
+
+      - name: Validate release tag shape and Cargo workspace version (FF-0002-3)
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 harness/scripts/check_release_tag.py \
+            --mode harness \
+            --tag "$RELEASE_TAG" \
+            --cargo-toml harness/Cargo.toml
+          if git rev-parse -q --verify "refs/tags/$RELEASE_TAG" >/dev/null; then
+            echo "::error::Tag $RELEASE_TAG already exists; harness tags are immutable and never move."
+            exit 1
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#harness-v}" >> "$GITHUB_OUTPUT"
+
+      - name: Check all existing repository tags (FF-0002-3)
+        run: git tag --list | python3 harness/scripts/check_release_tag.py --mode all-tags
+
+  build:
+    name: Build static musl binary (${{ matrix.asset }})
+    needs: check-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            asset: bytemark-review-linux-x64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: bytemark-review-linux-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check default build excludes test-provider and test-support
+        run: |
+          TREE_NORMAL=$(cargo tree --manifest-path harness/Cargo.toml -p bytemark-review -e normal --locked)
+          if [[ "$TREE_NORMAL" == *plugin-fake-provider* ]]; then
+            echo "::error::Default build links plugin-fake-provider."
+            exit 1
+          fi
+          TREE_FEAT=$(cargo tree --manifest-path harness/Cargo.toml -p bytemark-review -e normal,features --locked)
+          if [[ "$TREE_FEAT" == *test-support* ]]; then
+            echo "::error::Default build turns on review-kernel/test-support."
+            exit 1
+          fi
+
+      - name: Install musl toolchain and C build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools cmake pkg-config
+
+      - name: Add Rust musl target
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: rustup target add "$RUST_TARGET"
+
+      - name: Build static musl release binary (default features only)
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build \
+            --manifest-path harness/Cargo.toml \
+            --release \
+            --locked \
+            --target "$RUST_TARGET" \
+            --bin bytemark-review
+          mkdir -p dist
+          cp "harness/target/$RUST_TARGET/release/bytemark-review" "dist/$ASSET"
+          chmod +x "dist/$ASSET"
+
+      - name: Verify static musl executable
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          FILE_OUT=$(file "dist/$ASSET")
+          echo "$FILE_OUT"
+          if [[ "$FILE_OUT" != *"statically linked"* && "$FILE_OUT" != *"static-pie linked"* ]]; then
+            echo "::error::Expected statically linked musl executable for $ASSET"
+            exit 1
+          fi
+          LDD_OUT=$(ldd "dist/$ASSET" 2>&1 || true)
+          echo "$LDD_OUT"
+          if [[ "$LDD_OUT" == *"=> /"* ]]; then
+            echo "::error::Executable $ASSET has dynamic shared library dependencies"
+            exit 1
+          fi
+
+      - name: Upload built executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Draft, attest, publish, and verify Latest (FF-0002-4)
+    needs: [check-tag, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download linux-x64 executable
+        uses: actions/download-artifact@v4
+        with:
+          name: bytemark-review-linux-x64
+          path: release-assets
+
+      - name: Download linux-arm64 executable
+        uses: actions/download-artifact@v4
+        with:
+          name: bytemark-review-linux-arm64
+          path: release-assets
+
+      - name: Stage committed review.yaml JSON Schema and generate SHA256SUMS
+        run: |
+          chmod +x release-assets/bytemark-review-linux-x64 release-assets/bytemark-review-linux-arm64
+          cp harness/schemas/review.schema.json release-assets/review.schema.json
+          (
+            cd release-assets
+            sha256sum \
+              bytemark-review-linux-x64 \
+              bytemark-review-linux-arm64 \
+              review.schema.json > SHA256SUMS
+          )
+          cat release-assets/SHA256SUMS
+
+      - name: Upload SHA256SUMS for pin-bump job
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256sums
+          path: release-assets/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Verify release tag before creating draft release (FF-0002-3)
+        env:
+          RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
+        run: python3 harness/scripts/check_release_tag.py --mode harness --tag "$RELEASE_TAG"
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --draft \
+            --latest=false \
+            --target "$GITHUB_SHA" \
+            --title "$RELEASE_TAG" \
+            --notes "ByteMark review harness release \`$RELEASE_TAG\` with static musl executables (\`linux-x64\`, \`linux-arm64\`), \`SHA256SUMS\`, and \`review.schema.json\`."
+
+      - name: Upload assets to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            release-assets/bytemark-review-linux-x64 \
+            release-assets/bytemark-review-linux-arm64 \
+            release-assets/SHA256SUMS \
+            release-assets/review.schema.json
+
+      - name: Attest build provenance on all release assets
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            release-assets/bytemark-review-linux-x64
+            release-assets/bytemark-review-linux-arm64
+            release-assets/SHA256SUMS
+            release-assets/review.schema.json
+
+      - name: Publish draft release without Latest mark
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
+        run: gh release edit "$RELEASE_TAG" --draft=false --latest=false
+
+      - name: Verify no harness release is marked Latest (FF-0002-4)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          NAME="${GITHUB_REPOSITORY#*/}"
+          RELEASES_JSON="${RUNNER_TEMP}/harness-releases.json"
+          gh api graphql --paginate \
+            -F owner="$OWNER" \
+            -F name="$NAME" \
+            -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { releases(first: 100, after: $endCursor) { nodes { tagName isLatest } pageInfo { hasNextPage endCursor } } } }' \
+            > "$RELEASES_JSON"
+          python3 harness/scripts/check_release_tag.py --check-not-latest "$RELEASES_JSON" --tag "$RELEASE_TAG"
+
+  pin-bump:
+    name: Open harness pin-bump pull request
+    needs: [check-tag, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Mint GitHub App token for pin-bump PR
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.HARNESS_PIN_APP_ID }}
+          private-key: ${{ secrets.HARNESS_PIN_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Download SHA256SUMS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sha256sums
+          path: sha256sums
+
+      - name: Update bytemark/harness-pin.json from SHA256SUMS
+        env:
+          RELEASE_VERSION: ${{ needs.check-tag.outputs.version }}
+          RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
+        run: |
+          python3 harness/scripts/update_harness_pin.py \
+            --checksums sha256sums/SHA256SUMS \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --pin-file bytemark/harness-pin.json \
+            --print-markdown-table > "$RUNNER_TEMP/pin-table.md"
+
+      - name: Commit, push, and open pin-bump pull request
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_VERSION: ${{ needs.check-tag.outputs.version }}
+          RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
+        run: |
+          BRANCH="chore/bump-harness-pin-${RELEASE_VERSION}"
+          git config user.name "bytemark-pin-bot[bot]"
+          git config user.email "bytemark-pin-bot[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add bytemark/harness-pin.json
+          git commit -m "chore(harness): bump harness pin to ${RELEASE_TAG}"
+          git push -u origin "$BRANCH"
+
+          {
+            echo "## Summary"
+            echo ""
+            printf 'Bump `bytemark/harness-pin.json` to harness release `%s` (version `%s`).\n' "$RELEASE_TAG" "$RELEASE_VERSION"
+            echo ""
+            echo 'Digests were generated directly from the release `SHA256SUMS` asset by `harness/scripts/update_harness_pin.py`.'
+            echo ""
+            echo "## Verified SHA-256 Digests"
+            echo ""
+            cat "$RUNNER_TEMP/pin-table.md"
+            echo ""
+            echo "## Action Release Version Rule"
+            echo ""
+            echo 'While `opencode` is the default, this pin bump ships as a patch Action release; once `harness` is the default, follow the harness change: patch for fixes only, minor for features, and major for a breaking change.'
+          } > "$RUNNER_TEMP/pr-body.md"
+
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore(harness): bump harness pin to ${RELEASE_TAG}" \
+            --body-file "$RUNNER_TEMP/pr-body.md"
