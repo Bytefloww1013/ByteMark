@@ -260,8 +260,11 @@ mod tests {
                 usage: &mut usage,
                 provider: "fake",
                 tools: &[],
+                secrets: &secrets,
                 output_bounds: &output_bounds,
                 repo: None,
+                history: None,
+                github_pr: None,
                 requests: 0,
                 started: None,
             };

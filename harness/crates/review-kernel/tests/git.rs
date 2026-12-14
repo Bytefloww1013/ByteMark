@@ -599,3 +599,57 @@ fn repo_files_handle_lists_and_reads_head_tree_only() {
         ]
     );
 }
+
+#[test]
+fn repo_history_handle_reads_merge_base_diff_log_blame_and_truncates_on_utf8_boundary() {
+    use plugin_api::RepoReadError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+
+    let base = commit(
+        &repo_dir,
+        &[("src/utf8.txt", Some("café line 1\n"))],
+        "base utf8",
+    );
+    let head_text = "café line 1\n".to_string() + &"é".repeat(500) + "\n";
+    let _head = commit(
+        &repo_dir,
+        &[("src/utf8.txt", Some(&head_text))],
+        "head utf8",
+    );
+    std::os::unix::fs::symlink("src/utf8.txt", repo_dir.join("src/link.txt")).unwrap();
+    let head = commit(&repo_dir, &[], "add symlink");
+
+    let pinned = repo(&repo_dir, &base, &head);
+    let history = pinned.history();
+    assert_eq!(history.merge_base().unwrap(), base);
+
+    let numstat = history.diff_numstat(4096).unwrap();
+    assert!(!numstat.truncated);
+    assert!(numstat.text.contains("src/utf8.txt"), "{}", numstat.text);
+
+    // Small cap cuts mid-multibyte character cleanly without invalid UTF-8 or replacement chars.
+    let cut_diff = history.diff(Some(&path("src/utf8.txt")), 3, 180).unwrap();
+    assert!(cut_diff.truncated);
+    assert!(cut_diff.text.len() <= 180);
+    assert!(!cut_diff.text.contains('\u{FFFD}'), "{}", cut_diff.text);
+
+    let log = history.log(Some(&path("src/utf8.txt")), 10, 4096).unwrap();
+    assert!(!log.truncated);
+    assert!(log.text.contains("head utf8"), "{}", log.text);
+    assert!(log.text.contains("base utf8"), "{}", log.text);
+
+    let blame = history
+        .blame(&path("src/utf8.txt"), Some((1, 1)), 4096)
+        .unwrap();
+    assert!(!blame.truncated);
+    assert!(blame.text.contains("\tcafé line 1"), "{}", blame.text);
+
+    assert!(matches!(
+        history.blame(&path("src/link.txt"), None, 4096),
+        Err(RepoReadError::NotAFile(what)) if what.contains("symbolic link")
+    ));
+}

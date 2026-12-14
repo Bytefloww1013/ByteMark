@@ -9,6 +9,8 @@
 //! every line it writes to the job log passes the kernel's secret store first: the config, the
 //! warnings, the run error, the observer warnings, the `usage-log` lines and any panic message.
 
+#[cfg(feature = "test-provider")]
+mod github_fixture;
 mod tools;
 
 #[cfg(all(test, feature = "test-provider"))]
@@ -24,20 +26,23 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Form, PluginError, Request};
+use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Form, GitHubPrReader, PluginError, Request};
 use review_kernel::config::{
-    self, Catalog, Config, EnvName, PluginKind, PullRequest, RepoConfigSource, RepoLayer, Sources,
-    escape,
+    self, Catalog, Config, EnvName, Origin, PluginKind, PullRequest, RepoConfigSource, RepoLayer,
+    Sources, escape,
 };
 use review_kernel::git::RepoPath;
-use review_kernel::{Git, Host, PluginSlot, Registered, Repo, RunError, Secrets, clean_text};
+use review_kernel::{
+    DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrHandle, GitHubRepo, Host, PluginSlot, Registered, Repo,
+    RunError, Secrets, clean_text,
+};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
 const EXIT_INVALID_INPUT: u8 = 2;
 
 fn usage() -> String {
     let fake = if cfg!(feature = "test-provider") {
-        "\n\x20                      [--fake-answer <file> | --fake-script <file>] [--fake-events <file>]\n\x20                      [--fake-observers <mode>]"
+        "\n\x20                      [--fake-answer <file> | --fake-script <file>] [--fake-events <file>]\n\x20                      [--fake-observers <mode>] [--github-fixture <dir>]"
     } else {
         ""
     };
@@ -50,6 +55,8 @@ fn usage() -> String {
          \x20 --fake-observers <mode>\n\
          \x20                       none: register no observer. panic or error: add an observer\n\
          \x20                       that fails that way on its first event.\n\
+         \x20 --github-fixture <dir>\n\
+         \x20                       Serve recorded GitHub PR JSON files from <dir> instead of live HTTPS.\n\
          \x20 The fake provider's key comes from BYTEMARK_FAKE_PROVIDER_KEY, if set.\n"
     } else {
         ""
@@ -58,7 +65,9 @@ fn usage() -> String {
         "Usage: bytemark-review --out-dir <dir> --provider <id> [--operator-config <file>]\n\
          \x20                      [--action-inputs <file>]\n\
          \x20                      [--repo <dir> --base <rev> --head <rev> [--repo-config <path>]\n\
-         \x20                       [--pr-author <trust>] [--pr-from <origin>]]{fake}\n\n\
+         \x20                       [--pr-author <trust>] [--pr-from <origin>]]\n\
+         \x20                      [--pr <number> --github-repo <owner/name>\n\
+         \x20                       [--github-api-url <https-origin>]]{fake}\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
@@ -77,6 +86,11 @@ fn usage() -> String {
          \x20                       trusted author in the same repository.\n\
          \x20 --pr-author <trust>   trusted or untrusted. The default is untrusted.\n\
          \x20 --pr-from <origin>    same-repo or fork. The default is fork.\n\
+         \x20 --pr <number>         Pull request number for read-only GitHub PR tools and context.\n\
+         \x20 --github-repo <owner/name>\n\
+         \x20                       GitHub repository for `--pr`.\n\
+         \x20 --github-api-url <https-origin>\n\
+         \x20                       HTTPS origin for the GitHub REST API. Defaults to {DEFAULT_GITHUB_API_ORIGIN}.\n\
          {fake_option}\
          \x20 -h, --help            Print this help.\n\n\
          Exit status: 0 when the review is written, 1 when the review fails, 2 for invalid input or config."
@@ -88,8 +102,16 @@ struct Args {
     provider: String,
     config: Sources,
     repo: Option<RepoArgs>,
+    github: Option<GitHubArgs>,
     #[cfg(feature = "test-provider")]
     fake: FakeArgs,
+}
+
+/// The GitHub pull request coordinates for read-only PR tools and context packs.
+struct GitHubArgs {
+    pr: u64,
+    repo: GitHubRepo,
+    api_origin: Origin,
 }
 
 /// The repository under review and how to read it.
@@ -108,6 +130,7 @@ struct FakeArgs {
     script: Option<PathBuf>,
     events: Option<PathBuf>,
     observers: Option<String>,
+    github_fixture: Option<PathBuf>,
 }
 
 enum Parsed {
@@ -126,10 +149,14 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut head = None;
     let mut pr_author = None;
     let mut pr_from = None;
+    let mut pr_number = None;
+    let mut github_repo = None;
+    let mut github_api_url = None;
     let mut fake_answer = None;
     let mut fake_script = None;
     let mut fake_events = None;
     let mut fake_observers = None;
+    let mut github_fixture = None;
     // Parsing precedes credential discovery. Identify an invalid argument by its position.
     let mut args = args.into_iter().enumerate();
     while let Some((index, arg)) = args.next() {
@@ -148,10 +175,14 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "--head" => &mut head,
             "--pr-author" => &mut pr_author,
             "--pr-from" => &mut pr_from,
+            "--pr" => &mut pr_number,
+            "--github-repo" => &mut github_repo,
+            "--github-api-url" => &mut github_api_url,
             "--fake-answer" if cfg!(feature = "test-provider") => &mut fake_answer,
             "--fake-script" if cfg!(feature = "test-provider") => &mut fake_script,
             "--fake-events" if cfg!(feature = "test-provider") => &mut fake_events,
             "--fake-observers" if cfg!(feature = "test-provider") => &mut fake_observers,
+            "--github-fixture" if cfg!(feature = "test-provider") => &mut github_fixture,
             _ => return Err(format!("unknown argument at position {}", index + 1)),
         };
         let (_, value) = args
@@ -166,6 +197,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         .into_string()
         .map_err(|_| "provider id is not valid UTF-8")?;
     let repo = parse_repo(repo, base, head, repo_config, pr_author, pr_from)?;
+    let has_fixture = github_fixture.is_some();
+    let github = parse_github(pr_number, github_repo, github_api_url, has_fixture)?;
     #[cfg(feature = "test-provider")]
     let fake = {
         if fake_answer.is_some() && fake_script.is_some() {
@@ -187,10 +220,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             script: fake_script.map(PathBuf::from),
             events: fake_events.map(PathBuf::from),
             observers,
+            github_fixture: github_fixture.map(PathBuf::from),
         }
     };
     #[cfg(not(feature = "test-provider"))]
-    let _ = (fake_answer, fake_script, fake_events, fake_observers);
+    let _ = (
+        fake_answer,
+        fake_script,
+        fake_events,
+        fake_observers,
+        github_fixture,
+    );
     Ok(Parsed::Run(Box::new(Args {
         out_dir: out_dir.ok_or("`--out-dir` is required")?.into(),
         provider,
@@ -199,9 +239,55 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             action_inputs: action_inputs.map(PathBuf::from),
         },
         repo,
+        github,
         #[cfg(feature = "test-provider")]
         fake,
     })))
+}
+
+/// Checks the GitHub PR options together. `--pr` and `--github-repo` require each other, and
+/// `--github-api-url` requires both.
+fn parse_github(
+    pr: Option<OsString>,
+    repo: Option<OsString>,
+    api_url: Option<OsString>,
+    has_fixture: bool,
+) -> Result<Option<GitHubArgs>, String> {
+    if has_fixture && api_url.is_some() {
+        return Err("give `--github-fixture` or `--github-api-url`, not both".into());
+    }
+    if pr.is_none() && repo.is_none() {
+        if api_url.is_some() {
+            return Err("`--github-api-url` needs `--pr` and `--github-repo`".into());
+        }
+        return Ok(None);
+    }
+    let text = |flag: &str, value: OsString| {
+        value
+            .into_string()
+            .map_err(|_| format!("the value of `{flag}` is not valid UTF-8"))
+    };
+    let pr_raw = text("--pr", pr.ok_or("`--github-repo` needs `--pr`")?)?;
+    let pr_num: u64 = pr_raw
+        .parse()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or("`--pr` must be a positive integer")?;
+    let repo_raw = text("--github-repo", repo.ok_or("`--pr` needs `--github-repo`")?)?;
+    let repo = GitHubRepo::parse(&repo_raw).map_err(|e| format!("`--github-repo`: {e}"))?;
+    let api_origin = match api_url {
+        Some(raw) => {
+            let s = text("--github-api-url", raw)?;
+            Origin::try_from(s).map_err(|e| format!("`--github-api-url`: {e}"))?
+        }
+        None => Origin::try_from(DEFAULT_GITHUB_API_ORIGIN.to_string())
+            .expect("default GitHub API origin is valid"),
+    };
+    Ok(Some(GitHubArgs {
+        pr: pr_num,
+        repo,
+        api_origin,
+    }))
 }
 
 /// Checks the repository options together. `--repo` needs `--base` and `--head`, and every
@@ -280,6 +366,10 @@ fn setup(args: &Args, secrets: &Secrets) -> Result<Setup, String> {
     registry.extend([
         Registered::new(
             Form::BuiltIn,
+            PluginSlot::ContextPack(Box::new(plugin_pr_context::PrContextPack::new())),
+        ),
+        Registered::new(
+            Form::BuiltIn,
             PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
         ),
         Registered::new(
@@ -318,19 +408,63 @@ fn observers_on(_args: &Args) -> bool {
 const FAKE_KEY_ENV: &str = "BYTEMARK_FAKE_PROVIDER_KEY";
 
 /// The secret values that the kernel holds: the value of each credential variable that the
-/// operator layer binds, from both of its sources, and in a `test-provider` build the fake
-/// provider's planted key. Only those trusted names are read: repo config never names a
-/// variable to read. Each value is held as is and with its control characters escaped, because a
-/// log line escapes them before it is printed.
-fn secrets(credential_envs: &[EnvName]) -> Secrets {
+/// operator layer binds, from both of its sources, the GitHub token environment values when PR
+/// flags are used, and in a `test-provider` build the fake provider's planted key. Only those
+/// trusted names are read: repo config never names a variable to read. Each value is held as is
+/// and with its control characters escaped, because a log line escapes them before it is printed.
+fn secrets(credential_envs: &[EnvName], include_github_tokens: bool) -> Secrets {
     let bound = credential_envs
         .iter()
         .filter_map(|name| std::env::var(name.as_str()).ok());
+    let gh_tokens = if include_github_tokens {
+        ["GH_TOKEN", "GITHUB_TOKEN"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     Secrets::new(
         bound
+            .chain(gh_tokens)
             .chain(planted_key())
             .flat_map(|value| [escape(&value), value]),
     )
+}
+
+fn has_github_context(args: &Args) -> bool {
+    #[cfg(feature = "test-provider")]
+    if args.fake.github_fixture.is_some() {
+        return true;
+    }
+    args.github.is_some()
+}
+
+/// Reads the GitHub token from `GH_TOKEN` or `GITHUB_TOKEN`. Only the kernel's origin-bound
+/// handle receives it; never any plugin context.
+fn github_token_from_env() -> Option<String> {
+    std::env::var("GH_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|v| !v.is_empty()))
+}
+
+fn open_github_pr(args: &Args) -> Result<Option<Arc<dyn GitHubPrReader>>, String> {
+    #[cfg(feature = "test-provider")]
+    if let Some(dir) = &args.fake.github_fixture {
+        return github_fixture::FixtureGitHubPr::open(dir).map(Some);
+    }
+    let Some(gh) = &args.github else {
+        return Ok(None);
+    };
+    GitHubPrHandle::new(
+        gh.api_origin.clone(),
+        gh.repo.clone(),
+        gh.pr,
+        github_token_from_env(),
+    )
+    .map(|handle| Some(Arc::new(handle) as Arc<dyn GitHubPrReader>))
 }
 
 #[cfg(feature = "test-provider")]
@@ -451,11 +585,7 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
 /// The v1 plugins that this binary does not build yet, from the spec's "Every v1 plugin" table.
 /// Config may name them, and they do nothing. When one joins the registry, remove it here.
 const RESERVED: &[(PluginKind, &[&str])] = &[
-    (
-        PluginKind::Tools,
-        &["diff", "git-log", "git-blame", "github-pr", "shell"],
-    ),
-    (PluginKind::ContextPacks, &["pr-context"]),
+    (PluginKind::Tools, &["shell"]),
     (PluginKind::Guards, &["budget"]),
     (PluginKind::Filters, &["in-diff"]),
 ];
@@ -626,6 +756,11 @@ fn run(
             .map_or(RepoConfigSource::Base, RepoLayer::side);
         host = host.with_repo(repo, side);
     }
+    if let Some(github_pr) =
+        open_github_pr(args).map_err(|e| invalid(format!("invalid input: {e}")))?
+    {
+        host = host.with_github_pr(github_pr);
+    }
     match host.review(&args.provider, &setup.request, &args.out_dir) {
         Ok(_) => Ok(wrote),
         Err(e @ RunError::UnknownProvider(_))
@@ -673,7 +808,7 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     handle_file_size_limit();
     // Until the arguments name the operator layer, only the planted test key is known.
-    let early = Arc::new(secrets(&[]));
+    let early = Arc::new(secrets(&[], false));
     install_panic_hook(Arc::clone(&early));
     // A closed log stream must not change the status of the review.
     let args = match parse_args(std::env::args_os().skip(1)) {
@@ -691,7 +826,10 @@ fn main() -> ExitCode {
     // The bindings come before any plugin, test file or repo config is read, so every later
     // line, panic and event can be redacted.
     let operator = config::read_operator(&args.config);
-    let secrets = Arc::new(secrets(&operator.credential_envs));
+    let secrets = Arc::new(secrets(
+        &operator.credential_envs,
+        has_github_context(&args),
+    ));
     install_panic_hook(Arc::clone(&secrets));
     match run(&args, operator, &mut io::stderr(), &secrets) {
         Ok(Wrote::Files) => {
@@ -717,5 +855,95 @@ fn main() -> ExitCode {
             say(&mut io::stderr(), &secrets, "bytemark-review: ", &message);
             ExitCode::from(code)
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-provider"))]
+mod pr_context_prompt_tests {
+    use std::sync::Mutex;
+
+    use plugin_api::{
+        API_VERSION, BoxFuture, Manifest, Plugin, Provider, ProviderCtx, Response, SendError,
+    };
+
+    use super::*;
+
+    struct CapturingProvider {
+        manifest: Manifest,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Plugin for CapturingProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl Provider for CapturingProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.prompts.lock().unwrap().push(req.prompt.clone());
+            Box::pin(async {
+                Ok(Response::new(
+                    "## Summary\nOk.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n",
+                ))
+            })
+        }
+    }
+
+    #[test]
+    fn d4_pr_context_injects_diff_stats_merge_base_and_labels_into_request_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let repo_dir = root.join("repo");
+        git_fixture::init(&repo_dir);
+        let base = git_fixture::commit(&repo_dir, &[("src/app.rs", Some("fn a() {}\n"))], "base");
+        let head = git_fixture::commit(
+            &repo_dir,
+            &[("src/app.rs", Some("fn a() {}\nfn b() {}\n"))],
+            "head",
+        );
+
+        let git = Git::open(&repo_dir).unwrap();
+        let repo = Repo::resolve(git, &base, &head).unwrap();
+
+        let fx_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/github-pr/tests/fixtures");
+        let gh = github_fixture::FixtureGitHubPr::open(&fx_dir).unwrap();
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = tools::built_in_tools();
+        registry.push(Registered::new(
+            Form::BuiltIn,
+            PluginSlot::ContextPack(Box::new(plugin_pr_context::PrContextPack::new())),
+        ));
+        registry.push(Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(CapturingProvider {
+                manifest: Manifest::new("capture", API_VERSION, []),
+                prompts: Arc::clone(&prompts),
+            })),
+        ));
+
+        let host = Host::load(registry)
+            .unwrap()
+            .with_repo(&repo, RepoConfigSource::Base)
+            .with_github_pr(gh);
+        host.review("capture", &Request::default(), &root.join("out"))
+            .unwrap();
+
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0];
+        assert!(
+            prompt.contains(plugin_pr_context::UNTRUSTED_DATA_NOTICE),
+            "{prompt}"
+        );
+        assert!(prompt.contains(&format!("merge_base: {base}")), "{prompt}");
+        assert!(prompt.contains("1\t0\tsrc/app.rs"), "{prompt}");
+        assert!(prompt.contains("labels: harness, enhancement"), "{prompt}");
     }
 }

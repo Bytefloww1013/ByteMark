@@ -1,0 +1,13 @@
+[package]
+name = "plugin-diff"
+description = "The diff Tool: returns unified diff with hunk context from the kernel merge base to PR head."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true

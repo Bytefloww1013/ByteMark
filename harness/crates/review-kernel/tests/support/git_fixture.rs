@@ -93,6 +93,9 @@ pub struct Fixture {
     pub marker: PathBuf,
     pub base: String,
     pub head: String,
+    /// A commit with the same tree and parent as `head`, carrying a synthetic `gpgsig` header so
+    /// `log.showSignature=true` runs `gpg.program` unless `--no-show-signature` is passed.
+    pub signed: String,
     pub invalid: String,
 }
 
@@ -112,6 +115,7 @@ impl Fixture {
         let base = commit(&repo, &files("base\n", BASE_CONFIG), "base");
         git(&repo, &["switch", "-qc", "topic"]);
         let head = commit(&repo, &files("head\n", HEAD_CONFIG), "head");
+        let signed = make_signed_commit(&repo, &head);
         let invalid = commit(&repo, &files("invalid\n", INVALID_CONFIG), "invalid");
         fs::write(repo.join("review.yaml"), "version: 100\n").unwrap();
         Fixture {
@@ -120,14 +124,14 @@ impl Fixture {
             repo,
             base,
             head,
+            signed,
             invalid,
         }
     }
 
-    /// Sets hooks for many events, a filter driver for `*.yaml` (in `.gitattributes` and in
-    /// `.git/info/attributes`) and `core.fsmonitor`. Each
-    /// appends a line to [`Fixture::marker`] when it runs: a hook writes its own path, the filter
-    /// writes `record input`, and `core.fsmonitor` writes `record` and its protocol version.
+    /// Sets hooks for many events, a filter and textconv driver for `*.yaml` (in
+    /// `.git/info/attributes`), `core.fsmonitor`, `diff.external`, and `log.showSignature=true`
+    /// with `gpg.program`. Each appends a line to [`Fixture::marker`] when it runs.
     /// Set after the commits, so building the repository runs none of them.
     pub fn arm(&self) {
         let record = self.root.join("record");
@@ -139,10 +143,39 @@ impl Fixture {
             ),
         )
         .unwrap();
+        let ext_diff = self.root.join("ext-diff");
+        fs::write(
+            &ext_diff,
+            format!(
+                "#!/bin/sh\necho \"ext-diff $1\" >> {}\n",
+                quote(&self.marker)
+            ),
+        )
+        .unwrap();
+        let textconv = self.root.join("textconv");
+        fs::write(
+            &textconv,
+            format!(
+                "#!/bin/sh\necho \"textconv $1\" >> {}\ncat \"$1\"\n",
+                quote(&self.marker)
+            ),
+        )
+        .unwrap();
+        let gpg = self.root.join("gpg");
+        fs::write(
+            &gpg,
+            format!(
+                "#!/bin/sh\necho \"gpg $1\" >> {}\nexit 0\n",
+                quote(&self.marker)
+            ),
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&record, fs::Permissions::from_mode(0o755)).unwrap();
+            for tool in [&record, &ext_diff, &textconv, &gpg] {
+                fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+            }
             let hooks = self.root.join("hooks");
             fs::create_dir_all(&hooks).unwrap();
             for hook in [
@@ -162,7 +195,11 @@ impl Fixture {
         // tree's `.gitattributes`.
         let info = self.repo.join(".git/info");
         fs::create_dir_all(&info).unwrap();
-        fs::write(info.join("attributes"), "*.yaml filter=record\n").unwrap();
+        fs::write(
+            info.join("attributes"),
+            "*.yaml filter=record diff=record\n",
+        )
+        .unwrap();
         let filter = format!("{} input", quote(&record));
         for op in ["clean", "smudge"] {
             git(
@@ -174,6 +211,19 @@ impl Fixture {
         git(
             &self.repo,
             &["config", "core.fsmonitor", record.to_str().unwrap()],
+        );
+        git(
+            &self.repo,
+            &["config", "diff.external", ext_diff.to_str().unwrap()],
+        );
+        git(
+            &self.repo,
+            &["config", "diff.record.textconv", textconv.to_str().unwrap()],
+        );
+        git(&self.repo, &["config", "log.showSignature", "true"]);
+        git(
+            &self.repo,
+            &["config", "gpg.program", gpg.to_str().unwrap()],
         );
         assert!(!self.marker.exists(), "arming the fixture ran a trap");
     }
@@ -189,4 +239,45 @@ fn quote(path: &Path) -> String {
     let text = path.to_str().unwrap();
     assert!(!text.contains('\''), "a fixture path holds a quote: {text}");
     format!("'{text}'")
+}
+
+/// Creates a commit object identical to `rev` plus a synthetic `gpgsig` header, without invoking
+/// external `gpg`.
+fn make_signed_commit(dir: &Path, rev: &str) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let raw = plain_git(dir)
+        .args(["cat-file", "commit", rev])
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    let text = String::from_utf8(raw.stdout).unwrap();
+    let (header, msg) = text.split_once("\n\n").unwrap();
+    let signed = format!(
+        "{header}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\n{msg}"
+    );
+    let mut child = plain_git(dir)
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(signed.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "hash-object: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim_end()
+        .to_string()
 }

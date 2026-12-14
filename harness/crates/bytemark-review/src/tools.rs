@@ -40,6 +40,18 @@ pub const BUILT_IN_TOOLS: &[BuiltInTool] = &[
     entry(plugin_jq::ID, plugin_jq::EFFECTS, || {
         Box::new(plugin_jq::JqTool::new())
     }),
+    entry(plugin_diff::ID, plugin_diff::EFFECTS, || {
+        Box::new(plugin_diff::DiffTool::new())
+    }),
+    entry(plugin_git_log::ID, plugin_git_log::EFFECTS, || {
+        Box::new(plugin_git_log::GitLogTool::new())
+    }),
+    entry(plugin_git_blame::ID, plugin_git_blame::EFFECTS, || {
+        Box::new(plugin_git_blame::GitBlameTool::new())
+    }),
+    entry(plugin_github_pr::ID, plugin_github_pr::EFFECTS, || {
+        Box::new(plugin_github_pr::GitHubPrTool::new())
+    }),
 ];
 
 const fn assert_no_forbidden_effects(table: &[BuiltInTool]) {

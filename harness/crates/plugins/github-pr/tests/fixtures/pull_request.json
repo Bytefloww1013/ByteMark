@@ -1,0 +1,26 @@
+{
+  "number": 63,
+  "title": "Give the model diff, git history, and pull request context",
+  "body": "Adds diff, history, and PR context tools.\n\nAll reads go through kernel handles.",
+  "state": "open",
+  "draft": false,
+  "user": {
+    "login": "octocat"
+  },
+  "base": {
+    "ref": "main",
+    "sha": "1111111111111111111111111111111111111111"
+  },
+  "head": {
+    "ref": "feature/diff-history-context",
+    "sha": "2222222222222222222222222222222222222222"
+  },
+  "labels": [
+    {
+      "name": "harness"
+    },
+    {
+      "name": "enhancement"
+    }
+  ]
+}

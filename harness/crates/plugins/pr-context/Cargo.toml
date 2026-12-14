@@ -1,0 +1,11 @@
+[package]
+name = "plugin-pr-context"
+description = "The pr-context ContextPack: emits bounded diff stats, merge base, and PR labels framed as untrusted data."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
