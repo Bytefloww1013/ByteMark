@@ -4,11 +4,11 @@
   "targets": {
     "linux-x64": {
       "asset": "bytemark-review-linux-x64",
-      "sha256": ""
+      "sha256": "c386c5861a2a8d703db0749d2e1e44760e5df269df2499ae7978a765b4732acb"
     },
     "linux-arm64": {
       "asset": "bytemark-review-linux-arm64",
-      "sha256": ""
+      "sha256": "147c08a267e6fab00ee900058144b54da7a8394097f01826c5803a2caadd9bf2"
     }
   }
 }
