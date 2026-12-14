@@ -1117,7 +1117,7 @@ impl Host {
             &format!("starting subagent pass `{sub_name}`"),
         )?;
         let mut sub_req = sub.to_request();
-        append_prior_pass_context(&mut sub_req, prior);
+        append_prior_pass_context(&mut sub_req, prior, &self.secrets);
         Self::emit_skills(bus, &sub_req);
         let allowlist: Option<BTreeSet<String>> = sub
             .tool_allowlist
@@ -1711,11 +1711,12 @@ fn deadline_expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
 }
 
-fn append_prior_pass_context(request: &mut Request, prior: &Review) {
+fn append_prior_pass_context(request: &mut Request, prior: &Review, secrets: &Secrets) {
     let payload = serde_json::to_string(&prior.result)
         .unwrap_or_else(|_| "{}".to_string())
         .replace('`', "\\u0060")
         .replace("</", "<\\/");
+    let payload = secrets.redact(&payload);
     if !request.prompt.is_empty() {
         if !request.prompt.ends_with('\n') {
             request.prompt.push('\n');
@@ -2280,11 +2281,39 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             return FinalCheck::Repairable(msg);
         };
 
+        let mut review = Review::new(strip_result_block(&answer.text), result);
+        if let Err(reason) = self.secrets.redact_review(&mut review) {
+            let redacted = self.secrets.redact(&reason).into_owned();
+            let safe_err = RunError::Contract(redacted);
+            let msg = self.secrets.redact(&safe_err.to_string()).into_owned();
+            self.last_run_error = Some(safe_err);
+            return FinalCheck::Fatal(msg);
+        }
+        if let Err(err) = check_findings(&review.result) {
+            let safe_err = match err {
+                RunError::Contract(reason) => {
+                    let redacted = self.secrets.redact(&reason).into_owned();
+                    let reason = if redacted.is_empty() {
+                        self.secrets
+                            .redact("redacted finding breaks the Finding contract")
+                            .into_owned()
+                    } else {
+                        redacted
+                    };
+                    RunError::Contract(reason)
+                }
+                other => other,
+            };
+            let msg = self.secrets.redact(&safe_err.to_string()).into_owned();
+            self.last_run_error = Some(safe_err);
+            return FinalCheck::Fatal(msg);
+        }
+
         for (id, count) in dropped_this_pass {
             *self.dropped.entry(id).or_insert(0) += count;
         }
         self.last_run_error = None;
-        self.accepted_review = Some(Review::new(strip_result_block(&answer.text), result));
+        self.accepted_review = Some(review);
         FinalCheck::Accepted
     }
 }

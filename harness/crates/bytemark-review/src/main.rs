@@ -509,21 +509,36 @@ fn observers_on(_args: &Args) -> bool {
 #[cfg(feature = "test-provider")]
 const FAKE_KEY_ENV: &str = "BYTEMARK_FAKE_PROVIDER_KEY";
 
-/// The GitHub token variables, in the order the GitHub reader prefers them.
-const GITHUB_TOKEN_ENVS: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
-
-/// The secret values that the kernel holds: the value of each variable in `credential_envs`, the
-/// GitHub token values when PR flags are used, and in a `test-provider` build the fake provider's
-/// planted key. The caller passes only names from trusted sources: the operator layer's bindings,
-/// the built-in catalogs and the catalogs that the operator layer loads. Repo config never names a
-/// variable to read. This is the only place that reads the GitHub token variables, and only one
-/// call in `main` asks for them: the GitHub reader takes its credential from the store.
+/// The secret values that the kernel holds: the value of each variable in `credential_envs`,
+/// GitHub and runner token values from the kernel's token inventory
+/// (`review_kernel::config::{GITHUB_TOKEN_ENVS, RUNNER_TOKEN_ENVS}`), and in a `test-provider`
+/// build the fake provider's planted key. The caller passes only names from trusted sources: the
+/// operator layer's bindings, the built-in catalogs and the catalogs that the operator layer
+/// loads. Repo config never names a variable to read. The GitHub reader credential is attached
+/// only when `include_github_tokens` is true (PR flags are used), while the token values
+/// themselves are always redacted.
 fn secrets(credential_envs: &[EnvName], include_github_tokens: bool) -> Secrets {
-    let store = Secrets::new(credential_values(credential_envs));
+    use review_kernel::config::{GITHUB_TOKEN_ENVS, RUNNER_TOKEN_ENVS};
+
+    let store = Secrets::new(credential_values(credential_envs)).with_values(
+        RUNNER_TOKEN_ENVS
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .flat_map(|value| [escape(&value), value]),
+    );
     if include_github_tokens {
-        store.with_github_tokens(GITHUB_TOKEN_ENVS.map(|name| std::env::var(name).ok()))
+        store.with_github_tokens(
+            GITHUB_TOKEN_ENVS
+                .iter()
+                .map(|name| std::env::var(name).ok()),
+        )
     } else {
-        store
+        store.with_values(
+            GITHUB_TOKEN_ENVS
+                .iter()
+                .filter_map(|name| std::env::var(name).ok())
+                .flat_map(|value| [escape(&value), value]),
+        )
     }
 }
 

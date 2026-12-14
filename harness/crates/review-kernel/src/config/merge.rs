@@ -991,13 +991,25 @@ pub(crate) const SECRET_NAME_WORDS: &[&str] = &[
     "AUTH",
 ];
 
-/// The GitHub and runner token names, from the variables that `bytemark/run_opencode.py` strips.
-pub(crate) const TOKEN_NAMES: &[&str] = &[
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
+/// The GitHub token variable names, in the order the GitHub reader prefers them.
+pub const GITHUB_TOKEN_ENVS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
+
+/// The GitHub Actions runner token variable names, from the variables `bytemark/run_opencode.py`
+/// strips.
+pub const RUNNER_TOKEN_ENVS: &[&str] = &[
     "ACTIONS_RUNTIME_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_URL",
+];
+
+/// Every GitHub and runner token name withheld from sandbox grants and redacted from review
+/// outputs. Derived from [`GITHUB_TOKEN_ENVS`] and [`RUNNER_TOKEN_ENVS`].
+pub(crate) const TOKEN_NAMES: &[&str] = &[
+    GITHUB_TOKEN_ENVS[0],
+    GITHUB_TOKEN_ENVS[1],
+    RUNNER_TOKEN_ENVS[0],
+    RUNNER_TOKEN_ENVS[1],
+    RUNNER_TOKEN_ENVS[2],
 ];
 
 /// The repo's secret-name rule for a name that [`EnvName`] already limits to `A-Z`, `0-9` and
