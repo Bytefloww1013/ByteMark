@@ -1509,3 +1509,25 @@ fn granted_env_passes_each_named_value_once_and_skips_an_unset_name() {
     .ok();
     assert!(config.granted_env(|_| Some("value".to_string())).is_empty());
 }
+
+/// Only a disable turns `shell` off. An `enable` list in repo config or in the operator file
+/// adds ids and never drops the default `shell`, so the kernel's shell reason always comes from
+/// a disable entry.
+#[test]
+fn an_enable_list_never_turns_the_shell_off() {
+    let only_read = "version: 1\nplugins:\n  tools:\n    enable: [read]\n";
+    for layers in [
+        Layers {
+            repo: Some(only_read),
+            ..Layers::default()
+        },
+        Layers {
+            operator: Some(only_read),
+            ..Layers::default()
+        },
+    ] {
+        let config = layers.ok();
+        assert!(config.is_active(PluginKind::Tools, "shell"));
+        assert_eq!(review_kernel::config_shell_denial(&config), None);
+    }
+}
