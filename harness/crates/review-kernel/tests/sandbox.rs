@@ -1617,3 +1617,311 @@ fn sandbox_copy_refuses_linked_protected_files_and_git_symlinks() {
         assert!(res.output.contains("../a.txt"), "{}", res.output);
     }
 }
+
+/// Guard that restores directory permissions on drop so `TempDir` cleanup always succeeds even if
+/// an assertion panics.
+struct RestorePermissions {
+    path: PathBuf,
+    mode: u32,
+}
+
+impl Drop for RestorePermissions {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+/// Issue #85 (finding 1): exhausting the protected-directory scan entry cap must fail closed and
+/// clean up the staging directory rather than authorizing the copy.
+#[test]
+fn sandbox_copy_fails_closed_when_protected_scan_hits_entry_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let fake_bwrap = root.join("fake-bwrap");
+    write_fake_bwrap(&fake_bwrap, None);
+
+    let env = clean_host_env(&root);
+    let home_dir = PathBuf::from(env.get("HOME").unwrap());
+    fs::create_dir_all(&home_dir).unwrap();
+    for i in 0..12 {
+        fs::write(home_dir.join(format!("entry-{i:02}.txt")), "noise").unwrap();
+    }
+
+    let staging_parent = root.join("staging-root");
+    fs::create_dir_all(&staging_parent).unwrap();
+
+    let repo = root.join("repo-scan-cap");
+    init(&repo);
+    commit(&repo, &[("a.txt", Some("benign\n"))], "init");
+
+    // Hard-link a hook file into the working tree so `nlink > 1` triggers the lazy protected scan.
+    let hooks_dir = repo.join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_file = hooks_dir.join("synthetic-hook");
+    fs::write(&hook_file, "HOOK_SECRET_MARKER").unwrap();
+    fs::hard_link(&hook_file, repo.join("linked-hook.txt")).unwrap();
+
+    let err = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(env)
+            .with_staging_parent(&staging_parent)
+            .with_protected_scan_limit(4),
+    )
+    .expect_err("scan cap exhaustion must fail closed");
+    assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+    assert!(
+        err.message.contains("exceeded limit"),
+        "error should explain scan cap exhaustion: {err}"
+    );
+    let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
+    assert!(
+        leftover.is_empty(),
+        "staging dir must be empty after scan-cap refusal"
+    );
+}
+
+/// Issue #85 (finding 1): an unreadable protected directory (hooks or protected root subdir) must
+/// fail closed and clean up the staging directory rather than silently skipping it.
+#[test]
+fn sandbox_copy_fails_closed_when_protected_dir_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: `geteuid` has no preconditions and is thread-safe.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let fake_bwrap = root.join("fake-bwrap");
+    write_fake_bwrap(&fake_bwrap, None);
+
+    let env = clean_host_env(&root);
+    let home_dir = PathBuf::from(env.get("HOME").unwrap());
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let staging_parent = root.join("staging-root");
+    fs::create_dir_all(&staging_parent).unwrap();
+
+    // Case A: `.git/hooks` is unreadable (`0o000`), and a hook file is hard-linked into the tree.
+    {
+        let repo = root.join("repo-unreadable-hooks");
+        init(&repo);
+        commit(&repo, &[("a.txt", Some("benign\n"))], "init");
+
+        let hooks_dir = repo.join(".git/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_file = hooks_dir.join("secret-hook");
+        fs::write(&hook_file, "UNREADABLE_HOOK_SECRET").unwrap();
+        fs::hard_link(&hook_file, repo.join("linked-hook.txt")).unwrap();
+
+        fs::set_permissions(&hooks_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestorePermissions {
+            path: hooks_dir.clone(),
+            mode: 0o700,
+        };
+
+        let err = Sandbox::setup(
+            SandboxConfig::new(&repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env.clone())
+                .with_staging_parent(&staging_parent),
+        )
+        .expect_err("unreadable .git/hooks must fail closed");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+        let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
+        assert!(
+            leftover.is_empty(),
+            "staging dir must be empty after unreadable-hooks refusal"
+        );
+    }
+
+    // Case B: a subdirectory under protected `HOME` is unreadable (`0o000`).
+    {
+        let repo = root.join("repo-unreadable-home");
+        init(&repo);
+        commit(&repo, &[("a.txt", Some("benign\n"))], "init");
+
+        let locked_dir = home_dir.join("locked");
+        fs::create_dir_all(&locked_dir).unwrap();
+        let secret = locked_dir.join("secret.txt");
+        fs::write(&secret, "UNREADABLE_HOME_SECRET").unwrap();
+        fs::hard_link(&secret, repo.join("linked-locked.txt")).unwrap();
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestorePermissions {
+            path: locked_dir.clone(),
+            mode: 0o700,
+        };
+
+        let err = Sandbox::setup(
+            SandboxConfig::new(&repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env)
+                .with_staging_parent(&staging_parent),
+        )
+        .expect_err("unreadable protected HOME subdir must fail closed");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+        let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
+        assert!(
+            leftover.is_empty(),
+            "staging dir must be empty after unreadable-HOME refusal"
+        );
+    }
+}
+
+/// Issue #85 (finding 2): in a linked worktree where `git_dir/index` is copied, the main
+/// checkout's distinct `common_dir/index` must remain protected and a working-tree hard link to it
+/// must be refused.
+#[test]
+fn sandbox_copy_protects_non_selected_common_dir_index_in_linked_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let fake_bwrap = root.join("fake-bwrap");
+    write_fake_bwrap(&fake_bwrap, None);
+
+    let env = clean_host_env(&root);
+    let home_dir = PathBuf::from(env.get("HOME").unwrap());
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let staging_parent = root.join("staging-root");
+    fs::create_dir_all(&staging_parent).unwrap();
+
+    let main_repo = root.join("main-repo");
+    init(&main_repo);
+    commit(&main_repo, &[("a.txt", Some("main\n"))], "init");
+
+    let wt_repo = root.join("linked-wt");
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            wt_repo.to_str().unwrap(),
+        ],
+    );
+    commit(&wt_repo, &[("wt.txt", Some("worktree\n"))], "wt commit");
+
+    let common_index = main_repo.join(".git/index");
+    assert!(common_index.is_file(), "main checkout must have .git/index");
+
+    // Control: the clean linked worktree sets up without error.
+    {
+        let sandbox = Sandbox::setup(
+            SandboxConfig::new(&wt_repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env.clone())
+                .with_staging_parent(&staging_parent),
+        )
+        .expect("clean linked worktree must set up");
+        drop(sandbox);
+    }
+
+    // Attack: hard-link the non-selected `common_dir/index` into the linked worktree.
+    fs::hard_link(&common_index, wt_repo.join("linked-main-index")).unwrap();
+    let err = Sandbox::setup(
+        SandboxConfig::new(&wt_repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(env)
+            .with_staging_parent(&staging_parent),
+    )
+    .expect_err("hard link to non-selected common_dir/index must be refused");
+    assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+    let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
+    assert!(
+        leftover.is_empty(),
+        "staging dir must be empty after linked-worktree index refusal"
+    );
+}
+
+/// Issue #85 (finding 3): `.git/config` must be checked against independently protected paths
+/// (explicit symlinked operator inputs and protected git/HOME directories) before extracting
+/// allowlisted keys from a verified snapshot.
+#[test]
+fn sandbox_copy_refuses_hard_linked_git_config_to_protected_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let fake_bwrap = root.join("fake-bwrap");
+    write_fake_bwrap(&fake_bwrap, None);
+
+    let env = clean_host_env(&root);
+    let home_dir = PathBuf::from(env.get("HOME").unwrap());
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let staging_parent = root.join("staging-root");
+    fs::create_dir_all(&staging_parent).unwrap();
+
+    // Case A: symlinked protected operator input points to a synthetic Git-format file
+    // hard-linked as `.git/config` with an allowlisted key (`extensions.fixture`).
+    {
+        let target_file = root.join("real-operator-config.ini");
+        fs::write(
+            &target_file,
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[extensions]\n\tfixture = OPERATOR_CONFIG_MARKER\n",
+        )
+        .unwrap();
+        let symlinked_input = root.join("operator-input-link.yaml");
+        std::os::unix::fs::symlink(&target_file, &symlinked_input).unwrap();
+
+        let repo = root.join("repo-config-operator-hl");
+        init(&repo);
+        commit(&repo, &[("a.txt", Some("benign\n"))], "init");
+
+        let dot_git_config = repo.join(".git/config");
+        fs::remove_file(&dot_git_config).unwrap();
+        fs::hard_link(&target_file, &dot_git_config).unwrap();
+
+        let err = Sandbox::setup(
+            SandboxConfig::new(&repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env.clone())
+                .with_harness_private_paths([symlinked_input])
+                .with_staging_parent(&staging_parent),
+        )
+        .expect_err(".git/config hard-linked to symlinked protected input must be refused");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+        let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
+        assert!(
+            leftover.is_empty(),
+            "staging dir must be empty after config-source refusal"
+        );
+    }
+
+    // Case B: `.git/config` hard-linked to a file inside `.git/hooks/` (discovered via lazy scan).
+    {
+        let repo = root.join("repo-config-hooks-hl");
+        init(&repo);
+        commit(&repo, &[("a.txt", Some("benign\n"))], "init");
+
+        let hooks_dir = repo.join(".git/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_config = hooks_dir.join("secret-config");
+        fs::write(
+            &hook_config,
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[extensions]\n\tfixture = HOOK_CONFIG_MARKER\n",
+        )
+        .unwrap();
+
+        let dot_git_config = repo.join(".git/config");
+        fs::remove_file(&dot_git_config).unwrap();
+        fs::hard_link(&hook_config, &dot_git_config).unwrap();
+
+        let err = Sandbox::setup(
+            SandboxConfig::new(&repo, NO_CREDENTIALS)
+                .with_bwrap_path(&fake_bwrap)
+                .with_host_env(env)
+                .with_staging_parent(&staging_parent),
+        )
+        .expect_err(".git/config hard-linked to .git/hooks file must be refused");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+        let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().collect();
+        assert!(
+            leftover.is_empty(),
+            "staging dir must be empty after hook-config refusal"
+        );
+    }
+}
