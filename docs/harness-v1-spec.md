@@ -295,7 +295,9 @@ The maintainer decided the first two on 2026-12-12 in #59 and confirmed the thir
 - **The two operator disable sets merge as a union.** `allow-bash: "false"` writes `plugins.tools.disable: [shell]` into the Action-input file. The shell stays off when the operator file has its own `plugins.tools.disable` list. Only `disable` merges this way. For `enable`, `require`, `plugins.load` and `plugins.filters.order`, the operator file's list wins over the inputs' list, as any other key does.
 - **A disable of a required plugin is an error.** It does not leave the plugin on in silence. The error names the key path, the file and the layer. FF-0003-7 checks a disable of `budget` and of `schema` from the Action inputs, the operator file and repo config.
 
-FF-0003-7 reads the binary's own registry. Each registered plugin with a `plugins` block is one row, so a new plugin joins the matrix when it joins the registry. Providers are not rows: a run picks its provider by id. A run with a sink turned off finishes with exit 0 and writes no file.
+FF-0003-7 reads the binary's own registry. Each registered plugin with a `plugins` block is one row, so a new plugin joins the matrix when it joins the registry. Providers, catalogs and profiles have no `plugins.<kind>` block in `review.yaml` and are exempt from the `plugins.<kind>.disable` matrix: a run picks its provider from `providers` and the model chain, loads catalogs as built-ins or through `plugins.load`, and selects its review profile from `--route <file>` and `--bundle-dir <path>` (or `plugins.load`). A run with a sink turned off finishes with exit 0 and writes no file.
+
+The binary takes the Action's route JSON through `--route <file>` (reading `primary_workflow`, `door`, `model_tier` and `skip`, and ignoring unrelated fields) and the Action's bundled `workflows/`, `agents/` and `skills/` root through `--bundle-dir <path>`. Skills come from the profile that `primary_workflow` names plus `merge-risk`, never from `route.skills`. When `skip` is `true`, the binary exits 0 without calling a model or writing a review result.
 
 ### Repo layout
 

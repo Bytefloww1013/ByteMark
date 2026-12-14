@@ -1,4 +1,5 @@
 ---
+api: 1
 name: docs-drift-review
 description: Catch documentation drift on a PR when code or docs change, using a precomputed docs manifest, word-for-word quote verification, and an independent refuter pass.
 ---

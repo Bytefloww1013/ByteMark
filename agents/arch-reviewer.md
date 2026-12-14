@@ -1,4 +1,5 @@
 ---
+api: 1
 description: Architecture and one-way-door PR reviewer specializing in structural erosion, contract evolution, boundary discipline, and Blast Radius proofs.
 mode: primary
 tools:

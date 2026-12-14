@@ -1,4 +1,5 @@
 {
+  "api": 1,
   "name": "refactor",
   "priority": 50,
   "labels": ["refactor", "cleanup", "tech-debt"],

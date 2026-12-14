@@ -219,6 +219,463 @@ fn ff_0003_5_the_binary_reviews_under_the_base_config() {
         !run.out.join("result.json").exists(),
         "the run wrote a result"
     );
+
+    // FF-0003-5 profile and prompt extension (66.R12, 66.D10): a PR-head edit to a repo profile
+    // or prompt file does not apply under either `base` (default) or `repo-config-source: head`.
+    let prof_dir = tempfile::tempdir().unwrap();
+    let prof_root = fs::canonicalize(prof_dir.path()).unwrap();
+    let prof_repo = prof_root.join("prof-repo");
+    git_fixture::init(&prof_repo);
+    let base_sha = git_fixture::commit(
+        &prof_repo,
+        &[
+            (
+                "review.yaml",
+                Some(
+                    "version: 1\nmodels: {retry: {resends-per-request: 1}}\nplugins:\n  load:\n    - profile: profiles/custom.json\n",
+                ),
+            ),
+            (
+                "profiles/custom.json",
+                Some(
+                    r#"{"api": 1, "name": "default", "prompt": "prompts/reviewer.md", "focus": "BASE-PROFILE-FOCUS", "skills": ["correctness-review"]}"#,
+                ),
+            ),
+            (
+                "prompts/reviewer.md",
+                Some("---\napi: 1\n---\nBASE-PROMPT-INSTRUCTIONS\n"),
+            ),
+        ],
+        "base profile and prompt",
+    );
+    let head_sha = git_fixture::commit(
+        &prof_repo,
+        &[
+            (
+                "review.yaml",
+                Some(
+                    "version: 1\nmodels: {retry: {resends-per-request: 0}}\nplugins:\n  load:\n    - profile: profiles/custom.json\n",
+                ),
+            ),
+            (
+                "profiles/custom.json",
+                Some(
+                    r#"{"api": 1, "name": "default", "prompt": "prompts/reviewer.md", "focus": "HEAD-PROFILE-FOCUS", "skills": ["correctness-review"]}"#,
+                ),
+            ),
+            (
+                "prompts/reviewer.md",
+                Some("---\napi: 1\n---\nHEAD-PROMPT-INSTRUCTIONS\n"),
+            ),
+        ],
+        "head edits profile and prompt",
+    );
+    let head_only_sha = git_fixture::commit(
+        &prof_repo,
+        &[
+            (
+                "review.yaml",
+                Some("version: 1\nplugins:\n  load:\n    - profile: profiles/head-only.json\n"),
+            ),
+            (
+                "profiles/head-only.json",
+                Some(r#"{"api": 1, "name": "default", "focus": "HEAD-ONLY-PROFILE"}"#),
+            ),
+        ],
+        "head-only profile",
+    );
+
+    let bundle_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    let route_file = prof_root.join("route.json");
+    fs::write(
+        &route_file,
+        r#"{"skip":false,"primary_workflow":"default","door":"two-way-door","model_tier":"default"}"#,
+    )
+    .unwrap();
+    let answer_file = prof_root.join("answer.md");
+    fs::write(&answer_file, ANSWER).unwrap();
+    let head_op_file = prof_root.join("head-op.yaml");
+    fs::write(&head_op_file, HEAD_MODE).unwrap();
+
+    for (label, op_file, expected_resends) in [
+        ("profile-base", None, "models.retry.resends-per-request: 1"),
+        (
+            "profile-head",
+            Some(&head_op_file),
+            "models.retry.resends-per-request: 0",
+        ),
+    ] {
+        let case_dir = prof_root.join(label);
+        fs::create_dir_all(&case_dir).unwrap();
+        let reqs_file = case_dir.join("requests.jsonl");
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--out-dir")
+            .arg(case_dir.join("out"))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer_file)
+            .arg("--fake-requests")
+            .arg(&reqs_file)
+            .arg("--route")
+            .arg(&route_file)
+            .arg("--bundle-dir")
+            .arg(&bundle_dir)
+            .arg("--repo")
+            .arg(&prof_repo)
+            .args([
+                "--base",
+                &base_sha,
+                "--head",
+                &head_sha,
+                "--repo-config",
+                "review.yaml",
+            ])
+            .args(TRUSTED);
+        if let Some(op) = op_file {
+            cmd.arg("--operator-config").arg(op);
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{label}: {stderr}");
+        assert!(stderr.contains(expected_resends), "{label}: {stderr}");
+
+        let reqs: Vec<Value> = fs::read_to_string(&reqs_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(reqs.len(), 1, "{label}");
+        let sys = reqs[0]["system_prompt"].as_str().unwrap();
+        let prompt = reqs[0]["prompt"].as_str().unwrap();
+        assert!(sys.contains("BASE-PROMPT-INSTRUCTIONS"), "{label}: {sys}");
+        assert!(!sys.contains("HEAD-PROMPT-INSTRUCTIONS"), "{label}: {sys}");
+        assert!(prompt.contains("BASE-PROFILE-FOCUS"), "{label}: {prompt}");
+        assert!(!prompt.contains("HEAD-PROFILE-FOCUS"), "{label}: {prompt}");
+    }
+
+    // Under `repo-config-source: head`, referencing a profile file that exists only in the PR head
+    // fails with exit 2 and writes no result.
+    let head_only_out = prof_root.join("head-only-out");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&head_only_out)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--operator-config")
+        .arg(&head_op_file)
+        .arg("--route")
+        .arg(&route_file)
+        .arg("--bundle-dir")
+        .arg(&bundle_dir)
+        .arg("--repo")
+        .arg(&prof_repo)
+        .args([
+            "--base",
+            &base_sha,
+            "--head",
+            &head_only_sha,
+            "--repo-config",
+            "review.yaml",
+        ])
+        .args(TRUSTED)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("was not found in the base commit"),
+        "{stderr}"
+    );
+    assert!(!head_only_out.join("result.json").exists());
+
+    // FF-0003-5 bundle-dir overlap extension: when `--bundle-dir` resolves inside the reviewed
+    // `--repo` checkout, PR-head and working-tree edits to bundled reviewers do not apply; the
+    // pinned base commit supplies the bundle.
+    let self_bundle_repo = prof_root.join("self-bundle-repo");
+    git_fixture::init(&self_bundle_repo);
+    let self_base = git_fixture::commit(
+        &self_bundle_repo,
+        &[
+            (
+                "workflows/default.json",
+                Some(
+                    r#"{"api": 1, "name": "default", "agent": "general-reviewer", "model_tier": "default", "skills": ["correctness-review"]}"#,
+                ),
+            ),
+            (
+                "agents/general-reviewer.md",
+                Some("---\napi: 1\n---\nBASE-BUNDLE-REVIEWER\n"),
+            ),
+            (
+                "skills/correctness-review/SKILL.md",
+                Some("---\napi: 1\nname: correctness-review\n---\nCorrectness.\n"),
+            ),
+            (
+                "skills/merge-risk/SKILL.md",
+                Some("---\napi: 1\nname: merge-risk\n---\nMerge risk.\n"),
+            ),
+        ],
+        "base bundle",
+    );
+    let self_head = git_fixture::commit(
+        &self_bundle_repo,
+        &[(
+            "agents/general-reviewer.md",
+            Some("---\napi: 1\n---\nHEAD-BUNDLE-MARKER\n"),
+        )],
+        "head edits bundled reviewer",
+    );
+    let self_reqs = prof_root.join("self-bundle-requests.jsonl");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(prof_root.join("self-bundle-out"))
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--fake-requests")
+        .arg(&self_reqs)
+        .arg("--route")
+        .arg(&route_file)
+        .arg("--bundle-dir")
+        .arg(&self_bundle_repo)
+        .arg("--repo")
+        .arg(&self_bundle_repo)
+        .args(["--base", &self_base, "--head", &self_head])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "self-bundle: {stderr}");
+    let reqs: Vec<Value> = fs::read_to_string(&self_reqs)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(reqs.len(), 1);
+    let sys = reqs[0]["system_prompt"].as_str().unwrap();
+    assert!(sys.contains("BASE-BUNDLE-REVIEWER"), "{sys}");
+    assert!(!sys.contains("HEAD-BUNDLE-MARKER"), "{sys}");
+
+    // Nested checkout-relative `--bundle-dir`: deleting the directory in head or replacing it
+    // with a symlink to an external alternate bundle still loads the pinned base copy, and
+    // ambiguous `..` paths inside the checkout are refused cleanly.
+    let nested_repo = prof_root.join("nested-bundle-repo");
+    git_fixture::init(&nested_repo);
+    let nested_base = git_fixture::commit(
+        &nested_repo,
+        &[
+            (
+                "bundle/workflows/default.json",
+                Some(
+                    r#"{"api": 1, "name": "default", "agent": "general-reviewer", "model_tier": "default", "skills": ["correctness-review"]}"#,
+                ),
+            ),
+            (
+                "bundle/agents/general-reviewer.md",
+                Some("---\napi: 1\n---\nNESTED-BASE-REVIEWER\n"),
+            ),
+            (
+                "bundle/skills/correctness-review/SKILL.md",
+                Some("---\napi: 1\nname: correctness-review\n---\nCorrectness.\n"),
+            ),
+            (
+                "bundle/skills/merge-risk/SKILL.md",
+                Some("---\napi: 1\nname: merge-risk\n---\nMerge risk.\n"),
+            ),
+        ],
+        "nested base bundle",
+    );
+    let nested_deleted_head = git_fixture::commit(
+        &nested_repo,
+        &[
+            ("bundle/workflows/default.json", None),
+            ("bundle/agents/general-reviewer.md", None),
+            ("bundle/skills/correctness-review/SKILL.md", None),
+            ("bundle/skills/merge-risk/SKILL.md", None),
+            ("README.md", Some("deleted bundle in head\n")),
+        ],
+        "delete nested bundle in head",
+    );
+    let nested_bundle_path = nested_repo.join("bundle");
+    if nested_bundle_path.exists() {
+        fs::remove_dir_all(&nested_bundle_path).unwrap();
+    }
+    assert!(!nested_bundle_path.exists());
+    let del_reqs = prof_root.join("nested-deleted-requests.jsonl");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(prof_root.join("nested-deleted-out"))
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--fake-requests")
+        .arg(&del_reqs)
+        .arg("--route")
+        .arg(&route_file)
+        .arg("--bundle-dir")
+        .arg(&nested_bundle_path)
+        .arg("--repo")
+        .arg(&nested_repo)
+        .args(["--base", &nested_base, "--head", &nested_deleted_head])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "nested-deleted: {stderr}");
+    let reqs: Vec<Value> = fs::read_to_string(&del_reqs)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0]["system_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("NESTED-BASE-REVIEWER")
+    );
+
+    #[cfg(unix)]
+    {
+        let alt_bundle = prof_root.join("alternate-bundle");
+        fs::create_dir_all(alt_bundle.join("workflows")).unwrap();
+        fs::create_dir_all(alt_bundle.join("agents")).unwrap();
+        fs::create_dir_all(alt_bundle.join("skills/correctness-review")).unwrap();
+        fs::create_dir_all(alt_bundle.join("skills/merge-risk")).unwrap();
+        fs::write(
+            alt_bundle.join("workflows/default.json"),
+            r#"{"api": 1, "name": "default", "agent": "general-reviewer", "model_tier": "default", "skills": ["correctness-review"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            alt_bundle.join("agents/general-reviewer.md"),
+            "---\napi: 1\n---\nALTERNATE-EXTERNAL-REVIEWER\n",
+        )
+        .unwrap();
+        fs::write(
+            alt_bundle.join("skills/correctness-review/SKILL.md"),
+            "---\napi: 1\nname: correctness-review\n---\nCorrectness.\n",
+        )
+        .unwrap();
+        fs::write(
+            alt_bundle.join("skills/merge-risk/SKILL.md"),
+            "---\napi: 1\nname: merge-risk\n---\nMerge risk.\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&alt_bundle, &nested_bundle_path).unwrap();
+
+        let sym_reqs = prof_root.join("nested-symlink-requests.jsonl");
+        let out = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(prof_root.join("nested-symlink-out"))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer_file)
+            .arg("--fake-requests")
+            .arg(&sym_reqs)
+            .arg("--route")
+            .arg(&route_file)
+            .arg("--bundle-dir")
+            .arg(&nested_bundle_path)
+            .arg("--repo")
+            .arg(&nested_repo)
+            .args(["--base", &nested_base, "--head", &nested_deleted_head])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "nested-symlink: {stderr}");
+        let reqs: Vec<Value> = fs::read_to_string(&sym_reqs)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let sys = reqs[0]["system_prompt"].as_str().unwrap();
+        assert!(sys.contains("NESTED-BASE-REVIEWER"), "{sys}");
+        assert!(!sys.contains("ALTERNATE-EXTERNAL-REVIEWER"), "{sys}");
+
+        // Ambiguous `..` traversal out of the checkout is refused instead of falling through.
+        let out = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(prof_root.join("nested-dotdot-out"))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer_file)
+            .arg("--route")
+            .arg(&route_file)
+            .arg("--bundle-dir")
+            .arg(nested_repo.join("bundle/../alternate-bundle"))
+            .arg("--repo")
+            .arg(&nested_repo)
+            .args(["--base", &nested_base, "--head", &nested_deleted_head])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+
+        // An external symlink alias pointing at `repo/bundle` stays bound to the pinned base
+        // commit even when head replaced `repo/bundle` with a symlink to `alternate-bundle`.
+        let external_alias = prof_root.join("external-bundle-alias");
+        std::os::unix::fs::symlink(&nested_bundle_path, &external_alias).unwrap();
+        let alias_reqs = prof_root.join("external-alias-requests.jsonl");
+        let out = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(prof_root.join("external-alias-out"))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer_file)
+            .arg("--fake-requests")
+            .arg(&alias_reqs)
+            .arg("--route")
+            .arg(&route_file)
+            .arg("--bundle-dir")
+            .arg(&external_alias)
+            .arg("--repo")
+            .arg(&nested_repo)
+            .args(["--base", &nested_base, "--head", &nested_deleted_head])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "external-alias: {stderr}");
+        let reqs: Vec<Value> = fs::read_to_string(&alias_reqs)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let sys = reqs[0]["system_prompt"].as_str().unwrap();
+        assert!(sys.contains("NESTED-BASE-REVIEWER"), "{sys}");
+        assert!(!sys.contains("ALTERNATE-EXTERNAL-REVIEWER"), "{sys}");
+    }
+
+    // Symlink escaping a separate `--bundle-dir` fails cleanly with exit 2.
+    #[cfg(unix)]
+    {
+        let sep_bundle = prof_root.join("sep-bundle");
+        fs::create_dir_all(sep_bundle.join("workflows")).unwrap();
+        fs::create_dir_all(sep_bundle.join("agents")).unwrap();
+        fs::create_dir_all(sep_bundle.join("skills/merge-risk")).unwrap();
+        fs::write(
+            sep_bundle.join("workflows/default.json"),
+            r#"{"api": 1, "name": "default", "agent": "general-reviewer", "model_tier": "default", "skills": []}"#,
+        )
+        .unwrap();
+        fs::write(
+            sep_bundle.join("skills/merge-risk/SKILL.md"),
+            "---\napi: 1\nname: merge-risk\n---\nMerge risk.\n",
+        )
+        .unwrap();
+        let outside = prof_root.join("outside-reviewer.md");
+        fs::write(&outside, "---\napi: 1\n---\nOUTSIDE-MARKER\n").unwrap();
+        std::os::unix::fs::symlink(&outside, sep_bundle.join("agents/general-reviewer.md"))
+            .unwrap();
+        let out = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(prof_root.join("symlink-bundle-out"))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer_file)
+            .arg("--route")
+            .arg(&route_file)
+            .arg("--bundle-dir")
+            .arg(&sep_bundle)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("symlink"), "{stderr}");
+    }
 }
 
 #[test]

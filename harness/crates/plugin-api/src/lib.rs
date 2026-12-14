@@ -1,12 +1,11 @@
 //! The contract between the review kernel and its plugins.
 //!
-//! Every plugin implements [`Plugin`] and one of the review traits. This crate holds the
-//! `Provider`, `Catalog`, `Tool`, `ContextPack`, `Guard`, `FindingFilter`, `Sink` and `Observer`
-//! traits, the handle traits ([`HttpTransport`], [`RepoFiles`], [`RepoHistory`],
-//! [`GitHubPrReader`] and [`SandboxExec`]), and the run-event types beside `Observer`. The last
-//! trait arrives with its first plugin, under the same shape rules: dyn compatible, a
-//! [`BoxFuture`] for async work, a context argument that never holds a token value, and
-//! `#[non_exhaustive]` on every public type.
+//! Every plugin implements [`Plugin`] and one of the review traits. This crate holds all nine
+//! traits (`Provider`, `Catalog`, `Tool`, `ContextPack`, `Profile`, `Guard`, `FindingFilter`,
+//! `Sink` and `Observer`), the handle traits ([`HttpTransport`], [`RepoFiles`], [`RepoHistory`],
+//! [`GitHubPrReader`] and [`SandboxExec`]), and the run-event types beside `Observer`. Every trait
+//! is dyn compatible, uses [`BoxFuture`] for async work, takes context arguments that never hold a
+//! token value, and marks every public type `#[non_exhaustive]`.
 
 use std::fmt;
 use std::future::Future;
@@ -422,6 +421,11 @@ impl Skill {
             text: text.into(),
         }
     }
+
+    pub fn with_sha(mut self, sha: impl Into<String>) -> Self {
+        self.sha = Some(sha.into());
+        self
+    }
 }
 
 /// One completed assistant-and-tool exchange in the current model pass.
@@ -488,13 +492,191 @@ impl ToolDefinition {
     }
 }
 
+/// The reversibility classification chosen by the ByteMark Action's routing step.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Door {
+    OneWayDoor,
+    TwoWayDoor,
+    #[default]
+    Unspecified,
+}
+
+impl Door {
+    /// The canonical kebab-case door name as written by `bytemark/route.py`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Door::OneWayDoor => "one-way-door",
+            Door::TwoWayDoor => "two-way-door",
+            Door::Unspecified => "unspecified",
+        }
+    }
+
+    /// Parses one of `one-way-door`, `two-way-door`, or `unspecified`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "one-way-door" => Some(Door::OneWayDoor),
+            "two-way-door" => Some(Door::TwoWayDoor),
+            "unspecified" => Some(Door::Unspecified),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Door {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The route fields that the harness consumes from the Action's route JSON file.
+///
+/// Unrelated fields from `bytemark/route.py` are ignored, and skills come from the profile
+/// named by `primary_workflow` plus `merge-risk`, never from PR-head route overrides.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteInput {
+    pub primary_workflow: String,
+    pub door: Door,
+    pub model_tier: String,
+    pub skip: bool,
+}
+
+impl RouteInput {
+    pub fn new(
+        primary_workflow: impl Into<String>,
+        door: Door,
+        model_tier: impl Into<String>,
+    ) -> Self {
+        RouteInput {
+            primary_workflow: primary_workflow.into(),
+            door,
+            model_tier: model_tier.into(),
+            skip: false,
+        }
+    }
+
+    pub fn with_skip(mut self, skip: bool) -> Self {
+        self.skip = skip;
+        self
+    }
+}
+
+/// Optional per-pass budget bounds requested by a [`Profile`]. The kernel may tighten a run's
+/// limits using these bounds, never widen them.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassBudget {
+    pub max_turns: Option<u32>,
+    pub run_time: Option<Duration>,
+    pub token_limit: Option<u64>,
+}
+
+impl PassBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_max_turns(mut self, max_turns: u32) -> Self {
+        self.max_turns = Some(max_turns);
+        self
+    }
+
+    pub fn with_run_time(mut self, run_time: Duration) -> Self {
+        self.run_time = Some(run_time);
+        self
+    }
+
+    pub fn with_token_limit(mut self, token_limit: u64) -> Self {
+        self.token_limit = Some(token_limit);
+        self
+    }
+}
+
+/// One review pass produced by a [`Profile`] plugin.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewPass {
+    /// The profile name (for example `architecture`, `default`, or `docs`).
+    pub profile: String,
+    /// Reviewer instructions delivered as the pass's system prompt.
+    pub system_prompt: String,
+    /// Pass framing, door guidance, workflow focus, and result-block instructions.
+    pub prompt: String,
+    /// Active skills loaded for this pass.
+    pub skills: Vec<Skill>,
+    /// When `Some`, only tools whose manifest id appears in this list may run during the pass.
+    /// When `None`, every active registered tool is allowed unless listed in `tool_denylist`.
+    pub tool_allowlist: Option<Vec<String>>,
+    /// Tools explicitly denied by the active review profile or reviewer (for example `read: false`).
+    pub tool_denylist: Vec<String>,
+    /// Optional per-pass budget bounds.
+    pub budget: PassBudget,
+    /// Model tier selected for this pass (for example `critical`, `default`, or `light`).
+    pub model_tier: String,
+    /// Door classification applied to this pass.
+    pub door: Door,
+}
+
+impl ReviewPass {
+    pub fn new(
+        profile: impl Into<String>,
+        system_prompt: impl Into<String>,
+        prompt: impl Into<String>,
+        model_tier: impl Into<String>,
+        door: Door,
+    ) -> Self {
+        ReviewPass {
+            profile: profile.into(),
+            system_prompt: system_prompt.into(),
+            prompt: prompt.into(),
+            skills: Vec::new(),
+            tool_allowlist: None,
+            tool_denylist: Vec::new(),
+            budget: PassBudget::default(),
+            model_tier: model_tier.into(),
+            door,
+        }
+    }
+
+    pub fn with_skills(mut self, skills: Vec<Skill>) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    pub fn with_tool_allowlist(mut self, tools: Vec<String>) -> Self {
+        self.tool_allowlist = Some(tools);
+        self
+    }
+
+    pub fn with_tool_denylist(mut self, tools: Vec<String>) -> Self {
+        self.tool_denylist = tools;
+        self
+    }
+
+    pub fn with_budget(mut self, budget: PassBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Converts this pass into the initial [`Request`] sent to the review loop.
+    pub fn to_request(&self) -> Request {
+        let mut req = Request::new(self.prompt.clone()).with_skills(self.skills.clone());
+        if !self.system_prompt.is_empty() {
+            req = req.with_system_prompt(self.system_prompt.clone());
+        }
+        req
+    }
+}
+
 /// The request that the loop sends to a provider.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub prompt: String,
-    /// Optional system instructions sent separately from the user prompt when the wire format
-    /// supports them.
+    /// Optional reviewer system instructions supplied by the active [`Profile`] and sent
+    /// separately from the user prompt when the wire format supports them.
     pub system_prompt: Option<String>,
     pub skills: Vec<Skill>,
     /// Tool definitions available to the model for this pass.
@@ -2141,6 +2323,14 @@ pub trait ContextPack: Plugin {
     -> BoxFuture<'a, Result<String, PluginError>>;
 }
 
+/// Builds one review pass from declarative profile, reviewer, and skill data.
+///
+/// Sync and performs no I/O during [`Profile::pass`]: the kernel reads repository files from the
+/// pinned base commit and supplies their text at construction.
+pub trait Profile: Plugin {
+    fn pass(&self, route: &RouteInput) -> Result<ReviewPass, PluginError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2167,6 +2357,7 @@ mod tests {
         fn repo_history(_: Option<Arc<dyn RepoHistory>>) {}
         fn github_pr(_: Option<Arc<dyn GitHubPrReader>>) {}
         fn catalog(_: Option<Box<dyn Catalog>>) {}
+        fn profile(_: Option<Box<dyn Profile>>) {}
         fn guard(_: Option<Box<dyn Guard>>) {}
         fn filter(_: Option<Box<dyn FindingFilter>>) {}
         fn sink(_: Option<Box<dyn Sink>>) {}
@@ -2179,6 +2370,7 @@ mod tests {
         repo_history(None);
         github_pr(None);
         catalog(None);
+        profile(None);
         guard(None);
         filter(None);
         sink(None);

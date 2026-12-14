@@ -267,6 +267,7 @@ mod tests {
             assert_eq!(builds, subscribers.len());
             let mut usage = UsageTotals::default();
             let output_bounds = std::collections::BTreeMap::new();
+            let tool_denylist = std::collections::BTreeSet::new();
             let mut dropped = std::collections::BTreeMap::new();
             let mut attempts = Vec::new();
             let mut requests = 0u64;
@@ -281,6 +282,8 @@ mod tests {
                 filters: &[],
                 provider: "fake",
                 tools: &[],
+                tool_allowlist: None,
+                tool_denylist: &tool_denylist,
                 output_bounds: &output_bounds,
                 repo: None,
                 history: None,

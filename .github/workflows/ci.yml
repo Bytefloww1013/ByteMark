@@ -148,8 +148,17 @@ jobs:
         if: steps.selector.outputs.run == 'true'
         run: cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locked
 
-      # The two named runs below repeat tests that the step above already ran, so each check has a
+      # The named runs below repeat tests that the step above already ran, so each check has a
       # step of its own. Each fails if its test is renamed away and nothing runs.
+      - name: Load every bundled review profile, reviewer and skill (FF-0002-6)
+        if: steps.selector.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --test route -- --exact ff_0002_6_loads_every_bundled_profile_reviewer_and_skill \
+            | tee "$RUNNER_TEMP/ff-0002-6.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0002-6.txt") == *"test result: ok. 1 passed"* ]]
+
       - name: Turn off each registered plugin in turn (FF-0003-7)
         if: steps.selector.outputs.run == 'true'
         run: |

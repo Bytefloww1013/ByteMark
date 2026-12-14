@@ -595,28 +595,64 @@ fn review_with_config_os(files: &[(&str, &str, &str)], env: &[(&str, &OsStr)]) -
 #[test]
 fn a_run_prints_the_merged_config_with_the_source_of_each_value() {
     let secret = "sentinel-credential-value";
-    let run = review_with_config(
+    let dir = scratch();
+    let out = dir.join("out");
+    let answer = dir.join("answer.md");
+    fs::write(&answer, with_block(GOOD_BLOCK)).unwrap();
+    let inputs = dir.join("inputs.yaml");
+    fs::write(
+        &inputs,
+        "version: 1\nplugins:\n  tools:\n    disable: [shell]\n",
+    )
+    .unwrap();
+    let operator = dir.join("operator.yaml");
+    fs::write(
+        &operator,
+        "version: 1\nplugins:\n  tools:\n    disable: [jq]\nproviders:\n  - id: opencode\n    origin: https://opencode.ai/inference\n    credential-env: BYTEMARK_TEST_CREDENTIAL\n",
+    )
+    .unwrap();
+    let repo_dir = dir.join("repo");
+    git_fixture::init(&repo_dir);
+    let skill_path = format!("skills/{secret}.md");
+    let repo_yaml = format!(
+        "version: 1\nplugins:\n  load:\n    - skill: \"{skill_path}\"\nsettings:\n  budget:\n    run-time: 10m\n"
+    );
+    git_fixture::commit(
+        &repo_dir,
         &[
+            ("repo.yaml", Some(&repo_yaml)),
             (
-                "--action-inputs",
-                "inputs.yaml",
-                "version: 1\nplugins:\n  tools:\n    disable: [shell]\n",
-            ),
-            (
-                "--operator-config",
-                "operator.yaml",
-                "version: 1\nplugins:\n  tools:\n    disable: [jq]\nproviders:\n  - id: opencode\n    origin: https://opencode.ai/inference\n    credential-env: BYTEMARK_TEST_CREDENTIAL\n",
-            ),
-            (
-                "--repo-config",
-                "repo.yaml",
-                &format!(
-                    "version: 1\nplugins:\n  load:\n    - rules: \"rules/{secret}.yml\"\nsettings:\n  budget:\n    run-time: 10m\n"
-                ),
+                &skill_path,
+                Some("---\napi: 1\nname: test-skill\n---\nSkill instructions.\n"),
             ),
         ],
-        &[("BYTEMARK_TEST_CREDENTIAL", secret)],
+        "repo config and skill",
     );
+    let run = Run {
+        out_dir: out,
+        output: Command::new(BIN)
+            .arg("--out-dir")
+            .arg(dir.join("out"))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer)
+            .arg("--action-inputs")
+            .arg(&inputs)
+            .arg("--operator-config")
+            .arg(&operator)
+            .arg("--repo")
+            .arg(&repo_dir)
+            .args([
+                "--base",
+                "HEAD",
+                "--head",
+                "HEAD",
+                "--repo-config",
+                "repo.yaml",
+            ])
+            .env("BYTEMARK_TEST_CREDENTIAL", secret)
+            .output()
+            .unwrap(),
+    };
     let stderr = run.stderr();
     assert_eq!(run.code(), Some(0), "{stderr}");
     assert!(
@@ -637,7 +673,7 @@ fn a_run_prints_the_merged_config_with_the_source_of_each_value() {
             "repo.yaml (repo layer)",
         ),
         (
-            "plugins.load.rules: rules/[REDACTED].yml  # ",
+            "plugins.load.skill: skills/[REDACTED].md  # ",
             "repo.yaml (repo layer)",
         ),
         (
@@ -801,14 +837,52 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
             2,
         ),
     ] {
-        let run = review_with_config(
+        let dir = scratch();
+        let out = dir.join("out");
+        let answer = dir.join("answer.md");
+        fs::write(&answer, with_block(GOOD_BLOCK)).unwrap();
+        let inputs_path = dir.join("inputs.yaml");
+        fs::write(&inputs_path, inputs).unwrap();
+        let op_path = dir.join(&op_name);
+        fs::write(&op_path, operator).unwrap();
+        let repo_dir = dir.join("repo");
+        git_fixture::init(&repo_dir);
+        git_fixture::commit(
+            &repo_dir,
             &[
-                ("--action-inputs", "inputs.yaml", inputs),
-                ("--operator-config", &op_name, operator),
-                ("--repo-config", &repo_name, &repo),
+                (&repo_name, Some(&repo)),
+                (
+                    "dummy-token-59.md",
+                    Some("---\napi: 1\nname: custom\n---\nBody.\n"),
+                ),
             ],
-            &[("BYTEMARK_TEST_BINDING", secret)],
+            "repo config",
         );
+        let run = Run {
+            out_dir: out,
+            output: Command::new(BIN)
+                .arg("--out-dir")
+                .arg(dir.join("out"))
+                .args(["--provider", "fake", "--fake-answer"])
+                .arg(&answer)
+                .arg("--action-inputs")
+                .arg(&inputs_path)
+                .arg("--operator-config")
+                .arg(&op_path)
+                .arg("--repo")
+                .arg(&repo_dir)
+                .args([
+                    "--base",
+                    "HEAD",
+                    "--head",
+                    "HEAD",
+                    "--repo-config",
+                    &repo_name,
+                ])
+                .env("BYTEMARK_TEST_BINDING", secret)
+                .output()
+                .unwrap(),
+        };
         assert_eq!(run.code(), Some(code), "{}", run.stderr());
         assert_eq!(lines_with(&run, secret), Vec::<String>::new(), "{repo}");
         assert!(

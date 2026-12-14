@@ -1,4 +1,5 @@
 ---
+api: 1
 name: architecture-review
 description: Check a PR for architecture erosion, boundary bypasses, contract breaks, ADR violations, scope drift, and one-way-door reversibility risks using precomputed scan results and hunk confirmation.
 ---

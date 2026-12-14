@@ -1,4 +1,5 @@
 ---
+api: 1
 description: Default fallback PR reviewer checking correctness, regressions, CI/config safety, and lightweight Blast Radius triage.
 mode: primary
 tools:

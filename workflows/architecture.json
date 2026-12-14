@@ -1,4 +1,5 @@
 {
+  "api": 1,
   "name": "architecture",
   "priority": 100,
   "labels": ["architecture", "arch", "breaking-change", "migration", "one-way-door"],

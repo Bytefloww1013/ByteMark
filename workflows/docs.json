@@ -1,4 +1,5 @@
 {
+  "api": 1,
   "name": "docs",
   "priority": 20,
   "labels": ["docs", "documentation"],

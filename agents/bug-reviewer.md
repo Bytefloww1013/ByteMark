@@ -1,4 +1,5 @@
 ---
+api: 1
 description: Bug-fix PR reviewer focused on software design principles, root-cause fixes, likely bug hotspots in the diff, and Blast Radius spillover.
 mode: primary
 tools:

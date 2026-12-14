@@ -34,6 +34,9 @@ plugin-git-blame.workspace = true
 plugin-github-pr.workspace = true
 plugin-pr-context.workspace = true
 plugin-shell.workspace = true
+plugin-markdown.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -73,4 +76,8 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "chains"
+required-features = ["test-provider"]
+
+[[test]]
+name = "route"
 required-features = ["test-provider"]

@@ -1,4 +1,5 @@
 ---
+api: 1
 description: Feature PR reviewer checking linked-issue coverage, boundary and API design, behavioral tests, Blast Radius, and doc drift.
 mode: primary
 tools:

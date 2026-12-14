@@ -1,4 +1,5 @@
 ---
+api: 1
 name: correctness-review
 description: Default fallback PR review checking correctness, edge cases, regressions, security hygiene, and verification for unlabeled or chore/CI/test PRs.
 ---
