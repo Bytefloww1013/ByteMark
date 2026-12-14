@@ -625,11 +625,20 @@ def setup_shell(
     *,
     allow_bash: bool,
     allow_unsandboxed: bool,
+    engine: str = "opencode",
     run: Runner = subprocess.run,
     bwrap: str | None = None,
     python: str = sys.executable,
 ) -> tuple[str, str]:
     """Decide the shell mode for prepare, build and probe the sandbox when needed; return (mode, wrapper)."""
+    if engine == "harness":
+        # The harness always sandboxes its own shell tool and ignores allow-unsandboxed-bash.
+        # Provision bubblewrap whenever allow-bash is true, even if allow-unsandboxed-bash was set.
+        if allow_bash:
+            provision(env, run)
+            return MODE_SANDBOX, ""
+        return MODE_DENY, ""
+
     paths = SandboxPaths.under(isolated_home)
 
     def sandbox_ready() -> tuple[bool, str]:

@@ -22,6 +22,8 @@ LOG_FILENAME_PATTERNS: tuple[str, ...] = (
     "attempts.jsonl",
     "validate-*.err",
     "result.json",
+    "attempt-summary.md",
+    "harness.err",
 )
 GITHUB_TOKEN_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+)")
 ARTIFACT_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")

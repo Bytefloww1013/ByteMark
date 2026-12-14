@@ -139,6 +139,34 @@ Pass additional options directly under `with:` in your workflow (see [action.yml
 - `scan-timeout-seconds`: maximum seconds allowed for each bundled skill scan (default `"120"`).
 - `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `workflow`, `agent`, `model`, `bot-name`, `bot-avatar-url`, and `post-inline-comments`.
 
+## Review engines (`opencode` and `harness`)
+
+Use the `engine` input to choose which review engine runs:
+
+- `opencode` (default): installs and runs OpenCode as before.
+- `harness` (opt-in): downloads the pinned `bytemark-review` binary named in `bytemark/harness-pin.json` from its exact `harness-vX.Y.Z` GitHub Release, verifies its SHA-256 digest before executing it, normalizes its result through the shared Merge Risk normalizer, and posts with the same review poster. The Action never builds the harness from source.
+
+```yaml
+- uses: Bytefloww1013/ByteMark@v2
+  with:
+    engine: harness
+```
+
+### Platform support and fail-closed verification
+
+- **Supported targets:** Linux x64 (`linux-x64`) and Linux arm64 (`linux-arm64`).
+- **Unsupported platforms:** On any other runner OS or architecture (for example macOS or Windows), the job fails immediately with an error naming the platform and pointing to `engine: opencode`.
+- **No silent fallback:** A SHA-256 mismatch, an unpinned or empty digest, or a missing release or asset fails the job immediately without executing the binary and without falling back to OpenCode. A failed harness run writes no result and posts no review.
+- **Base-commit routing:** Under `engine: harness`, ByteMark reads `.github/bytemark.json` (or `repo-config-path`) from the pull request's base commit so routing and the harness evaluate the same commit.
+- **Sandbox provisioning:** When `allow-bash` is `"true"`, ByteMark provisions `bubblewrap` before starting the harness binary even if `allow-unsandboxed-bash` is `"true"`.
+
+### Per-engine input warnings
+
+Shared inputs (including `allow-bash`, `upload-logs`, `log-retention-days`, `log-artifact-name`, `timeout-minutes`, the model inputs, routing inputs, and posting inputs) apply to both engines.
+
+- Under `engine: harness`, setting any OpenCode-only input to a non-default value emits a `::warning::` in the job log and adds a warning to the step summary. OpenCode-only inputs are `opencode-version`, `minimum-release-age`, `install-method`, `agent`, `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `custom-prompt`, `custom-prompt-file`, `allow-unsandboxed-bash`, `allow-web-tools`, and `trust-pr-opencode-config`.
+- Under `engine: opencode`, any harness-only input set to a non-default value triggers the same warning in the job log and the step summary.
+
 ## OpenCode hardening and log artifacts
 
 ByteMark hardens the OpenCode review environment by default while keeping explicit operator opt-ins (with warnings) when a repository needs higher-trust behavior:

@@ -8,18 +8,24 @@ Parses action.yml with PyYAML, simulates GitHub Actions composite step execution
 
 from __future__ import annotations
 
+import hashlib
+import http.server
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from bytemark import harness
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACTION_YML = REPO_ROOT / "action.yml"
@@ -390,6 +396,7 @@ def _run_composite_action(
     stub_bin: Path,
     input_overrides: dict[str, str] | None = None,
     extra_env: dict[str, str] | None = None,
+    action_path: Path | None = None,
 ) -> dict[str, Any]:
     event_file = runner_temp / "event.json"
     event_file.write_text(json.dumps(event_data), encoding="utf-8")
@@ -397,7 +404,7 @@ def _run_composite_action(
 
     ctx: dict[str, Any] = {
         "github": {
-            "action_path": str(REPO_ROOT),
+            "action_path": str(REPO_ROOT if action_path is None else action_path),
             "action_ref": "v2",
             "workspace": str(repo),
             "token": "ghs_default_github_token",
@@ -763,6 +770,119 @@ class TestActionWiring(unittest.TestCase):
             self.assertEqual(res3["action_outputs"]["skip-reason"], "draft PR")
             self.assertFalse(logs["reviews"].exists())
             self.assertFalse(logs["statuses"].exists())
+
+        # --- Case 3b: Harness happy path -> exercises harness-run and harness-normalize outputs ---
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            base_sha, head_sha = _create_sample_repo(repo)
+            stub_bin = tmp / "bin"
+            state_dir = tmp / "state"
+            logs = _make_stub_bin(stub_bin, state_dir, opencode_fail=False)
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+
+            action_copy = tmp / "action-copy"
+            for sub in ("bytemark", "scripts", "workflows", "agents", "skills", "schemas", "opencode-plugins"):
+                shutil.copytree(REPO_ROOT / sub, action_copy / sub)
+
+            stub_harness_bytes = (
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
+                "out_dir.mkdir(parents=True, exist_ok=True)\n"
+                "summary = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
+                "summary.write_text('| Attempt | Model |\\n| --- | --- |\\n| 1 | stub |\\n', encoding='utf-8')\n"
+                "result = {\n"
+                "    'schema_version': 1,\n"
+                "    'shell': {'state': 'on'},\n"
+                "    'merge_risk': 2,\n"
+                "    'max_severity': 'low',\n"
+                "    'verdict': 'MERGE_WITH_NOTES',\n"
+                "    'blast_radius': {'reach': 'local', 'safety_fact': 'Verified.', 'proof_step': 4, 'proven': True},\n"
+                "    'risk_breakdown': {'blast_radius': 1, 'finding_severity': 1, 'reversibility': 1, 'verification': 1, 'scope_alignment': 1},\n"
+                "    'findings': [{'id': 'F1', 'severity': 'low', 'confidence': 'high', 'file': 'src/app.ts', 'line': 1, 'title': 'Note', 'summary': 'Check return value.'}],\n"
+                "    'resolved_findings': [],\n"
+                "    'cleared': ['App'],\n"
+                "    'not_checked': [],\n"
+                "}\n"
+                "(out_dir / 'result.json').write_text(json.dumps(result), encoding='utf-8')\n"
+                "(out_dir / 'review-body.md').write_text('## Summary\\nHarness review.\\n', encoding='utf-8')\n"
+            ).encode("utf-8")
+            stub_sha = hashlib.sha256(stub_harness_bytes).hexdigest()
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            tag = "harness-v0.1.0"
+            (action_copy / "bytemark" / "harness-pin.json").write_text(
+                json.dumps(
+                    {
+                        "version": "0.1.0",
+                        "tag": tag,
+                        "targets": {target_key: {"asset": asset_name, "sha256": stub_sha}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    if self.path == f"/{tag}/{asset_name}":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(stub_harness_bytes)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    pass
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                event = {
+                    "action": "opened",
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {
+                        "number": 14,
+                        "title": "feat: harness run",
+                        "draft": False,
+                        "author_association": "OWNER",
+                        "additions": 1,
+                        "deletions": 1,
+                        "changed_files": 1,
+                        "user": {"type": "User"},
+                        "labels": [{"name": "feature"}, {"name": "two-way-door"}],
+                        "base": {"ref": "main", "sha": base_sha},
+                        "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                    },
+                }
+                res3b = _run_composite_action(
+                    self.action_doc,
+                    repo=repo,
+                    event_data=event,
+                    runner_temp=runner_temp,
+                    stub_bin=stub_bin,
+                    input_overrides={"engine": "harness"},
+                    extra_env={
+                        harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
+                    },
+                    action_path=action_copy,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            record_outputs(res3b)
+            self.assertEqual(res3b["job_status"], "success", msg=str(res3b["step_logs"]))
+            for skipped_oc in ("version", "cache", "install", "run"):
+                self.assertIn(skipped_oc, res3b["skipped"])
+            for expected_h in ("engine-warnings", "prepare", "scans", "harness-run", "harness-normalize", "post"):
+                self.assertIn(expected_h, res3b["executed"])
+            self.assertEqual(res3b["action_outputs"]["model-used"], "harness")
+            self.assertEqual(res3b["action_outputs"]["merge-risk"], "2")
 
         # --- Case 4: Every steps.<id>.outputs.<name> reference in action.yml was written in at least one case ---
         all_refs = _collect_all_step_output_refs(self.action_doc)

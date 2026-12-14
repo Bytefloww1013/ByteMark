@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from bytemark import common, scans
+from bytemark import common, harness, scans
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 STATE_COMMENT_RE = re.compile(r"<!-- (?:bytemark|opencode-action)-state: (\{[^\n]*?\}) -->")
@@ -278,7 +278,137 @@ def build_model_chain(
     return filtered
 
 
-def load_workflows(action_path: str, repo_override_file: str = "") -> dict[str, dict[str, Any]]:
+def _sanitize_git_rel_path(rel_path: str) -> str | None:
+    """Validate a repo-relative path for `git show <rev>:<path>`; return POSIX path or None."""
+    if not rel_path or "\x00" in rel_path or rel_path.startswith(("/", "-", ":")):
+        return None
+    if os.path.isabs(rel_path):
+        return None
+    posix = rel_path.replace("\\", "/")
+    parts = [seg for seg in posix.split("/") if seg != "."]
+    if not parts or any(seg in ("", "..") for seg in parts):
+        return None
+    return "/".join(parts)
+
+
+def _resolve_base_sha(
+    repo_root: str,
+    pr: Mapping[str, Any],
+    base_ref: str,
+    source: Mapping[str, str],
+) -> str:
+    """Resolve the PR base commit SHA from env, event payload, or local git refs."""
+    override = common.env_str(source, "REPO_CONFIG_BASE_SHA", "")
+    if override:
+        return override
+    event_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+    if event_sha:
+        return event_sha
+    if not os.path.exists(os.path.join(repo_root, ".git")):
+        return ""
+    git_env = common.trusted_git_env(source)
+    candidates = [base_ref] if base_ref.startswith("origin/") else [f"origin/{base_ref}", base_ref]
+    for ref in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=git_env,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            common.warn(f"Could not resolve base commit ref '{ref}' via git: {exc}")
+            return ""
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    return ""
+
+
+def _read_repo_config_from_commit(
+    repo_root: str,
+    base_sha: str,
+    rel_cfg: str,
+    source: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Read repo JSON config strictly from `base_sha` via git, rejecting symlinks and never falling back to disk."""
+    posix_path = _sanitize_git_rel_path(rel_cfg)
+    if not posix_path:
+        common.warn(f"Ignoring invalid repo-config-path '{rel_cfg}'.")
+        return None
+    if not base_sha or not os.path.exists(os.path.join(repo_root, ".git")):
+        common.warn(
+            f"Cannot read repo config '{posix_path}' from base commit: "
+            "base SHA or git repository is unavailable."
+        )
+        return None
+    git_env = common.trusted_git_env(source)
+    try:
+        verify = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        common.warn(f"Could not verify base commit '{base_sha}' for repo config: {exc}")
+        return None
+    if verify.returncode != 0:
+        common.warn(f"Base commit '{base_sha}' is not available in git; skipping repo workflow config.")
+        return None
+
+    try:
+        ls_proc = subprocess.run(
+            ["git", "-C", repo_root, "ls-tree", base_sha, "--", posix_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        common.warn(f"Could not inspect '{posix_path}' at base commit '{base_sha}': {exc}")
+        return None
+    if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
+        return None
+    first_line = ls_proc.stdout.splitlines()[0]
+    mode = first_line.split(" ", 1)[0]
+    if mode not in ("100644", "100755"):
+        common.warn(
+            f"Refusing non-regular repo config '{posix_path}' (mode {mode}) at base commit '{base_sha}'."
+        )
+        return None
+
+    try:
+        show_proc = subprocess.run(
+            ["git", "-C", repo_root, "show", f"{base_sha}:{posix_path}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            check=False,
+        )
+    except OSError as exc:
+        common.warn(f"Could not read '{posix_path}' from base commit '{base_sha}': {exc}")
+        return None
+    if show_proc.returncode != 0:
+        return None
+    try:
+        parsed = json.loads(show_proc.stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        common.warn(f"Could not parse repo workflow config '{base_sha}:{posix_path}': {exc}")
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def load_workflows(
+    action_path: str,
+    repo_override_file: str = "",
+    *,
+    repo_override_data: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Load bundled workflow JSON files and merge optional repository overrides."""
     wf_dir = Path(action_path) / "workflows"
     bundled: dict[str, dict[str, Any]] = {}
@@ -287,17 +417,19 @@ def load_workflows(action_path: str, repo_override_file: str = "") -> dict[str, 
         if isinstance(wf, dict) and isinstance(wf.get("name"), str):
             bundled[wf["name"]] = wf
 
-    if repo_override_file and os.path.isfile(repo_override_file):
+    override_data: Any = repo_override_data
+    if override_data is None and repo_override_file and os.path.isfile(repo_override_file):
         try:
             override_data = common.read_json_file(repo_override_file)
         except (OSError, json.JSONDecodeError) as exc:
             common.warn(f"Could not parse repo workflow config '{repo_override_file}': {exc}")
             return bundled
-        override_wfs = override_data.get("workflows") if isinstance(override_data, dict) else None
-        if isinstance(override_wfs, dict):
-            for wf_name, wf_override in override_wfs.items():
-                if isinstance(wf_override, dict):
-                    bundled[wf_name] = common.deep_merge(bundled.get(wf_name, {}), wf_override)
+
+    override_wfs = override_data.get("workflows") if isinstance(override_data, Mapping) else None
+    if isinstance(override_wfs, Mapping):
+        for wf_name, wf_override in override_wfs.items():
+            if isinstance(wf_override, dict):
+                bundled[wf_name] = common.deep_merge(bundled.get(wf_name, {}), wf_override)
 
     return bundled
 
@@ -380,6 +512,7 @@ def route_pr(
 ) -> dict[str, Any]:
     """Compute the complete routing decision for a pull request event JSON file."""
     source = os.environ if env is None else env
+    engine = harness.validate_engine(common.env_str(source, "ENGINE", harness.DEFAULT_ENGINE))
     event = common.read_json_file(event_file)
 
     skip_reason = check_skip_reason(
@@ -409,6 +542,11 @@ def route_pr(
     pr_title = str(pr.get("title") or "")
     pr_head_sha = str((pr.get("head") or {}).get("sha") or "")
     pr_base_ref = str((pr.get("base") or {}).get("ref") or "main")
+    pr_base_sha = _resolve_base_sha(repo_root, pr, pr_base_ref, source)
+    head_repo = str(((pr.get("head") or {}).get("repo") or {}).get("full_name") or "")
+    assoc = str(pr.get("author_association") or "")
+    pr_author = "trusted" if assoc in TRUSTED_ASSOCIATIONS else "untrusted"
+    pr_from = "same-repo" if (head_repo and head_repo == repo) else "fork"
     additions = int(pr.get("additions") or 0)
     deletions = int(pr.get("deletions") or 0)
     changed_files = int(pr.get("changed_files") or 0)
@@ -449,13 +587,18 @@ def route_pr(
         door = "unspecified"
 
     repo_override = ""
+    repo_override_data: dict[str, Any] | None = None
     if common.env_bool(source, "ALLOW_REPO_CONFIG", True):
         rel_cfg = common.env_str(source, "REPO_CONFIG_PATH", ".github/bytemark.json")
-        resolved_cfg = common.resolve_in_repo(repo_root, rel_cfg)
-        if resolved_cfg and os.path.isfile(resolved_cfg):
-            repo_override = resolved_cfg
+        read_from_base = engine == "harness" or bool(common.env_str(source, "REPO_CONFIG_BASE_SHA", ""))
+        if read_from_base:
+            repo_override_data = _read_repo_config_from_commit(repo_root, pr_base_sha, rel_cfg, source)
+        else:
+            resolved_cfg = common.resolve_in_repo(repo_root, rel_cfg)
+            if resolved_cfg and os.path.isfile(resolved_cfg):
+                repo_override = resolved_cfg
 
-    workflows = load_workflows(action_path, repo_override)
+    workflows = load_workflows(action_path, repo_override, repo_override_data=repo_override_data)
     sorted_wfs = sorted(
         (workflows[k] for k in sorted(workflows.keys())),
         key=lambda w: -(w.get("priority") or 0),
@@ -505,16 +648,17 @@ def route_pr(
         str(wf["focus"]) for wf in matched if wf.get("focus") is not None and wf.get("focus") is not False
     )
 
-    extra_skills_raw = common.env_str(source, "EXTRA_SKILLS", "")
-    if extra_skills_raw:
-        for item in extra_skills_raw.split(","):
-            cleaned = item.strip()
-            if cleaned:
-                skills_set.add(cleaned)
+    if engine != "harness":
+        extra_skills_raw = common.env_str(source, "EXTRA_SKILLS", "")
+        if extra_skills_raw:
+            for item in extra_skills_raw.split(","):
+                cleaned = item.strip()
+                if cleaned:
+                    skills_set.add(cleaned)
 
-    agent_override = common.env_str(source, "AGENT_OVERRIDE", "")
-    if agent_override:
-        agent = agent_override
+        agent_override = common.env_str(source, "AGENT_OVERRIDE", "")
+        if agent_override:
+            agent = agent_override
 
     prior_bodies = fetch_prior_bodies(repo, pr_number, env=source)
     prior_state = extract_prior_state(prior_bodies)
@@ -644,6 +788,9 @@ def route_pr(
         "pr_title": pr_title,
         "head_sha": pr_head_sha,
         "base_ref": pr_base_ref,
+        "base_sha": pr_base_sha,
+        "pr_author": pr_author,
+        "pr_from": pr_from,
         "event_action": event_action,
         "door": door,
         "title_type": title_type,
@@ -697,7 +844,11 @@ def main(env: Mapping[str, str] | None = None) -> int:
         common.error("ACTION_PATH is required.")
         return 1
 
-    route = route_pr(event_path, action_path, repo_root, env=source)
+    try:
+        route = route_pr(event_path, action_path, repo_root, env=source)
+    except ValueError as exc:
+        common.error(str(exc))
+        return 1
     base_tmp = common.env_str(source, "RUNNER_TEMP") or tempfile.gettempdir()
     out_file = common.env_str(source, "ROUTE_OUTPUT_FILE") or os.path.join(base_tmp, "opencode-route.json")
     common.write_json_file(out_file, route, compact=True)
