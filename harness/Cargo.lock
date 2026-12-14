@@ -178,6 +178,7 @@ dependencies = [
  "plugin-read",
  "plugin-schema",
  "plugin-shell",
+ "plugin-telemetry-log",
  "plugin-usage-log",
  "review-kernel",
  "serde",
@@ -1022,6 +1023,14 @@ version = "0.1.1"
 dependencies = [
  "plugin-api",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plugin-telemetry-log"
+version = "0.1.1"
+dependencies = [
+ "plugin-api",
  "serde_json",
 ]
 

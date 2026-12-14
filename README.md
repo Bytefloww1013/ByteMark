@@ -181,6 +181,19 @@ Under `engine: harness`, set `operator-config-file` to pass an operator `review.
   3. `allow-bash: "false"` unions `shell` into `plugins.tools.disable`, so the shell stays off even when the operator file sets `plugins.tools.disable` without `shell`.
   4. Each run prints the merged config with the source of every value (`operator layer, operator file` vs `operator layer, Action inputs`).
 
+### Run telemetry (`telemetry-log`)
+
+The harness has an opt-in `telemetry-log` observer that writes one redacted JSON Lines trace per review run for model behavior analysis. It is off by default, so normal reviews pay no event-formatting or disk cost. Only the operator layer can opt in: enable it in the operator `review.yaml` (or pass `--telemetry-log <file>` on the CLI). Repo config cannot enable it and may only disable it:
+
+```yaml
+version: 1
+plugins:
+  observers:
+    enable: [telemetry-log]
+```
+
+The default trace path is `<out-dir>/telemetry.jsonl`. It records skill loads, provider requests and responses, tool calls and results, findings, and run totals; the kernel removes held credentials and bounds text fields before the observer writes them. The trace can still hold source code, model output, and pull request text, and it grows one line per event, so opt in only for debugging or model comparison and treat the file as sensitive. A path inside the reviewed checkout or an existing file or symlink is refused, and write errors only warn. See [Run telemetry](docs/run-telemetry.md) for the schema and analysis notes.
+
 ### Per-engine input warnings
 
 Shared inputs (including `allow-bash`, `upload-logs`, `log-retention-days`, `log-artifact-name`, `timeout-minutes`, the model inputs, routing inputs, and posting inputs) apply to both engines.

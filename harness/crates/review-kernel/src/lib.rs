@@ -16,6 +16,7 @@ pub mod github;
 #[cfg(any(test, feature = "github-fixture"))]
 mod github_fixture;
 pub mod http;
+pub mod path;
 pub mod sandbox;
 mod secrets;
 mod summary;

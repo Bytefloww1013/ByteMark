@@ -6,12 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::types::{PluginId, PluginKind};
 
-/// The plugin ids of each kind that config may name. The built-in defaults turn every one on and
-/// require the ones added with [`PluginIds::require`].
+/// The plugin ids of each kind that config may name. The built-in defaults turn every one on
+/// except the opt-in plugins added with [`PluginIds::add_opt_in`], and require the ones added with
+/// [`PluginIds::require`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginIds {
     known: BTreeMap<PluginKind, BTreeSet<PluginId>>,
     required: BTreeSet<(PluginKind, PluginId)>,
+    opt_in: BTreeSet<(PluginKind, PluginId)>,
 }
 
 fn plugin_id(id: &str) -> PluginId {
@@ -30,6 +32,19 @@ impl PluginIds {
     pub fn require(&mut self, kind: PluginKind, id: &str) {
         self.add(kind, id);
         self.required.insert((kind, plugin_id(id)));
+    }
+
+    /// Adds a built-in plugin that config may name but the built-in defaults leave off until
+    /// explicitly enabled with `plugins.<kind>.enable` or required. Panics on an id that is not a
+    /// plugin id, which is a bug in the composition root.
+    pub fn add_opt_in(&mut self, kind: PluginKind, id: &str) {
+        self.add(kind, id);
+        self.opt_in.insert((kind, plugin_id(id)));
+    }
+
+    /// Whether `id` of `kind` is off by default until explicitly enabled or required.
+    pub fn is_opt_in(&self, kind: PluginKind, id: &PluginId) -> bool {
+        self.opt_in.contains(&(kind, id.clone()))
     }
 
     /// The ids of `kind`, in id order.

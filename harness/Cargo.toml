@@ -31,6 +31,7 @@ plugin-custom = { path = "crates/plugins/custom" }
 plugin-schema = { path = "crates/plugins/schema" }
 plugin-json-file = { path = "crates/plugins/json-file" }
 plugin-usage-log = { path = "crates/plugins/usage-log" }
+plugin-telemetry-log = { path = "crates/plugins/telemetry-log" }
 plugin-read = { path = "crates/plugins/read" }
 plugin-grep = { path = "crates/plugins/grep" }
 plugin-find = { path = "crates/plugins/find" }
