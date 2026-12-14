@@ -180,6 +180,7 @@ pub struct GitHubPrHandle {
     origin_key: OriginKey,
     repo: GitHubRepo,
     pr_number: u64,
+    reviewed_head: Option<String>,
     token: Option<String>,
     transport: Box<dyn GitHubTransport>,
     cached_pr: Mutex<Option<PullRequestInfo>>,
@@ -217,6 +218,14 @@ impl GitHubPrHandle {
         )
     }
 
+    /// Pins check-run lookups to the kernel's resolved head commit SHA instead of the PR head
+    /// reported by the GitHub API, preventing a moving PR branch from returning checks for a
+    /// different commit than the one under review.
+    pub fn with_reviewed_head(mut self, head_sha: impl Into<String>) -> Self {
+        self.reviewed_head = Some(head_sha.into());
+        self
+    }
+
     fn with_transport(
         origin: Origin,
         repo: GitHubRepo,
@@ -236,6 +245,7 @@ impl GitHubPrHandle {
             origin_key,
             repo,
             pr_number,
+            reviewed_head: None,
             token: token.filter(|t| !t.is_empty()),
             transport,
             cached_pr: Mutex::new(None),
@@ -378,8 +388,14 @@ impl GitHubPrReader for GitHubPrHandle {
     }
 
     fn check_runs(&self, max_pages: u32) -> Result<PagedList<PrCheckRun>, PluginError> {
-        let pr = self.pull_request()?;
-        let sha = pr.head_sha.as_str();
+        let owned_sha;
+        let sha = match &self.reviewed_head {
+            Some(pinned) => pinned.as_str(),
+            None => {
+                owned_sha = self.pull_request()?.head_sha;
+                owned_sha.as_str()
+            }
+        };
         let valid_sha = (sha.len() == 40 || sha.len() == 64)
             && sha
                 .chars()
@@ -420,7 +436,6 @@ fn map_http_error(response: &HttpResponse) -> PluginError {
 struct OriginKey {
     host: String,
     port: u16,
-    explicit_port: Option<u16>,
 }
 
 impl OriginKey {
@@ -451,14 +466,14 @@ impl OriginKey {
         Some(OriginKey {
             host: host.to_ascii_lowercase(),
             port: explicit_port.unwrap_or(443),
-            explicit_port,
         })
     }
 
     fn authority_prefix(&self) -> String {
-        match self.explicit_port {
-            Some(port) => format!("https://{}:{port}", self.host),
-            None => format!("https://{}", self.host),
+        if self.port == 443 {
+            format!("https://{}", self.host)
+        } else {
+            format!("https://{}:{}", self.host, self.port)
         }
     }
 }
@@ -878,5 +893,45 @@ mod tests {
             assert!(!err.message().contains("leaked-"), "{err}");
             assert!(!err.message().contains("ghp_token_secret"), "{err}");
         }
+    }
+
+    #[test]
+    fn check_runs_uses_reviewed_head_instead_of_moved_pr_head() {
+        let reviewed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let moved = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let pr_json = format!(
+            r#"{{"number":42,"title":"PR","body":"","state":"open","head":{{"sha":"{moved}"}},"base":{{"ref":"main"}},"labels":[]}}"#
+        );
+        let checks_json = r#"{"total_count":1,"check_runs":[{"id":1,"name":"harness","status":"completed","conclusion":"success"}]}"#;
+        let (handle, reqs) = make_handle(
+            vec![ok_resp(&pr_json, None), ok_resp(checks_json, None)],
+            None,
+        );
+        let handle = handle.with_reviewed_head(reviewed);
+        let pr = handle.pull_request().unwrap();
+        assert_eq!(pr.head_sha, moved);
+        let checks = handle.check_runs(2).unwrap();
+        assert_eq!(checks.items.len(), 1);
+        let urls: Vec<String> = reqs.lock().unwrap().iter().map(|r| r.url.clone()).collect();
+        assert!(
+            urls.iter()
+                .any(|u| u.contains(&format!("/commits/{reviewed}/check-runs"))),
+            "expected reviewed head URL, got {urls:?}"
+        );
+        assert!(
+            !urls.iter().any(|u| u.contains(moved)),
+            "must not query moved PR head {moved}: {urls:?}"
+        );
+    }
+
+    #[test]
+    fn origin_key_treats_explicit_and_default_https_port_as_same_origin() {
+        let explicit = OriginKey::parse("https://api.github.com:443/repos/a/b").unwrap();
+        let implicit = OriginKey::parse("https://api.github.com/repos/a/b").unwrap();
+        let other = OriginKey::parse("https://api.github.com:8443/repos/a/b").unwrap();
+        assert_eq!(explicit, implicit);
+        assert_eq!(implicit, explicit);
+        assert_ne!(explicit, other);
+        assert_ne!(implicit, other);
     }
 }

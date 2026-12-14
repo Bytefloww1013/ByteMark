@@ -450,7 +450,10 @@ fn github_token_from_env() -> Option<String> {
         .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|v| !v.is_empty()))
 }
 
-fn open_github_pr(args: &Args) -> Result<Option<Arc<dyn GitHubPrReader>>, String> {
+fn open_github_pr(
+    args: &Args,
+    reviewed_head: Option<&str>,
+) -> Result<Option<Arc<dyn GitHubPrReader>>, String> {
     #[cfg(feature = "test-provider")]
     if let Some(dir) = &args.fake.github_fixture {
         return github_fixture::FixtureGitHubPr::open(dir).map(Some);
@@ -458,13 +461,16 @@ fn open_github_pr(args: &Args) -> Result<Option<Arc<dyn GitHubPrReader>>, String
     let Some(gh) = &args.github else {
         return Ok(None);
     };
-    GitHubPrHandle::new(
+    let mut handle = GitHubPrHandle::new(
         gh.api_origin.clone(),
         gh.repo.clone(),
         gh.pr,
         github_token_from_env(),
-    )
-    .map(|handle| Some(Arc::new(handle) as Arc<dyn GitHubPrReader>))
+    )?;
+    if let Some(head) = reviewed_head {
+        handle = handle.with_reviewed_head(head);
+    }
+    Ok(Some(Arc::new(handle) as Arc<dyn GitHubPrReader>))
 }
 
 #[cfg(feature = "test-provider")]
@@ -756,8 +762,9 @@ fn run(
             .map_or(RepoConfigSource::Base, RepoLayer::side);
         host = host.with_repo(repo, side);
     }
+    let reviewed_head = repo.as_ref().map(|(r, _)| r.head().as_str());
     if let Some(github_pr) =
-        open_github_pr(args).map_err(|e| invalid(format!("invalid input: {e}")))?
+        open_github_pr(args, reviewed_head).map_err(|e| invalid(format!("invalid input: {e}")))?
     {
         host = host.with_github_pr(github_pr);
     }

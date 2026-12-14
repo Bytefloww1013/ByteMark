@@ -104,6 +104,11 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
 
     let mut formatted = format_porcelain(&output.text);
     if formatted.is_empty() {
+        if output.truncated {
+            return ToolOutput::error(format!(
+                "git-blame output for `{path}` was truncated at the kernel cap before the first source line"
+            ));
+        }
         return ToolOutput::ok(format!("{path}: no blame lines"));
     }
     if output.truncated {
@@ -275,6 +280,21 @@ filename src/lib.rs
             out.text,
             "0123456789ab (Alice 2026-01-01) L1: fn main() {\n0123456789ab (Alice 2026-01-01) L2: }"
         );
+    }
+
+    #[test]
+    fn reports_truncation_when_header_fills_cap_before_first_line() {
+        let header_only = format!(
+            "0123456789abcdef0123456789abcdef01234567 1 1 1\nauthor Alice\nsummary {}\n",
+            "x".repeat(200)
+        );
+        let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
+            blame_result: Ok(BoundedGitOutput::new(header_only, true)),
+        }));
+        let out = run(&ctx, r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(out.status, ToolStatus::Error, "{}", out.text);
+        assert!(out.text.contains("truncated"), "{}", out.text);
+        assert!(!out.text.contains("no blame lines"), "{}", out.text);
     }
 
     #[test]

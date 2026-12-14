@@ -843,9 +843,10 @@ fn run_bounded(mut command: Command, cap: usize) -> Result<(Vec<u8>, bool), ()> 
 /// child, keeps the first `cap` bytes trimmed to a valid UTF-8 boundary, and reports
 /// `truncated = true`. Standard error is discarded.
 fn run_capped(command: Command, cap: usize) -> Result<BoundedGitOutput, ()> {
-    let (bytes, truncated) = run_bounded(command, cap)?;
-    let text = bytes_to_bounded_utf8(bytes, truncated);
-    Ok(BoundedGitOutput::new(text, truncated))
+    let (bytes, raw_truncated) = run_bounded(command, cap)?;
+    let mut text = bytes_to_bounded_utf8(bytes, raw_truncated);
+    let bytes_cut = crate::secrets::bound_text(&mut text, cap);
+    Ok(BoundedGitOutput::new(text, raw_truncated || bytes_cut > 0))
 }
 
 /// Converts raw bytes to a UTF-8 string, trimming any incomplete trailing UTF-8 sequence caused
@@ -858,6 +859,13 @@ fn bytes_to_bounded_utf8(mut bytes: Vec<u8>, truncated: bool) -> String {
         Ok(s) => s,
         Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
     }
+}
+
+#[cfg(test)]
+fn bounded_utf8_from_bytes(bytes: Vec<u8>, raw_truncated: bool, cap: usize) -> BoundedGitOutput {
+    let mut text = bytes_to_bounded_utf8(bytes, raw_truncated);
+    let bytes_cut = crate::secrets::bound_text(&mut text, cap);
+    BoundedGitOutput::new(text, raw_truncated || bytes_cut > 0)
 }
 
 /// Drops at most 3 trailing bytes if they form an incomplete UTF-8 scalar value.
@@ -1241,5 +1249,21 @@ mod tests {
         for name in &names {
             assert!(allowed.contains(&name.as_str()), "{name}");
         }
+    }
+
+    #[test]
+    fn lossy_utf8_expansion_stays_within_byte_cap_and_sets_truncated() {
+        // 150 invalid bytes expand to 450 UTF-8 replacement bytes without post-decode bounding.
+        let invalid = vec![0xffu8; 150];
+        let out = bounded_utf8_from_bytes(invalid, false, 256);
+        assert!(out.text.len() <= 256, "len={}", out.text.len());
+        assert!(out.truncated);
+        // Valid UTF-8 split at a multibyte character boundary still drops the incomplete tail
+        // without introducing replacement characters.
+        let mut split = "hello ".as_bytes().to_vec();
+        split.extend_from_slice(&"é".as_bytes()[..1]);
+        let clean = bounded_utf8_from_bytes(split, true, 16);
+        assert_eq!(clean.text, "hello ");
+        assert!(clean.truncated);
     }
 }
