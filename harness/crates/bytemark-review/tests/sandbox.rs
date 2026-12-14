@@ -1705,3 +1705,132 @@ fn ff_0003_10_a_catalog_or_attempt_summary_in_the_checkout_turns_the_shell_off()
         }
     }
 }
+
+/// Issue #85 end-to-end binary check: planting a hard link or symlink to a protected file in
+/// `.git/objects` or the working tree, or a top-level git symlink (`.git/sharedindex.<hex> ->
+/// config`), denies the shell for the run (never exposing protected content) while a clean control
+/// runs the shell normally when bwrap is available.
+#[test]
+fn binary_denies_shell_for_linked_protected_files_and_git_symlinks() {
+    let sandbox = bwrap_available();
+    if !sandbox {
+        assert!(
+            !require_sandbox(),
+            "BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let fake_home = root.join("fixture-home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let home_secret = fake_home.join("secret.txt");
+    fs::write(&home_secret, "BINARY_SECRET_ISSUE85").unwrap();
+
+    let extra_env = vec![("HOME", fake_home.to_string_lossy().into_owned())];
+    let script = json!({
+        "turns": [
+            {"tool_calls": [
+                {"id": "c1", "tool": "shell", "arguments": r#"{"command":"cat a.txt"}"#}
+            ]},
+            {"text": FINAL_ANSWER}
+        ]
+    });
+
+    enum Plant {
+        HardLinkGitObjects,
+        HardLinkWorktree,
+        SymlinkGitObjects,
+        SymlinkWorktree,
+        TopLevelGitSymlink,
+        CleanControl,
+    }
+
+    let cases = [
+        ("hardlink-git-objects", Plant::HardLinkGitObjects, true),
+        ("hardlink-worktree", Plant::HardLinkWorktree, true),
+        ("symlink-git-objects", Plant::SymlinkGitObjects, true),
+        ("symlink-worktree", Plant::SymlinkWorktree, true),
+        ("top-level-git-symlink", Plant::TopLevelGitSymlink, true),
+        ("clean-control", Plant::CleanControl, false),
+    ];
+
+    for (name, plant, expect_denied) in cases {
+        let case_dir = root.join(name);
+        let repo = case_dir.join("repo");
+        init(&repo);
+        let sha = commit(&repo, &[("a.txt", Some("benign-control\n"))], "init");
+
+        match plant {
+            Plant::HardLinkGitObjects => {
+                let obj_dir = repo.join(".git/objects/ee");
+                fs::create_dir_all(&obj_dir).unwrap();
+                fs::hard_link(&home_secret, obj_dir.join("linked")).unwrap();
+            }
+            Plant::HardLinkWorktree => {
+                fs::hard_link(&home_secret, repo.join("linked-secret.txt")).unwrap();
+            }
+            Plant::SymlinkGitObjects => {
+                let obj_dir = repo.join(".git/objects/ff");
+                fs::create_dir_all(&obj_dir).unwrap();
+                std::os::unix::fs::symlink(&home_secret, obj_dir.join("sym")).unwrap();
+            }
+            Plant::SymlinkWorktree => {
+                std::os::unix::fs::symlink(&home_secret, repo.join("sym-secret.txt")).unwrap();
+            }
+            Plant::TopLevelGitSymlink => {
+                let shared = repo
+                    .join(".git")
+                    .join(format!("sharedindex.{}", "a".repeat(40)));
+                std::os::unix::fs::symlink("config", &shared).unwrap();
+            }
+            Plant::CleanControl => {}
+        }
+
+        let run_dir = case_dir.join("run");
+        let run = run_binary(
+            &run_dir,
+            RepoRef {
+                dir: &repo,
+                base: &sha,
+                head: &sha,
+            },
+            &script,
+            None,
+            None,
+            &extra_env,
+        );
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(0), "{name}: review must finish:\n{stderr}");
+        let result: Value =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("out/result.json")).unwrap())
+                .unwrap();
+        let loaded = run.loaded_plugins().iter().any(|e| e["plugin"] == "shell");
+        let outcome = run.tool_results()[0];
+
+        if expect_denied || !sandbox {
+            assert!(!loaded, "{name}: shell must not load:\n{stderr}");
+            assert_eq!(outcome["status"], "error", "{name}: {outcome}");
+            assert_eq!(
+                result["shell"],
+                json!({"state": "denied", "reason": "sandbox"}),
+                "{name}: {result}"
+            );
+            assert!(
+                stderr.contains("the shell tool is off for this run"),
+                "{name}:\n{stderr}"
+            );
+        } else {
+            assert!(loaded, "{name}: shell must load:\n{stderr}");
+            assert_eq!(outcome["status"], "ok", "{name}: {outcome}");
+            assert!(
+                outcome["result"]
+                    .as_str()
+                    .unwrap()
+                    .contains("benign-control"),
+                "{name}: {outcome}"
+            );
+            assert_eq!(result["shell"], json!({"state": "on"}), "{name}: {result}");
+        }
+    }
+}
