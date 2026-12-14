@@ -1,5 +1,6 @@
 //! Runs the real `bytemark-review` binary on the fake provider.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -568,6 +569,12 @@ fn add_config(cmd: &mut Command, dir: &Path, files: &[(&str, &str, &str)]) {
 
 /// Runs a review with config files. Each `(flag, name, text)` writes `name` beside the output.
 fn review_with_config(files: &[(&str, &str, &str)], env: &[(&str, &str)]) -> Run {
+    let env: Vec<(&str, &OsStr)> = env.iter().map(|(k, v)| (*k, OsStr::new(v))).collect();
+    review_with_config_os(files, &env)
+}
+
+/// [`review_with_config`] with environment values that need not be UTF-8.
+fn review_with_config_os(files: &[(&str, &str, &str)], env: &[(&str, &OsStr)]) -> Run {
     let dir = scratch();
     let out = dir.join("out");
     let answer = dir.join("answer.md");
@@ -890,6 +897,10 @@ fn a_grant_of_a_secret_or_token_name_fails_with_its_index() {
             "[RUST_LOG, OWN_BINDING]",
             "is the `credential-env` of a provider",
         ),
+        (
+            "[RUST_LOG, HOME]",
+            "`HOME` is a key that the shell sandbox sets itself",
+        ),
     ] {
         let operator = format!(
             "version: 1\nproviders:\n  - id: x\n    origin: https://example.test\n    credential-env: OWN_BINDING\ngrants:\n  env-allowlist: {grant}\n"
@@ -906,6 +917,32 @@ fn a_grant_of_a_secret_or_token_name_fails_with_its_index() {
         assert!(stderr.contains(reason), "{stderr}");
         run.assert_wrote_nothing();
     }
+}
+
+/// An unset granted name is left out and the review runs. A granted value that is not UTF-8
+/// fails the run before the review, names the entry and never shows the value.
+#[cfg(unix)]
+#[test]
+fn a_granted_value_that_is_not_utf8_fails_and_an_unset_name_is_left_out() {
+    use std::os::unix::ffi::OsStrExt;
+
+    const OPERATOR: &str = "version: 1\ngrants:\n  env-allowlist: [NOT_SET_HERE, RUST_LOG]\n";
+    let config = [("--operator-config", "operator.yaml", OPERATOR)];
+    let unset = review_with_config(&config, &[]);
+    assert_eq!(unset.code(), Some(0), "{}", unset.stderr());
+
+    let value = OsStr::from_bytes(b"marker-\xff-value");
+    let run = review_with_config_os(&config, &[("RUST_LOG", value)]);
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "operator.yaml (operator layer, operator file): grants.env-allowlist[1]: the value of `RUST_LOG` is not valid UTF-8"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("marker"), "{stderr}");
+    run.assert_wrote_nothing();
 }
 
 #[test]

@@ -1061,6 +1061,25 @@ fn a_grant_refuses_secret_and_token_names_and_warns_for_each_name() {
             0,
             "matches the secret-name rule",
         ),
+        // The sandbox sets these keys itself, so a grant of one would never reach it.
+        (
+            None,
+            "[RUST_LOG, HOME]",
+            1,
+            "`HOME` is a key that the shell sandbox sets itself",
+        ),
+        (
+            None,
+            "[PATH]",
+            0,
+            "`PATH` is a key that the shell sandbox sets itself",
+        ),
+        (
+            None,
+            "[GIT_CONFIG_NOSYSTEM]",
+            0,
+            "is a key that the shell sandbox sets itself",
+        ),
     ] {
         let inputs = inputs.map(|b| format!("version: 1\n{b}"));
         let operator = format!("version: 1\nproviders: []\ngrants:\n  env-allowlist: {grant}\n");
@@ -1499,7 +1518,9 @@ fn granted_env_passes_each_named_value_once_and_skips_an_unset_name() {
         ..Layers::default()
     }
     .ok();
-    let env = config.granted_env(|name| (name == "RUST_LOG").then(|| "debug".to_string()));
+    let env = config
+        .granted_env(|name| (name == "RUST_LOG").then(|| "debug".into()))
+        .unwrap();
     assert_eq!(env, [("RUST_LOG".to_string(), "debug".to_string())]);
 
     let config = Layers {
@@ -1507,7 +1528,39 @@ fn granted_env_passes_each_named_value_once_and_skips_an_unset_name() {
         ..Layers::default()
     }
     .ok();
-    assert!(config.granted_env(|_| Some("value".to_string())).is_empty());
+    assert!(
+        config
+            .granted_env(|_| Some("value".into()))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// An unset name is left out, but a set value that the sandbox cannot pass is an error that
+/// names the list entry and the file, and never shows the value.
+#[cfg(unix)]
+#[test]
+fn granted_env_refuses_a_value_that_is_not_utf8_without_showing_it() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let config = Layers {
+        operator: Some("version: 1\ngrants:\n  env-allowlist: [NOT_SET_HERE, RUST_LOG]\n"),
+        ..Layers::default()
+    }
+    .ok();
+    let e = config
+        .granted_env(|name| {
+            (name == "RUST_LOG").then(|| OsString::from_vec(b"marker-\xff-value".to_vec()))
+        })
+        .unwrap_err();
+    assert_names(&e, "grants.env-allowlist[1]", "operator.yaml", FILE);
+    assert!(
+        e.message
+            .contains("the value of `RUST_LOG` is not valid UTF-8"),
+        "{e}"
+    );
+    assert!(!e.to_string().contains("marker"), "{e}");
 }
 
 /// Only a disable turns `shell` off. An `enable` list in repo config or in the operator file
