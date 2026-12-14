@@ -45,6 +45,8 @@ fn operator(dir: &Path, text: Option<&str>) -> config::Operator {
         operator_file: file,
         ..Sources::default()
     })
+    .load_catalogs()
+    .0
 }
 
 const HEAD_MODE: &str = "version: 1\nrepo-config-source: head\n";
