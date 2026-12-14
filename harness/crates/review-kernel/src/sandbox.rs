@@ -253,11 +253,12 @@ pub struct SandboxConfig {
     /// Harness-owned private paths (such as `--out-dir` and operator config files) that must
     /// never be exposed inside the sandbox.
     pub harness_private_paths: Vec<PathBuf>,
-    /// Extra operator-granted environment variables (seam for #65 `grants.env-allowlist`).
+    /// The operator's `grants.env-allowlist` variables, passed as given. The config loader
+    /// refuses a grant of a bound credential name, so the sandbox does not check one again.
     pub extra_env: Vec<(String, String)>,
     /// The credential variables that the operator layer binds, from both of its sources. The
-    /// sandbox environment never takes a value from one of these names, even a passthrough name
-    /// such as `CI`.
+    /// sandbox environment never takes a host value from one of these names, even a passthrough
+    /// name such as `CI`.
     pub credential_envs: Vec<String>,
     host_env: Option<BTreeMap<String, OsString>>,
     bwrap_path: PathBuf,
@@ -1292,9 +1293,10 @@ fn read_host_env() -> BTreeMap<String, OsString> {
 /// `extra_env`, and the fixed sandbox keys (`PATH`, `HOME`, `TMPDIR`, `USER`,
 /// `GIT_CONFIG_NOSYSTEM`) are included.
 ///
-/// No value comes from a name in `credential_envs`: a bound passthrough or `extra_env` name is
-/// left out, a bound `USER` or `LOGNAME` is skipped for the user name, and a bound `PATH` leaves
-/// only the standard system directories. A host value that is not UTF-8 is left out.
+/// No host value comes from a name in `credential_envs`: a bound passthrough name is left out, a
+/// bound `USER` or `LOGNAME` is skipped for the user name, and a bound `PATH` leaves only the
+/// standard system directories. A host value that is not UTF-8 is left out. `extra_env` is passed
+/// as given: the config loader refuses a grant of a bound name or of a value that is not UTF-8.
 pub fn build_shell_env<V: AsRef<OsStr>>(
     host_env: &BTreeMap<String, V>,
     runtime: &[Mount],
@@ -1315,9 +1317,7 @@ pub fn build_shell_env<V: AsRef<OsStr>>(
         }
     }
     for (key, val) in extra_env {
-        if !bound(key) {
-            env.insert(key.clone(), val.clone());
-        }
+        env.insert(key.clone(), val.clone());
     }
     let user = host_text("USER")
         .filter(|s| !s.is_empty())
