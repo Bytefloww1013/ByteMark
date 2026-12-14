@@ -182,6 +182,12 @@ class PlantedWorkspaceTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("FF-0003-3: `review-core` depends on the HTTP or git crate `reqwest`", proc.stderr)
 
+    def test_planted_ureq_in_review_core_fails(self) -> None:
+        self.add_dependency("crates/review-core", "ureq.workspace = true")
+        proc = self.run_check()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("FF-0003-3: `review-core` depends on the HTTP or git crate `ureq`", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -456,12 +456,41 @@ impl RepairFeedback {
     }
 }
 
+/// A tool definition advertised to a model provider so the model can emit tool calls.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema object describing the tool's parameters.
+    pub parameters: String,
+}
+
+impl ToolDefinition {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: impl Into<String>,
+    ) -> Self {
+        ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            parameters: parameters.into(),
+        }
+    }
+}
+
 /// The request that the loop sends to a provider.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub prompt: String,
+    /// Optional system instructions sent separately from the user prompt when the wire format
+    /// supports them.
+    pub system_prompt: Option<String>,
     pub skills: Vec<Skill>,
+    /// Tool definitions available to the model for this pass.
+    pub tools: Vec<ToolDefinition>,
     /// The results of the tool calls that the previous turn asked for. Empty on the first turn.
     pub tool_results: Vec<ToolOutcome>,
     /// Completed earlier turns in the current model pass. Cleared when moving to a new model.
@@ -474,15 +503,27 @@ impl Request {
     pub fn new(prompt: impl Into<String>) -> Self {
         Request {
             prompt: prompt.into(),
+            system_prompt: None,
             skills: Vec::new(),
+            tools: Vec::new(),
             tool_results: Vec::new(),
             history: Vec::new(),
             repair: None,
         }
     }
 
+    pub fn with_system_prompt(mut self, system_prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(system_prompt.into());
+        self
+    }
+
     pub fn with_skills(mut self, skills: Vec<Skill>) -> Self {
         self.skills = skills;
+        self
+    }
+
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tools = tools;
         self
     }
 
@@ -511,6 +552,10 @@ pub struct Usage {
     pub output_tokens: Option<u64>,
     /// In US dollars.
     pub cost: Option<f64>,
+    /// Cached input tokens reported by the provider, when available.
+    pub cached_input_tokens: Option<u64>,
+    /// Reasoning tokens reported by the provider, when available.
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl Usage {
@@ -519,7 +564,19 @@ impl Usage {
             input_tokens,
             output_tokens,
             cost,
+            cached_input_tokens: None,
+            reasoning_tokens: None,
         }
+    }
+
+    pub fn with_cached_input_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.cached_input_tokens = tokens;
+        self
+    }
+
+    pub fn with_reasoning_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.reasoning_tokens = tokens;
+        self
     }
 }
 
@@ -865,6 +922,22 @@ pub enum HttpMethod {
     Post,
 }
 
+/// How the kernel injects an origin-bound credential into an [`HttpRequest`].
+///
+/// Plugins select the wire auth scheme; the kernel reads any credential bound to the transport's
+/// origin from its secret store and attaches the header itself. Plugins never see the secret.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HttpAuth {
+    /// `Authorization: Bearer <secret>` (default; used by OpenAI Chat and OpenAI Responses).
+    #[default]
+    Bearer,
+    /// `x-api-key: <secret>` (used by Anthropic Messages).
+    XApiKey,
+    /// Attach no credential header even if one is bound to the origin.
+    None,
+}
+
 /// One request sent through an origin-bound [`HttpTransport`]. Carries only a relative path under
 /// the kernel-bound origin, never a full URL and never a credential value.
 #[non_exhaustive]
@@ -875,6 +948,7 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub timeout: Option<Duration>,
+    pub auth: HttpAuth,
 }
 
 impl HttpRequest {
@@ -885,6 +959,7 @@ impl HttpRequest {
             headers: Vec::new(),
             body: Vec::new(),
             timeout: None,
+            auth: HttpAuth::Bearer,
         }
     }
 
@@ -900,6 +975,11 @@ impl HttpRequest {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_auth(mut self, auth: HttpAuth) -> Self {
+        self.auth = auth;
         self
     }
 }
@@ -920,6 +1000,14 @@ impl HttpResponse {
             headers,
             body: body.into(),
         }
+    }
+
+    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -943,6 +1031,9 @@ pub struct ProviderCtx {
     pub model: Option<CatalogRow>,
     /// Remaining time in the run's budget when this request starts.
     pub remaining_budget: Option<Duration>,
+    /// Stable per-run session identifier for gateways that require one (such as OpenCode Go's
+    /// `x-opencode-session`).
+    pub session_id: Option<String>,
     transport: Option<Arc<dyn HttpTransport>>,
 }
 
@@ -958,6 +1049,11 @@ impl ProviderCtx {
 
     pub fn with_remaining_budget(mut self, remaining: Duration) -> Self {
         self.remaining_budget = Some(remaining);
+        self
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
         self
     }
 
@@ -977,6 +1073,7 @@ impl fmt::Debug for ProviderCtx {
         f.debug_struct("ProviderCtx")
             .field("model", &self.model)
             .field("remaining_budget", &self.remaining_budget)
+            .field("session_id", &self.session_id)
             .field("origin", &self.transport.as_ref().map(|t| t.origin()))
             .finish()
     }

@@ -113,7 +113,6 @@ impl Secrets {
     }
 
     /// Returns the credential bound to `origin` for kernel-owned HTTP transport.
-    #[allow(dead_code)]
     pub(crate) fn credential_for_origin(&self, origin: &str) -> Option<&str> {
         self.origin_credentials
             .get(&normalize_origin(origin))
