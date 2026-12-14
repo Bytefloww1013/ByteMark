@@ -368,8 +368,9 @@ fn ff_0003_12_only_built_in_shell_gets_sandboxed_exec_and_handle() {
     assert_eq!(outcomes[1].output, "ran:probe");
 }
 
-/// Only the built-in `grep` tool receives the kernel-owned ripgrep search handle in its
-/// `ToolCtx`; every other built-in tool receives `ctx.search().is_none()`.
+/// FF-0003-1: only the built-in `grep` tool receives the kernel-owned ripgrep search handle in
+/// its `ToolCtx`; every other built-in tool and a declarative plugin reusing the id `grep`
+/// receive `ctx.search().is_none()`.
 #[test]
 fn only_built_in_grep_receives_text_search_handle() {
     struct InspectSearchTool {
@@ -450,6 +451,40 @@ fn only_built_in_grep_receives_text_search_handle() {
     let recorded = &outcomes.lock().unwrap()[1];
     assert_eq!(recorded[0].output, "search");
     assert_eq!(recorded[1].output, "no-search");
+
+    // The second half of FF-0003-1: a declarative plugin reusing the `grep` id gets no handle.
+    let declarative_saw = Arc::new(Mutex::new(None));
+    let outcomes_decl = Arc::new(Mutex::new(Vec::new()));
+    let decl_provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![ToolCall::new("c-decl", "grep", "{}")]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&outcomes_decl),
+    };
+    let decl_host = Host::load(vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(decl_provider))),
+        Registered::new(
+            Form::Declarative,
+            PluginSlot::Tool(Box::new(InspectSearchTool {
+                manifest: Manifest::new("grep", API_VERSION, []),
+                saw_search: Arc::clone(&declarative_saw),
+            })),
+        ),
+    ])
+    .expect("declarative grep tool loads without effects")
+    .with_repo(&pinned, RepoConfigSource::Base);
+    decl_host
+        .review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    assert_eq!(
+        *declarative_saw.lock().unwrap(),
+        Some(false),
+        "declarative grep must not receive the search handle"
+    );
+    let recorded_decl = &outcomes_decl.lock().unwrap()[1];
+    assert_eq!(recorded_decl[0].output, "no-search");
 }
 
 #[test]

@@ -2210,6 +2210,12 @@ impl fmt::Display for RepoReadError {
 
 impl std::error::Error for RepoReadError {}
 
+/// One file's read result in a [`RepoFiles::read_files_batch`] call.
+pub type RepoFileReadResult = Result<Option<Vec<u8>>, RepoReadError>;
+
+/// The result of one [`RepoFiles::read_files_batch`] call, aligned with its input entries.
+pub type RepoFilesBatchResult = Result<Vec<RepoFileReadResult>, RepoReadError>;
+
 /// Origin-bound read-only handle to the repository under review.
 ///
 /// Code-inspection tools read the PR head tree through this handle. The kernel implements it on
@@ -2237,6 +2243,38 @@ pub trait RepoFiles: Send + Sync {
     /// falls back to [`RepoFiles::read_file`] for test doubles without secret redaction.
     fn read_json_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
         self.read_file(path, cap)
+    }
+
+    /// Lists entries in the PR head tree, bounded by `timeout` when the implementation supports it.
+    ///
+    /// The kernel's implementation runs a timed `git ls-tree`; test doubles fall back to
+    /// [`RepoFiles::list_tree`].
+    fn list_tree_with_timeout(
+        &self,
+        prefix: Option<&RepoPath>,
+        _timeout: Duration,
+    ) -> Result<RepoListing, RepoReadError> {
+        self.list_tree(prefix)
+    }
+
+    /// Reads a batch of regular files in `entries` from the PR head tree, each up to `cap` bytes,
+    /// returning one result per entry in the same order.
+    ///
+    /// The kernel's implementation reads the whole batch with one timed `git cat-file --batch`
+    /// process. Test doubles fall back to one [`RepoFiles::read_file`] call per entry.
+    fn read_files_batch(
+        &self,
+        entries: &[RepoEntry],
+        cap: u64,
+        _timeout: Duration,
+    ) -> RepoFilesBatchResult {
+        Ok(entries
+            .iter()
+            .map(|entry| match RepoPath::new(&entry.path) {
+                Ok(path) => self.read_file(&path, cap),
+                Err(reason) => Err(RepoReadError::InvalidPath(reason)),
+            })
+            .collect())
     }
 }
 
@@ -2643,6 +2681,17 @@ pub trait SandboxExec: Send + Sync {
     fn exec(&self, request: &ShellRequest) -> Result<ShellResult, SandboxError>;
 }
 
+/// Maximum byte length of a [`SearchRequest`] pattern accepted by the search boundary.
+pub const SEARCH_MAX_PATTERN_BYTES: usize = 1024;
+/// Maximum byte length of a [`SearchRequest`] glob filter accepted by the search boundary.
+pub const SEARCH_MAX_GLOB_BYTES: usize = 1024;
+/// Default match limit used by a new [`SearchRequest`].
+pub const SEARCH_DEFAULT_MAX_MATCHES: usize = 50;
+/// Largest match limit accepted by the search boundary.
+pub const SEARCH_MAX_MATCHES: usize = 200;
+/// Largest output byte cap the kernel's search boundary applies, regardless of the tool bound.
+pub const SEARCH_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
 /// One request to the kernel-owned hardened ripgrep search service.
 ///
 /// Plugins supply only validated structured fields; the kernel owns the executable, fixed
@@ -2674,7 +2723,7 @@ impl SearchRequest {
             glob: None,
             case_insensitive: false,
             fixed_strings: false,
-            max_matches: 50,
+            max_matches: SEARCH_DEFAULT_MAX_MATCHES,
             max_output_bytes: 16 * 1024,
         }
     }

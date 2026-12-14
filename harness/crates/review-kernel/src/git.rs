@@ -30,15 +30,18 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub use plugin_api::{BoundedGitOutput, RepoPath};
 use plugin_api::{
-    MAX_DIFF_CONTEXT_LINES, MAX_LOG_COUNT, RepoEntry, RepoEntryKind, RepoFiles, RepoHistory,
-    RepoListing, RepoReadError,
+    MAX_DIFF_CONTEXT_LINES, MAX_LOG_COUNT, RepoEntry, RepoEntryKind, RepoFileReadResult, RepoFiles,
+    RepoFilesBatchResult, RepoHistory, RepoListing, RepoReadError,
 };
 
 use crate::secrets::{REDACTED, Secrets, StreamEnd};
@@ -166,12 +169,14 @@ impl Git {
     pub fn open(dir: &Path) -> Result<Git, GitError> {
         let dir = std::fs::canonicalize(dir)
             .map_err(|_| GitError::new("the repository directory cannot be resolved"))?;
-        let (program, path_env) = find_git(std::env::var_os(INHERITED_ENV).as_deref(), &dir)
-            .ok_or_else(|| {
+        let resolved =
+            find_git(std::env::var_os(INHERITED_ENV).as_deref(), &dir).ok_or_else(|| {
                 GitError::new(
                     "no executable `git` is in an absolute `PATH` directory outside the repository",
                 )
             })?;
+        let program = resolved.program;
+        let path_env = resolved.path_env;
         // Git starts in the file system root and changes into `dir` itself.
         let root = dir.ancestors().last().unwrap_or(&dir);
         let mut command = base_command(&program, &path_env, root);
@@ -265,11 +270,7 @@ impl Git {
 
     /// Reads one blob by its git object id, up to `cap` bytes.
     fn read_blob(&self, oid: &str, cap: u64) -> Result<Vec<u8>, ReadError> {
-        let valid_oid = (oid.len() == 40 || oid.len() == 64)
-            && oid
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
-        if !valid_oid {
+        if !valid_oid(oid) {
             return Err(ReadError::Git(GitError::new(
                 "the object id is not a valid git object hash",
             )));
@@ -283,13 +284,139 @@ impl Git {
         })
     }
 
-    /// Lists entries in `commit`'s tree, optionally narrowed to `prefix`. Stops cleanly at the
-    /// listing byte and entry caps instead of failing on a large repository.
-    fn list_tree(
+    /// Reads the regular-file blobs named by `entries` with one bounded, timed `git cat-file
+    /// --batch` process. Each result aligns with the entry at the same index.
+    fn read_files_batch(
         &self,
-        commit: &CommitId,
-        prefix: Option<&RepoPath>,
-    ) -> Result<RepoListing, GitError> {
+        entries: &[RepoEntry],
+        cap: u64,
+        timeout: Duration,
+    ) -> Result<Vec<RepoFileReadResult>, GitError> {
+        let mut slots: Vec<Option<RepoFileReadResult>> = (0..entries.len()).map(|_| None).collect();
+        let mut requests: Vec<(usize, String)> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if let Err(reason) = RepoPath::new(&entry.path) {
+                slots[index] = Some(Err(RepoReadError::InvalidPath(reason)));
+                continue;
+            }
+            match entry.kind {
+                RepoEntryKind::File => {}
+                RepoEntryKind::Symlink => {
+                    slots[index] =
+                        Some(Err(RepoReadError::NotAFile("a symbolic link".to_string())));
+                    continue;
+                }
+                RepoEntryKind::Submodule => {
+                    slots[index] = Some(Err(RepoReadError::NotAFile("a submodule".to_string())));
+                    continue;
+                }
+                _ => {
+                    slots[index] = Some(Err(RepoReadError::NotAFile(
+                        "an unknown kind of entry".to_string(),
+                    )));
+                    continue;
+                }
+            }
+            if !valid_oid(&entry.oid) {
+                slots[index] = Some(Err(RepoReadError::Git(
+                    "the object id is not a valid git object hash".to_string(),
+                )));
+                continue;
+            }
+            if entry.size > cap {
+                slots[index] = Some(Err(RepoReadError::TooLarge { cap }));
+                continue;
+            }
+            requests.push((index, entry.oid.clone()));
+        }
+        if requests.is_empty() {
+            return Ok(slots
+                .into_iter()
+                .map(|slot| slot.expect("every entry has a result"))
+                .collect());
+        }
+        let mut command = self.command();
+        command.args(["cat-file", "--batch"]);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_process_group(&mut command);
+        let mut child = command
+            .spawn()
+            .map_err(|_| GitError::new("git cannot read the files in the commit"))?;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitError::new("git cannot read the files in the commit"));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitError::new("git cannot read the files in the commit"));
+        };
+        let oids: Vec<String> = requests.iter().map(|(_, oid)| oid.clone()).collect();
+        let writer = thread::spawn(move || {
+            for oid in &oids {
+                if stdin.write_all(oid.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+        });
+        let reader_requests = requests.clone();
+        let reader = thread::spawn(move || read_batch_objects(stdout, &reader_requests, cap));
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
+        let mut wait_failed = false;
+        let mut status_success = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    status_success = status.success();
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    wait_failed = true;
+                    kill_child_tree(&mut child);
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                kill_child_tree(&mut child);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = writer.join();
+        let parsed = reader.join();
+        if timed_out {
+            return Err(GitError::new(
+                "git timed out reading the files in the commit",
+            ));
+        }
+        if wait_failed || !status_success {
+            return Err(GitError::new("git cannot read the files in the commit"));
+        }
+        let parsed = match parsed {
+            Ok(Ok(results)) => results,
+            _ => return Err(GitError::new("git cannot read the files in the commit")),
+        };
+        if parsed.len() != requests.len() {
+            return Err(GitError::new("git cannot read the files in the commit"));
+        }
+        for ((index, _), result) in requests.iter().zip(parsed) {
+            slots[*index] = Some(result);
+        }
+        Ok(slots
+            .into_iter()
+            .map(|slot| slot.expect("every entry has a result"))
+            .collect())
+    }
+
+    fn list_tree_command(&self, commit: &CommitId, prefix: Option<&RepoPath>) -> Command {
         let mut command = self.command();
         command
             .args(["ls-tree", "-l", "-r", "-z", "--full-tree"])
@@ -297,8 +424,35 @@ impl Git {
         if let Some(prefix) = prefix {
             command.arg("--").arg(prefix.as_str());
         }
-        let (listing, truncated) = run_bounded(command, LIST_OUTPUT_CAP)
-            .map_err(|_| GitError::new("git cannot list the tree in the commit"))?;
+        command
+    }
+
+    /// Lists entries in `commit`'s tree, optionally narrowed to `prefix`. Stops cleanly at the
+    /// listing byte and entry caps instead of failing on a large repository.
+    fn list_tree(
+        &self,
+        commit: &CommitId,
+        prefix: Option<&RepoPath>,
+    ) -> Result<RepoListing, GitError> {
+        let (listing, truncated) =
+            run_bounded(self.list_tree_command(commit, prefix), LIST_OUTPUT_CAP)
+                .map_err(|_| GitError::new("git cannot list the tree in the commit"))?;
+        parse_listing(&listing, truncated, prefix)
+    }
+
+    /// Like [`Git::list_tree`], bounded by `timeout`.
+    fn list_tree_with_timeout(
+        &self,
+        commit: &CommitId,
+        prefix: Option<&RepoPath>,
+        timeout: Duration,
+    ) -> Result<RepoListing, GitError> {
+        let (listing, truncated) = run_bounded_timed(
+            self.list_tree_command(commit, prefix),
+            LIST_OUTPUT_CAP,
+            timeout,
+        )
+        .map_err(|_| GitError::new("git cannot list the tree in the commit"))?;
         parse_listing(&listing, truncated, prefix)
     }
 
@@ -1015,6 +1169,17 @@ impl RepoFiles for HeadTreeHandle {
             .map_err(|e| RepoReadError::Git(e.to_string()))
     }
 
+    fn list_tree_with_timeout(
+        &self,
+        prefix: Option<&RepoPath>,
+        timeout: Duration,
+    ) -> Result<RepoListing, RepoReadError> {
+        self.repo
+            .git
+            .list_tree_with_timeout(&self.repo.head, prefix, timeout)
+            .map_err(|e| RepoReadError::Git(e.to_string()))
+    }
+
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
         let Some(bytes) = self
             .repo
@@ -1024,6 +1189,26 @@ impl RepoFiles for HeadTreeHandle {
             return Ok(None);
         };
         self.redact_file_bytes(bytes, cap).map(Some)
+    }
+
+    fn read_files_batch(
+        &self,
+        entries: &[RepoEntry],
+        cap: u64,
+        timeout: Duration,
+    ) -> RepoFilesBatchResult {
+        let results = self
+            .repo
+            .git
+            .read_files_batch(entries, cap, timeout)
+            .map_err(|e| RepoReadError::Git(e.to_string()))?;
+        Ok(results
+            .into_iter()
+            .map(|result| match result {
+                Ok(Some(bytes)) => self.redact_file_bytes(bytes, cap).map(Some),
+                other => other,
+            })
+            .collect())
     }
 
     fn read_json_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
@@ -1277,8 +1462,14 @@ fn resolve_outside(path: &Path, repo: &Path) -> Option<PathBuf> {
 /// or passed on. Both search directories and the `git` candidate resolve symlinks one component
 /// at a time and are rejected if any component or intermediate symlink target enters `repo`,
 /// fails to resolve, or loops.
-fn find_git(path_env: Option<&OsStr>, repo: &Path) -> Option<(PathBuf, OsString)> {
+fn find_git(path_env: Option<&OsStr>, repo: &Path) -> Option<ResolvedProgram> {
     find_program("git", path_env, repo)
+}
+
+/// A resolved helper executable and the sanitized `PATH` it may see.
+pub(crate) struct ResolvedProgram {
+    pub(crate) program: PathBuf,
+    pub(crate) path_env: OsString,
 }
 
 /// Finds an executable program once: the first executable `name` in an absolute `PATH` directory
@@ -1289,7 +1480,7 @@ pub(crate) fn find_program(
     name: &str,
     path_env: Option<&OsStr>,
     repo: &Path,
-) -> Option<(PathBuf, OsString)> {
+) -> Option<ResolvedProgram> {
     let repo = std::fs::canonicalize(repo).ok()?;
     let dirs: Vec<PathBuf> = std::env::split_paths(path_env?)
         .filter_map(|dir| resolve_outside(&dir, &repo))
@@ -1301,7 +1492,7 @@ pub(crate) fn find_program(
         .filter_map(|path| resolve_outside(&path, &repo))
         .find(|path| is_executable_file(path))?;
     let path_env = std::env::join_paths(&dirs).ok()?;
-    Some((program, path_env))
+    Some(ResolvedProgram { program, path_env })
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1374,11 +1565,14 @@ pub(crate) struct HardenedGit {
 impl HardenedGit {
     /// Finds an executable `git` outside `checkout` using `path_env`.
     pub(crate) fn for_checkout(path_env: Option<&OsStr>, checkout: &Path) -> Result<Self, String> {
-        let (program, path_env) = find_git(path_env, checkout).ok_or_else(|| {
+        let resolved = find_git(path_env, checkout).ok_or_else(|| {
             "no executable `git` is in an absolute `PATH` directory outside the repository"
                 .to_string()
         })?;
-        Ok(HardenedGit { program, path_env })
+        Ok(HardenedGit {
+            program: resolved.program,
+            path_env: resolved.path_env,
+        })
     }
 
     /// Resolves `(toplevel, git_dir, common_dir)` for `checkout`.
@@ -1466,6 +1660,191 @@ fn path_from_bytes(line: &[u8]) -> Option<PathBuf> {
     #[cfg(not(unix))]
     let path = PathBuf::from(std::str::from_utf8(line).ok()?);
     path.is_absolute().then_some(path)
+}
+
+fn valid_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64)
+        && oid
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn read_batch_objects(
+    stdout: impl Read,
+    requests: &[(usize, String)],
+    cap: u64,
+) -> Result<Vec<RepoFileReadResult>, ()> {
+    let mut reader = BufReader::new(stdout);
+    let mut results = Vec::with_capacity(requests.len());
+    for (_, oid) in requests {
+        let mut header = Vec::new();
+        let read = reader.read_until(b'\n', &mut header).map_err(|_| ())?;
+        if read == 0 || header.len() > 256 {
+            return Err(());
+        }
+        let line = std::str::from_utf8(&header).map_err(|_| ())?;
+        let line = line.strip_suffix('\n').ok_or(())?;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(rest) = line.strip_suffix(" missing") {
+            if rest != oid {
+                return Err(());
+            }
+            results.push(Ok(None));
+            continue;
+        }
+        let mut parts = line.split(' ');
+        let (Some(sha), Some(kind), Some(size), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(());
+        };
+        if sha != oid {
+            return Err(());
+        }
+        let size: u64 = size.parse().map_err(|_| ())?;
+        if kind != "blob" {
+            drain_object(&mut reader, size)?;
+            results.push(Err(RepoReadError::NotAFile(
+                "an unknown kind of entry".to_string(),
+            )));
+            continue;
+        }
+        if size > cap {
+            drain_object(&mut reader, size)?;
+            results.push(Err(RepoReadError::TooLarge { cap }));
+            continue;
+        }
+        let size = usize::try_from(size).map_err(|_| ())?;
+        let mut body = vec![0u8; size];
+        reader.read_exact(&mut body).map_err(|_| ())?;
+        let mut trailer = [0u8; 1];
+        reader.read_exact(&mut trailer).map_err(|_| ())?;
+        if trailer[0] != b'\n' {
+            return Err(());
+        }
+        results.push(Ok(Some(body)));
+    }
+    Ok(results)
+}
+
+fn drain_object(reader: &mut impl Read, size: u64) -> Result<(), ()> {
+    let mut limited = reader.take(size.saturating_add(1));
+    let copied = std::io::copy(&mut limited, &mut std::io::sink()).map_err(|_| ())?;
+    if copied != size.saturating_add(1) {
+        return Err(());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn configure_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_group(_command: &mut Command) {}
+
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = i32::try_from(child.id()).ok()
+        && pid > 0
+    {
+        // SAFETY: kill(-pid, SIGKILL) targets only the child's own process group, created by
+        // configure_process_group(0); negative PID never names our own group.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs `command` with a timeout, reading up to `cap` bytes of standard output. Output beyond
+/// `cap` kills the command and returns the bytes read so far with `truncated = true`.
+fn run_bounded_timed(
+    mut command: Command,
+    cap: usize,
+    timeout: Duration,
+) -> Result<(Vec<u8>, bool), ()> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_process_group(&mut command);
+    let mut child = command.spawn().map_err(|_| ())?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(());
+    };
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let hit_cap = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&hit_cap);
+    let reader = thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.take(limit).read_to_end(&mut out);
+        if out.len() > cap {
+            flag.store(true, Ordering::Release);
+        }
+        out
+    });
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut killed_for_cap = false;
+    let mut exit_status = None;
+    let mut read_done: Option<Vec<u8>> = None;
+    let mut reader = Some(reader);
+    loop {
+        if read_done.is_none()
+            && hit_cap.load(Ordering::Acquire)
+            && let Some(handle) = reader.take()
+        {
+            let bytes = handle.join().unwrap_or_default();
+            if bytes.len() > cap {
+                read_done = Some(bytes);
+                killed_for_cap = true;
+                kill_child_tree(&mut child);
+                break;
+            }
+            read_done = Some(bytes);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_status = Some(status);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                kill_child_tree(&mut child);
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            kill_child_tree(&mut child);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let bytes = match read_done {
+        Some(bytes) => bytes,
+        None => reader
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default(),
+    };
+    if bytes.len() > cap || killed_for_cap {
+        let mut out = bytes;
+        out.truncate(cap);
+        return Ok((out, true));
+    }
+    if timed_out {
+        return Err(());
+    }
+    match exit_status {
+        Some(status) if status.success() => Ok((bytes, false)),
+        _ => Err(()),
+    }
 }
 
 /// Runs `command` and reads up to `cap` bytes of standard output. Output beyond `cap` kills the
@@ -1928,9 +2307,9 @@ mod tests {
             root.join("via"),
         ])
         .unwrap();
-        let (found, path_env) = find_git(Some(&path), &repo).unwrap();
-        assert_eq!(found, root.join("good").join("git"));
-        assert_eq!(path_env, root.join("good").into_os_string());
+        let resolved = find_git(Some(&path), &repo).unwrap();
+        assert_eq!(resolved.program, root.join("good").join("git"));
+        assert_eq!(resolved.path_env, root.join("good").into_os_string());
     }
 
     #[cfg(unix)]
@@ -1984,9 +2363,9 @@ mod tests {
             root.join("via_good"),
         ])
         .unwrap();
-        let (found, path_env) = find_git(Some(&path), &repo).unwrap();
-        assert_eq!(found, good_git);
-        let passed: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
+        let resolved = find_git(Some(&path), &repo).unwrap();
+        assert_eq!(resolved.program, good_git);
+        let passed: Vec<PathBuf> = std::env::split_paths(&resolved.path_env).collect();
         assert_eq!(passed, [ext_bin, rel_bin, loop_bin, good_bin]);
     }
 
@@ -2013,14 +2392,20 @@ mod tests {
 
         for broken in ["../file/", "../file/."] {
             std::os::unix::fs::symlink(broken, &candidate).unwrap();
-            let (found, _) = find_git(Some(&path_env), &repo).unwrap();
-            assert_eq!(found, fallback, "broken target {broken} must fall back");
+            let resolved = find_git(Some(&path_env), &repo).unwrap();
+            assert_eq!(
+                resolved.program, fallback,
+                "broken target {broken} must fall back"
+            );
             std::fs::remove_file(&candidate).unwrap();
         }
 
         std::os::unix::fs::symlink("../file", &candidate).unwrap();
-        let (found, _) = find_git(Some(&path_env), &repo).unwrap();
-        assert_eq!(found, target_file, "valid external symlink must succeed");
+        let resolved = find_git(Some(&path_env), &repo).unwrap();
+        assert_eq!(
+            resolved.program, target_file,
+            "valid external symlink must succeed"
+        );
     }
 
     #[cfg(unix)]
@@ -2057,9 +2442,9 @@ mod tests {
             &root.join("good"),
         ])
         .unwrap();
-        let (found, path_env) = find_git(Some(&path), &repo).unwrap();
-        assert_eq!(found, good);
-        let passed: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
+        let resolved = find_git(Some(&path), &repo).unwrap();
+        assert_eq!(resolved.program, good);
+        let passed: Vec<PathBuf> = std::env::split_paths(&resolved.path_env).collect();
         assert_eq!(passed, [not_executable, link_dir, root.join("good")]);
         assert!(find_git(None, &repo).is_none());
         assert!(find_git(Some(OsStr::new(".:")), &repo).is_none());
@@ -2084,12 +2469,44 @@ mod tests {
         let path =
             std::env::join_paths([Path::new(""), Path::new("."), &repo, &repo_bin, &safe_bin])
                 .unwrap();
-        let (found, path_env) = find_program("rg", Some(&path), &repo).unwrap();
-        assert_eq!(found, safe_bin.join("rg"));
-        let passed: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
+        let resolved = find_program("rg", Some(&path), &repo).unwrap();
+        assert_eq!(resolved.program, safe_bin.join("rg"));
+        let passed: Vec<PathBuf> = std::env::split_paths(&resolved.path_env).collect();
         assert_eq!(passed, [safe_bin]);
         assert!(find_program("rg-not-installed", Some(&path), &repo).is_none());
         assert!(find_program("rg", None, &repo).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rg_path_symlinks_resolving_into_the_repository_are_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let repo_bin = repo.join("bin");
+        let safe_bin = root.join("safe-bin");
+        for dir in [&repo_bin, &safe_bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let planted = repo_bin.join("rg");
+        let safe = safe_bin.join("rg");
+        for path in [&planted, &safe] {
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A PATH directory symlinked into the repository, and an outside PATH directory whose
+        // `rg` candidate symlinks back into the repository.
+        let linked_repo_bin = root.join("linked-repo-bin");
+        std::os::unix::fs::symlink(&repo_bin, &linked_repo_bin).unwrap();
+        let sneaky_bin = root.join("sneaky-bin");
+        std::fs::create_dir_all(&sneaky_bin).unwrap();
+        std::os::unix::fs::symlink(&planted, sneaky_bin.join("rg")).unwrap();
+        let path = std::env::join_paths([&linked_repo_bin, &sneaky_bin, &safe_bin]).unwrap();
+        let resolved = find_program("rg", Some(&path), &repo).unwrap();
+        assert_eq!(resolved.program, safe);
+        let passed: Vec<PathBuf> = std::env::split_paths(&resolved.path_env).collect();
+        assert_eq!(passed, [sneaky_bin, safe_bin]);
     }
 
     #[test]

@@ -3,18 +3,15 @@
 //! it validates model arguments and submits a typed [`plugin_api::SearchRequest`].
 
 use plugin_api::{
-    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, SearchError,
-    SearchRequest, SearchResult, Tool, ToolCall, ToolCtx, ToolDefinition, ToolOutput,
+    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath,
+    SEARCH_DEFAULT_MAX_MATCHES, SEARCH_MAX_GLOB_BYTES, SEARCH_MAX_MATCHES, SEARCH_MAX_OUTPUT_BYTES,
+    SEARCH_MAX_PATTERN_BYTES, SearchError, SearchRequest, SearchResult, Tool, ToolCall, ToolCtx,
+    ToolDefinition, ToolOutput,
 };
 use serde::Deserialize;
 
 pub const ID: &str = "grep";
 pub const EFFECTS: &[Effect] = &[];
-
-const MAX_PATTERN_BYTES: usize = 1024;
-const MAX_GLOB_BYTES: usize = 1024;
-const DEFAULT_MAX_MATCHES: usize = 50;
-const MAX_MATCHES_CAP: usize = 200;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,9 +79,9 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
     if args.pattern.is_empty() {
         return ToolOutput::error("`pattern` must not be empty");
     }
-    if args.pattern.len() > MAX_PATTERN_BYTES {
+    if args.pattern.len() > SEARCH_MAX_PATTERN_BYTES {
         return ToolOutput::error(format!(
-            "`pattern` is longer than the {MAX_PATTERN_BYTES}-byte limit"
+            "`pattern` is longer than the {SEARCH_MAX_PATTERN_BYTES}-byte limit"
         ));
     }
     if args.pattern.contains('\0') {
@@ -101,26 +98,28 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         if glob.is_empty() {
             return ToolOutput::error("`glob` must not be empty");
         }
-        if glob.len() > MAX_GLOB_BYTES {
+        if glob.len() > SEARCH_MAX_GLOB_BYTES {
             return ToolOutput::error(format!(
-                "`glob` is longer than the {MAX_GLOB_BYTES}-byte limit"
+                "`glob` is longer than the {SEARCH_MAX_GLOB_BYTES}-byte limit"
             ));
         }
         if glob.chars().any(|c| c.is_control() || c == '\0') {
             return ToolOutput::error("`glob` holds a control character");
         }
     }
-    let max_matches = args.max_matches.unwrap_or(DEFAULT_MAX_MATCHES);
-    if max_matches == 0 || max_matches > MAX_MATCHES_CAP {
+    let max_matches = args.max_matches.unwrap_or(SEARCH_DEFAULT_MAX_MATCHES);
+    if max_matches == 0 || max_matches > SEARCH_MAX_MATCHES {
         return ToolOutput::error(format!(
-            "`max_matches` must be between 1 and {MAX_MATCHES_CAP}"
+            "`max_matches` must be between 1 and {SEARCH_MAX_MATCHES}"
         ));
     }
     let Some(search) = ctx.search() else {
         return ToolOutput::error("the ripgrep search runner is not available for this review");
     };
 
-    let max_output_bytes = usize::try_from(ctx.output_bound()).unwrap_or(usize::MAX);
+    let max_output_bytes = usize::try_from(ctx.output_bound())
+        .unwrap_or(usize::MAX)
+        .clamp(1, SEARCH_MAX_OUTPUT_BYTES);
     let mut request = SearchRequest::new(args.pattern)
         .with_case_insensitive(args.case_insensitive.unwrap_or(false))
         .with_fixed_strings(args.fixed_strings.unwrap_or(false))
@@ -284,7 +283,11 @@ mod tests {
     }
 
     fn mock_ctx(search: Arc<FakeSearch>) -> ToolCtx {
-        ToolCtx::new(16_384)
+        mock_ctx_with_bound(search, 16_384)
+    }
+
+    fn mock_ctx_with_bound(search: Arc<FakeSearch>, bound: u64) -> ToolCtx {
+        ToolCtx::new(bound)
             .with_repo(Arc::new(MockRepo))
             .with_search(search)
     }
@@ -309,7 +312,7 @@ mod tests {
         assert_eq!(request.glob, None);
         assert!(!request.case_insensitive);
         assert!(!request.fixed_strings);
-        assert_eq!(request.max_matches, DEFAULT_MAX_MATCHES);
+        assert_eq!(request.max_matches, SEARCH_DEFAULT_MAX_MATCHES);
         assert_eq!(request.max_output_bytes, 16_384);
     }
 
@@ -523,6 +526,26 @@ mod tests {
                 .contains("tree listing reached the kernel cap"),
             "{}",
             truncated.text
+        );
+
+        // An operator output bound above the kernel's search cap reports the clamped cap it gets.
+        let oversized = (SEARCH_MAX_OUTPUT_BYTES as u64) * 2;
+        let clamp_search = FakeSearch::ok(SearchResult::new(vec![]).with_output_truncated(true));
+        let clamped = run(
+            &mock_ctx_with_bound(Arc::clone(&clamp_search), oversized),
+            r#"{"pattern":"alpha"}"#,
+        );
+        assert_eq!(clamped.status, ToolStatus::Ok);
+        assert_eq!(
+            clamp_search.last().max_output_bytes,
+            SEARCH_MAX_OUTPUT_BYTES
+        );
+        assert!(
+            clamped.text.contains(&format!(
+                "search output capped at the {SEARCH_MAX_OUTPUT_BYTES}-byte cap"
+            )),
+            "{}",
+            clamped.text
         );
     }
 }

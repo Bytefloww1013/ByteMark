@@ -7,7 +7,8 @@
 //!   git service, so a repository cannot plant or redirect the binary;
 //! - materializes a fresh private snapshot of the pinned PR head tree through the hardened
 //!   [`RepoFiles`] handle (regular files only; symbolic links, submodules, binary files and
-//!   oversized blobs are skipped), never reading the work tree;
+//!   oversized blobs are skipped), scoped to the request's `path` prefix and read in one timed
+//!   batch, never reading the work tree;
 //! - runs `rg` with fixed read-only flags (`--no-config`, `--no-follow`, `--no-pre`,
 //!   `--no-search-zip`, no raw flags, always `--` before pattern and path), a clean environment
 //!   with no secrets, and a bounded timeout;
@@ -15,41 +16,35 @@
 //!   ([`Secrets::capture_read_cap`] and [`Secrets::finalize_bounded_bytes`]) before returning
 //!   bounded, redacted results.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plugin_api::{
-    RepoEntryKind, RepoFiles, RepoPath, RepoReadError, SearchError, SearchMatch, SearchRequest,
-    SearchResult, TextSearch,
+    RepoEntry, RepoEntryKind, RepoFiles, RepoPath, RepoReadError, SEARCH_MAX_GLOB_BYTES,
+    SEARCH_MAX_MATCHES, SEARCH_MAX_OUTPUT_BYTES, SEARCH_MAX_PATTERN_BYTES, SearchError,
+    SearchMatch, SearchRequest, SearchResult, TextSearch,
 };
 use tempfile::TempDir;
 
-use crate::git::{Repo, find_program};
+use crate::git::{Repo, ResolvedProgram, find_program};
 use crate::secrets::{Secrets, StreamEnd};
 
-const MAX_PATTERN_BYTES: usize = 1024;
-const MAX_GLOB_BYTES: usize = 1024;
-const MAX_MATCHES_CAP: usize = 200;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const MAX_FILES_SCANNED: usize = 500;
 const MAX_BYTES_SCANNED: u64 = 16 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const MAX_SNAPSHOT_SCOPES: usize = 8;
 
-/// Resolved `rg` program and the sanitized `PATH` it may see.
-struct RgProgram {
-    program: PathBuf,
-    path_env: std::ffi::OsString,
-}
-
-/// A materialized snapshot of the pinned PR head tree.
+/// A materialized snapshot of the pinned PR head tree, scoped to one requested path prefix.
 struct Snapshot {
     root: TempDir,
     files_scanned: usize,
@@ -67,8 +62,13 @@ struct Captured {
     stderr_truncated: bool,
     exit_code: Option<i32>,
     timed_out: bool,
-    killed_for_cap: bool,
+    killed_for_stdout_cap: bool,
+    killed_for_stderr_cap: bool,
+    killed_by_kernel: bool,
+    signal_terminated: bool,
 }
+
+type SnapshotCache = BTreeMap<Option<String>, Result<Arc<Snapshot>, String>>;
 
 /// Kernel-owned hardened ripgrep search service over the pinned PR head tree.
 ///
@@ -77,9 +77,9 @@ struct Captured {
 pub struct HeadSearch {
     files: Arc<dyn RepoFiles>,
     secrets: Secrets,
-    program: Result<RgProgram, String>,
+    program: Result<ResolvedProgram, String>,
     timeout: Duration,
-    snapshot: Mutex<Option<Result<Arc<Snapshot>, String>>>,
+    snapshots: Mutex<SnapshotCache>,
 }
 
 impl HeadSearch {
@@ -88,7 +88,7 @@ impl HeadSearch {
     pub fn new(repo: &Repo, files: Arc<dyn RepoFiles>, secrets: Secrets) -> Self {
         let path_env = std::env::var_os("PATH");
         let program = match find_program("rg", path_env.as_deref(), repo.checkout_root()) {
-            Some((program, path_env)) => Ok(RgProgram { program, path_env }),
+            Some(resolved) => Ok(resolved),
             None => Err(
                 "ripgrep (`rg`) is not installed in an absolute PATH directory outside the repository"
                     .to_string(),
@@ -99,14 +99,14 @@ impl HeadSearch {
             secrets,
             program,
             timeout: DEFAULT_TIMEOUT,
-            snapshot: Mutex::new(None),
+            snapshots: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Overrides the resolved `rg` program for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_program(mut self, program: impl Into<PathBuf>, path_env: Option<&OsStr>) -> Self {
-        self.program = Ok(RgProgram {
+        self.program = Ok(ResolvedProgram {
             program: program.into(),
             path_env: path_env
                 .map(OsStr::to_os_string)
@@ -122,13 +122,25 @@ impl HeadSearch {
         self
     }
 
-    fn snapshot(&self) -> Result<Arc<Snapshot>, SearchError> {
-        let mut guard = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.is_none() {
-            let built = build_snapshot(self.files.as_ref()).map(Arc::new);
-            *guard = Some(built);
+    fn snapshot(&self, prefix: Option<&RepoPath>) -> Result<Arc<Snapshot>, SearchError> {
+        let key = prefix.map(|path| path.as_str().to_string());
+        let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.contains_key(&key) {
+            if guard.len() >= MAX_SNAPSHOT_SCOPES {
+                let evict = guard
+                    .keys()
+                    .find(|existing| existing.as_deref() != key.as_deref())
+                    .cloned();
+                if let Some(evict) = evict {
+                    guard.remove(&evict);
+                }
+            }
+            let built = build_snapshot(self.files.as_ref(), prefix, &self.secrets, self.timeout)
+                .map(Arc::new)
+                .map_err(|reason| self.secrets.redact(&reason).into_owned());
+            guard.insert(key.clone(), built);
         }
-        match guard.as_ref().expect("snapshot was just initialized") {
+        match guard.get(&key).expect("snapshot was just initialized") {
             Ok(snapshot) => Ok(Arc::clone(snapshot)),
             Err(reason) => Err(SearchError::Failed(reason.clone())),
         }
@@ -142,7 +154,9 @@ impl TextSearch for HeadSearch {
             Ok(rg) => rg,
             Err(reason) => return Err(SearchError::Unavailable(reason.clone())),
         };
-        let snapshot = self.snapshot()?;
+        let snapshot_started = Instant::now();
+        let snapshot = self.snapshot(request.path.as_ref())?;
+        let rg_timeout = self.timeout.saturating_sub(snapshot_started.elapsed());
 
         let mut target = None;
         if let Some(prefix) = &request.path {
@@ -166,7 +180,7 @@ impl TextSearch for HeadSearch {
             target = Some(prefix.as_str().to_string());
         }
 
-        let cap = request.max_output_bytes.min(MAX_OUTPUT_BYTES);
+        let cap = request.max_output_bytes.min(SEARCH_MAX_OUTPUT_BYTES);
         let cap = cap.max(1);
         let stderr_cap = cap.min(MAX_STDERR_BYTES);
         let stdout_read_cap = self.secrets.capture_read_cap(cap);
@@ -213,22 +227,32 @@ impl TextSearch for HeadSearch {
         }
         configure_child(&mut command);
 
-        let captured = run_captured(command, stdout_read_cap, stderr_read_cap, self.timeout)?;
+        let captured = run_captured(command, stdout_read_cap, stderr_read_cap, rg_timeout)
+            .map_err(|err| match err {
+                SearchError::Failed(reason) => {
+                    SearchError::Failed(self.secrets.redact(&reason).into_owned())
+                }
+                other => other,
+            })?;
 
-        let stream_end = if captured.timed_out {
+        let stdout_stream_end = if captured.timed_out {
             StreamEnd::Incomplete
-        } else if captured.stdout_truncated {
+        } else if captured.stdout_truncated || captured.killed_for_stdout_cap {
             StreamEnd::Truncated
+        } else if captured.killed_by_kernel || captured.signal_terminated {
+            StreamEnd::Incomplete
         } else {
             StreamEnd::Complete
         };
-        let stdout_final = self
-            .secrets
-            .finalize_bounded_bytes(&captured.stdout, cap, stream_end);
+        let stdout_final =
+            self.secrets
+                .finalize_bounded_bytes(&captured.stdout, cap, stdout_stream_end);
         let stderr_stream_end = if captured.timed_out {
             StreamEnd::Incomplete
-        } else if captured.stderr_truncated {
+        } else if captured.stderr_truncated || captured.killed_for_stderr_cap {
             StreamEnd::Truncated
+        } else if captured.killed_by_kernel || captured.signal_terminated {
+            StreamEnd::Incomplete
         } else {
             StreamEnd::Complete
         };
@@ -237,32 +261,38 @@ impl TextSearch for HeadSearch {
                 .finalize_bounded_bytes(&captured.stderr, stderr_cap, stderr_stream_end);
         let stderr_text = stderr_final.text.trim();
 
-        if !captured.timed_out && !captured.killed_for_cap {
-            match captured.exit_code {
-                Some(0) | Some(1) => {}
-                Some(code) => {
-                    let detail = if stderr_text.is_empty() {
+        if !captured.timed_out && !captured.stdout_truncated {
+            let success =
+                matches!(captured.exit_code, Some(0) | Some(1)) && !captured.killed_for_stderr_cap;
+            if !success {
+                let detail = if let Some(code) = captured.exit_code {
+                    if stderr_text.is_empty() {
                         format!("ripgrep failed with exit code {code}")
                     } else if stderr_text.contains("regex parse error") {
                         format!("invalid regular expression: {stderr_text}")
                     } else {
                         format!("ripgrep failed: {stderr_text}")
-                    };
-                    return Err(SearchError::Failed(detail));
-                }
-                None => {
-                    return Err(SearchError::Failed(
-                        "ripgrep terminated by a signal".to_string(),
-                    ));
-                }
+                    }
+                } else if captured.killed_for_stderr_cap {
+                    if stderr_text.is_empty() {
+                        format!(
+                            "ripgrep failed and its error output exceeded the {stderr_cap}-byte cap"
+                        )
+                    } else {
+                        format!("ripgrep failed: {stderr_text}")
+                    }
+                } else if stderr_text.is_empty() {
+                    "ripgrep terminated by a signal".to_string()
+                } else {
+                    format!("ripgrep failed: {stderr_text}")
+                };
+                return Err(SearchError::Failed(detail));
             }
         }
 
-        let (matches, matches_capped) = parse_matches(
-            &stdout_final.text,
-            request.max_matches,
-            stdout_final.truncated || captured.timed_out,
-        );
+        let untrusted_last = stdout_final.truncated || stdout_stream_end == StreamEnd::Incomplete;
+        let (matches, matches_capped) =
+            parse_matches(&stdout_final.text, request.max_matches, untrusted_last);
         let result = SearchResult::new(matches)
             .with_matches_capped(matches_capped)
             .with_output_truncated(stdout_final.truncated)
@@ -278,9 +308,9 @@ fn validate_request(request: &SearchRequest) -> Result<(), SearchError> {
             "`pattern` must not be empty".to_string(),
         ));
     }
-    if request.pattern.len() > MAX_PATTERN_BYTES {
+    if request.pattern.len() > SEARCH_MAX_PATTERN_BYTES {
         return Err(SearchError::InvalidRequest(format!(
-            "`pattern` is longer than the {MAX_PATTERN_BYTES}-byte limit"
+            "`pattern` is longer than the {SEARCH_MAX_PATTERN_BYTES}-byte limit"
         )));
     }
     if request.pattern.contains('\0') {
@@ -288,9 +318,9 @@ fn validate_request(request: &SearchRequest) -> Result<(), SearchError> {
             "`pattern` must not contain a NUL byte".to_string(),
         ));
     }
-    if request.max_matches == 0 || request.max_matches > MAX_MATCHES_CAP {
+    if request.max_matches == 0 || request.max_matches > SEARCH_MAX_MATCHES {
         return Err(SearchError::InvalidRequest(format!(
-            "`max_matches` must be between 1 and {MAX_MATCHES_CAP}"
+            "`max_matches` must be between 1 and {SEARCH_MAX_MATCHES}"
         )));
     }
     if request.max_output_bytes == 0 {
@@ -304,9 +334,9 @@ fn validate_request(request: &SearchRequest) -> Result<(), SearchError> {
                 "`glob` must not be empty".to_string(),
             ));
         }
-        if glob.len() > MAX_GLOB_BYTES {
+        if glob.len() > SEARCH_MAX_GLOB_BYTES {
             return Err(SearchError::InvalidRequest(format!(
-                "`glob` is longer than the {MAX_GLOB_BYTES}-byte limit"
+                "`glob` is longer than the {SEARCH_MAX_GLOB_BYTES}-byte limit"
             )));
         }
         if glob.chars().any(|c| c.is_control() || c == '\0') {
@@ -344,9 +374,15 @@ fn finish_result(snapshot: &Snapshot, result: SearchResult) -> Result<SearchResu
         .with_listing_truncated(snapshot.listing_truncated))
 }
 
-fn build_snapshot(files: &dyn RepoFiles) -> Result<Snapshot, String> {
+fn build_snapshot(
+    files: &dyn RepoFiles,
+    prefix: Option<&RepoPath>,
+    secrets: &Secrets,
+    timeout: Duration,
+) -> Result<Snapshot, String> {
+    let started = Instant::now();
     let listing = files
-        .list_tree(None)
+        .list_tree_with_timeout(prefix, timeout)
         .map_err(|err| format!("cannot list the PR head tree: {err}"))?;
     let root = tempfile::tempdir()
         .map_err(|err| format!("cannot create the private search snapshot: {err}"))?;
@@ -354,7 +390,8 @@ fn build_snapshot(files: &dyn RepoFiles) -> Result<Snapshot, String> {
     let mut failed_files = 0usize;
     let mut first_failure: Option<String> = None;
     let mut scan_capped: Option<String> = None;
-    let mut bytes_scanned = 0u64;
+    let mut estimated_bytes = 0u64;
+    let mut selected: Vec<RepoEntry> = Vec::new();
 
     for entry in &listing.entries {
         if entry.kind != RepoEntryKind::File || entry.size > MAX_FILE_BYTES {
@@ -364,46 +401,76 @@ fn build_snapshot(files: &dyn RepoFiles) -> Result<Snapshot, String> {
             scan_capped = Some("file scan cap".to_string());
             break;
         }
-        if bytes_scanned >= MAX_BYTES_SCANNED {
+        if estimated_bytes >= MAX_BYTES_SCANNED {
             scan_capped = Some("byte scan cap".to_string());
             break;
         }
-        files_scanned += 1;
-        let path = match RepoPath::new(&entry.path) {
-            Ok(path) => path,
-            Err(reason) => {
-                failed_files += 1;
-                if first_failure.is_none() {
-                    first_failure = Some(format!("`{}`: {reason}", entry.path));
-                }
-                continue;
-            }
-        };
-        let bytes = match files.read_file(&path, MAX_FILE_BYTES) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                failed_files += 1;
-                if first_failure.is_none() {
-                    first_failure =
-                        Some(format!("`{}`: missing from the PR head tree", entry.path));
-                }
-                continue;
-            }
-            Err(RepoReadError::TooLarge { .. }) => continue,
-            Err(err) => {
-                failed_files += 1;
-                if first_failure.is_none() {
-                    first_failure = Some(format!("`{}`: {err}", entry.path));
-                }
-                continue;
-            }
-        };
-        bytes_scanned = bytes_scanned.saturating_add(bytes.len() as u64);
-        let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
-        if bytes[..sniff_len].contains(&0) {
-            continue;
+        if started.elapsed() >= timeout {
+            scan_capped = Some("time limit".to_string());
+            break;
         }
-        write_snapshot_file(root.path(), path.as_str(), &bytes)?;
+        files_scanned += 1;
+        estimated_bytes = estimated_bytes.saturating_add(entry.size);
+        selected.push(entry.clone());
+    }
+
+    if !selected.is_empty() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            scan_capped = Some("time limit".to_string());
+        } else {
+            match files.read_files_batch(&selected, MAX_FILE_BYTES, remaining) {
+                Ok(results) => {
+                    let mut record_failure = |path: &str, reason: &str| {
+                        failed_files += 1;
+                        if first_failure.is_none() {
+                            let formatted = format!("`{path}`: {reason}");
+                            first_failure = Some(secrets.redact(&formatted).into_owned());
+                        }
+                    };
+                    for (index, entry) in selected.iter().enumerate() {
+                        match results.get(index) {
+                            Some(Ok(Some(bytes))) => {
+                                if bytes.len() as u64 > MAX_FILE_BYTES {
+                                    continue;
+                                }
+                                let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
+                                if bytes[..sniff_len].contains(&0) {
+                                    continue;
+                                }
+                                let path = match RepoPath::new(&entry.path) {
+                                    Ok(path) => path,
+                                    Err(reason) => {
+                                        record_failure(&entry.path, &reason);
+                                        continue;
+                                    }
+                                };
+                                write_snapshot_file(root.path(), path.as_str(), bytes)?;
+                            }
+                            Some(Ok(None)) => {
+                                record_failure(&entry.path, "missing from the PR head tree")
+                            }
+                            Some(Err(RepoReadError::TooLarge { .. })) => {}
+                            Some(Err(err)) => record_failure(&entry.path, &err.to_string()),
+                            None => record_failure(&entry.path, "read result is missing"),
+                        }
+                    }
+                }
+                Err(err) => {
+                    if started.elapsed() >= timeout {
+                        scan_capped = Some("time limit".to_string());
+                    } else {
+                        for entry in &selected {
+                            failed_files += 1;
+                            if first_failure.is_none() {
+                                let formatted = format!("`{}`: {err}", entry.path);
+                                first_failure = Some(secrets.redact(&formatted).into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok(Snapshot {
@@ -515,43 +582,44 @@ fn run_captured(
         .take()
         .ok_or_else(|| SearchError::Failed("ripgrep stderr pipe is unavailable".to_string()))?;
 
-    let (tx, rx) = mpsc::channel::<(&'static str, Vec<u8>)>();
-    let stdout_tx = tx.clone();
+    let stdout_capped = Arc::new(AtomicBool::new(false));
+    let stderr_capped = Arc::new(AtomicBool::new(false));
+    let stdout_flag = Arc::clone(&stdout_capped);
+    let stdout_limit = stdout_read_cap.saturating_add(1);
     let stdout_handle = std::thread::spawn(move || {
-        let bytes = read_capped(stdout, stdout_read_cap.saturating_add(1));
-        let _ = stdout_tx.send(("stdout", bytes));
+        let bytes = read_capped(stdout, stdout_limit);
+        if bytes.len() > stdout_read_cap {
+            stdout_flag.store(true, Ordering::Release);
+        }
+        bytes
     });
+    let stderr_flag = Arc::clone(&stderr_capped);
+    let stderr_limit = stderr_read_cap.saturating_add(1);
     let stderr_handle = std::thread::spawn(move || {
-        let bytes = read_capped(stderr, stderr_read_cap.saturating_add(1));
-        let _ = tx.send(("stderr", bytes));
+        let bytes = read_capped(stderr, stderr_limit);
+        if bytes.len() > stderr_read_cap {
+            stderr_flag.store(true, Ordering::Release);
+        }
+        bytes
     });
 
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let mut stdout_truncated = false;
-    let mut stderr_truncated = false;
-    let mut timed_out = false;
-    let mut killed_for_cap = false;
-    let mut exit_status: Option<ExitStatus> = None;
     let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut killed_for_stdout_cap = false;
+    let mut killed_for_stderr_cap = false;
+    let mut killed_by_kernel = false;
+    let mut exit_status: Option<ExitStatus> = None;
 
     loop {
-        while let Ok((which, bytes)) = rx.try_recv() {
-            if which == "stdout" {
-                stdout_truncated = bytes.len() > stdout_read_cap;
-                stdout_bytes = bytes;
-                if stdout_truncated {
-                    killed_for_cap = true;
-                }
-            } else {
-                stderr_truncated = bytes.len() > stderr_read_cap;
-                stderr_bytes = bytes;
-                if stderr_truncated {
-                    killed_for_cap = true;
-                }
-            }
+        if stdout_capped.load(Ordering::Acquire) {
+            killed_for_stdout_cap = true;
+            killed_by_kernel = true;
+            kill_process_tree(&mut child);
+            break;
         }
-        if killed_for_cap {
+        if stderr_capped.load(Ordering::Acquire) {
+            killed_for_stderr_cap = true;
+            killed_by_kernel = true;
             kill_process_tree(&mut child);
             break;
         }
@@ -562,48 +630,47 @@ fn run_captured(
             }
             Ok(None) => {}
             Err(_) => {
+                killed_by_kernel = true;
                 kill_process_tree(&mut child);
                 break;
             }
         }
         if Instant::now() >= deadline {
             timed_out = true;
+            killed_by_kernel = true;
             kill_process_tree(&mut child);
             break;
         }
         std::thread::sleep(POLL_INTERVAL);
     }
 
-    // Collect both reader results after the process (and its process group) has ended.
-    let _ = stdout_handle.join();
-    let _ = stderr_handle.join();
-    while let Ok((which, bytes)) = rx.try_recv() {
-        if which == "stdout" {
-            stdout_truncated = bytes.len() > stdout_read_cap;
-            stdout_bytes = bytes;
-        } else {
-            stderr_truncated = bytes.len() > stderr_read_cap;
-            stderr_bytes = bytes;
-        }
-    }
-    // Each reader returns at most `read_cap + 1` bytes: `read_cap` holds the output cap plus the
-    // secret lookahead window, and the extra byte proves more output existed. Keep the full
-    // lookahead window for finalization.
+    // Join the reader threads before classifying exit status so a pipe-close SIGPIPE cannot race
+    // with the capture of the final bytes.
+    let stdout_raw = stdout_handle.join().unwrap_or_default();
+    let stderr_raw = stderr_handle.join().unwrap_or_default();
+    let stdout_truncated = stdout_raw.len() > stdout_read_cap;
+    let stderr_truncated = stderr_raw.len() > stderr_read_cap;
+    let mut stdout_bytes = stdout_raw;
+    let mut stderr_bytes = stderr_raw;
     if stdout_bytes.len() > stdout_read_cap {
         stdout_bytes.truncate(stdout_read_cap);
     }
     if stderr_bytes.len() > stderr_read_cap {
         stderr_bytes.truncate(stderr_read_cap);
     }
+    let signal_terminated = exit_status.is_some_and(|status| status.code().is_none());
 
     Ok(Captured {
         stdout: stdout_bytes,
         stderr: stderr_bytes,
         stdout_truncated,
         stderr_truncated,
-        exit_code: exit_status.and_then(|s| s.code()),
+        exit_code: exit_status.and_then(|status| status.code()),
         timed_out,
-        killed_for_cap,
+        killed_for_stdout_cap,
+        killed_for_stderr_cap,
+        killed_by_kernel,
+        signal_terminated,
     })
 }
 
