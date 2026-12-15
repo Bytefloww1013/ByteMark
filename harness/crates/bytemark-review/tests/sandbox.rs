@@ -995,8 +995,10 @@ fn bundled_skills_dir_under_runner_temp_skips_mount_and_keeps_the_shell_on() {
     assert!(
         warnings[0].contains("bundled skills directory")
             && warnings[0].contains("RUNNER_TEMP")
-            && warnings[0].contains("bundled skills mount is skipped"),
-        "warning must name the skipped mount:\n{}",
+            && warnings[0].contains("bundled skills mount is skipped")
+            && warnings[0].contains("quote_check.py cannot run in the shell")
+            && !warnings[0].contains("shell stays on"),
+        "warning must name the skipped mount and its cost:\n{}",
         warnings[0]
     );
     assert!(

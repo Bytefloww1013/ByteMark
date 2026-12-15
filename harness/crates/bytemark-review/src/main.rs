@@ -2046,21 +2046,26 @@ fn harness_private_paths(args: &Args, extra_operator_paths: &[PathBuf]) -> Vec<P
 }
 
 /// Returns the warning for a bundled skills directory that the kernel refuses to mount, or `None`
-/// when the directory can be mounted. A refused directory skips the mount and keeps the shell on.
-fn bundled_skills_mount_refusal(dir: &Path, private_paths: &[PathBuf]) -> Option<String> {
+/// when the directory can be mounted. A refused directory skips the mount, so bundled skill scripts
+/// such as `quote_check.py` cannot run in the shell.
+fn bundled_skills_mount_refusal(
+    dir: &Path,
+    runner_temp: Option<&Path>,
+    private_paths: &[PathBuf],
+) -> Option<String> {
     let resolved = resolve_path(dir);
-    if let Some(runner_temp) = std::env::var_os("RUNNER_TEMP").filter(|value| !value.is_empty())
-        && is_within(&resolved, &resolve_path(Path::new(&runner_temp)))
+    if let Some(runner_temp) = runner_temp
+        && is_within(&resolved, &resolve_path(runner_temp))
     {
         return Some(format!(
-            "bundled skills directory `{}` is inside RUNNER_TEMP. The bundled skills mount is skipped and the shell stays on.",
+            "bundled skills directory `{}` is inside RUNNER_TEMP. The bundled skills mount is skipped, so bundled skill scripts such as quote_check.py cannot run in the shell.",
             dir.display()
         ));
     }
     for private in private_paths {
         if is_within(&resolved, &resolve_path(private)) {
             return Some(format!(
-                "bundled skills directory `{}` is inside a harness private path. The bundled skills mount is skipped and the shell stays on.",
+                "bundled skills directory `{}` is inside a harness private path. The bundled skills mount is skipped, so bundled skill scripts such as quote_check.py cannot run in the shell.",
                 dir.display()
             ));
         }
@@ -2274,16 +2279,7 @@ fn run(
         Vec::new()
     };
     let private_paths = harness_private_paths(args, &private_operator_paths);
-    let bundled_skills_dir = match bundle.skills_root().map(Path::to_path_buf) {
-        Some(dir) => match bundled_skills_mount_refusal(&dir, &private_paths) {
-            Some(warning) => {
-                say(log, secrets_slot, "bytemark-review: warning: ", &warning);
-                None
-            }
-            None => Some(dir),
-        },
-        None => None,
-    };
+    let bundled_skills_root = bundle.skills_root().map(Path::to_path_buf);
     let structural_rules = loaded_rules.rules.structural;
     let filter_rules = loaded_rules.rules.filter;
     let markdown_profile =
@@ -2306,7 +2302,22 @@ fn run(
     let effective_bounds = config.effective_output_bounds();
     // One deadline for the whole run: the shell sandbox and the review both stop at it.
     let run_deadline = run_started.checked_add(config.run_time.value.as_std());
+    let runner_temp = std::env::var_os("RUNNER_TEMP")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     let sandbox_config = args.repo.as_ref().map(|repo_args| {
+        let bundled_skills_dir = match &bundled_skills_root {
+            Some(dir) => {
+                match bundled_skills_mount_refusal(dir, runner_temp.as_deref(), &private_paths) {
+                    Some(warning) => {
+                        say(log, secrets_slot, "bytemark-review: warning: ", &warning);
+                        None
+                    }
+                    None => Some(dir.clone()),
+                }
+            }
+            None => None,
+        };
         #[cfg(feature = "shell")]
         let shell_id = plugin_shell::ID;
         #[cfg(not(feature = "shell"))]
@@ -2874,6 +2885,62 @@ mod private_path_tests {
         assert!(private.contains(&scan_metadata), "{private:?}");
         let err = workspace_check(&checkout, &private).expect_err("scan metadata in the checkout");
         assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+    }
+}
+
+#[cfg(test)]
+mod bundled_skills_mount_refusal_tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn refusal_warns_for_runner_temp_and_private_paths_and_allows_other_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let runner_temp = root.join("runner-temp");
+        let bundle = runner_temp.join("bundle/skills");
+        fs::create_dir_all(&bundle).unwrap();
+        let private = root.join("private");
+        let private_bundle = private.join("skills");
+        fs::create_dir_all(&private_bundle).unwrap();
+        let outside = root.join("outside/skills");
+        fs::create_dir_all(&outside).unwrap();
+
+        let warning = bundled_skills_mount_refusal(&bundle, Some(&runner_temp), &[])
+            .expect("a bundle inside RUNNER_TEMP is refused");
+        assert!(warning.contains("inside RUNNER_TEMP"), "{warning}");
+        assert!(
+            warning.contains(
+                "The bundled skills mount is skipped, so bundled skill scripts such as quote_check.py cannot run in the shell."
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("shell stays on"), "{warning}");
+
+        let warning =
+            bundled_skills_mount_refusal(&private_bundle, None, std::slice::from_ref(&private))
+                .expect("a bundle inside a harness private path is refused");
+        assert!(
+            warning.contains("inside a harness private path"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(
+                "The bundled skills mount is skipped, so bundled skill scripts such as quote_check.py cannot run in the shell."
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("shell stays on"), "{warning}");
+
+        assert!(
+            bundled_skills_mount_refusal(&outside, Some(&runner_temp), &[private]).is_none(),
+            "a bundle outside RUNNER_TEMP and every private path is allowed"
+        );
+        assert!(
+            bundled_skills_mount_refusal(&bundle, None, &[]).is_none(),
+            "no RUNNER_TEMP leaves the mount in place"
+        );
     }
 }
 
