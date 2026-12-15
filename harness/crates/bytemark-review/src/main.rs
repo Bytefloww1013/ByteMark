@@ -41,6 +41,7 @@ use review_kernel::config::{
 use review_kernel::git::RepoPath;
 #[cfg(feature = "telemetry-log")]
 use review_kernel::path::{PathGuard, resolve_posix_path};
+use review_kernel::sandbox::{is_within, resolve_path};
 use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrConfig, GitHubRepo, Host, PluginSlot, Registered, Repo,
     RunError, SandboxConfig, Secrets, clean_text,
@@ -1673,7 +1674,7 @@ fn read_scan_metadata_file(
 fn load_bundle_for_run(
     bundle_dir: &Path,
     repo: Option<(&Repo, &Path)>,
-) -> Result<plugin_markdown::Bundle, String> {
+) -> Result<(plugin_markdown::Bundle, Vec<String>), String> {
     const MAX_SYMLINK_HOPS: usize = 40;
 
     if let Some((repo, repo_dir)) = repo {
@@ -1810,15 +1811,19 @@ fn load_bundle_for_run(
                 repo_dir.display()
             ));
         }
-        return plugin_markdown::load_all_bundled(&cur).map_err(|e| e.to_string());
+        return plugin_markdown::load_all_bundled(&cur)
+            .map(|bundle| (bundle, Vec::new()))
+            .map_err(|e| e.to_string());
     }
-    plugin_markdown::load_all_bundled(bundle_dir).map_err(|e| e.to_string())
+    plugin_markdown::load_all_bundled(bundle_dir)
+        .map(|bundle| (bundle, Vec::new()))
+        .map_err(|e| e.to_string())
 }
 
 fn load_bundle_from_base_commit(
     repo: &Repo,
     prefix: &str,
-) -> Result<plugin_markdown::Bundle, String> {
+) -> Result<(plugin_markdown::Bundle, Vec<String>), String> {
     let join_repo = |sub: &str| -> String {
         if prefix.is_empty() {
             sub.to_string()
@@ -1903,20 +1908,27 @@ fn load_bundle_from_base_commit(
     let sk_listing = repo
         .list_base_tree(Some(&sk_prefix))
         .map_err(|e| format!("{sk_dir}: {e}"))?;
-    let mut sk_entries: Vec<(String, String)> = sk_listing
-        .entries
-        .into_iter()
-        .filter_map(|entry| {
-            let rel = entry.path.strip_prefix(&format!("{sk_dir}/"))?;
-            let (dir_name, file_name) = rel.split_once('/')?;
-            if !dir_name.is_empty() && file_name == "SKILL.md" {
-                let dir_name = dir_name.to_string();
-                Some((entry.path, dir_name))
-            } else {
-                None
+    let mut sk_entries: Vec<(String, String)> = Vec::new();
+    let mut sk_references: Vec<(String, String, String)> = Vec::new();
+    for entry in &sk_listing.entries {
+        let Some(rel) = entry.path.strip_prefix(&format!("{sk_dir}/")) else {
+            continue;
+        };
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.len() == 2 && !parts[0].is_empty() && parts[1] == "SKILL.md" {
+            sk_entries.push((entry.path.clone(), parts[0].to_string()));
+        } else if parts.len() == 3
+            && !parts[0].is_empty()
+            && parts[1] == "references"
+            && parts[2].ends_with(".md")
+            && !parts[2].contains('/')
+        {
+            let name = parts[2].trim_end_matches(".md").to_string();
+            if !name.is_empty() {
+                sk_references.push((parts[0].to_string(), name, entry.path.clone()));
             }
-        })
-        .collect();
+        }
+    }
     sk_entries.sort();
     let mut skills = Vec::with_capacity(sk_entries.len());
     for (path, dir_name) in sk_entries {
@@ -1924,7 +1936,7 @@ fn load_bundle_from_base_commit(
         skills.push((path, Some(dir_name), text));
     }
 
-    plugin_markdown::Bundle::load_from_parts(
+    let mut bundle = plugin_markdown::Bundle::load_from_parts(
         &wf_dir,
         &ag_dir,
         &sk_dir,
@@ -1934,7 +1946,27 @@ fn load_bundle_from_base_commit(
         Source::Repo,
         Some(repo.base().to_string()),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let mut warnings = Vec::new();
+    for (skill_dir, name, path) in sk_references {
+        let loaded = bundle
+            .skills
+            .values()
+            .any(|spec| spec.directory.as_deref() == Some(skill_dir.as_str()));
+        if !loaded {
+            warnings.push(format!(
+                "bundle reference `{path}`: no skill loaded from directory `{skill_dir}`; skipping"
+            ));
+            continue;
+        }
+        let text = read_base_utf8(&path)?;
+        if !bundle.add_skill_reference(&skill_dir, &name, text) {
+            warnings.push(format!(
+                "bundle reference `{path}`: no skill loaded from directory `{skill_dir}`; skipping"
+            ));
+        }
+    }
+    Ok((bundle, warnings))
 }
 
 /// Validates every bundled review profile, reviewer, and skill under `bundle_dir` and verifies
@@ -2011,6 +2043,34 @@ fn harness_private_paths(args: &Args, extra_operator_paths: &[PathBuf]) -> Vec<P
         }
     }
     paths
+}
+
+/// Returns the warning for a bundled skills directory that the kernel refuses to mount, or `None`
+/// when the directory can be mounted. A refused directory skips the mount, so bundled skill scripts
+/// such as `quote_check.py` cannot run in the shell.
+fn bundled_skills_mount_refusal(
+    dir: &Path,
+    runner_temp: Option<&Path>,
+    private_paths: &[PathBuf],
+) -> Option<String> {
+    let resolved = resolve_path(dir);
+    if let Some(runner_temp) = runner_temp
+        && is_within(&resolved, &resolve_path(runner_temp))
+    {
+        return Some(format!(
+            "bundled skills directory `{}` is inside RUNNER_TEMP. The bundled skills mount is skipped, so bundled skill scripts such as quote_check.py cannot run in the shell.",
+            dir.display()
+        ));
+    }
+    for private in private_paths {
+        if is_within(&resolved, &resolve_path(private)) {
+            return Some(format!(
+                "bundled skills directory `{}` is inside a harness private path. The bundled skills mount is skipped, so bundled skill scripts such as quote_check.py cannot run in the shell.",
+                dir.display()
+            ));
+        }
+    }
+    None
 }
 
 /// Runs one review with the operator layer already read and `secrets` already holding explicit
@@ -2165,8 +2225,14 @@ fn run(
     }
 
     let mut bundle = match &args.bundle_dir {
-        Some(dir) => load_bundle_for_run(dir, repo_ref.zip(repo_dir_ref))
-            .map_err(|e| invalid(format!("invalid bundle: {e}")))?,
+        Some(dir) => {
+            let (bundle, warnings) = load_bundle_for_run(dir, repo_ref.zip(repo_dir_ref))
+                .map_err(|e| invalid(format!("invalid bundle: {e}")))?;
+            for warning in warnings {
+                say(log, secrets_slot, "bytemark-review: warning: ", &warning);
+            }
+            bundle
+        }
         None => plugin_markdown::Bundle::empty(),
     };
     for entry in &declarative {
@@ -2212,6 +2278,8 @@ fn run(
     } else {
         Vec::new()
     };
+    let private_paths = harness_private_paths(args, &private_operator_paths);
+    let bundled_skills_root = bundle.skills_root().map(Path::to_path_buf);
     let structural_rules = loaded_rules.rules.structural;
     let filter_rules = loaded_rules.rules.filter;
     let markdown_profile =
@@ -2234,7 +2302,22 @@ fn run(
     let effective_bounds = config.effective_output_bounds();
     // One deadline for the whole run: the shell sandbox and the review both stop at it.
     let run_deadline = run_started.checked_add(config.run_time.value.as_std());
+    let runner_temp = std::env::var_os("RUNNER_TEMP")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     let sandbox_config = args.repo.as_ref().map(|repo_args| {
+        let bundled_skills_dir = match &bundled_skills_root {
+            Some(dir) => {
+                match bundled_skills_mount_refusal(dir, runner_temp.as_deref(), &private_paths) {
+                    Some(warning) => {
+                        say(log, secrets_slot, "bytemark-review: warning: ", &warning);
+                        None
+                    }
+                    None => Some(dir.clone()),
+                }
+            }
+            None => None,
+        };
         #[cfg(feature = "shell")]
         let shell_id = plugin_shell::ID;
         #[cfg(not(feature = "shell"))]
@@ -2250,11 +2333,14 @@ fn run(
                     config.shell.max_command_timeout.value.as_std(),
                 )
                 .with_output_bound(shell_bound)
-                .with_harness_private_paths(harness_private_paths(args, &private_operator_paths))
+                .with_harness_private_paths(private_paths)
                 .with_extra_env(granted_env);
         if let Some(scan) = &scan_context {
             sandbox_config =
                 sandbox_config.with_trusted_skills_dir(scan.skills_dir().to_path_buf());
+        }
+        if let Some(dir) = &bundled_skills_dir {
+            sandbox_config = sandbox_config.with_bundled_skills_dir(dir);
         }
         match run_deadline {
             Some(deadline) => sandbox_config.with_run_deadline(deadline),
@@ -2799,6 +2885,62 @@ mod private_path_tests {
         assert!(private.contains(&scan_metadata), "{private:?}");
         let err = workspace_check(&checkout, &private).expect_err("scan metadata in the checkout");
         assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+    }
+}
+
+#[cfg(test)]
+mod bundled_skills_mount_refusal_tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn refusal_warns_for_runner_temp_and_private_paths_and_allows_other_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let runner_temp = root.join("runner-temp");
+        let bundle = runner_temp.join("bundle/skills");
+        fs::create_dir_all(&bundle).unwrap();
+        let private = root.join("private");
+        let private_bundle = private.join("skills");
+        fs::create_dir_all(&private_bundle).unwrap();
+        let outside = root.join("outside/skills");
+        fs::create_dir_all(&outside).unwrap();
+
+        let warning = bundled_skills_mount_refusal(&bundle, Some(&runner_temp), &[])
+            .expect("a bundle inside RUNNER_TEMP is refused");
+        assert!(warning.contains("inside RUNNER_TEMP"), "{warning}");
+        assert!(
+            warning.contains(
+                "The bundled skills mount is skipped, so bundled skill scripts such as quote_check.py cannot run in the shell."
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("shell stays on"), "{warning}");
+
+        let warning =
+            bundled_skills_mount_refusal(&private_bundle, None, std::slice::from_ref(&private))
+                .expect("a bundle inside a harness private path is refused");
+        assert!(
+            warning.contains("inside a harness private path"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(
+                "The bundled skills mount is skipped, so bundled skill scripts such as quote_check.py cannot run in the shell."
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("shell stays on"), "{warning}");
+
+        assert!(
+            bundled_skills_mount_refusal(&outside, Some(&runner_temp), &[private]).is_none(),
+            "a bundle outside RUNNER_TEMP and every private path is allowed"
+        );
+        assert!(
+            bundled_skills_mount_refusal(&bundle, None, &[]).is_none(),
+            "no RUNNER_TEMP leaves the mount in place"
+        );
     }
 }
 

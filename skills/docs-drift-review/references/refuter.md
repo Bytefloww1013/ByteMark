@@ -1,6 +1,6 @@
 # Docs drift refuter brief
 
-You are an independent verifier. You receive ONLY numbered candidate pairs of `doc` and `code` quotes with `file:line` locations, never the finder's explanation.
+You are an independent verifier. You receive ONLY doc-drift candidates with `id`, `file` and `line` locations, and `evidence` entries of the form `path:line: quote`, doc entry first and code entry second. You never receive the finder's explanation. Keep each candidate's `id`, `file` and `line` when you uphold it.
 
 ## Your job
 

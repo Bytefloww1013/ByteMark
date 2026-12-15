@@ -970,12 +970,13 @@ fn d2_route_model_tier_selects_chain_and_door_selects_guidance() {
     let answer = root.join("answer.md");
     fs::write(&answer, GOOD_ANSWER).unwrap();
 
+    let docs_candidate_answer = "## Summary\nOne doc candidate.\n\n```opencode-review-result\n{\"merge_risk\": 2, \"max_severity\": \"medium\", \"verdict\": \"MERGE_WITH_NOTES\", \"findings\": [{\"id\": \"D1\", \"file\": \"README.md\", \"line\": 1, \"severity\": \"medium\", \"title\": \"Stale doc\", \"summary\": \"Doc contradicts code.\", \"evidence\": [\"doc quote\", \"code quote\"]}]}\n```\n";
     let script_two = root.join("two-pass-script.json");
     fs::write(
         &script_two,
         json!({
             "turns": [
-                {"text": GOOD_ANSWER},
+                {"text": docs_candidate_answer},
                 {"text": GOOD_ANSWER}
             ]
         })

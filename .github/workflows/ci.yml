@@ -274,7 +274,15 @@ jobs:
           cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
             --test sandbox -- --exact scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt \
             | tee "$RUNNER_TEMP/ff-0003-10-scan.txt"
-          [[ $(<"$RUNNER_TEMP/ff-0003-10-scan.txt") == *"test result: ok. 1 passed"* ]]
+          [[ $(<"$RUNNER_TEMP/ff-0003-10-scan.txt") == *"test result: ok. 1 passed"* ]] || exit 1
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --test sandbox -- --exact ff_0003_10_bundled_skills_mount_runs_quote_check_and_denies_writes \
+            | tee "$RUNNER_TEMP/ff-0003-10-bundled-skills.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-10-bundled-skills.txt") == *"test result: ok. 1 passed"* ]] || exit 1
+          cargo test --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked \
+            --test sandbox -- --exact bundled_skills_dir_under_runner_temp_skips_mount_and_keeps_the_shell_on \
+            | tee "$RUNNER_TEMP/ff-0003-10-skipped-mount.txt"
+          [[ $(<"$RUNNER_TEMP/ff-0003-10-skipped-mount.txt") == *"test result: ok. 1 passed"* ]]
 
       - name: Record the kernel's shell state for every sink (FF-0003-11)
         if: steps.selector.outputs.run == 'true'

@@ -767,6 +767,66 @@ impl PassBudget {
     }
 }
 
+/// A declarative rule that selects candidate findings for a candidate-only subagent pass.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CandidateRule {
+    /// File extensions without the leading dot. A case-insensitive suffix match; an empty list
+    /// matches every file.
+    pub file_extensions: Vec<String>,
+    /// Require at least one non-empty `evidence` entry.
+    pub require_evidence: bool,
+}
+
+impl CandidateRule {
+    pub fn new(
+        file_extensions: impl IntoIterator<Item = impl Into<String>>,
+        require_evidence: bool,
+    ) -> Self {
+        CandidateRule {
+            file_extensions: file_extensions.into_iter().map(Into::into).collect(),
+            require_evidence,
+        }
+    }
+
+    /// Whether `finding` is a candidate under this rule.
+    pub fn matches(&self, finding: &Finding) -> bool {
+        if self.require_evidence
+            && !finding
+                .evidence
+                .as_deref()
+                .is_some_and(|evidence| evidence.iter().any(|entry| !entry.trim().is_empty()))
+        {
+            return false;
+        }
+        if self.file_extensions.is_empty() {
+            return true;
+        }
+        let file = finding
+            .file
+            .strip_prefix("./")
+            .unwrap_or(&finding.file)
+            .to_ascii_lowercase();
+        self.file_extensions.iter().any(|extension| {
+            let extension = extension.trim_start_matches('.').to_ascii_lowercase();
+            !extension.is_empty() && file.ends_with(&format!(".{extension}"))
+        })
+    }
+}
+
+/// How a subagent pass consumes the prior review and combines its result with it.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SubagentStrategy {
+    /// The subagent receives the full prior result and its result replaces the prior review.
+    #[default]
+    Replace,
+    /// The subagent receives only findings that match the rule, with id, location and evidence
+    /// only. The prior review is kept, and candidate findings the subagent does not uphold by id
+    /// and location are removed.
+    RefuteCandidates(CandidateRule),
+}
+
 /// One review pass produced by a [`Profile`] plugin.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -794,6 +854,8 @@ pub struct ReviewPass {
     pub door: Door,
     /// Ordered subagent passes declared by this profile (for example `docs-refuter` on `docs`).
     pub subagent_passes: Vec<ReviewPass>,
+    /// How the kernel handles this pass when it runs as a subagent.
+    pub subagent_strategy: SubagentStrategy,
 }
 
 impl ReviewPass {
@@ -816,6 +878,7 @@ impl ReviewPass {
             model_tier: model_tier.into(),
             door,
             subagent_passes: Vec::new(),
+            subagent_strategy: SubagentStrategy::Replace,
         }
     }
 
@@ -846,6 +909,11 @@ impl ReviewPass {
 
     pub fn with_subagent_passes(mut self, passes: Vec<ReviewPass>) -> Self {
         self.subagent_passes = passes;
+        self
+    }
+
+    pub fn with_subagent_strategy(mut self, strategy: SubagentStrategy) -> Self {
+        self.subagent_strategy = strategy;
         self
     }
 

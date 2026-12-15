@@ -10,7 +10,7 @@ use plugin_api::{
 };
 use serde_json::{Value, json};
 
-use crate::{MarkdownError, ProfileSpec};
+use crate::{DOCS_DRIFT_SKILL, MarkdownError, ProfileSpec};
 
 /// Maximum linked closing issues included in the review prompt.
 const MAX_LINKED_ISSUES: usize = 20;
@@ -427,7 +427,13 @@ pub(crate) fn build_review_prompt(
             names.join(", ")
         ));
     }
-    prompt.push_str(&format!("- Active skills: {skills_list}\n\n"));
+    prompt.push_str(&format!("- Active skills: {skills_list}\n"));
+    if skill_names.iter().any(|name| name == DOCS_DRIFT_SKILL) {
+        prompt.push_str(
+            "- Doc-drift candidates: put each finding's verbatim doc and code quotes in its `evidence` array as `path:line: quote` entries, doc entry first, then the code entry. Findings that are not doc-drift candidates carry no drift `evidence`.\n",
+        );
+    }
+    prompt.push('\n');
 
     if let Some(linked_issues) = render_linked_issues_section(&route.linked_issues) {
         prompt.push_str(&linked_issues);
@@ -513,8 +519,10 @@ pub(crate) fn build_subagent_prompt(
     subagent_name: &str,
     door: Door,
     schema_text: &str,
+    reference_brief: Option<&str>,
 ) -> Result<String, MarkdownError> {
     let result_section = render_result_block_section(schema_text)?;
+    let is_docs_refuter = subagent_name == crate::DOCS_REFUTER_REVIEWER;
 
     let mut prompt = String::new();
     prompt.push_str(
@@ -528,12 +536,30 @@ pub(crate) fn build_subagent_prompt(
     prompt.push_str(door_guidance(door));
     prompt.push_str("\n\n");
 
-    prompt.push_str(
-        "## Required process\n\
-         1. Inspect every candidate finding in the prior pass output against the real repository files using the available read-only tools. Never modify files.\n\
-         2. Refute and remove any candidate finding that is disproved by the real codebase or lacks exact file:line proof.\n\
-         3. Keep only upheld findings with exact file:line evidence, recompute Merge Risk (1-5) if findings changed, and write the final concise review.\n\n",
-    );
+    if let Some(brief) = reference_brief
+        && !brief.trim().is_empty()
+    {
+        prompt.push_str("## Bundled refuter reference\n\n");
+        prompt.push_str(brief.trim());
+        prompt.push_str("\n\n");
+    }
+
+    if is_docs_refuter {
+        prompt.push_str(
+            "## Required process\n\
+             1. You receive ONLY doc-drift candidate identifiers, file and line locations, and verbatim doc and code quotes below. Each `evidence` entry has the form `path:line: quote`, doc entry first, then the code entry. The finder's rationale is withheld. Inspect both locations in the real repository files using the available read-only tools. Never modify files.\n\
+             2. For every candidate, try to refute the claim that the documentation contradicts the code: look for another code path, fallback, wrapper, alias, default, scope, version, or intentional high-level wording that makes the doc accurate.\n\
+             3. Return ONLY the candidates you uphold in `findings`, keeping each candidate's `id`, `file`, and `line`. Omit every refuted candidate. Never add findings outside the candidate list and never remove unrelated primary-pass findings; the harness combines your upheld candidates with the rest of the primary review.\n\
+             4. Each upheld finding must still include the schema-required `severity`, `title`, and `summary` fields derived from the quoted contradiction. Write the final concise review and result block.\n\n",
+        );
+    } else {
+        prompt.push_str(
+            "## Required process\n\
+             1. Inspect every candidate finding in the prior pass output against the real repository files using the available read-only tools. Never modify files.\n\
+             2. Refute and remove any candidate finding that is disproved by the real codebase or lacks exact file:line proof.\n\
+             3. Keep only upheld findings with exact file:line evidence, recompute Merge Risk (1-5) if findings changed, and write the final concise review.\n\n",
+        );
+    }
     prompt.push_str(&result_section);
     Ok(prompt)
 }

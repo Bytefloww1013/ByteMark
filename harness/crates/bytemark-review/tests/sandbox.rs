@@ -42,6 +42,30 @@ fn require_sandbox() -> bool {
     std::env::var("BYTEMARK_REQUIRE_SANDBOX").as_deref() == Ok("1")
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
+fn copy_bundle(dst: &Path) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve ByteMark repository root");
+    for dir in ["workflows", "agents", "skills"] {
+        copy_dir_recursive(&root.join(dir), &dst.join(dir));
+    }
+}
+
 struct Run {
     output: Output,
     events: Vec<Value>,
@@ -767,6 +791,233 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
     assert_eq!(small.code(), Some(0), "{}", small.stderr());
     let small_results = small.tool_results();
     assert_output_bound(small_results[0], "shell", 2048);
+}
+
+#[test]
+fn ff_0003_10_bundled_skills_mount_runs_quote_check_and_denies_writes() {
+    if !bwrap_available() {
+        assert!(
+            !require_sandbox(),
+            "FF-0003-10: BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+        );
+        eprintln!(
+            "skipping ff_0003_10_bundled_skills_mount_runs_quote_check_and_denies_writes: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let base = commit(
+        &repo,
+        &[
+            ("README.md", Some("hello world\n")),
+            ("src/code.txt", Some("code line\n")),
+        ],
+        "base",
+    );
+    let head = commit(&repo, &[("README.md", Some("hello world\n"))], "head");
+
+    let bundle_root = root.join("bundle");
+    copy_bundle(&bundle_root);
+    let quote_check = bundle_root.join("skills/docs-drift-review/scripts/quote_check.py");
+    let original_script = fs::read_to_string(&quote_check).expect("read quote_check.py");
+    let quote_check_arg = quote_check.display().to_string().replace('\'', "'\\''");
+    let candidates = r#"[{"doc":{"file":"README.md","line":1,"quote":"hello world"},"code":{"file":"src/code.txt","line":1,"quote":"code line"}}]"#;
+    let run_quote_check = format!(
+        "printf '%s' '{}' | python3 -I '{}' --repo .",
+        candidates.replace('\'', "'\\''"),
+        quote_check_arg
+    );
+    let try_write = format!(
+        "if (echo tampered > '{}') 2>/dev/null; then echo WRITE_ALLOWED; else echo WRITE_DENIED; fi",
+        quote_check_arg
+    );
+
+    let route_file = root.join("route.json");
+    fs::write(
+        &route_file,
+        json!({
+            "skip": false,
+            "primary_workflow": "docs",
+            "door": "two-way-door",
+            "model_tier": "light",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {
+                        "id": "c-quote",
+                        "tool": "shell",
+                        "arguments": json!({"command": run_quote_check}).to_string()
+                    },
+                    {
+                        "id": "c-write",
+                        "tool": "shell",
+                        "arguments": json!({"command": try_write}).to_string()
+                    }
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run_dir = root.join("run");
+    let run = run_binary_with_args(
+        &run_dir,
+        RepoRef {
+            dir: &repo,
+            base: &base,
+            head: &head,
+        },
+        &script,
+        None,
+        None,
+        &[],
+        &[
+            "--bundle-dir".as_ref(),
+            bundle_root.as_os_str(),
+            "--route".as_ref(),
+            route_file.as_os_str(),
+        ],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "bundled skills run failed:\n{stderr}");
+    let results = run.tool_results();
+    let by_call = |id: &str| -> &Value {
+        results
+            .iter()
+            .copied()
+            .find(|event| event["call"] == id)
+            .unwrap_or_else(|| panic!("missing tool_result for {id}: {results:?}"))
+    };
+    let quote_result = by_call("c-quote");
+    assert_eq!(quote_result["status"], "ok", "{quote_result}");
+    let quote_text = quote_result["result"].as_str().unwrap();
+    assert!(
+        quote_text.contains(r#""summary":{"total":1,"kept":1,"dropped":0}"#),
+        "quote_check.py did not run through the read-only mount:\n{quote_text}"
+    );
+    let write_result = by_call("c-write");
+    assert_eq!(write_result["status"], "ok", "{write_result}");
+    let write_text = write_result["result"].as_str().unwrap();
+    assert!(
+        write_text.contains("WRITE_DENIED") && !write_text.contains("WRITE_ALLOWED"),
+        "a write to the mounted skills directory must fail:\n{write_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&quote_check).expect("read quote_check.py after run"),
+        original_script,
+        "a sandboxed write reached the host skills directory"
+    );
+}
+
+/// A bundle under RUNNER_TEMP must not turn the shell off: the binary skips the bundled skills
+/// mount, prints one warning, and the review keeps the sandboxed shell.
+#[test]
+fn bundled_skills_dir_under_runner_temp_skips_mount_and_keeps_the_shell_on() {
+    if !bwrap_available() {
+        assert!(
+            !require_sandbox(),
+            "BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+        );
+        eprintln!(
+            "skipping bundled_skills_dir_under_runner_temp_skips_mount_and_keeps_the_shell_on: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let sha = commit(&repo, &[("README.md", Some("hello\n"))], "init");
+
+    let runner_temp = root.join("runner-temp");
+    let bundle_root = runner_temp.join("bundle");
+    copy_bundle(&bundle_root);
+    let route_file = root.join("route.json");
+    fs::write(
+        &route_file,
+        json!({
+            "skip": false,
+            "primary_workflow": "docs",
+            "door": "two-way-door",
+            "model_tier": "light",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let script = json!({
+        "turns": [
+            {"tool_calls": [
+                {"id": "c1", "tool": "shell", "arguments": r#"{"command":"echo bundled-skills-mount-skipped"}"#}
+            ]},
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run_dir = root.join("run");
+    let run = run_binary_with_args(
+        &run_dir,
+        RepoRef {
+            dir: &repo,
+            base: &sha,
+            head: &sha,
+        },
+        &script,
+        None,
+        None,
+        &[("RUNNER_TEMP", runner_temp.to_string_lossy().into_owned())],
+        &[
+            "--bundle-dir".as_ref(),
+            bundle_root.as_os_str(),
+            "--route".as_ref(),
+            route_file.as_os_str(),
+        ],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "review must complete:\n{stderr}");
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("out/result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["shell"], json!({"state": "on"}), "{result}");
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("bytemark-review: warning: "))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains("bundled skills directory")
+            && warnings[0].contains("RUNNER_TEMP")
+            && warnings[0].contains("bundled skills mount is skipped")
+            && warnings[0].contains("quote_check.py cannot run in the shell")
+            && !warnings[0].contains("shell stays on"),
+        "warning must name the skipped mount and its cost:\n{}",
+        warnings[0]
+    );
+    assert!(
+        !stderr.contains("the shell tool is off for this run"),
+        "the shell must stay on:\n{stderr}"
+    );
+    assert!(
+        run.loaded_plugins().iter().any(|e| e["plugin"] == "shell"),
+        "shell must load:\n{stderr}"
+    );
+    let outcomes = run.tool_results();
+    assert_eq!(outcomes[0]["status"], "ok", "{outcomes:?}");
+    assert!(
+        outcomes[0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("bundled-skills-mount-skipped"),
+        "{outcomes:?}"
+    );
 }
 
 #[test]

@@ -72,7 +72,8 @@ Found two candidate documentation mismatches.
       \"line\": 12,
       \"severity\": \"medium\",
       \"title\": \"Outdated flag name\",
-      \"summary\": \"README names --old-flag instead of --new-flag.\"
+      \"summary\": \"README names --old-flag instead of --new-flag.\",
+      \"evidence\": [\"README.md:12: README names --old-flag\", \"src/flags.rs:5: --new-flag\"]
     },
     {
       \"id\": \"D2\",
@@ -80,7 +81,8 @@ Found two candidate documentation mismatches.
       \"line\": 40,
       \"severity\": \"low\",
       \"title\": \"Bogus drift claim\",
-      \"summary\": \"Claim disproved by actual code.\"
+      \"summary\": \"Claim disproved by actual code.\",
+      \"evidence\": [\"README.md:40: old behavior\", \"src/lib.rs:9: new behavior\"]
     }
   ]
 }
@@ -196,15 +198,28 @@ Refuted D2; D1 is upheld.
         "prior pass output must never enter subagent system_prompt:\n{sys2}"
     );
 
-    // One final result written to `json-file` holding only the reconciled D1 finding.
+    // One final result written to `json-file` holding only the reconciled D1 finding, built from
+    // the primary review with one harness-written line naming the refuted candidate.
     let result: Value =
         serde_json::from_str(&fs::read_to_string(out_dir.join("result.json")).unwrap()).unwrap();
     let findings = result["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1, "{result}");
     assert_eq!(findings[0]["id"], "D1");
-    assert_eq!(result["merge_risk"], 2);
+    assert_eq!(result["merge_risk"], 3);
+    assert_eq!(result["verdict"], "MERGE_WITH_CAUTION", "{result}");
     let body = fs::read_to_string(out_dir.join("review-body.md")).unwrap();
-    assert!(body.contains("Refuted D2; D1 is upheld."), "{body}");
+    assert!(
+        body.contains("Found two candidate documentation mismatches."),
+        "primary review body must survive:\n{body}"
+    );
+    assert!(
+        body.contains("docs-refuter refuted candidate ids: D2."),
+        "refuted candidate ids line missing:\n{body}"
+    );
+    assert!(
+        !body.contains("Refuted D2; D1 is upheld."),
+        "refuter prose must not replace the primary body:\n{body}"
+    );
 
     // Single event bus: 1 `run_started`, 2 `request_sent`, 1 `run_finished` with summed tokens.
     let events = read_jsonl(&events_file);

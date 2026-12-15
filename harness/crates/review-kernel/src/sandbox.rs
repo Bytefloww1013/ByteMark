@@ -261,6 +261,8 @@ pub struct SandboxConfig {
     /// Trusted read-only skills root directory (holding each skill's `scan-results/` files) to
     /// mount at the same path inside the sandbox.
     pub trusted_skills_dir: Option<PathBuf>,
+    /// Bundled skills directory mounted read-only at the same path for skill scripts.
+    pub bundled_skills_dir: Option<PathBuf>,
     /// Extra operator-granted environment variables (seam for #65 `grants.env-allowlist`).
     pub extra_env: Vec<(String, String)>,
     /// The credential variables that the operator layer binds, from both of its sources, and the
@@ -293,6 +295,7 @@ impl SandboxConfig {
             output_cap: (DEFAULT_OUTPUT_BOUND as usize).saturating_add(READ_CAP_MARGIN_BYTES),
             harness_private_paths: Vec::new(),
             trusted_skills_dir: None,
+            bundled_skills_dir: None,
             extra_env: Vec::new(),
             credential_envs: credential_envs.into_iter().map(Into::into).collect(),
             host_env: None,
@@ -335,6 +338,13 @@ impl SandboxConfig {
 
     pub fn with_trusted_skills_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.trusted_skills_dir = Some(path.into());
+        self
+    }
+
+    /// Mounts the bundled skills directory read-only inside the sandbox at the same path so
+    /// skill helper scripts such as a bundled skill's `scripts/quote_check.py` can run.
+    pub fn with_bundled_skills_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.bundled_skills_dir = Some(path.into());
         self
     }
 
@@ -467,6 +477,35 @@ impl Sandbox {
             ),
             None => None,
         };
+        let bundled_skills_dir = match config.bundled_skills_dir.as_deref() {
+            None => None,
+            Some(dir) => {
+                let meta = fs::symlink_metadata(dir).map_err(|err| {
+                    SetupError::protected_path(format!(
+                        "cannot read bundled skills directory '{}': {err}",
+                        dir.display()
+                    ))
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(SetupError::protected_path(format!(
+                        "bundled skills directory '{}' must be a real directory",
+                        dir.display()
+                    )));
+                }
+                let resolved = fs::canonicalize(dir).map_err(|err| {
+                    SetupError::protected_path(format!(
+                        "cannot resolve bundled skills directory '{}': {err}",
+                        dir.display()
+                    ))
+                })?;
+                if is_within(&resolved, &checkout) {
+                    return Err(SetupError::protected_path(
+                        "the bundled skills directory must not be inside the checkout",
+                    ));
+                }
+                Some(resolved)
+            }
+        };
 
         if !config.bwrap_path.is_absolute() || !is_executable(&config.bwrap_path) {
             return Err(SetupError::unavailable(format!(
@@ -476,6 +515,25 @@ impl Sandbox {
         }
 
         let host_env = config.host_env.unwrap_or_else(read_host_env);
+        if let Some(dir) = &bundled_skills_dir {
+            if let Some(runner_temp) = host_env.get("RUNNER_TEMP").filter(|v| !v.is_empty()) {
+                let runner_temp = resolve_path(Path::new(runner_temp));
+                if is_within(dir, &runner_temp) {
+                    return Err(SetupError::protected_path(format!(
+                        "the bundled skills directory '{}' must not be inside RUNNER_TEMP",
+                        dir.display()
+                    )));
+                }
+            }
+            for private in &config.harness_private_paths {
+                if is_within(dir, &resolve_path(private)) {
+                    return Err(SetupError::protected_path(format!(
+                        "the bundled skills directory '{}' must not be inside a harness private path",
+                        dir.display()
+                    )));
+                }
+            }
+        }
         let path_env = host_env.get("PATH").map(OsString::as_os_str);
         let hardened_git =
             HardenedGit::for_checkout(path_env, &checkout).map_err(SetupError::git_layout)?;
@@ -570,10 +628,15 @@ impl Sandbox {
         write_shell_gitconfig(&gitconfig, &checkout, &hardened_git)?;
         budget_left(deadline)?;
 
+        let bundled_mounts: Vec<Mount> = bundled_skills_dir
+            .iter()
+            .map(|dir| Mount::ro_bind(dir, dir))
+            .collect();
         let mut approved = vec![workspace_copy.clone(), gitconfig.clone()];
         if let Some(skills_dir) = &trusted_skills_dir {
             approved.push(skills_dir.clone());
         }
+        approved.extend(bundled_skills_dir.iter().cloned());
         let mut all_mounts = runtime.clone();
         all_mounts.push(Mount::ro_bind(
             &gitconfig,
@@ -582,15 +645,20 @@ impl Sandbox {
         if let Some(skills_dir) = &trusted_skills_dir {
             all_mounts.push(Mount::ro_bind(skills_dir, skills_dir));
         }
+        all_mounts.extend(bundled_mounts.iter().cloned());
         all_mounts.push(Mount::bind(&workspace_copy, &checkout));
         check_mount_sources(&all_mounts, &protected, &approved)?;
 
-        let base_args = build_bwrap_args_with_skills_root(
+        let mut extra_ro_mounts = bundled_mounts;
+        if let Some(skills_dir) = &trusted_skills_dir {
+            extra_ro_mounts.push(Mount::ro_bind(skills_dir, skills_dir));
+        }
+        let base_args = build_bwrap_args_with_ro_mounts(
             &runtime,
             &checkout,
             &workspace_copy,
             &gitconfig,
-            trusted_skills_dir.as_deref(),
+            &extra_ro_mounts,
         );
         let env = build_shell_env(
             &host_env,
@@ -1403,7 +1471,7 @@ pub fn build_bwrap_args(
     workspace_copy: &Path,
     gitconfig: &Path,
 ) -> Vec<OsString> {
-    build_bwrap_args_with_skills_root(runtime, checkout, workspace_copy, gitconfig, None)
+    build_bwrap_args_with_ro_mounts(runtime, checkout, workspace_copy, gitconfig, &[])
 }
 
 /// [`build_bwrap_args`] with an optional trusted skills root directory mounted read-only at the
@@ -1414,6 +1482,20 @@ pub fn build_bwrap_args_with_skills_root(
     workspace_copy: &Path,
     gitconfig: &Path,
     trusted_skills_dir: Option<&Path>,
+) -> Vec<OsString> {
+    let mounts: Vec<Mount> = trusted_skills_dir
+        .iter()
+        .map(|dir| Mount::ro_bind(dir, dir))
+        .collect();
+    build_bwrap_args_with_ro_mounts(runtime, checkout, workspace_copy, gitconfig, &mounts)
+}
+
+fn build_bwrap_args_with_ro_mounts(
+    runtime: &[Mount],
+    checkout: &Path,
+    workspace_copy: &Path,
+    gitconfig: &Path,
+    extra_ro_mounts: &[Mount],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--unshare-user",
@@ -1459,10 +1541,10 @@ pub fn build_bwrap_args_with_skills_root(
     args.push(gitconfig.as_os_str().to_os_string());
     args.push(OsString::from(format!("{SHELL_HOME}/.gitconfig")));
 
-    if let Some(skills_dir) = trusted_skills_dir {
+    for mount in extra_ro_mounts {
         args.push(OsString::from("--ro-bind"));
-        args.push(skills_dir.as_os_str().to_os_string());
-        args.push(skills_dir.as_os_str().to_os_string());
+        args.push(mount.source.as_os_str().to_os_string());
+        args.push(mount.dest.as_os_str().to_os_string());
     }
 
     args.push(OsString::from("--bind"));

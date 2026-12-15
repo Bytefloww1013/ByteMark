@@ -16,8 +16,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use plugin_api::{
-    API_VERSION, Manifest, Plugin, PluginError, Profile, ReviewPass, RouteInput,
-    STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, Skill, Source, StructuralRule,
+    API_VERSION, CandidateRule, Manifest, Plugin, PluginError, Profile, ReviewPass, RouteInput,
+    STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, Skill, Source, StructuralRule, SubagentStrategy,
     render_structural_rules_block,
 };
 use serde_json::Value;
@@ -30,6 +30,21 @@ pub const ID: &str = "markdown";
 
 /// Skill always included in every bundled review pass (M2).
 pub const MERGE_RISK_SKILL: &str = "merge-risk";
+
+/// Skill whose active presence attaches the `docs-refuter` subagent pass.
+pub const DOCS_DRIFT_SKILL: &str = "docs-drift-review";
+
+/// Reviewer name of the documentation drift refuter subagent.
+pub const DOCS_REFUTER_REVIEWER: &str = "docs-refuter";
+
+/// File extensions that can hold a doc-drift candidate when the finding carries drift evidence.
+pub const DOCS_DRIFT_CANDIDATE_EXTENSIONS: &[&str] = &["md", "mdx"];
+
+/// Companion reference file name that carries the finder brief.
+pub const FINDER_REFERENCE: &str = "finder";
+
+/// Companion reference file name that carries the refuter brief.
+pub const REFUTER_REFERENCE: &str = "refuter";
 
 /// Upper bound in bytes when reading any bundled declarative file.
 pub const MAX_BUNDLE_FILE_BYTES: u64 = 128 * 1024;
@@ -191,8 +206,13 @@ pub struct ReviewerSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillSpec {
     pub name: String,
+    /// Directory name under `skills/` when the skill comes from a skill directory. Companion
+    /// reference lookup and `<this-skill-dir>` resolution use this name, not the front-matter name.
+    pub directory: Option<String>,
     pub description: Option<String>,
     pub body: String,
+    /// Companion files from `references/*.md`, keyed by file stem.
+    pub references: BTreeMap<String, String>,
     pub source: Source,
     pub sha: Option<String>,
 }
@@ -206,7 +226,11 @@ pub struct Bundle {
     pub skills: BTreeMap<String, SkillSpec>,
     /// Extra skills loaded explicitly via `plugins.load` (`skill:`), always appended to the pass.
     pub extra_skills: Vec<String>,
+    /// Canonical `skills/` root when the bundle came from a directory on disk.
+    pub skills_root: Option<PathBuf>,
 }
+
+type SkillParts = (String, Option<String>, String, BTreeMap<String, String>);
 
 /// Loads and validates every bundled review profile (`workflows/*.json`), reviewer
 /// (`agents/*.md`), and skill (`skills/*/SKILL.md`) under `bundle_dir` (FF-0002-6).
@@ -274,15 +298,16 @@ impl Bundle {
                     reason: "skill directory name is not valid UTF-8".to_string(),
                 })?
                 .to_string();
-            // Read ONLY `SKILL.md`. Any sibling `scans/` directory is strictly inert and never
-            // traversed or executed.
+            // Read `SKILL.md` and its `references/*.md` companion briefs. Any sibling `scans/`
+            // directory is strictly inert and never traversed or executed.
             let skill_file = dir.join("SKILL.md");
             let display = skill_file.display().to_string();
             let text = read_bounded_file(&skill_file, &bundle_root)?;
-            skills.push((display, Some(dir_name), text));
+            let references = read_skill_references(&dir, &bundle_root)?;
+            skills.push((display, Some(dir_name), text, references));
         }
 
-        Self::load_from_parts(
+        let mut bundle = Self::load_from_parts_inner(
             &workflows_dir.display().to_string(),
             &agents_dir.display().to_string(),
             &skills_dir.display().to_string(),
@@ -291,7 +316,9 @@ impl Bundle {
             skills,
             Source::BuiltIn,
             None,
-        )
+        )?;
+        bundle.skills_root = Some(skills_dir);
+        Ok(bundle)
     }
 
     /// Parses and validates a complete bundle whose files were already read from a trusted source
@@ -304,6 +331,33 @@ impl Bundle {
         workflows: Vec<(String, String)>,
         reviewers: Vec<(String, String, String)>,
         skills: Vec<(String, Option<String>, String)>,
+        source: Source,
+        sha: Option<String>,
+    ) -> Result<Self, MarkdownError> {
+        let skills = skills
+            .into_iter()
+            .map(|(path, fallback_name, text)| (path, fallback_name, text, BTreeMap::new()))
+            .collect();
+        Self::load_from_parts_inner(
+            workflows_label,
+            agents_label,
+            skills_label,
+            workflows,
+            reviewers,
+            skills,
+            source,
+            sha,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_from_parts_inner(
+        workflows_label: &str,
+        agents_label: &str,
+        skills_label: &str,
+        workflows: Vec<(String, String)>,
+        reviewers: Vec<(String, String, String)>,
+        skills: Vec<SkillParts>,
         source: Source,
         sha: Option<String>,
     ) -> Result<Self, MarkdownError> {
@@ -347,14 +401,15 @@ impl Bundle {
                 reason: "no skill subdirectories found".to_string(),
             });
         }
-        for (display, fallback_name, text) in skills {
-            let spec = parse_skill_markdown(
+        for (display, fallback_name, text, references) in skills {
+            let mut spec = parse_skill_markdown(
                 &display,
                 fallback_name.as_deref(),
                 &text,
                 source,
                 sha.clone(),
             )?;
+            spec.references = references;
             if bundle.skills.contains_key(&spec.name) {
                 return Err(MarkdownError::Parse {
                     path: display,
@@ -481,6 +536,25 @@ impl Bundle {
             self.extra_skills.push(name.clone());
         }
         Ok(name)
+    }
+
+    /// Attaches a companion reference file to the loaded skill whose directory is `skill_dir`.
+    /// Returns `false` when no skill loaded from that directory, so the caller can warn and skip.
+    pub fn add_skill_reference(&mut self, skill_dir: &str, name: &str, text: String) -> bool {
+        let Some(spec) = self
+            .skills
+            .values_mut()
+            .find(|spec| spec.directory.as_deref() == Some(skill_dir))
+        else {
+            return false;
+        };
+        spec.references.insert(name.to_string(), text);
+        true
+    }
+
+    /// The canonical skills directory when this bundle was loaded from disk.
+    pub fn skills_root(&self) -> Option<&Path> {
+        self.skills_root.as_deref()
     }
 }
 
@@ -613,12 +687,14 @@ impl Profile for MarkdownProfile {
                     ))
                 }
             })?;
-            let mut skill = Skill::new(&profile.name, &spec.name, spec.source, &spec.body);
+            let text = render_skill_text(spec, self.bundle.skills_root.as_deref());
+            let mut skill = Skill::new(&profile.name, &spec.name, spec.source, text);
             if let Some(sha) = &spec.sha {
                 skill = skill.with_sha(sha.clone());
             }
             skills.push(skill);
         }
+        let docs_drift_active = skill_names.iter().any(|name| name == DOCS_DRIFT_SKILL);
 
         let mut system_prompt = system_prompt;
         if !self.structural_rules.is_empty() {
@@ -662,13 +738,28 @@ impl Profile for MarkdownProfile {
 
         let merge_risk_skill = skills.iter().find(|s| s.name == MERGE_RISK_SKILL).cloned();
 
-        let mut subagent_passes = Vec::with_capacity(profile.subagents.len());
-        for sub_name in &profile.subagents {
+        let mut subagent_names = profile.subagents.clone();
+        if docs_drift_active
+            && !subagent_names
+                .iter()
+                .any(|name| name == DOCS_REFUTER_REVIEWER)
+        {
+            subagent_names.push(DOCS_REFUTER_REVIEWER.to_string());
+        }
+        let mut subagent_passes = Vec::with_capacity(subagent_names.len());
+        for sub_name in &subagent_names {
             let sub_reviewer = self.bundle.reviewers.get(sub_name).ok_or_else(|| {
-                PluginError::Config(format!(
-                    "profile `{}` references unknown subagent reviewer `{sub_name}`",
-                    profile.name
-                ))
+                if sub_name == DOCS_REFUTER_REVIEWER && docs_drift_active {
+                    PluginError::Config(format!(
+                        "profile `{}` activates skill `{DOCS_DRIFT_SKILL}` but requires subagent reviewer `{DOCS_REFUTER_REVIEWER}`, which is not loaded",
+                        profile.name
+                    ))
+                } else {
+                    PluginError::Config(format!(
+                        "profile `{}` references unknown subagent reviewer `{sub_name}`",
+                        profile.name
+                    ))
+                }
             })?;
             if sub_reviewer.mode.as_deref() != Some("subagent") {
                 return Err(PluginError::Config(format!(
@@ -676,11 +767,25 @@ impl Profile for MarkdownProfile {
                     profile.name
                 )));
             }
+            let reference_brief = if sub_name == DOCS_REFUTER_REVIEWER {
+                self.bundle.skills.get(DOCS_DRIFT_SKILL).and_then(|skill| {
+                    skill.references.get(REFUTER_REFERENCE).map(|text| {
+                        resolve_skill_dir_placeholder(
+                            text,
+                            skill,
+                            self.bundle.skills_root.as_deref(),
+                        )
+                    })
+                })
+            } else {
+                None
+            };
             let sub_prompt = prompt::build_subagent_prompt(
                 profile,
                 &sub_reviewer.name,
                 route.door,
                 &self.schema_text,
+                reference_brief.as_deref(),
             )?;
             let mut sub_pass = ReviewPass::new(
                 &profile.name,
@@ -690,6 +795,12 @@ impl Profile for MarkdownProfile {
                 route.door,
             )
             .with_reviewer(&sub_reviewer.name);
+            if sub_name == DOCS_REFUTER_REVIEWER {
+                let rule =
+                    CandidateRule::new(DOCS_DRIFT_CANDIDATE_EXTENSIONS.iter().copied(), true);
+                sub_pass =
+                    sub_pass.with_subagent_strategy(SubagentStrategy::RefuteCandidates(rule));
+            }
             if let Some(skill) = &merge_risk_skill {
                 sub_pass = sub_pass.with_skills(vec![skill.clone()]);
             }
@@ -1067,8 +1178,10 @@ fn parse_skill_markdown(
     }
     Ok(SkillSpec {
         name,
+        directory: skill_directory_from_path(path),
         description: doc.scalar("description", path)?.map(str::to_string),
         body: doc.body,
+        references: BTreeMap::new(),
         source,
         sha,
     })
@@ -1083,6 +1196,18 @@ fn skill_name_from_path(path: &str) -> Option<String> {
             .map(str::to_string)
     } else {
         p.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+    }
+}
+
+fn skill_directory_from_path(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if p.file_name().and_then(|s| s.to_str()) == Some("SKILL.md") {
+        p.parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+    } else {
+        None
     }
 }
 
@@ -1258,6 +1383,90 @@ fn list_subdirs(dir: &Path, bundle_root: &Path) -> Result<Vec<PathBuf>, Markdown
     }
     dirs.sort();
     Ok(dirs)
+}
+
+/// Reads `references/*.md` companion briefs for one skill directory. Missing `references/` is
+/// allowed; symlinks and non-regular files are refused like every other bundle file.
+fn read_skill_references(
+    skill_dir: &Path,
+    bundle_root: &Path,
+) -> Result<BTreeMap<String, String>, MarkdownError> {
+    let refs_dir = skill_dir.join("references");
+    let display = refs_dir.display().to_string();
+    let meta = match fs::symlink_metadata(&refs_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => {
+            return Err(MarkdownError::Unreadable {
+                path: display,
+                reason: err.to_string(),
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "refusing to follow symlink inside bundle".to_string(),
+        });
+    }
+    if !meta.is_dir() {
+        return Err(MarkdownError::Unreadable {
+            path: display,
+            reason: "not a directory".to_string(),
+        });
+    }
+    let refs_dir = ensure_contained_dir(bundle_root, &refs_dir)?;
+    let mut references = BTreeMap::new();
+    for path in list_files_with_ext(&refs_dir, "md", bundle_root)? {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| MarkdownError::Parse {
+                path: path.display().to_string(),
+                reason: "reference filename is not valid UTF-8".to_string(),
+            })?
+            .to_string();
+        let text = read_bounded_file(&path, bundle_root)?;
+        references.insert(name, text);
+    }
+    Ok(references)
+}
+
+fn skill_directory(spec: &SkillSpec) -> &str {
+    spec.directory.as_deref().unwrap_or(&spec.name)
+}
+
+fn resolve_skill_dir_placeholder(
+    text: &str,
+    spec: &SkillSpec,
+    skills_root: Option<&Path>,
+) -> String {
+    let Some(root) = skills_root else {
+        return text.to_string();
+    };
+    let skill_dir = skill_directory(spec);
+    let dir = root.join(skill_dir).display().to_string();
+    let relative_scan = format!("{skill_dir}/scan-results/");
+    text.replace("<this-skill-dir>/scan-results/", &relative_scan)
+        .replace("<this-skill-dir>", &dir)
+}
+
+fn render_skill_text(spec: &SkillSpec, skills_root: Option<&Path>) -> String {
+    let mut text = spec.body.clone();
+    let finder_only_references = spec.name == DOCS_DRIFT_SKILL;
+    for (name, reference) in &spec.references {
+        if name == REFUTER_REFERENCE || (finder_only_references && name != FINDER_REFERENCE) {
+            continue;
+        }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "\n## Bundled reference: references/{name}.md\n\n{}\n",
+            reference.trim_end()
+        ));
+    }
+    resolve_skill_dir_placeholder(&text, spec, skills_root)
 }
 
 fn read_bounded_file(path: &Path, bundle_root: &Path) -> Result<String, MarkdownError> {
@@ -1525,8 +1734,10 @@ mod tests {
             "docs-drift-review".to_string(),
             SkillSpec {
                 name: "docs-drift-review".to_string(),
+                directory: Some("docs-drift-review".to_string()),
                 description: None,
                 body: "Docs drift skill.".to_string(),
+                references: BTreeMap::new(),
                 source: Source::BuiltIn,
                 sha: None,
             },
@@ -1535,8 +1746,10 @@ mod tests {
             MERGE_RISK_SKILL.to_string(),
             SkillSpec {
                 name: MERGE_RISK_SKILL.to_string(),
+                directory: Some(MERGE_RISK_SKILL.to_string()),
                 description: None,
                 body: "Merge risk skill.".to_string(),
+                references: BTreeMap::new(),
                 source: Source::BuiltIn,
                 sha: None,
             },
@@ -1668,5 +1881,328 @@ mod tests {
         assert_eq!(a.model_tier, b.model_tier);
         assert_eq!(a.door, b.door);
         assert!(b.prompt.contains("Provenance: operator configuration."));
+    }
+
+    fn reference_bundle(root: &Path) {
+        fs::create_dir_all(root.join("workflows")).unwrap();
+        fs::create_dir_all(root.join("agents")).unwrap();
+        fs::create_dir_all(root.join("skills/docs-drift-review/references")).unwrap();
+        fs::create_dir_all(root.join("skills/docs-drift-review/scripts")).unwrap();
+        fs::create_dir_all(root.join("skills/merge-risk")).unwrap();
+        fs::write(
+            root.join("workflows/bug.json"),
+            r#"{"api": 1, "name": "bug", "agent": "rev", "model_tier": "default", "skills": ["docs-drift-review"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("agents/rev.md"),
+            "---\napi: 1\nmode: primary\n---\nReviewer body.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("agents/docs-refuter.md"),
+            "---\napi: 1\nmode: subagent\n---\nRefuter body.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/docs-drift-review/SKILL.md"),
+            "---\napi: 1\nname: docs-drift-review\n---\nRun `<this-skill-dir>/scripts/quote_check.py`.\nRead `<this-skill-dir>/scan-results/docs-manifest.ndjson`.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/docs-drift-review/references/finder.md"),
+            "# Finder brief\n\nFINDER_COMPANION_SENTINEL\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/docs-drift-review/references/refuter.md"),
+            "# Refuter brief\n\nREFUTER_COMPANION_SENTINEL\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/docs-drift-review/scripts/quote_check.py"),
+            "print('test')\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/merge-risk/SKILL.md"),
+            "---\napi: 1\nname: merge-risk\n---\nRisk rules.\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn docs_drift_references_load_attach_refuter_and_resolve_skill_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        reference_bundle(&root);
+
+        let bundle = load_all_bundled(&root).unwrap();
+        let skill = bundle.skills.get(DOCS_DRIFT_SKILL).unwrap();
+        assert_eq!(
+            skill.references.get(FINDER_REFERENCE).map(String::as_str),
+            Some("# Finder brief\n\nFINDER_COMPANION_SENTINEL\n")
+        );
+        assert_eq!(
+            skill.references.get(REFUTER_REFERENCE).map(String::as_str),
+            Some("# Refuter brief\n\nREFUTER_COMPANION_SENTINEL\n")
+        );
+        let skills_root = bundle.skills_root().unwrap();
+        assert_eq!(skills_root, root.join("skills"));
+
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+        let pass = plugin
+            .pass(&RouteInput::new("bug", Door::TwoWayDoor, "default"))
+            .unwrap();
+        assert_eq!(pass.subagent_passes.len(), 1);
+        let sub = &pass.subagent_passes[0];
+        assert_eq!(sub.reviewer.as_deref(), Some(DOCS_REFUTER_REVIEWER));
+
+        let skill = pass
+            .skills
+            .iter()
+            .find(|skill| skill.name == DOCS_DRIFT_SKILL)
+            .unwrap();
+        assert!(
+            skill.text.contains("FINDER_COMPANION_SENTINEL"),
+            "{}",
+            skill.text
+        );
+        assert!(
+            !skill.text.contains("REFUTER_COMPANION_SENTINEL"),
+            "the finder pass must not receive refuter.md:\n{}",
+            skill.text
+        );
+        assert!(!skill.text.contains("<this-skill-dir>"), "{}", skill.text);
+        let expected_dir = root
+            .join("skills")
+            .join(DOCS_DRIFT_SKILL)
+            .display()
+            .to_string();
+        assert!(
+            skill
+                .text
+                .contains(&format!("{expected_dir}/scripts/quote_check.py")),
+            "{}",
+            skill.text
+        );
+        assert!(
+            pass.prompt
+                .contains("`path:line: quote` entries, doc entry first, then the code entry"),
+            "{}",
+            pass.prompt
+        );
+        assert!(
+            pass.prompt
+                .contains("Findings that are not doc-drift candidates carry no drift `evidence`"),
+            "{}",
+            pass.prompt
+        );
+        assert_eq!(
+            sub.subagent_strategy,
+            SubagentStrategy::RefuteCandidates(CandidateRule::new(
+                DOCS_DRIFT_CANDIDATE_EXTENSIONS.iter().copied(),
+                true
+            ))
+        );
+        assert!(
+            sub.prompt.contains("REFUTER_COMPANION_SENTINEL"),
+            "{}",
+            sub.prompt
+        );
+        assert!(
+            sub.prompt.contains("ONLY doc-drift candidate identifiers"),
+            "{}",
+            sub.prompt
+        );
+        assert!(
+            sub.prompt
+                .contains("Each `evidence` entry has the form `path:line: quote`, doc entry first, then the code entry"),
+            "{}",
+            sub.prompt
+        );
+    }
+
+    #[test]
+    fn skill_dir_placeholder_keeps_scan_results_paths_relative() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        reference_bundle(&root);
+
+        let bundle = load_all_bundled(&root).unwrap();
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+        let pass = plugin
+            .pass(&RouteInput::new("bug", Door::TwoWayDoor, "default"))
+            .unwrap();
+        let skill = pass
+            .skills
+            .iter()
+            .find(|skill| skill.name == DOCS_DRIFT_SKILL)
+            .unwrap();
+        let bundle_skill_dir = root
+            .join("skills")
+            .join(DOCS_DRIFT_SKILL)
+            .display()
+            .to_string();
+        assert!(
+            skill
+                .text
+                .contains(&format!("{bundle_skill_dir}/scripts/quote_check.py")),
+            "script path must resolve to the mounted bundle:\n{}",
+            skill.text
+        );
+        assert!(
+            skill.text.contains(&format!(
+                "{DOCS_DRIFT_SKILL}/scan-results/docs-manifest.ndjson"
+            )),
+            "scan path must stay relative to the trusted skills root:\n{}",
+            skill.text
+        );
+        assert!(
+            !skill
+                .text
+                .contains(&format!("{bundle_skill_dir}/scan-results")),
+            "scan path must not resolve under the bundle:\n{}",
+            skill.text
+        );
+        assert!(!skill.text.contains("<this-skill-dir>"), "{}", skill.text);
+    }
+
+    #[test]
+    fn skill_directory_name_controls_reference_lookup_and_skill_dir_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("workflows")).unwrap();
+        fs::create_dir_all(root.join("agents")).unwrap();
+        fs::create_dir_all(root.join("skills/skill-dir/references")).unwrap();
+        fs::create_dir_all(root.join("skills/merge-risk")).unwrap();
+        fs::write(
+            root.join("workflows/bug.json"),
+            r#"{"api": 1, "name": "bug", "agent": "rev", "model_tier": "default", "skills": ["other-name"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("agents/rev.md"),
+            "---\napi: 1\nmode: primary\n---\nReviewer body.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/skill-dir/SKILL.md"),
+            "---\napi: 1\nname: other-name\n---\nRun `<this-skill-dir>/scripts/quote_check.py`.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/skill-dir/references/finder.md"),
+            "FINDER_IN_DIRECTORY_NAMED_SKILL\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/merge-risk/SKILL.md"),
+            "---\napi: 1\nname: merge-risk\n---\nRisk rules.\n",
+        )
+        .unwrap();
+
+        let mut bundle = load_all_bundled(&root).unwrap();
+        let spec = bundle.skills.get("other-name").unwrap();
+        assert_eq!(spec.directory.as_deref(), Some("skill-dir"));
+        assert!(bundle.add_skill_reference("skill-dir", "refuter", "REFUTER_TEXT".to_string()));
+        assert!(!bundle.add_skill_reference("missing-dir", "finder", "X".to_string()));
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+        let pass = plugin
+            .pass(&RouteInput::new("bug", Door::TwoWayDoor, "default"))
+            .unwrap();
+        let skill = pass
+            .skills
+            .iter()
+            .find(|skill| skill.name == "other-name")
+            .unwrap();
+        let expected_dir = root.join("skills/skill-dir").display().to_string();
+        assert!(
+            skill
+                .text
+                .contains(&format!("{expected_dir}/scripts/quote_check.py")),
+            "{}",
+            skill.text
+        );
+        assert!(!skill.text.contains("<this-skill-dir>"), "{}", skill.text);
+        assert!(
+            !skill.text.contains("REFUTER_TEXT"),
+            "refuter.md must not append to finder skill text:\n{}",
+            skill.text
+        );
+    }
+
+    #[test]
+    fn route_skills_naming_docs_drift_review_activates_docs_refuter() {
+        let mut bundle = minimal_bundle_with_subagent();
+        {
+            let profile = bundle.profiles.get_mut("docs").unwrap();
+            profile.skills.clear();
+            profile.subagents.clear();
+        }
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+
+        let inactive = plugin
+            .pass(&RouteInput::new("docs", Door::TwoWayDoor, "light"))
+            .unwrap();
+        assert!(
+            !inactive
+                .skills
+                .iter()
+                .any(|skill| skill.name == DOCS_DRIFT_SKILL),
+            "docs-drift-review must come from route.skills: {:?}",
+            inactive.skills
+        );
+        assert!(
+            inactive.subagent_passes.is_empty(),
+            "without a route skill no docs-refuter pass attaches: {:?}",
+            inactive.subagent_passes
+        );
+
+        let routed = plugin
+            .pass(
+                &RouteInput::new("docs", Door::TwoWayDoor, "light")
+                    .with_skills(vec![DOCS_DRIFT_SKILL.to_string()]),
+            )
+            .unwrap();
+        assert!(
+            routed
+                .skills
+                .iter()
+                .any(|skill| skill.name == DOCS_DRIFT_SKILL),
+            "route.skills naming docs-drift-review must load it: {:?}",
+            routed.skills
+        );
+        assert_eq!(routed.subagent_passes.len(), 1);
+        let sub = &routed.subagent_passes[0];
+        assert_eq!(sub.reviewer.as_deref(), Some(DOCS_REFUTER_REVIEWER));
+        assert_eq!(
+            sub.subagent_strategy,
+            SubagentStrategy::RefuteCandidates(CandidateRule::new(
+                DOCS_DRIFT_CANDIDATE_EXTENSIONS.iter().copied(),
+                true
+            ))
+        );
+        assert!(
+            routed.prompt.contains("- Doc-drift candidates:"),
+            "docs-drift prompt guidance missing:\n{}",
+            routed.prompt
+        );
+    }
+
+    #[test]
+    fn docs_drift_active_without_docs_refuter_reviewer_is_a_config_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        reference_bundle(&root);
+        fs::remove_file(root.join("agents/docs-refuter.md")).unwrap();
+        let bundle = load_all_bundled(&root).unwrap();
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+        let err = plugin
+            .pass(&RouteInput::new("bug", Door::TwoWayDoor, "default"))
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(DOCS_DRIFT_SKILL), "{message}");
+        assert!(message.contains(DOCS_REFUTER_REVIEWER), "{message}");
     }
 }
