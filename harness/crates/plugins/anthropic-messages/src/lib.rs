@@ -266,6 +266,16 @@ fn build_system(req: &Request) -> Option<Vec<SystemTextBlock>> {
     }
 }
 
+fn is_cacheable_block(block: &Map<String, Value>) -> bool {
+    if block.get("type").and_then(Value::as_str) == Some("text") {
+        return block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty());
+    }
+    true
+}
+
 fn attach_last_user_cache_control(messages: &mut [AnthropicMessage]) {
     let Some(last_user) = messages.iter_mut().rev().find(|m| m.role == "user") else {
         return;
@@ -273,11 +283,18 @@ fn attach_last_user_cache_control(messages: &mut [AnthropicMessage]) {
     let cache_control = serde_json::json!({ "type": "ephemeral" });
     match &mut last_user.content {
         Value::Array(blocks) => {
-            if let Some(Value::Object(last_block)) = blocks.last_mut() {
-                last_block.insert("cache_control".to_string(), cache_control);
+            if let Some(Value::Object(block)) = blocks
+                .iter_mut()
+                .rev()
+                .find(|entry| matches!(entry, Value::Object(map) if is_cacheable_block(map)))
+            {
+                block.insert("cache_control".to_string(), cache_control);
             }
         }
         Value::String(text) => {
+            if text.trim().is_empty() {
+                return;
+            }
             let owned = std::mem::take(text);
             last_user.content = serde_json::json!([{
                 "type": "text",
@@ -339,7 +356,12 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
     for turn in &req.history {
         let mut assistant_blocks = Vec::new();
         for raw_block in &turn.provider_blocks {
-            if let Ok(obj @ Value::Object(_)) = serde_json::from_str::<Value>(raw_block) {
+            if let Ok(obj @ Value::Object(_)) = serde_json::from_str::<Value>(raw_block)
+                && matches!(
+                    obj.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            {
                 assistant_blocks.push(obj);
             }
         }
@@ -969,6 +991,8 @@ mod tests {
         provider_blocks.push("not-json".to_string());
         provider_blocks.push("123".to_string());
         provider_blocks.push(r#"["array"]"#.to_string());
+        provider_blocks.push(r#"{"type":"reasoning","id":"rs_1"}"#.to_string());
+        provider_blocks.push(r#"{"foo":"bar"}"#.to_string());
 
         let next_req = Request::new("Review this PR.").with_history(vec![
             plugin_api::PriorTurn::new(
@@ -1083,5 +1107,20 @@ mod tests {
             body3["messages"][4]["content"][1]["cache_control"],
             serde_json::json!({ "type": "ephemeral" })
         );
+    }
+
+    #[test]
+    fn omits_cache_control_on_empty_or_whitespace_user_prompt() {
+        let row = CatalogRow::new(
+            "anthropic/claude-sonnet-5-5#high",
+            WireFormat::AnthropicMessages,
+            "https://api.anthropic.com",
+        );
+        for prompt in ["", "   \n\t  "] {
+            let req = Request::new(prompt).with_system_prompt("System instructions");
+            let body = serde_json::to_value(build_request_body(&row, &req)).unwrap();
+            assert_eq!(count_cache_control(&body), 1, "{body}");
+            assert_eq!(body["messages"][0]["content"], prompt);
+        }
     }
 }
