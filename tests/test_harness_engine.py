@@ -1725,6 +1725,32 @@ class TestActionInputsYamlAndAllowBashFalse(unittest.TestCase):
             self.assertNotIn("credential-env", by_provider["opencode"])
             self.assertNotIn("credential-env", by_provider["opencode-go"])
 
+    def test_write_action_inputs_default_chains_deduplicate_shared_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            inputs_path, _ = harness.write_action_inputs(td)
+            parsed = yaml.safe_load(inputs_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                parsed["models"]["chains"],
+                {
+                    "critical": [
+                        "anthropic/claude-opus-5-5#high",
+                        "opencode-go/deepseek-v4.1-flash#max",
+                        "opencode/deepseek-v4.1-flash-free#max",
+                    ],
+                    "default": [
+                        "anthropic/claude-sonnet-5-5#high",
+                        "opencode-go/deepseek-v4.1-flash#max",
+                        "opencode/deepseek-v4.1-flash-free#max",
+                    ],
+                    "light": [
+                        "opencode-go/muse-ember-1.1-free#max",
+                        "opencode-go/deepseek-v4.1-flash#max",
+                        "anthropic/claude-sonnet-5-5#high",
+                        "opencode/deepseek-v4.1-flash-free#max",
+                    ],
+                },
+            )
+
     def test_allow_bash_false_records_operator_reason_and_floors_merge_risk_at_3(self) -> None:
         """68.D5: allow-bash: 'false' writes plugins.tools.disable: [shell] and floors one-way-door at 3."""
         with tempfile.TemporaryDirectory() as td:
@@ -3277,8 +3303,8 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                         "default_model": "opencode-go/glm-5.3#max",
                         "critical_model": "opencode-go/glm-5.3#max",
                         "light_model": "opencode-go/muse-ember-1.1-free#max",
-                        "default_fallback": "opencode-go/muse-spark-1.3-contributor#xhigh",
-                        "critical_fallback": "opencode-go/glm-5.3#max",
+                        "default_fallback": "opencode-go/deepseek-v4.1-flash#max",
+                        "critical_fallback": "opencode-go/deepseek-v4.1-flash#max",
                         "last_fallback": "opencode/deepseek-v4.1-flash-free#max",
                     },
                     base_route,

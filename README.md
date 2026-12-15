@@ -229,8 +229,8 @@ Each tier tries its models in order. ByteMark skips a model when its provider ke
 | `critical-model` | `anthropic/claude-opus-5-5#high` | critical |
 | `default-model` | `anthropic/claude-sonnet-5-5#high` | default, light (third) |
 | `light-model` | `opencode-go/muse-ember-1.1-free#max` | light |
-| `critical-fallback-model` | `opencode-go/glm-5.3#max` | critical |
-| `default-fallback-model` | `opencode-go/muse-spark-1.3-contributor#xhigh` | all tiers |
+| `critical-fallback-model` | `opencode-go/deepseek-v4.1-flash#max` | critical |
+| `default-fallback-model` | `opencode-go/deepseek-v4.1-flash#max` | all tiers |
 | `last-fallback-model` | `opencode/deepseek-v4.1-flash-free#max` | all tiers |
 
 The text after `#` sets the reasoning effort (OpenCode calls it the model variant). Leave it out to use the provider's default effort. A model accepts only the variants listed in the OpenCode catalog for that model. For example, `opencode-go/glm-5.3` accepts `low`, `high`, and `max`, not `xhigh`. OpenCode rejects an unlisted variant with `Variant unavailable`, and ByteMark moves to the next model.

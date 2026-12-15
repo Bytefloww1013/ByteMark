@@ -72,8 +72,8 @@ TARGET_MAP: dict[tuple[str, str], str] = {
 DEFAULT_MODEL_VALUE = "anthropic/claude-sonnet-5-5#high"
 CRITICAL_MODEL_VALUE = "anthropic/claude-opus-5-5#high"
 LIGHT_MODEL_VALUE = "opencode-go/muse-ember-1.1-free#max"
-DEFAULT_FALLBACK_MODEL_VALUE = "opencode-go/muse-spark-1.3-contributor#xhigh"
-CRITICAL_FALLBACK_MODEL_VALUE = "opencode-go/glm-5.3#max"
+DEFAULT_FALLBACK_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
+CRITICAL_FALLBACK_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
 LAST_FALLBACK_MODEL_VALUE = "opencode/deepseek-v4.1-flash-free#max"
 
 # Inputs shared by both engines (class a).
