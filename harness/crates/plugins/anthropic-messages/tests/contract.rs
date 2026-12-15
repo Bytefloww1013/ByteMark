@@ -405,7 +405,11 @@ fn notice_is_trailing_user_content_and_leaves_messages_0_byte_identical() {
     for body in &bodies[1..] {
         let first = serde_json::to_vec(&body["messages"][0]).unwrap();
         assert_eq!(first, first_before, "{body}");
-        assert_eq!(body["messages"][0]["content"], "Review this PR.", "{body}");
+        assert_eq!(
+            body["messages"][0]["content"],
+            serde_json::json!([{"type": "text", "text": "Review this PR."}]),
+            "{body}"
+        );
     }
 
     let last_text = |body: &Value| -> String {
