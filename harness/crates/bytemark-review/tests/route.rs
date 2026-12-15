@@ -161,6 +161,61 @@ fn ff_0002_6_loads_every_bundled_profile_reviewer_and_skill() {
         stderr.contains("docs-refuter"),
         "error should name missing subagent reviewer:\n{stderr}"
     );
+
+    // 5. Removing a skill referenced by a profile fails cross-reference resolution.
+    let tmp_skill = tempfile::tempdir().unwrap();
+    let missing_skill_bundle = tmp_skill.path().join("missing-skill");
+    copy_bundle(&missing_skill_bundle);
+    fs::remove_dir_all(missing_skill_bundle.join("skills/blast-radius")).unwrap();
+    let out = Command::new(BIN)
+        .arg("--check-bundle")
+        .arg("--bundle-dir")
+        .arg(&missing_skill_bundle)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("blast-radius"),
+        "error should name missing skill:\n{stderr}"
+    );
+
+    // 6. Non-loader support files under `agents/` and `skills/` (e.g. README/notes/scan scripts)
+    // are ignored as loader inputs; only `workflows/*.json`, `agents/*.md`, and
+    // `skills/<name>/SKILL.md` are loaded.
+    let tmp_support = tempfile::tempdir().unwrap();
+    let support_bundle = tmp_support.path().join("support-files");
+    copy_bundle(&support_bundle);
+    fs::write(support_bundle.join("agents/README.txt"), "not a reviewer\n").unwrap();
+    fs::write(support_bundle.join("skills/README.md"), "not a skill dir\n").unwrap();
+    fs::write(
+        support_bundle.join("skills/blast-radius/notes.txt"),
+        "support note\n",
+    )
+    .unwrap();
+    fs::create_dir_all(support_bundle.join("skills/blast-radius/scans")).unwrap();
+    fs::write(
+        support_bundle.join("skills/blast-radius/scans/helper.py"),
+        "print('not loaded')\n",
+    )
+    .unwrap();
+    let out = Command::new(BIN)
+        .arg("--check-bundle")
+        .arg("--bundle-dir")
+        .arg(&support_bundle)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "support files under agents/ and skills/ must not be loaded:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("bundle ok: 7 profiles, 8 reviewers, 9 skills"),
+        "unexpected bundle summary with extra support files: {stdout}"
+    );
 }
 
 /// 66.D1 + M2: `--route` runs the named profile's reviewer pass on the fake provider, writes one

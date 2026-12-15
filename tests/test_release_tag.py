@@ -35,6 +35,7 @@ class HarnessTagModeTests(unittest.TestCase):
         for tag in (
             "v0.1.0",
             "v2.0.0",
+            "v2.0",
             "v1",
             "v2",
             "harness-v1",
@@ -104,6 +105,7 @@ class ActionTagModeTests(unittest.TestCase):
             "v0",
             "v01",
             "v0.1",
+            "v2.0",
             "v1.0.0-alpha.1",
             "1.0.0",
             "",
@@ -127,9 +129,15 @@ class AllTagsModeTests(unittest.TestCase):
         self.assertIn("validated 0 repository tag(s)", proc.stdout)
 
     def test_malformed_tag_in_all_tags_fails(self) -> None:
-        proc = run_cli("--mode", "all-tags", stdin_text="v2.0.0\nharness-v1\nrelease-1\n")
+        proc = run_cli(
+            "--mode",
+            "all-tags",
+            stdin_text="v2.0.0\nv2.0\nharness-v1\nbytemark-review-v0.1.0\nrelease-1\n",
+        )
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("'v2.0'", proc.stderr)
         self.assertIn("'harness-v1'", proc.stderr)
+        self.assertIn("'bytemark-review-v0.1.0'", proc.stderr)
         self.assertIn("'release-1'", proc.stderr)
 
     def test_tags_file_argument_works(self) -> None:
@@ -317,6 +325,91 @@ class LatestMarkTests(unittest.TestCase):
         payload = json.dumps({"errors": [{"message": "API rate limit exceeded"}]})
         proc = run_cli("--check-not-latest", "-", "--tag", "harness-v0.1.0", stdin_text=payload)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
+    def test_latest_rejects_draft_prerelease_and_non_semver_action_tags(self) -> None:
+        cases = (
+            (
+                "draft",
+                [
+                    {"tagName": "v2.1.0", "isLatest": True, "isDraft": True, "isPrerelease": False},
+                    {"tagName": "harness-v0.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+                ],
+                "isDraft=true",
+            ),
+            (
+                "prerelease",
+                [
+                    {"tagName": "v2.1.0", "isLatest": True, "isDraft": False, "isPrerelease": True},
+                    {"tagName": "harness-v0.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+                ],
+                "isPrerelease=true",
+            ),
+            (
+                "moving-major-as-latest",
+                [
+                    {"tagName": "v2", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                    {"tagName": "harness-v0.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+                ],
+                "does not match stable Action tag shape",
+            ),
+            (
+                "two-part-as-latest",
+                [
+                    {"tagName": "v2.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                    {"tagName": "harness-v0.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+                ],
+                "does not match stable Action tag shape",
+            ),
+        )
+        for label, releases, expected_err in cases:
+            with self.subTest(label=label):
+                proc = run_cli(
+                    "--check-not-latest",
+                    "-",
+                    "--tag",
+                    "harness-v0.1.0",
+                    stdin_text=json.dumps(releases),
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(expected_err, proc.stderr)
+
+    def test_expected_latest_rejects_stale_action_tag_and_accepts_new_stable_tag(self) -> None:
+        stale_payload = json.dumps(
+            [
+                {"tagName": "v2.1.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                {"tagName": "v2.1.1", "isLatest": False, "isDraft": False, "isPrerelease": False},
+            ]
+        )
+        bad = run_cli("--check-not-latest", "-", "--expected-latest", "v2.1.1", stdin_text=stale_payload)
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn("expected Latest release 'v2.1.1'", bad.stderr)
+
+        good_payload = json.dumps(
+            [
+                {"tagName": "v2.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+                {"tagName": "v2.1.1", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                {"tagName": "harness-v0.1.1", "isLatest": False, "isDraft": False, "isPrerelease": False},
+            ]
+        )
+        ok = run_cli(
+            "--check-not-latest",
+            "-",
+            "--tag",
+            "harness-v0.1.1",
+            "--expected-latest",
+            "v2.1.1",
+            stdin_text=good_payload,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_non_boolean_draft_or_prerelease_returns_exit_2(self) -> None:
+        for bad_entry in (
+            {"tagName": "v2.1.0", "isLatest": True, "isDraft": "false"},
+            {"tagName": "v2.1.0", "isLatest": True, "isPrerelease": 0},
+        ):
+            with self.subTest(bad_entry=bad_entry):
+                proc = run_cli("--check-not-latest", "-", stdin_text=json.dumps([bad_entry]))
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

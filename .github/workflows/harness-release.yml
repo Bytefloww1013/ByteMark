@@ -133,6 +133,9 @@ jobs:
     name: Draft, attest, publish, and verify Latest (FF-0002-4)
     needs: [check-tag, build]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
@@ -227,7 +230,7 @@ jobs:
           gh api graphql --paginate \
             -F owner="$OWNER" \
             -F name="$NAME" \
-            -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { releases(first: 100, after: $endCursor) { nodes { tagName isLatest } pageInfo { hasNextPage endCursor } } } }' \
+            -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { releases(first: 100, after: $endCursor) { nodes { tagName isLatest isDraft isPrerelease } pageInfo { hasNextPage endCursor } } } }' \
             > "$RELEASES_JSON"
           python3 harness/scripts/check_release_tag.py --check-not-latest "$RELEASES_JSON" --tag "$RELEASE_TAG"
 

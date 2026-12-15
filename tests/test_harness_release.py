@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import subprocess
@@ -49,6 +50,30 @@ def assert_verified_attest_v4_plus(test_case: unittest.TestCase, attest_uses: st
     )
 
 
+def publish_latest_flag_problems(publish_job: dict) -> list[str]:
+    """Validate that `gh release create` and `gh release edit` set `--latest=false` explicitly (FF-0002-4)."""
+    problems: list[str] = []
+    create_runs = [s.get("run", "") for s in publish_job.get("steps", []) if "gh release create" in s.get("run", "")]
+    edit_runs = [s.get("run", "") for s in publish_job.get("steps", []) if "gh release edit" in s.get("run", "")]
+    if len(create_runs) != 1:
+        problems.append(f"expected exactly 1 `gh release create` step, found {len(create_runs)}")
+    else:
+        run = create_runs[0]
+        if "--latest=false" not in run:
+            problems.append("`gh release create` must pass `--latest=false` explicitly")
+        if re.search(r"--latest(?:\s|$|=true)", run):
+            problems.append("`gh release create` must not pass `--latest` or `--latest=true`")
+    if len(edit_runs) != 1:
+        problems.append(f"expected exactly 1 `gh release edit` step, found {len(edit_runs)}")
+    else:
+        run = edit_runs[0]
+        if "--latest=false" not in run:
+            problems.append("`gh release edit` must pass `--latest=false` explicitly")
+        if re.search(r"--latest(?:\s|$|=true)", run):
+            problems.append("`gh release edit` must not pass `--latest` or `--latest=true`")
+    return problems
+
+
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
 class HarnessReleaseWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -60,6 +85,9 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertIn("tag", inputs)
         self.assertTrue(inputs["tag"].get("required"))
+        # Issue #50 chose a hand-written release workflow over release-plz defaults.
+        self.assertFalse((ROOT / "release-plz.toml").exists())
+        self.assertFalse((ROOT / "harness" / "release-plz.toml").exists())
 
     def test_job_dependency_order(self) -> None:
         jobs = self.workflow["jobs"]
@@ -131,7 +159,15 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("statically linked", runs)
 
     def test_publish_step_order_draft_upload_attest_publish_and_latest_check(self) -> None:
+        build = self.workflow["jobs"]["build"]
+        self.assertNotIn("concurrency", build, "builds must stay independent")
         publish = self.workflow["jobs"]["publish"]
+        self.assertEqual(
+            publish.get("concurrency"),
+            {"group": "release-publish", "cancel-in-progress": False},
+            "publish job must queue overlapping publications without cancelling any (FF-0002-4)",
+        )
+        self.assertEqual(publish_latest_flag_problems(publish), [])
         self.assertEqual(
             publish["permissions"],
             {"contents": "write", "id-token": "write", "attestations": "write"},
@@ -194,9 +230,29 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(latest_step.get("shell"), "bash")
         self.assertIn("gh api graphql --paginate", latest_run)
         self.assertIn("isLatest", latest_run)
+        self.assertIn("isDraft", latest_run)
+        self.assertIn("isPrerelease", latest_run)
         self.assertNotIn("gh release list --limit", latest_run)
         self.assertNotIn("| python3 harness/scripts/check_release_tag.py", latest_run)
         self.assertIn('"$RELEASES_JSON"', latest_run)
+
+    def test_missing_or_wrong_latest_flag_fails_publish_guard(self) -> None:
+        publish = self.workflow["jobs"]["publish"]
+        self.assertEqual(publish_latest_flag_problems(publish), [])
+        for label, target_cmd, replacement in (
+            ("create-missing-flag", "gh release create", ""),
+            ("create-latest-true", "gh release create", "--latest=true"),
+            ("create-bare-latest", "gh release create", "--latest"),
+            ("edit-missing-flag", "gh release edit", ""),
+            ("edit-latest-true", "gh release edit", "--latest=true"),
+            ("edit-bare-latest", "gh release edit", "--latest"),
+        ):
+            with self.subTest(label=label):
+                mutated = copy.deepcopy(publish)
+                for step in mutated["steps"]:
+                    if target_cmd in step.get("run", ""):
+                        step["run"] = step["run"].replace("--latest=false", replacement)
+                self.assertTrue(publish_latest_flag_problems(mutated), label)
 
     def test_attest_pin_guard_rejects_v3_and_unreviewed_shas(self) -> None:
         v3_sha = "daf44fb950173508f38bd2406030372c1d1162b1"
