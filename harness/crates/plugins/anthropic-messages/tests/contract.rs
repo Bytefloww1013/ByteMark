@@ -402,7 +402,8 @@ fn notice_is_trailing_user_content_and_leaves_messages_0_byte_identical() {
         .map(|request| serde_json::from_slice(&request.body).unwrap())
         .collect();
     let first_before = serde_json::to_vec(&bodies[0]["messages"][0]).unwrap();
-    for body in &bodies[1..] {
+    // With history, the notice never touches messages[0].
+    for body in &bodies[1..3] {
         let first = serde_json::to_vec(&body["messages"][0]).unwrap();
         assert_eq!(first, first_before, "{body}");
         assert_eq!(
@@ -426,6 +427,30 @@ fn notice_is_trailing_user_content_and_leaves_messages_0_byte_identical() {
         assert_eq!(last["type"], "text", "{body}");
         last["text"].as_str().unwrap().to_string()
     };
+    // Without history, messages[0] is the turn-1 prompt with its cache breakpoint, and the notice
+    // follows in its own message.
+    assert_eq!(
+        bodies[3]["messages"][0]["content"],
+        serde_json::json!([{"type": "text", "text": "Review this PR.", "cache_control": {"type": "ephemeral"}}]),
+        "{}",
+        bodies[3]
+    );
+    // The cache breakpoint sits before the notice, so the next turn can reuse this prefix.
+    for body in &bodies[1..] {
+        let messages = body["messages"].as_array().unwrap();
+        let blocks = messages.last().unwrap()["content"].as_array().unwrap();
+        assert!(
+            blocks.last().unwrap().get("cache_control").is_none(),
+            "{body}"
+        );
+        assert!(
+            messages
+                .iter()
+                .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                .any(|b| b.get("cache_control").is_some()),
+            "{body}"
+        );
+    }
     assert_eq!(last_text(&bodies[1]), notice);
     assert_eq!(last_text(&bodies[2]), notice);
     assert_eq!(last_text(&bodies[3]), notice);

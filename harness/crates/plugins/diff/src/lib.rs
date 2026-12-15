@@ -38,8 +38,8 @@ struct DiffArgs {
     limit: Option<usize>,
 }
 
-/// Cached read for one `(path, context)` pair, so paging does not run `git diff` again for every
-/// page of the same diff.
+/// Cached read for one `(path, context)` pair for the whole run, so paging does not run `git diff`
+/// again for every page of the same diff. One tool instance serves one pinned base and head.
 #[derive(Default)]
 struct DiffCache {
     last: Mutex<Option<CachedDiff>>,
@@ -813,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn caches_the_diff_read_for_the_pass_instead_of_rereading_per_page() {
+    fn caches_the_diff_read_for_the_run_instead_of_rereading_per_page() {
         let full = (1..=300)
             .map(|i| format!("line-{i:03}: {}", "y".repeat(90)))
             .collect::<Vec<_>>()

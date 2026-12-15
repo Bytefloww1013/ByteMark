@@ -548,7 +548,7 @@ pub async fn run(
             for call in &response.tool_calls {
                 let outcome = if tool_output_bytes >= MAX_TOOL_OUTPUT_BYTES_PER_PASS {
                     let reason = format!(
-                        "tool output budget exceeded: this pass has collected {tool_output_bytes} of {MAX_TOOL_OUTPUT_BYTES_PER_PASS} bytes of tool output; stop calling tools and return your final review with a valid result block now"
+                        "tool output budget exceeded: this pass has collected {tool_output_bytes} of {MAX_TOOL_OUTPUT_BYTES_PER_PASS} bytes of tool output; stop calling tools, list the changes you could not read under `not_checked`, and return your final review with a valid result block now"
                     );
                     turns.refuse_tool_call(call, &reason)
                 } else {

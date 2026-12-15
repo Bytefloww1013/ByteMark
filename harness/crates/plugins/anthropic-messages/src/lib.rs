@@ -288,7 +288,7 @@ fn append_trailing_notice(messages: &mut Vec<AnthropicMessage>, notice: &str) {
         // Keep the initial prompt message unchanged so its cached prefix stays valid.
         messages.push(AnthropicMessage {
             role: "user",
-            content: Value::String(notice.to_string()),
+            content: serde_json::json!([{ "type": "text", "text": notice }]),
         });
         return;
     }
@@ -491,11 +491,12 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
         });
     }
 
+    // Mark the cache breakpoint before the notice, so the next turn can reuse this prefix.
+    attach_last_user_cache_control(&mut messages);
+
     if let Some(notice) = req.notice.as_deref().filter(|notice| !notice.is_empty()) {
         append_trailing_notice(&mut messages, notice);
     }
-
-    attach_last_user_cache_control(&mut messages);
 
     let mut tools: Vec<AnthropicTool> = req
         .tools
