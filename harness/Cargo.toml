@@ -33,6 +33,7 @@ plugin-json-file = { path = "crates/plugins/json-file" }
 plugin-usage-log = { path = "crates/plugins/usage-log" }
 plugin-telemetry-log = { path = "crates/plugins/telemetry-log" }
 plugin-read = { path = "crates/plugins/read" }
+plugin-scan-read = { path = "crates/plugins/scan-read" }
 plugin-grep = { path = "crates/plugins/grep" }
 plugin-find = { path = "crates/plugins/find" }
 plugin-jq = { path = "crates/plugins/jq" }

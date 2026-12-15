@@ -14,6 +14,7 @@ publish.workspace = true
 # `default` list as the single source of truth for selectable releasable plugins.
 default = [
     "read",
+    "scan-read",
     "grep",
     "find",
     "jq",
@@ -28,6 +29,7 @@ default = [
     "telemetry-log",
 ]
 read = ["dep:plugin-read"]
+scan-read = ["dep:plugin-scan-read"]
 grep = ["dep:plugin-grep"]
 find = ["dep:plugin-find"]
 jq = ["dep:plugin-jq"]
@@ -59,6 +61,7 @@ plugin-markdown.workspace = true
 plugin-usage-log = { workspace = true, optional = true }
 plugin-telemetry-log = { workspace = true, optional = true }
 plugin-read = { workspace = true, optional = true }
+plugin-scan-read = { workspace = true, optional = true }
 plugin-grep = { workspace = true, optional = true }
 plugin-find = { workspace = true, optional = true }
 plugin-jq = { workspace = true, optional = true }
@@ -123,3 +126,7 @@ required-features = ["test-provider"]
 [[test]]
 name = "pr2_indiff_subagents_rules"
 required-features = ["test-provider", "in-diff"]
+
+[[test]]
+name = "scan_results"
+required-features = ["test-provider", "scan-read"]

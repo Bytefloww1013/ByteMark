@@ -1,0 +1,13 @@
+[package]
+name = "plugin-scan-read"
+description = "The scan-read Tool: reads precomputed scan result NDJSON files, paged."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -23,6 +23,7 @@ pub struct BuiltInTool {
 
 #[cfg(any(
     feature = "read",
+    feature = "scan-read",
     feature = "grep",
     feature = "find",
     feature = "jq",
@@ -45,6 +46,10 @@ pub const BUILT_IN_TOOLS: &[BuiltInTool] = &[
     #[cfg(feature = "read")]
     entry(plugin_read::ID, plugin_read::EFFECTS, || {
         Box::new(plugin_read::ReadTool::new())
+    }),
+    #[cfg(feature = "scan-read")]
+    entry(plugin_scan_read::ID, plugin_scan_read::EFFECTS, || {
+        Box::new(plugin_scan_read::ScanReadTool::new())
     }),
     #[cfg(feature = "grep")]
     entry(plugin_grep::ID, plugin_grep::EFFECTS, || {

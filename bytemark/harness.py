@@ -22,7 +22,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from bytemark import collect_logs, common, run_opencode, sandbox
+from bytemark import collect_logs, common, run_opencode, sandbox, scans
 
 VALID_ENGINES: tuple[str, ...] = ("opencode", "harness")
 DEFAULT_ENGINE = "opencode"
@@ -41,6 +41,11 @@ MAX_DECLARATIVE_BYTES = 128 * 1024
 MAX_OPERATOR_COMPANIONS = 32
 MAX_EXTERNAL_COMPANION_UP_DEPTH = 8
 MAX_SYMLINK_HOPS = 40
+SCAN_METADATA_FILENAME = "scan-metadata.json"
+SCAN_METADATA_VERSION = 1
+MAX_SCAN_METADATA_BYTES = 256 * 1024
+MAX_SCAN_STATUSES = 64
+MAX_SCAN_REASON_CHARS = 200
 YAML_MAX_DEPTH = 16
 YAML_MAX_NODES = 1500
 OPERATOR_LOAD_KINDS: frozenset[str] = frozenset({"catalog", "rules", "profile", "skill"})
@@ -558,6 +563,77 @@ def fetch_verified(
     return final_path
 
 
+SKILLS_ROOT_FLAG = "--skills-root"
+SCAN_METADATA_FLAG = "--scan-metadata"
+CAPABILITY_PROBE_TIMEOUT_SECONDS = 10
+SCAN_FLAGS_SUPPORTED = "supported"
+SCAN_FLAGS_UNSUPPORTED = "unsupported"
+SCAN_FLAGS_PROBE_FAILED = "probe-failed"
+_SCAN_FLAG_SUPPORT_CACHE: dict[tuple[str, int, int], tuple[str, str]] = {}
+
+
+def _probe_scan_flags(
+    binary_path: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Return `(state, detail)` from the binary's `--help` capability probe.
+
+    `state` is `supported` when `--help` lists both scan flags, `unsupported` when
+    `--help` succeeds without them, and `probe-failed` when the probe cannot complete,
+    with a short reason in `detail`.
+    """
+    path = Path(binary_path)
+    try:
+        st = path.stat()
+    except OSError as exc:  # quiet-ok: the failure is returned as probe-failed with exc as detail
+        return (SCAN_FLAGS_PROBE_FAILED, f"could not inspect binary: {exc}")
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _SCAN_FLAG_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [str(path), "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=_harness_subprocess_env(os.environ if env is None else env, pass_github_token=False),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=CAPABILITY_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:  # quiet-ok: returned as probe-failed with timeout detail
+        result = (
+            SCAN_FLAGS_PROBE_FAILED,
+            f"--help timed out after {CAPABILITY_PROBE_TIMEOUT_SECONDS}s",
+        )
+    except (OSError, subprocess.SubprocessError) as exc:  # quiet-ok: returned as probe-failed with exc detail
+        result = (SCAN_FLAGS_PROBE_FAILED, f"--help could not run: {exc}")
+    else:
+        if proc.returncode != 0:
+            result = (
+                SCAN_FLAGS_PROBE_FAILED,
+                f"--help exited with status {proc.returncode}",
+            )
+        elif SKILLS_ROOT_FLAG in proc.stdout and SCAN_METADATA_FLAG in proc.stdout:
+            result = (SCAN_FLAGS_SUPPORTED, "")
+        else:
+            result = (SCAN_FLAGS_UNSUPPORTED, "")
+    _SCAN_FLAG_SUPPORT_CACHE[key] = result
+    return result
+
+
+def _binary_supports_scan_flags(
+    binary_path: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return whether the resolved harness binary's --help lists both scan flags."""
+    return _probe_scan_flags(binary_path, env=env)[0] == SCAN_FLAGS_SUPPORTED
+
+
 def _dedup_chain(items: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -885,12 +961,14 @@ def _resolve_outside_repo(
     raw_path: str,
     label: str = "staging directory",
     allow_final_symlink: bool = False,
+    subject: str | None = None,
 ) -> Path:
     """Walk `candidate` in POSIX component order, resolving symlinks before `..`, and reject any step inside `repo_root`."""
     candidate_str = str(candidate)
+    owner = f"operator-config-file '{raw_path}'" if subject is None else subject
     if not candidate_str or "\x00" in candidate_str:
         raise HarnessError(
-            f"Unsafe {label} for operator-config-file '{raw_path}': path {candidate_str!r} is empty or contains NUL."
+            f"Unsafe {label} for {owner}: path {candidate_str!r} is empty or contains NUL."
         )
 
     repo_abs = os.path.abspath(str(repo_root))
@@ -899,7 +977,7 @@ def _resolve_outside_repo(
     def _reject_if_in_repo(path_str: str) -> None:
         if _path_within(path_str, repo_real) is not None or _path_within(path_str, repo_abs) is not None:
             raise HarnessError(
-                f"Unsafe {label} for operator-config-file '{raw_path}': "
+                f"Unsafe {label} for {owner}: "
                 f"'{candidate}' resolves inside repository workspace '{repo_root}'."
             )
 
@@ -923,29 +1001,29 @@ def _resolve_outside_repo(
                     st = os.lstat(cur)
                 except OSError as exc:
                     raise HarnessError(
-                        f"Unsafe {label} for operator-config-file '{raw_path}': could not inspect '{cur}': {exc}"
+                        f"Unsafe {label} for {owner}: could not inspect '{cur}': {exc}"
                     ) from exc
                 if not stat.S_ISDIR(st.st_mode):
                     raise HarnessError(
-                        f"Unsafe {label} for operator-config-file '{raw_path}': '{cur}' is not a directory."
+                        f"Unsafe {label} for {owner}: '{cur}' is not a directory."
                     )
             continue
 
         if part == "..":
             if missing_started:
                 raise HarnessError(
-                    f"Unsafe {label} for operator-config-file '{raw_path}': "
+                    f"Unsafe {label} for {owner}: "
                     f"'{candidate}' traverses '..' through non-existent path '{cur}'."
                 )
             try:
                 st = os.lstat(cur)
             except OSError as exc:
                 raise HarnessError(
-                    f"Unsafe {label} for operator-config-file '{raw_path}': could not inspect '{cur}': {exc}"
+                    f"Unsafe {label} for {owner}: could not inspect '{cur}': {exc}"
                 ) from exc
             if not stat.S_ISDIR(st.st_mode):
                 raise HarnessError(
-                    f"Unsafe {label} for operator-config-file '{raw_path}': "
+                    f"Unsafe {label} for {owner}: "
                     f"'{candidate}' traverses '..' through non-directory '{cur}'."
                 )
             cur = os.path.dirname(cur) or os.sep
@@ -961,11 +1039,11 @@ def _resolve_outside_repo(
             parent_st = os.lstat(cur)
         except OSError as exc:
             raise HarnessError(
-                f"Unsafe {label} for operator-config-file '{raw_path}': could not inspect '{cur}': {exc}"
+                f"Unsafe {label} for {owner}: could not inspect '{cur}': {exc}"
             ) from exc
         if not stat.S_ISDIR(parent_st.st_mode):
             raise HarnessError(
-                f"Unsafe {label} for operator-config-file '{raw_path}': "
+                f"Unsafe {label} for {owner}: "
                 f"intermediate component '{cur}' is not a directory."
             )
 
@@ -979,25 +1057,25 @@ def _resolve_outside_repo(
             continue
         except OSError as exc:
             raise HarnessError(
-                f"Unsafe {label} for operator-config-file '{raw_path}': could not inspect '{next_path}': {exc}"
+                f"Unsafe {label} for {owner}: could not inspect '{next_path}': {exc}"
             ) from exc
 
         if stat.S_ISLNK(st.st_mode):
             if not queue and not allow_final_symlink:
                 raise HarnessError(
-                    f"Unsafe {label} for operator-config-file '{raw_path}': '{candidate}' must not be a symlink."
+                    f"Unsafe {label} for {owner}: '{candidate}' must not be a symlink."
                 )
             hops += 1
             if hops > MAX_SYMLINK_HOPS:
                 raise HarnessError(
-                    f"Unsafe {label} for operator-config-file '{raw_path}': "
+                    f"Unsafe {label} for {owner}: "
                     f"'{candidate}' exceeded maximum symlink depth ({MAX_SYMLINK_HOPS})."
                 )
             try:
                 target = os.readlink(next_path)
             except OSError as exc:
                 raise HarnessError(
-                    f"Unsafe {label} for operator-config-file '{raw_path}': could not read symlink '{next_path}': {exc}"
+                    f"Unsafe {label} for {owner}: could not read symlink '{next_path}': {exc}"
                 ) from exc
             target_parts = [seg for seg in target.split(os.sep) if seg]
             if os.path.isabs(target):
@@ -1011,7 +1089,7 @@ def _resolve_outside_repo(
         _reject_if_in_repo(cur)
         if queue and not stat.S_ISDIR(st.st_mode):
             raise HarnessError(
-                f"Unsafe {label} for operator-config-file '{raw_path}': "
+                f"Unsafe {label} for {owner}: "
                 f"intermediate component '{cur}' is not a directory."
             )
 
@@ -1024,6 +1102,7 @@ def _validate_stage_parent_outside_repo(
     *,
     repo_root: str | Path,
     raw_path: str,
+    subject: str | None = None,
 ) -> Path:
     """Ensure `candidate` and every prefix/symlink along it resolve strictly outside `repo_root`."""
     return _resolve_outside_repo(
@@ -1032,7 +1111,172 @@ def _validate_stage_parent_outside_repo(
         raw_path=raw_path,
         label="staging directory",
         allow_final_symlink=False,
+        subject=subject,
     )
+
+
+def _validate_trusted_skills_dir(isolated_home: str, *, repo_root: str | Path) -> Path:
+    """Validate the isolated home's skills root as the trusted read-only directory."""
+    if not isolated_home:
+        raise HarnessError("ISOLATED_HOME is required to forward scan results.")
+    normalized = os.path.normpath(os.path.abspath(isolated_home))
+    parent = os.path.dirname(normalized) or os.sep
+    home_name = os.path.basename(normalized)
+    if not home_name or home_name in (".", ".."):
+        raise HarnessError(f"Invalid trusted skills directory '{isolated_home}'.")
+    # Resolve symlinks in every parent component first so a relocated RUNNER_TEMP works.
+    resolved_parent = _resolve_outside_repo(
+        os.path.realpath(parent),
+        repo_root=repo_root,
+        raw_path=isolated_home,
+        label="trusted skills directory",
+        subject="trusted skills",
+    )
+    current = resolved_parent
+    st = None
+    for part in (home_name, ".config", "opencode", "skills"):
+        current = os.path.join(current, part)
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            raise HarnessError(
+                f"Invalid trusted skills directory '{isolated_home}': '{current}': {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise HarnessError(
+                f"Unsafe trusted skills directory '{isolated_home}': '{current}' must not be a symlink."
+            )
+        if part != "skills" and not stat.S_ISDIR(st.st_mode):
+            raise HarnessError(
+                f"Invalid trusted skills directory '{isolated_home}': '{current}' is not a directory."
+            )
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        raise HarnessError(f"Invalid trusted skills directory '{isolated_home}': not a directory.")
+    resolved = Path(current)
+    # Re-check the resolved skills path against the checkout: the isolated home could be the repo.
+    checked = _resolve_outside_repo(
+        str(resolved),
+        repo_root=repo_root,
+        raw_path=isolated_home,
+        label="trusted skills directory",
+        subject="trusted skills",
+    )
+    if str(checked) != str(resolved):
+        raise HarnessError(
+            f"Unsafe trusted skills directory '{isolated_home}': path must not traverse a symlink."
+        )
+    for dirpath, dirnames, filenames in os.walk(str(resolved), followlinks=False):
+        for name in dirnames + filenames:
+            entry_path = os.path.join(dirpath, name)
+            if os.path.islink(entry_path):
+                raise HarnessError(
+                    f"Unsafe trusted skills directory '{isolated_home}': '{entry_path}' is a symlink."
+                )
+    return resolved
+
+
+def _normalize_scan_metadata(raw_statuses: str, raw_phase: str | None) -> dict[str, Any]:
+    """Validate SCAN_STATUSES and SCAN_PHASE into fixed-shape bounded metadata."""
+    if not raw_statuses.strip():
+        parsed: Any = []
+    else:
+        try:
+            parsed = json.loads(raw_statuses)
+        except json.JSONDecodeError as exc:
+            raise HarnessError(f"Invalid SCAN_STATUSES JSON: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise HarnessError("Invalid SCAN_STATUSES: expected a JSON array.")
+    if len(parsed) > MAX_SCAN_STATUSES:
+        raise HarnessError(
+            f"Invalid SCAN_STATUSES: {len(parsed)} entries exceed the maximum of {MAX_SCAN_STATUSES}."
+        )
+    statuses: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise HarnessError(f"Invalid SCAN_STATUSES entry {idx}: expected an object.")
+        skill = item.get("skill")
+        scan_id = item.get("scan")
+        if not isinstance(skill, str) or not common.is_valid_segment(skill):
+            raise HarnessError(f"Invalid SCAN_STATUSES entry {idx}: invalid `skill`.")
+        if not isinstance(scan_id, str) or not common.is_valid_segment(scan_id):
+            raise HarnessError(f"Invalid SCAN_STATUSES entry {idx}: invalid `scan`.")
+        outcome = item.get("outcome")
+        if not isinstance(outcome, str) or not outcome:
+            outcome = "failed"
+        if not re.fullmatch(r"[a-z0-9-]{1,32}", outcome):
+            raise HarnessError(f"Invalid SCAN_STATUSES entry {idx}: invalid `outcome`.")
+
+        def _int_field(value: Any, name: str, *, allow_negative: bool = False) -> int:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise HarnessError(
+                    f"Invalid SCAN_STATUSES entry {idx}: `{name}` must be an integer."
+                )
+            if not allow_negative and value < 0:
+                raise HarnessError(
+                    f"Invalid SCAN_STATUSES entry {idx}: `{name}` must not be negative."
+                )
+            return int(value)
+
+        exit_code = _int_field(item.get("exit_code", 0), "exit_code", allow_negative=True)
+        seconds = _int_field(item.get("seconds", 0), "seconds")
+        raw_reason = item.get("reason", "")
+        reason = scans.sanitize_reason(raw_reason if isinstance(raw_reason, str) else "")
+        reason = reason[:MAX_SCAN_REASON_CHARS]
+        raw_records = item.get("records")
+        if raw_records is None:
+            raw_records = {}
+        if not isinstance(raw_records, dict):
+            raise HarnessError(f"Invalid SCAN_STATUSES entry {idx}: `records` must be an object.")
+        records = {
+            key: _int_field(raw_records.get(key, 0), f"records.{key}")
+            for key in ("emitted", "kept", "shortened", "over_budget", "oversize", "invalid")
+        }
+        statuses.append(
+            {
+                "skill": skill,
+                "scan": scan_id,
+                "outcome": outcome,
+                "exit_code": exit_code,
+                "seconds": seconds,
+                "reason": reason,
+                "records": records,
+            }
+        )
+    if raw_phase is None:
+        phase = "done"
+    else:
+        phase = "done" if raw_phase.strip() == "done" else "failed"
+    return {"version": SCAN_METADATA_VERSION, "phase": phase, "statuses": statuses}
+
+
+def write_scan_metadata(
+    stage_dir: str | Path,
+    metadata: Mapping[str, Any],
+    *,
+    repo_root: str | Path,
+) -> Path:
+    """Write fixed-shape scan metadata JSON into a validated staging directory outside the repository."""
+    text = json.dumps(metadata, separators=(",", ":"), ensure_ascii=False)
+    if len(text.encode("utf-8")) > MAX_SCAN_METADATA_BYTES:
+        raise HarnessError(
+            f"Scan metadata exceeds the {MAX_SCAN_METADATA_BYTES}-byte cap."
+        )
+    validated_stage = _validate_stage_parent_outside_repo(
+        stage_dir,
+        repo_root=repo_root,
+        raw_path=str(stage_dir),
+        subject="scan metadata staging directory",
+    )
+    os.makedirs(validated_stage, exist_ok=True)
+    validated_stage = _validate_stage_parent_outside_repo(
+        validated_stage,
+        repo_root=repo_root,
+        raw_path=str(stage_dir),
+        subject="scan metadata staging directory",
+    )
+    metadata_path = validated_stage / SCAN_METADATA_FILENAME
+    _write_text_nofollow(metadata_path, text)
+    return metadata_path
 
 
 def _validate_run_output_tree(
@@ -2536,6 +2780,8 @@ def build_harness_command(
     repo_root: str | Path,
     route_data: Mapping[str, Any],
     operator_config_file: str | Path | None = None,
+    trusted_skills_dir: str | Path | None = None,
+    scan_metadata_file: str | Path | None = None,
 ) -> tuple[list[str], bool]:
     """Assemble the CLI argument vector for `bytemark-review`; returns `(argv, pass_github_token)`."""
     tier = str(route_data.get("model_tier") or "default").strip()
@@ -2557,6 +2803,10 @@ def build_harness_command(
     ]
     if operator_config_file is not None and str(operator_config_file):
         cmd.extend(["--operator-config", str(operator_config_file)])
+    if trusted_skills_dir is not None and str(trusted_skills_dir):
+        cmd.extend([SKILLS_ROOT_FLAG, str(trusted_skills_dir)])
+    if scan_metadata_file is not None and str(scan_metadata_file):
+        cmd.extend(["--scan-metadata", str(scan_metadata_file)])
     cmd.extend(
         [
             "--action-inputs",
@@ -2682,6 +2932,23 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error(f"Route file '{route_file}' must contain a JSON object.")
         return 1
 
+    isolated_home = common.env_str(source, "ISOLATED_HOME", "")
+    raw_scan_statuses = common.env_str(source, "SCAN_STATUSES", "")
+    raw_scan_phase = common.env_str(source, "SCAN_PHASE", "")
+    phase_present = "SCAN_PHASE" in source
+    trusted_skills_dir: Path | None = None
+    scan_metadata_payload: dict[str, Any] | None = None
+    if isolated_home or raw_scan_statuses or raw_scan_phase:
+        try:
+            trusted_skills_dir = _validate_trusted_skills_dir(isolated_home, repo_root=repo_root)
+            scan_metadata_payload = _normalize_scan_metadata(
+                raw_scan_statuses,
+                raw_scan_phase if phase_present else None,
+            )
+        except HarnessError as exc:
+            common.error(str(exc))
+            return 1
+
     try:
         operator_config_path = resolve_operator_config(
             raw_operator_config,
@@ -2700,6 +2967,27 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error(str(exc))
         return 1
 
+    scan_flags_supported = False
+    if trusted_skills_dir is not None or scan_metadata_payload is not None:
+        probe_state, probe_detail = _probe_scan_flags(binary_path, env=source)
+        scan_flags_supported = probe_state == SCAN_FLAGS_SUPPORTED
+        if not scan_flags_supported:
+            try:
+                pin_version = str(read_pin(action_path).get("version") or "")
+            except HarnessError:  # quiet-ok: the pin was verified; the notice omits its label
+                pin_version = ""
+            pin_label = f" harness-v{pin_version}" if pin_version else ""
+            if probe_state == SCAN_FLAGS_UNSUPPORTED:
+                common.notice(
+                    f"Pinned{pin_label} binary does not accept {SKILLS_ROOT_FLAG} and "
+                    f"{SCAN_METADATA_FLAG}; running without forwarded scan results."
+                )
+            else:
+                common.warn(
+                    f"Capability probe for the pinned{pin_label} binary failed: "
+                    f"{probe_detail}; running without forwarded scan results."
+                )
+
     try:
         action_inputs_path, _ = write_action_inputs(
             stage_dir,
@@ -2717,6 +3005,18 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error(f"Failed to write harness Action inputs config: {exc}")
         return 1
 
+    scan_metadata_path: Path | None = None
+    if scan_metadata_payload is not None and scan_flags_supported:
+        try:
+            scan_metadata_path = write_scan_metadata(
+                stage_dir,
+                scan_metadata_payload,
+                repo_root=repo_root,
+            )
+        except (HarnessError, OSError) as exc:
+            common.error(f"Failed to write scan metadata: {exc}")
+            return 1
+
     out_dir = Path(run_output_dir) / "out"
     attempt_summary_path = Path(run_output_dir) / "attempt-summary.md"
     stderr_log_path = Path(run_output_dir) / "harness.err"
@@ -2731,6 +3031,8 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         repo_root=repo_root,
         route_data=route_data,
         operator_config_file=operator_config_path,
+        trusted_skills_dir=trusted_skills_dir if scan_flags_supported else None,
+        scan_metadata_file=scan_metadata_path,
     )
     sub_env = _harness_subprocess_env(source, pass_github_token=pass_github_token)
 

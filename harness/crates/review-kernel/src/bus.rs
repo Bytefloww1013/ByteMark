@@ -309,6 +309,7 @@ mod tests {
                 github_pr: None,
                 sandbox: None,
                 search: None,
+                scan_files: None,
                 model: None,
                 wire_format: None,
                 next_model: None,

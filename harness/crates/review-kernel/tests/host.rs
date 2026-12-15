@@ -5,6 +5,7 @@
 mod git_fixture;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -542,6 +543,120 @@ fn only_built_in_grep_receives_text_search_handle() {
     );
     let recorded_decl = &outcomes_decl.lock().unwrap()[1];
     assert_eq!(recorded_decl[0].output, "no-search");
+}
+
+/// Only the built-in `scan-read` tool receives the kernel-owned read-only scan handle in its
+/// `ToolCtx`; other built-in tools and a declarative plugin reusing the id get `None`.
+#[test]
+fn only_built_in_scan_read_receives_scan_files_handle() {
+    struct InspectScanTool {
+        manifest: Manifest,
+        saw_scan: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl Plugin for InspectScanTool {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl Tool for InspectScanTool {
+        fn call<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _call: &'a ToolCall,
+        ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
+            let saw = ctx.scan_files().is_some();
+            *self.saw_scan.lock().unwrap() = Some(saw);
+            Box::pin(async move { Ok(ToolOutput::ok(if saw { "scan" } else { "no-scan" })) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let scan_root = dir.path().join("skills");
+    fs::create_dir_all(scan_root.join("blast-radius/scan-results")).unwrap();
+    fs::write(
+        scan_root.join("blast-radius/scan-results/blast-scan.ndjson"),
+        "{\"kind\":\"scan-result\"}\n",
+    )
+    .unwrap();
+    let metadata = review_kernel::scan::parse_metadata(
+        br#"{"version":1,"phase":"done","statuses":[{"skill":"blast-radius","scan":"blast-scan","outcome":"ok","exit_code":0,"seconds":0,"reason":"","records":{"emitted":0,"kept":0,"shortened":0,"over_budget":0,"oversize":0,"invalid":0}}]}"#,
+    )
+    .unwrap();
+    let scan_context = review_kernel::scan::ScanContext::new(metadata, &scan_root);
+
+    let scan_saw = Arc::new(Mutex::new(None));
+    let other_saw = Arc::new(Mutex::new(None));
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![
+                ToolCall::new("c-scan", "scan-read", "{}"),
+                ToolCall::new("c-other", "inspector", "{}"),
+            ]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&outcomes),
+    };
+    let host = Host::load(vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(InspectScanTool {
+                manifest: Manifest::new("scan-read", API_VERSION, []),
+                saw_scan: Arc::clone(&scan_saw),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(InspectScanTool {
+                manifest: Manifest::new("inspector", API_VERSION, []),
+                saw_scan: Arc::clone(&other_saw),
+            })),
+        ),
+    ])
+    .expect("built-in tools load without effects")
+    .with_scan_context(scan_context);
+
+    host.review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    assert_eq!(*scan_saw.lock().unwrap(), Some(true));
+    assert_eq!(*other_saw.lock().unwrap(), Some(false));
+    let recorded = &outcomes.lock().unwrap()[1];
+    assert_eq!(recorded[0].output, "scan");
+    assert_eq!(recorded[1].output, "no-scan");
+
+    let declarative_saw = Arc::new(Mutex::new(None));
+    let outcomes_decl = Arc::new(Mutex::new(Vec::new()));
+    let decl_provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![ToolCall::new("c-decl", "scan-read", "{}")]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&outcomes_decl),
+    };
+    let metadata =
+        review_kernel::scan::parse_metadata(br#"{"version":1,"phase":"done","statuses":[]}"#)
+            .unwrap();
+    let decl_host = Host::load(vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(decl_provider))),
+        Registered::new(
+            Form::Declarative,
+            PluginSlot::Tool(Box::new(InspectScanTool {
+                manifest: Manifest::new("scan-read", API_VERSION, []),
+                saw_scan: Arc::clone(&declarative_saw),
+            })),
+        ),
+    ])
+    .expect("declarative scan-read tool loads without effects")
+    .with_scan_context(review_kernel::scan::ScanContext::new(metadata, &scan_root));
+    decl_host
+        .review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    assert_eq!(*declarative_saw.lock().unwrap(), Some(false));
 }
 
 #[test]

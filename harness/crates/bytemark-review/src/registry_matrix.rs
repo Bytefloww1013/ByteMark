@@ -53,6 +53,8 @@ impl Case {
             attempt_summary: None,
             telemetry_log: None,
             config,
+            trusted_skills_dir: None,
+            scan_metadata: None,
             repo: None,
             github: None,
             fake: FakeArgs {

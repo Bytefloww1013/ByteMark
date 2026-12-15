@@ -18,6 +18,7 @@ mod github_fixture;
 pub mod http;
 pub mod path;
 pub mod sandbox;
+pub mod scan;
 pub mod search;
 mod secrets;
 mod summary;
@@ -41,9 +42,9 @@ use plugin_api::{
     Effect, Event, EventError, FilterCtx, FilterRule, Finding, FindingFilter, Form, GitHubPrReader,
     Guard, HttpTransport, Manifest, MaxSeverity, Observer, OutputRedactor, PlannedCall,
     PluginError, Point, Profile, Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response,
-    Review, ReviewPass, ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError,
-    Severity, ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx,
-    ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
+    Review, ReviewPass, ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, ScanFiles,
+    SendError, Severity, ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool,
+    ToolCall, ToolCtx, ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
@@ -65,6 +66,9 @@ pub const SHELL_TOOL_ID: &str = "shell";
 
 /// Plugin id of the built-in grep tool that receives the kernel's hardened ripgrep handle.
 pub const GREP_TOOL_ID: &str = "grep";
+
+/// Plugin id of the built-in scan-read tool that receives the kernel's read-only scan handle.
+pub const SCAN_READ_TOOL_ID: &str = "scan-read";
 
 /// A plugin as the binary's registry hands it to the kernel.
 pub enum PluginSlot {
@@ -516,6 +520,8 @@ pub struct Host {
     default_model: Option<CatalogRow>,
     sandbox: Option<Arc<dyn SandboxExec>>,
     search: Option<Arc<dyn TextSearch>>,
+    scan: Option<Arc<scan::ScanContext>>,
+    scan_files: Option<Arc<dyn ScanFiles>>,
     shell_denial: Option<ShellDenial>,
     retry_limits: RetryLimits,
     run_time_limit: Duration,
@@ -626,6 +632,8 @@ impl Host {
             default_model: None,
             sandbox,
             search: None,
+            scan: None,
+            scan_files: None,
             shell_denial: None,
             retry_limits: RetryLimits::default(),
             run_time_limit: DEFAULT_RUN_TIME,
@@ -748,6 +756,7 @@ impl Host {
         self.secrets = secrets;
         self.output_redactor = Arc::new(self.secrets.clone());
         self.refresh_repo_handles();
+        self.refresh_scan_handle();
         self
     }
 
@@ -759,6 +768,24 @@ impl Host {
             self.search = Some(Arc::new(search::HeadSearch::new(
                 repo,
                 files,
+                self.secrets.clone(),
+            )));
+        }
+    }
+
+    /// Attaches the forwarded scan metadata and trusted skills root. The kernel
+    /// renders the scan summary into the prompt and gives the read-only handle only to the
+    /// built-in `scan-read` tool.
+    pub fn with_scan_context(mut self, context: scan::ScanContext) -> Self {
+        self.scan = Some(Arc::new(context));
+        self.refresh_scan_handle();
+        self
+    }
+
+    fn refresh_scan_handle(&mut self) {
+        if let Some(context) = &self.scan {
+            self.scan_files = Some(Arc::new(scan::ScanStore::new(
+                context.skills_dir().to_path_buf(),
                 self.secrets.clone(),
             )));
         }
@@ -1201,14 +1228,33 @@ impl Host {
                 .map(|loaded| loaded.tool.definition())
                 .collect();
         }
-        for text in pack_texts {
-            if !packed_request.prompt.is_empty() {
-                if !packed_request.prompt.ends_with('\n') {
-                    packed_request.prompt.push('\n');
+        let append_block = |prompt: &mut String, text: &str| {
+            if !prompt.is_empty() {
+                if !prompt.ends_with('\n') {
+                    prompt.push('\n');
                 }
-                packed_request.prompt.push('\n');
+                prompt.push('\n');
             }
-            packed_request.prompt.push_str(text);
+            prompt.push_str(text);
+        };
+        for text in pack_texts {
+            append_block(&mut packed_request.prompt, text);
+        }
+        if let Some(scan) = &self.scan {
+            let scan_read_available = packed_request
+                .tools
+                .iter()
+                .any(|tool| tool.name == SCAN_READ_TOOL_ID);
+            let mut text = scan::render_prompt_bounded(&self.secrets, scan);
+            if !scan_read_available {
+                let footer = format!("{}\n", scan::SCAN_READ_USAGE_LINE);
+                if let Some(stripped) = text.strip_suffix(&footer) {
+                    text = stripped.trim_end_matches('\n').to_string();
+                }
+            }
+            if !text.trim().is_empty() {
+                append_block(&mut packed_request.prompt, &text);
+            }
         }
         packed_request
     }
@@ -1400,6 +1446,7 @@ impl Host {
             github_pr,
             sandbox: self.sandbox.as_ref(),
             search: self.search.as_ref(),
+            scan_files: self.scan_files.as_ref(),
             model: None,
             wire_format: None,
             next_model: None,
@@ -1630,6 +1677,7 @@ impl Host {
                 github_pr,
                 sandbox: self.sandbox.as_ref(),
                 search: self.search.as_ref(),
+                scan_files: self.scan_files.as_ref(),
                 model: Some(&row.model),
                 wire_format: Some(wire_format),
                 next_model,
@@ -2025,6 +2073,7 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) github_pr: Option<&'a Arc<dyn GitHubPrReader>>,
     pub(crate) sandbox: Option<&'h Arc<dyn SandboxExec>>,
     pub(crate) search: Option<&'h Arc<dyn TextSearch>>,
+    pub(crate) scan_files: Option<&'h Arc<dyn ScanFiles>>,
     pub(crate) model: Option<&'a str>,
     pub(crate) wire_format: Option<&'a str>,
     pub(crate) next_model: Option<&'a str>,
@@ -2429,6 +2478,12 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                         && let Some(search) = self.search
                     {
                         ctx = ctx.with_search(Arc::clone(search));
+                    }
+                    if loaded.id == SCAN_READ_TOOL_ID
+                        && loaded.form == Form::BuiltIn
+                        && let Some(scan_files) = self.scan_files
+                    {
+                        ctx = ctx.with_scan_files(Arc::clone(scan_files));
                     }
                     let output = match block_on_until(loaded.tool.call(&ctx, call), self.deadline) {
                         Some(Ok(output)) => output,

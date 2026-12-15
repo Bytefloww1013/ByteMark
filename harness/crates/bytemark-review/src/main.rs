@@ -90,6 +90,7 @@ fn usage() -> String {
          \x20                      [--attempt-summary <file>]\n\
          \x20                      [--repo <dir> --base <rev> --head <rev> [--repo-config <path>]\n\
          \x20                       [--pr-author <trust>] [--pr-from <origin>]]\n\
+         \x20                      [--skills-root <dir> --scan-metadata <file>]\n\
          \x20                      [--pr <number> --github-repo <owner/name>\n\
          \x20                       [--github-api-url <https-origin>]]{fake}\n\
          \x20      bytemark-review --check-bundle --bundle-dir <path>\n\n\
@@ -124,6 +125,11 @@ fn usage() -> String {
          \x20                       trusted author in the same repository.\n\
          \x20 --pr-author <trust>   trusted or untrusted. The default is untrusted.\n\
          \x20 --pr-from <origin>    same-repo or fork. The default is fork.\n\
+         \x20 --skills-root <dir>\n\
+         \x20                       Trusted read-only skills root directory outside the reviewed\n\
+         \x20                       checkout. Requires `--scan-metadata`.\n\
+         \x20 --scan-metadata <file>\n\
+         \x20                       JSON scan status metadata staged by the ByteMark Action.\n\
          \x20 --pr <number>         Pull request number for read-only GitHub PR tools and context.\n\
          \x20 --github-repo <owner/name>\n\
          \x20                       GitHub repository for `--pr`.\n\
@@ -144,6 +150,8 @@ struct Args {
     attempt_summary: Option<PathBuf>,
     telemetry_log: Option<PathBuf>,
     config: Sources,
+    trusted_skills_dir: Option<PathBuf>,
+    scan_metadata: Option<PathBuf>,
     repo: Option<RepoArgs>,
     github: Option<GitHubArgs>,
     #[cfg(feature = "test-provider")]
@@ -195,6 +203,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut telemetry_log: Option<OsString> = None;
     let mut operator_config = None;
     let mut action_inputs = None;
+    let mut trusted_skills_dir = None;
+    let mut scan_metadata = None;
     let mut repo_config = None;
     let mut repo = None;
     let mut base = None;
@@ -242,6 +252,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             }
             "--operator-config" => &mut operator_config,
             "--action-inputs" => &mut action_inputs,
+            "--skills-root" => &mut trusted_skills_dir,
+            "--scan-metadata" => &mut scan_metadata,
             "--repo-config" => &mut repo_config,
             "--repo" => &mut repo,
             "--base" => &mut base,
@@ -284,6 +296,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         .transpose()?;
     if provider.is_none() && tier.is_none() && route.is_none() {
         return Err("`--provider`, `--tier` or `--route` is required".to_string());
+    }
+    if trusted_skills_dir.is_some() != scan_metadata.is_some() {
+        return Err("`--skills-root` and `--scan-metadata` must be given together".to_string());
     }
     let repo = parse_repo(repo, base, head, repo_config, pr_author, pr_from)?;
     let has_fixture = github_fixture.is_some();
@@ -334,6 +349,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             operator_file: operator_config.map(PathBuf::from),
             action_inputs: action_inputs.map(PathBuf::from),
         },
+        trusted_skills_dir: trusted_skills_dir.map(PathBuf::from),
+        scan_metadata: scan_metadata.map(PathBuf::from),
         repo,
         github,
         #[cfg(feature = "test-provider")]
@@ -880,6 +897,8 @@ const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[
 const COMPILED_OUT_PLUGINS: &[(PluginKind, &str)] = &[
     #[cfg(not(feature = "read"))]
     (PluginKind::Tools, "read"),
+    #[cfg(not(feature = "scan-read"))]
+    (PluginKind::Tools, "scan-read"),
     #[cfg(not(feature = "grep"))]
     (PluginKind::Tools, "grep"),
     #[cfg(not(feature = "find"))]
@@ -1627,6 +1646,26 @@ fn read_route_file(path: &Path) -> Result<(RouteInput, Vec<String>), String> {
     ))
 }
 
+/// Reads the staged scan metadata JSON file outside the reviewed checkout.
+fn read_scan_metadata_file(
+    path: &Path,
+    checkout: Option<&Path>,
+) -> Result<review_kernel::scan::ScanMetadata, String> {
+    let resolved = review_kernel::scan::resolve_trusted_scan_path(
+        path,
+        checkout,
+        "scan metadata file",
+        false,
+    )?;
+    let bytes = review_kernel::scan::read_bounded_nofollow(
+        &resolved,
+        review_kernel::scan::MAX_METADATA_BYTES,
+    )
+    .map_err(|err| format!("scan metadata file {}: {err}", path.display()))?;
+    review_kernel::scan::parse_metadata(&bytes)
+        .map_err(|err| format!("scan metadata file {} is invalid: {err}", path.display()))
+}
+
 /// Loads the trusted Action bundle for a review run. When `--bundle-dir` (or any external
 /// symlink leading to it) enters the reviewed `--repo` checkout, resolves symlinks one hop at
 /// a time and stops the instant the path hits `canon_repo` so checkout-controlled deletions or
@@ -1943,6 +1982,9 @@ fn harness_private_paths(args: &Args, extra_operator_paths: &[PathBuf]) -> Vec<P
     if let Some(path) = &args.config.action_inputs {
         paths.push(path.clone());
     }
+    if let Some(path) = &args.scan_metadata {
+        paths.push(path.clone());
+    }
     if let Some(path) = &args.route {
         paths.push(path.clone());
     }
@@ -2043,6 +2085,18 @@ fn run(
     // an earlier review's files looking like its own.
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
+
+    let scan_context = match (&args.trusted_skills_dir, &args.scan_metadata) {
+        (Some(results_dir), Some(metadata_path)) => {
+            let checkout = args.repo.as_ref().map(|repo| repo.dir.as_path());
+            let skills_dir = review_kernel::scan::resolve_trusted_skills_dir(results_dir, checkout)
+                .map_err(|e| invalid(format!("invalid input: {e}")))?;
+            let metadata = read_scan_metadata_file(metadata_path, checkout)
+                .map_err(|e| invalid(format!("invalid input: {e}")))?;
+            Some(review_kernel::scan::ScanContext::new(metadata, skills_dir))
+        }
+        _ => None,
+    };
 
     let mut setup = setup(args, secrets_slot, custom_rows).map_err(invalid)?;
     let repo = read_repo(args, &operator, log, secrets_slot)?;
@@ -2189,14 +2243,19 @@ fn run(
             .get(shell_id)
             .copied()
             .unwrap_or(config::DEFAULT_OUTPUT_BOUND);
-        let sandbox_config = SandboxConfig::new(&repo_args.dir, credential_envs.iter().cloned())
-            .with_timeouts(
-                config.shell.command_timeout.value.as_std(),
-                config.shell.max_command_timeout.value.as_std(),
-            )
-            .with_output_bound(shell_bound)
-            .with_harness_private_paths(harness_private_paths(args, &private_operator_paths))
-            .with_extra_env(granted_env);
+        let mut sandbox_config =
+            SandboxConfig::new(&repo_args.dir, credential_envs.iter().cloned())
+                .with_timeouts(
+                    config.shell.command_timeout.value.as_std(),
+                    config.shell.max_command_timeout.value.as_std(),
+                )
+                .with_output_bound(shell_bound)
+                .with_harness_private_paths(harness_private_paths(args, &private_operator_paths))
+                .with_extra_env(granted_env);
+        if let Some(scan) = &scan_context {
+            sandbox_config =
+                sandbox_config.with_trusted_skills_dir(scan.skills_dir().to_path_buf());
+        }
         match run_deadline {
             Some(deadline) => sandbox_config.with_run_deadline(deadline),
             None => sandbox_config,
@@ -2237,6 +2296,9 @@ fn run(
     let reviewed_head = repo.as_ref().map(|(r, _)| r.head().as_str());
     host = attach_github_pr(host, args, reviewed_head)
         .map_err(|e| invalid(format!("invalid input: {e}")))?;
+    if let Some(scan) = scan_context {
+        host = host.with_scan_context(scan);
+    }
 
     let (request, subagent_passes, selected_tier): (Request, Vec<ReviewPass>, Option<String>) =
         if let Some(route) = &route {
@@ -2710,6 +2772,32 @@ mod private_path_tests {
         };
         let private = harness_private_paths(&args, &[resolved_companion]);
         let err = workspace_check(&checkout, &private).expect_err("companion in the checkout");
+        assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+
+        // `--scan-metadata` inside the checkout is a protected path, and the staged scan metadata
+        // file is hidden from the shell.
+        let scan_metadata = checkout.join("scan-metadata.json");
+        fs::write(
+            &scan_metadata,
+            r#"{"version":1,"phase":"done","statuses":[]}"#,
+        )
+        .unwrap();
+        let argv = [
+            OsString::from("--provider"),
+            OsString::from("fake"),
+            OsString::from("--skills-root"),
+            root.join("skills").into_os_string(),
+            OsString::from("--scan-metadata"),
+            scan_metadata.clone().into_os_string(),
+            OsString::from("--out-dir"),
+            root.join("out").into_os_string(),
+        ];
+        let Ok(Parsed::Run(args)) = parse_args(argv) else {
+            panic!("scan arguments parse");
+        };
+        let private = harness_private_paths(&args, &[]);
+        assert!(private.contains(&scan_metadata), "{private:?}");
+        let err = workspace_check(&checkout, &private).expect_err("scan metadata in the checkout");
         assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
     }
 }
@@ -3387,6 +3475,8 @@ mod provider_dispatch_tests {
                 operator_file: Some(operator),
                 ..Sources::default()
             },
+            trusted_skills_dir: None,
+            scan_metadata: None,
             repo: None,
             github: None,
             route: None,
@@ -3503,6 +3593,8 @@ mod feature_selection_tests {
             attempt_summary: None,
             telemetry_log: None,
             config: Sources::default(),
+            trusted_skills_dir: None,
+            scan_metadata: None,
             repo: None,
             github: None,
             #[cfg(feature = "test-provider")]
@@ -3523,6 +3615,10 @@ mod feature_selection_tests {
                 .any(|e| e.config_kind() == Some(kind) && e.id() == Some(id))
         };
         assert_eq!(has(PluginKind::Tools, "read"), cfg!(feature = "read"));
+        assert_eq!(
+            has(PluginKind::Tools, "scan-read"),
+            cfg!(feature = "scan-read")
+        );
         assert_eq!(has(PluginKind::Tools, "grep"), cfg!(feature = "grep"));
         assert_eq!(has(PluginKind::Tools, "find"), cfg!(feature = "find"));
         assert_eq!(has(PluginKind::Tools, "jq"), cfg!(feature = "jq"));
@@ -3553,6 +3649,12 @@ mod feature_selection_tests {
             tools::BUILT_IN_TOOLS.iter().any(|tool| tool.id == "grep"),
             cfg!(feature = "grep")
         );
+        assert_eq!(
+            tools::BUILT_IN_TOOLS
+                .iter()
+                .any(|tool| tool.id == "scan-read"),
+            cfg!(feature = "scan-read")
+        );
     }
 
     #[test]
@@ -3567,6 +3669,8 @@ mod feature_selection_tests {
             attempt_summary: None,
             telemetry_log: None,
             config: Sources::default(),
+            trusted_skills_dir: None,
+            scan_metadata: None,
             repo: None,
             github: None,
             #[cfg(feature = "test-provider")]
