@@ -3267,7 +3267,7 @@ fn subagent_policy_matches_across_single_and_chain_dispatch() {
     let primary_body = concat!(
         "PRIVATE_PRIMARY_REASONING_SENTINEL\n\n",
         "```opencode-review-result\n",
-        r#"{"merge_risk":3,"max_severity":"medium","verdict":"COMMENT","findings":[{"id":"F-1","file":"a.md","line":1,"severity":"medium","title":"Drift","summary":"Structured claim only."}]}"#,
+        r#"{"merge_risk":3,"max_severity":"medium","verdict":"COMMENT","findings":[{"id":"F-1","file":"a.md","line":1,"severity":"medium","title":"FINDER_TITLE_SENTINEL","summary":"FINDER_SUMMARY_SENTINEL","evidence":["VERBATIM_DOC_QUOTE"]}]}"#,
         "\n```\n",
     );
     let sub_body = concat!(
@@ -3356,8 +3356,18 @@ fn subagent_policy_matches_across_single_and_chain_dispatch() {
         let captured = seen.lock().unwrap();
         let sub_req = &captured[1];
         assert!(
-            sub_req.prompt.contains("Structured claim only."),
-            "use_chain={use_chain}: prior structured finding missing"
+            sub_req.prompt.contains("\"id\":\"F-1\"")
+                && sub_req.prompt.contains("\"file\":\"a.md\"")
+                && sub_req.prompt.contains("\"line\":1")
+                && sub_req.prompt.contains("VERBATIM_DOC_QUOTE"),
+            "use_chain={use_chain}: prior candidate location or quote missing:\n{}",
+            sub_req.prompt
+        );
+        assert!(
+            !sub_req.prompt.contains("FINDER_TITLE_SENTINEL")
+                && !sub_req.prompt.contains("FINDER_SUMMARY_SENTINEL"),
+            "use_chain={use_chain}: finder rationale leaked to docs-refuter:\n{}",
+            sub_req.prompt
         );
         assert!(
             !sub_req
@@ -5100,6 +5110,252 @@ fn host_builds_live_github_handle_from_own_secrets_and_redacts_sent_token() {
                     "{order:?} chain={use_chain}: {label} leaked held GitHub token: {text}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn docs_refuter_is_skipped_without_doc_candidates_and_filters_still_run() {
+    use plugin_api::{CatalogRow, Door, FindingFilter, ReviewPass, WireFormat};
+
+    struct ScriptedProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<Response>>,
+        requests: Arc<Mutex<Vec<Request>>>,
+    }
+    impl Plugin for ScriptedProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for ScriptedProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.requests.lock().unwrap().push(req.clone());
+            let next = self.responses.lock().unwrap().pop_front();
+            Box::pin(async move {
+                next.ok_or_else(|| {
+                    PluginError::Request("unexpected extra request".to_string()).into()
+                })
+            })
+        }
+    }
+
+    struct CountingFilter {
+        manifest: Manifest,
+        calls: Arc<Mutex<usize>>,
+    }
+    impl Plugin for CountingFilter {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl FindingFilter for CountingFilter {
+        fn filter<'a>(
+            &'a self,
+            _ctx: &'a FilterCtx,
+            answer: Answer,
+        ) -> BoxFuture<'a, Result<Answer, PluginError>> {
+            *self.calls.lock().unwrap() += 1;
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    let primary_body = concat!(
+        "## Summary\nOnly a code finding.\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":2,"max_severity":"low","verdict":"MERGE_WITH_NOTES","findings":[{"id":"F-code","file":"src/app.rs","line":7,"severity":"low","title":"Code finding","summary":"A code issue, not doc drift."}]}"#,
+        "\n```\n",
+    );
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for use_chain in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(0usize));
+        let provider = ScriptedProvider {
+            manifest: Manifest::new("skip-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([Response::new(primary_body)])),
+            requests: Arc::clone(&requests),
+        };
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::FindingFilter(Box::new(CountingFilter {
+                    manifest: Manifest::new("counting-filter", API_VERSION, []),
+                    calls: Arc::clone(&calls),
+                })),
+            ),
+        ])
+        .unwrap();
+        let req = Request::new("Review this PR.");
+        let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor)
+            .with_reviewer("docs-refuter");
+        let result = if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("skip-provider"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap()
+        } else {
+            host.review_with_subagents("skip-provider", &req, &[sub], Path::new("unused"))
+                .unwrap()
+        };
+        let ids: Vec<&str> = result
+            .findings()
+            .iter()
+            .map(|finding| finding.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["F-code"], "use_chain={use_chain}");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "use_chain={use_chain}: docs-refuter must not receive a request"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "use_chain={use_chain}: filters must still run on the skipped-final primary review"
+        );
+    }
+}
+
+#[test]
+fn docs_refuter_sees_only_doc_candidates_and_reconciliation_keeps_primary_code_findings() {
+    use plugin_api::{CatalogRow, Door, ReviewPass, WireFormat};
+
+    struct ScriptedProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<Response>>,
+        requests: Arc<Mutex<Vec<Request>>>,
+    }
+    impl Plugin for ScriptedProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for ScriptedProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.requests.lock().unwrap().push(req.clone());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted response");
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    let primary_body = concat!(
+        "## Summary\nMixed findings.\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":4,"max_severity":"critical","verdict":"BLOCK","findings":[{"id":"D1","file":"README.md","line":5,"severity":"medium","title":"DOC_TITLE_UPHELD","summary":"DOC_SUMMARY_UPHELD","evidence":["DOC_QUOTE","CODE_QUOTE"]},{"id":"D2","file":"docs/guide.md","line":9,"severity":"low","title":"DOC_TITLE_REFUTED","summary":"DOC_SUMMARY_REFUTED","evidence":["OTHER_QUOTE"]},{"id":"F1","file":"src/lib.rs","line":3,"severity":"critical","title":"CODE_TITLE","summary":"CODE_SUMMARY"}]}"#,
+        "\n```\n",
+    );
+    let refuter_body = concat!(
+        "## Summary\nUpheld D1 and refuted D2.\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":2,"max_severity":"medium","verdict":"MERGE_WITH_NOTES","findings":[{"id":"D1","file":"README.md","line":5,"severity":"medium","title":"Refuter title","summary":"Refuter summary."}]}"#,
+        "\n```\n",
+    );
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for use_chain in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = ScriptedProvider {
+            manifest: Manifest::new("refuter-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([
+                Response::new(primary_body),
+                Response::new(refuter_body),
+            ])),
+            requests: Arc::clone(&requests),
+        };
+        let host = Host::load(vec![Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(provider)),
+        )])
+        .unwrap();
+        let req = Request::new("Review this PR.");
+        let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor)
+            .with_reviewer("docs-refuter");
+        let result = if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("refuter-provider"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap()
+        } else {
+            host.review_with_subagents("refuter-provider", &req, &[sub], Path::new("unused"))
+                .unwrap()
+        };
+        let ids: Vec<&str> = result
+            .findings()
+            .iter()
+            .map(|finding| finding.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["D1", "F1"], "use_chain={use_chain}: {result:?}");
+        assert_eq!(
+            result.findings()[0].title,
+            "DOC_TITLE_UPHELD",
+            "use_chain={use_chain}: upheld doc finding must keep its primary title"
+        );
+        assert_eq!(
+            result.merge_risk, 4,
+            "use_chain={use_chain}: surviving primary code finding must not lose its risk"
+        );
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "use_chain={use_chain}");
+        let refuter_prompt = &requests[1].prompt;
+        for expected in [
+            "\"id\":\"D1\"",
+            "\"id\":\"D2\"",
+            "README.md",
+            "\"line\":5",
+            "DOC_QUOTE",
+            "CODE_QUOTE",
+            "OTHER_QUOTE",
+        ] {
+            assert!(
+                refuter_prompt.contains(expected),
+                "use_chain={use_chain}: missing {expected} in refuter prompt:\n{refuter_prompt}"
+            );
+        }
+        for forbidden in [
+            "F1",
+            "CODE_TITLE",
+            "CODE_SUMMARY",
+            "DOC_TITLE_UPHELD",
+            "DOC_SUMMARY_UPHELD",
+            "DOC_TITLE_REFUTED",
+            "DOC_SUMMARY_REFUTED",
+        ] {
+            assert!(
+                !refuter_prompt.contains(forbidden),
+                "use_chain={use_chain}: refuter prompt leaked {forbidden}:\n{refuter_prompt}"
+            );
         }
     }
 }

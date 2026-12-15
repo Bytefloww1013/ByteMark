@@ -257,6 +257,12 @@ This list holds every plugin that v1 builds. Each is built in. The `markdown` Pr
 
 Plugin ids are stable API. A rename keeps the old id as an alias for one major version ([ADR-0003 connascence row 4](adr/0003-plugin-kernel-shape.md#connascence-across-the-boundaries)).
 
+#### Docs drift review
+
+The `markdown` plugin loads `references/*.md` beside each skill's `SKILL.md`. When `docs-drift-review` is active on a review pass, the finder receives `references/finder.md`, the pass attaches the `docs-refuter` subagent, and `docs-refuter` receives `references/refuter.md`. The sandbox mounts the bundled `skills/` directory read-only, and the skill text resolves `<this-skill-dir>` to its directory, so `scripts/quote_check.py` can run.
+
+The kernel skips the `docs-refuter` pass when the primary pass has no doc-drift candidate findings (`*.md` or `*.mdx`). Otherwise it sends only each candidate's `id`, file and line location, and verbatim quotes to `docs-refuter`, without `title`, `summary`, or other finder rationale. After the refuter pass, upheld doc-drift findings keep their primary data, refuted doc-drift findings are removed, and every non-document finding from the primary pass remains in the final review.
+
 ### Config schema
 
 The [#48 decision](https://github.com/Bytefloww1013/ByteMark/issues/48#issuecomment-7641195445) sets the schema rules, and the maintainer's [answer on question 4](https://github.com/Bytefloww1013/ByteMark/issues/48#issuecomment-7642008880) sets the order inside the operator layer.

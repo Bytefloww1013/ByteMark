@@ -299,6 +299,7 @@ mod tests {
                 filter_rules: &[],
                 diff_lines: None,
                 run_all_filters: true,
+                finalize_if_no_doc_candidates: false,
                 provider: "fake",
                 tools: &[],
                 tool_allowlist: None,

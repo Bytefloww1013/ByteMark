@@ -1903,20 +1903,27 @@ fn load_bundle_from_base_commit(
     let sk_listing = repo
         .list_base_tree(Some(&sk_prefix))
         .map_err(|e| format!("{sk_dir}: {e}"))?;
-    let mut sk_entries: Vec<(String, String)> = sk_listing
-        .entries
-        .into_iter()
-        .filter_map(|entry| {
-            let rel = entry.path.strip_prefix(&format!("{sk_dir}/"))?;
-            let (dir_name, file_name) = rel.split_once('/')?;
-            if !dir_name.is_empty() && file_name == "SKILL.md" {
-                let dir_name = dir_name.to_string();
-                Some((entry.path, dir_name))
-            } else {
-                None
+    let mut sk_entries: Vec<(String, String)> = Vec::new();
+    let mut sk_references: Vec<(String, String, String)> = Vec::new();
+    for entry in &sk_listing.entries {
+        let Some(rel) = entry.path.strip_prefix(&format!("{sk_dir}/")) else {
+            continue;
+        };
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.len() == 2 && !parts[0].is_empty() && parts[1] == "SKILL.md" {
+            sk_entries.push((entry.path.clone(), parts[0].to_string()));
+        } else if parts.len() == 3
+            && !parts[0].is_empty()
+            && parts[1] == "references"
+            && parts[2].ends_with(".md")
+            && !parts[2].contains('/')
+        {
+            let name = parts[2].trim_end_matches(".md").to_string();
+            if !name.is_empty() {
+                sk_references.push((parts[0].to_string(), name, entry.path.clone()));
             }
-        })
-        .collect();
+        }
+    }
     sk_entries.sort();
     let mut skills = Vec::with_capacity(sk_entries.len());
     for (path, dir_name) in sk_entries {
@@ -1924,7 +1931,7 @@ fn load_bundle_from_base_commit(
         skills.push((path, Some(dir_name), text));
     }
 
-    plugin_markdown::Bundle::load_from_parts(
+    let mut bundle = plugin_markdown::Bundle::load_from_parts(
         &wf_dir,
         &ag_dir,
         &sk_dir,
@@ -1934,7 +1941,14 @@ fn load_bundle_from_base_commit(
         Source::Repo,
         Some(repo.base().to_string()),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    for (skill_dir, name, path) in sk_references {
+        let text = read_base_utf8(&path)?;
+        bundle
+            .add_skill_reference(&skill_dir, &name, text)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(bundle)
 }
 
 /// Validates every bundled review profile, reviewer, and skill under `bundle_dir` and verifies
@@ -2212,6 +2226,7 @@ fn run(
     } else {
         Vec::new()
     };
+    let bundled_skills_dir = bundle.skills_root().map(Path::to_path_buf);
     let structural_rules = loaded_rules.rules.structural;
     let filter_rules = loaded_rules.rules.filter;
     let markdown_profile =
@@ -2255,6 +2270,9 @@ fn run(
         if let Some(scan) = &scan_context {
             sandbox_config =
                 sandbox_config.with_trusted_skills_dir(scan.skills_dir().to_path_buf());
+        }
+        if let Some(dir) = &bundled_skills_dir {
+            sandbox_config = sandbox_config.with_bundled_skills_dir(dir);
         }
         match run_deadline {
             Some(deadline) => sandbox_config.with_run_deadline(deadline),

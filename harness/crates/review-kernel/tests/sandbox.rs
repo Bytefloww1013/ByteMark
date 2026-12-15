@@ -2308,3 +2308,73 @@ fn issue_83_sandbox_redacts_timeout_prefixes_and_lossy_utf8_across_cap() {
         );
     }
 }
+
+#[test]
+fn trusted_skills_dir_mounts_read_only_and_rejects_inside_checkout_or_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+    let fake_bwrap = root.join("fake-bwrap");
+    write_fake_bwrap(&fake_bwrap, None);
+    let env = clean_host_env(&root);
+
+    // Skills directory inside protected HOME is approved because it is mounted read-only.
+    let skills = root.join("home/bytemark-skills");
+    fs::create_dir_all(skills.join("docs-drift-review/scripts")).unwrap();
+    fs::write(
+        skills.join("docs-drift-review/scripts/quote_check.py"),
+        "print('ok')\n",
+    )
+    .unwrap();
+    let sandbox = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(env.clone())
+            .with_bundled_skills_dir(&skills),
+    )
+    .expect("bundled skills directory must mount read-only");
+    let args: Vec<String> = sandbox
+        .base_args()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let skills_str = skills.to_string_lossy().into_owned();
+    assert!(
+        args.windows(3).any(|window| window[0] == "--ro-bind"
+            && window[1] == skills_str
+            && window[2] == skills_str),
+        "missing read-only skills mount: {args:?}"
+    );
+    assert!(
+        !args
+            .windows(3)
+            .any(|window| window[0] == "--bind" && window[1] == skills_str),
+        "skills directory must never be mounted writable: {args:?}"
+    );
+
+    // A skills directory inside the checkout is refused.
+    let inner = repo.join("skills");
+    fs::create_dir_all(&inner).unwrap();
+    let err = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(env.clone())
+            .with_bundled_skills_dir(&inner),
+    )
+    .expect_err("skills directory inside the checkout must be refused");
+    assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+
+    // A symlinked skills path is refused.
+    let link = root.join("skills-link");
+    std::os::unix::fs::symlink(&skills, &link).unwrap();
+    let err = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(env)
+            .with_bundled_skills_dir(&link),
+    )
+    .expect_err("symlinked skills directory must be refused");
+    assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+}
