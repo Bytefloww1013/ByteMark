@@ -1727,7 +1727,7 @@ class TestActionInputsYamlAndAllowBashFalse(unittest.TestCase):
 
     def test_write_action_inputs_default_chains_deduplicate_shared_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            inputs_path, _ = harness.write_action_inputs(td)
+            inputs_path, catalog_path = harness.write_action_inputs(td)
             parsed = yaml.safe_load(inputs_path.read_text(encoding="utf-8"))
             self.assertEqual(
                 parsed["models"]["chains"],
@@ -1750,6 +1750,78 @@ class TestActionInputsYamlAndAllowBashFalse(unittest.TestCase):
                     ],
                 },
             )
+            self.assertIsNotNone(catalog_path)
+            catalog = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
+            by_model = {row["model"]: row for row in catalog["models"]}
+            self.assertIn("opencode-go/deepseek-v4.1-flash", by_model)
+            self.assertEqual(
+                by_model["opencode-go/deepseek-v4.1-flash"],
+                {
+                    "model": "opencode-go/deepseek-v4.1-flash",
+                    "wire-format": "openai-chat",
+                    "origin": "https://opencode.ai/inference/go",
+                    "credential-env": "OPENCODE_API_KEY",
+                    "quota-codes": [
+                        "FreeUsageLimitError",
+                        "enforced_spend_limit_reached",
+                        "credit_balance_exhausted",
+                    ],
+                    "limits": {"quirks": ["requires-session-header"]},
+                },
+            )
+
+    def test_default_action_inputs_models_are_backed_by_pinned_tag_or_catalog(self) -> None:
+        """Every default model in write_action_inputs must exist in action-inputs-catalog.yaml
+        or in the pinned harness tag's built-in opencode/opencode-go catalogs (ADR-0002 / FF-0002-5)."""
+        pin = json.loads((REPO_ROOT / "bytemark" / "harness-pin.json").read_text(encoding="utf-8"))
+        pin_tag = pin["tag"]
+        with tempfile.TemporaryDirectory() as td:
+            inputs_path, catalog_path = harness.write_action_inputs(td)
+            parsed = yaml.safe_load(inputs_path.read_text(encoding="utf-8"))
+            declared_models = set()
+            if catalog_path is not None:
+                cat = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
+                declared_models = {row["model"] for row in cat.get("models", [])}
+
+            # Read built-in opencode/opencode-go catalog rows from HEAD and (when fetched) pin_tag.
+            catalog_files = (
+                "harness/crates/plugins/opencode/src/lib.rs",
+                "harness/crates/plugins/opencode-go/src/lib.rs",
+            )
+            head_sources = "\n".join(
+                (REPO_ROOT / rel).read_text(encoding="utf-8") for rel in catalog_files
+            )
+            refs_to_check: list[tuple[str, str]] = [("HEAD", head_sources)]
+            tag_check = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "-q", "--verify", f"refs/tags/{pin_tag}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if tag_check.returncode == 0:
+                pinned_sources = "\n".join(
+                    subprocess.run(
+                        ["git", "-C", str(REPO_ROOT), "show", f"{pin_tag}:{rel}"],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout
+                    for rel in catalog_files
+                )
+                refs_to_check.append((pin_tag, pinned_sources))
+
+            for tier, entries in parsed["models"]["chains"].items():
+                for entry in entries:
+                    base = entry.split("#", 1)[0]
+                    if base in declared_models:
+                        continue
+                    for ref_name, sources in refs_to_check:
+                        self.assertIn(
+                            f'"{base}"',
+                            sources,
+                            f"Default model {base!r} (tier {tier}) is missing from both "
+                            f"action-inputs-catalog.yaml and {ref_name} built-in catalogs",
+                        )
 
     def test_allow_bash_false_records_operator_reason_and_floors_merge_risk_at_3(self) -> None:
         """68.D5: allow-bash: 'false' writes plugins.tools.disable: [shell] and floors one-way-door at 3."""

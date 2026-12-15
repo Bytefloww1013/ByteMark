@@ -165,6 +165,24 @@ PROVIDER_SPECS: dict[str, dict[str, str]] = {
     },
 }
 
+# Declarative catalog rows emitted in action-inputs-catalog.yaml for built-in Action defaults
+# that older pinned harness binaries (e.g. harness-v0.1.1) do not yet ship in their compiled
+# opencode-go catalog. Identical to harness/crates/plugins/opencode-go/src/lib.rs so loading
+# alongside a newer harness binary is idempotent.
+ACTION_CATALOG_ROWS: dict[str, dict[str, object]] = {
+    "opencode-go/deepseek-v4.1-flash": {
+        "wire-format": "openai-chat",
+        "origin": "https://opencode.ai/inference/go",
+        "credential-env": "OPENCODE_API_KEY",
+        "quota-codes": (
+            "FreeUsageLimitError",
+            "enforced_spend_limit_reached",
+            "credit_balance_exhausted",
+        ),
+        "quirks": ("requires-session-header",),
+    },
+}
+
 # Environment keys stripped from the harness subprocess for defense in depth.
 STRIPPED_HARNESS_ENV_VARS: tuple[str, ...] = (
     "ACTIONS_RUNTIME_TOKEN",
@@ -631,10 +649,11 @@ def write_action_inputs(
     }
     chains = {tier: entries for tier, entries in chains.items() if entries}
 
-    # Collect origins and custom catalog rows needed for any anthropic/... or openai/... entries.
+    # Collect origins and custom catalog rows needed for any anthropic/... or openai/... entries,
+    # plus compatibility rows from ACTION_CATALOG_ROWS for defaults absent from older pinned binaries.
     needed_providers: list[str] = []
     seen_providers: set[str] = set()
-    custom_catalog_rows: list[tuple[str, str, str, str]] = []
+    custom_catalog_rows: list[dict[str, object]] = []
     seen_catalog_models: set[str] = set()
 
     for entries in chains.values():
@@ -644,24 +663,45 @@ def write_action_inputs(
             if spec is not None and provider_prefix not in seen_providers:
                 seen_providers.add(provider_prefix)
                 needed_providers.append(provider_prefix)
+            base_model = _strip_effort(model_id)
+            if base_model in seen_catalog_models:
+                continue
             if provider_prefix in ("anthropic", "openai") and spec is not None:
-                base_model = _strip_effort(model_id)
-                if base_model not in seen_catalog_models:
-                    seen_catalog_models.add(base_model)
-                    custom_catalog_rows.append(
-                        (base_model, spec["wire-format"], spec["origin"], spec["credential-env"])
-                    )
+                seen_catalog_models.add(base_model)
+                custom_catalog_rows.append(
+                    {
+                        "model": base_model,
+                        "wire-format": spec["wire-format"],
+                        "origin": spec["origin"],
+                        "credential-env": spec["credential-env"],
+                    }
+                )
+            elif base_model in ACTION_CATALOG_ROWS:
+                seen_catalog_models.add(base_model)
+                row_spec = ACTION_CATALOG_ROWS[base_model]
+                custom_catalog_rows.append({"model": base_model, **row_spec})
 
     catalog_path: Path | None = None
     catalog_filename = "action-inputs-catalog.yaml"
     if custom_catalog_rows:
         catalog_path = out_dir / catalog_filename
         cat_lines = ["models:"]
-        for model_name, wire_format, origin, cred_env in custom_catalog_rows:
-            cat_lines.append(f"  - model: {_yaml_str(model_name)}")
-            cat_lines.append(f"    wire-format: {_yaml_str(wire_format)}")
-            cat_lines.append(f"    origin: {_yaml_str(origin)}")
-            cat_lines.append(f"    credential-env: {_yaml_str(cred_env)}")
+        for row in custom_catalog_rows:
+            cat_lines.append(f"  - model: {_yaml_str(str(row['model']))}")
+            cat_lines.append(f"    wire-format: {_yaml_str(str(row['wire-format']))}")
+            cat_lines.append(f"    origin: {_yaml_str(str(row['origin']))}")
+            cat_lines.append(f"    credential-env: {_yaml_str(str(row['credential-env']))}")
+            quota_codes = row.get("quota-codes")
+            if quota_codes:
+                cat_lines.append("    quota-codes:")
+                for code in quota_codes:  # type: ignore[union-attr]
+                    cat_lines.append(f"      - {_yaml_str(str(code))}")
+            quirks = row.get("quirks")
+            if quirks:
+                cat_lines.append("    limits:")
+                cat_lines.append("      quirks:")
+                for quirk in quirks:  # type: ignore[union-attr]
+                    cat_lines.append(f"        - {_yaml_str(str(quirk))}")
         cat_lines.append("")
         _write_text_nofollow(catalog_path, "\n".join(cat_lines))
 
