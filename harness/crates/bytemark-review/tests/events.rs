@@ -239,34 +239,35 @@ fn a_scripted_review_emits_the_nine_events_in_seq_order() {
         .iter()
         .map(|e| e["plugin"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        ids,
-        [
-            "read",
-            "grep",
-            "find",
-            "jq",
-            "diff",
-            "git-log",
-            "git-blame",
-            "github-pr",
-            "anthropic-messages",
-            "openai-chat",
-            "openai-responses",
-            "pr-context",
-            "budget",
-            "opencode",
-            "opencode-go",
-            "custom",
-            "schema",
-            "in-diff",
-            "json-file",
-            "usage-log",
-            "fake",
-            "fake-event-recorder",
-            "markdown"
-        ]
-    );
+    let expected_ids: Vec<&str> = [
+        cfg!(feature = "read").then_some("read"),
+        cfg!(feature = "grep").then_some("grep"),
+        cfg!(feature = "find").then_some("find"),
+        cfg!(feature = "jq").then_some("jq"),
+        cfg!(feature = "diff").then_some("diff"),
+        cfg!(feature = "git-log").then_some("git-log"),
+        cfg!(feature = "git-blame").then_some("git-blame"),
+        cfg!(feature = "github-pr").then_some("github-pr"),
+        Some("anthropic-messages"),
+        Some("openai-chat"),
+        Some("openai-responses"),
+        cfg!(feature = "pr-context").then_some("pr-context"),
+        Some("budget"),
+        Some("opencode"),
+        Some("opencode-go"),
+        Some("custom"),
+        Some("schema"),
+        cfg!(feature = "in-diff").then_some("in-diff"),
+        Some("json-file"),
+        cfg!(feature = "usage-log").then_some("usage-log"),
+        Some("fake"),
+        Some("fake-event-recorder"),
+        Some("markdown"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_eq!(ids, expected_ids);
     for plugin in plugins {
         assert_eq!(plugin["form"], "built-in");
         assert_eq!(plugin["source"], "built-in");
@@ -283,9 +284,13 @@ fn a_scripted_review_emits_the_nine_events_in_seq_order() {
     assert_eq!(finished["output_tokens"], 380);
     assert_eq!(finished["cost"], 0.0042);
     assert_eq!(finished["findings_kept"], 1);
+    let mut expected_dropped = serde_json::Map::new();
+    expected_dropped.insert("schema".into(), json!(0));
+    #[cfg(feature = "in-diff")]
+    expected_dropped.insert("in-diff".into(), json!(0));
     assert_eq!(
         finished["findings_dropped"],
-        json!({"schema": 0, "in-diff": 0})
+        Value::Object(expected_dropped)
     );
 }
 
@@ -340,6 +345,7 @@ fn every_observer_on_or_none_gives_the_same_review_and_status() {
         );
         assert_eq!(on.code(), off.code(), "stderr: {}", on.stderr());
         assert_eq!(on.outputs(), off.outputs());
+        #[cfg(feature = "usage-log")]
         assert!(!on.usage_lines().is_empty());
         assert!(off.usage_lines().is_empty(), "{}", off.stderr());
         assert_eq!(on.names().last().map(String::as_str), Some("run_finished"));
@@ -411,11 +417,13 @@ fn a_failing_observer_changes_neither_the_review_nor_the_status() {
             }
             // The observers after it still get every event.
             assert_eq!(run.names().last().map(String::as_str), Some("run_finished"));
+            #[cfg(feature = "usage-log")]
             assert!(!run.usage_lines().is_empty(), "{mode}: {stderr}");
         }
     }
 }
 
+#[cfg(feature = "usage-log")]
 #[test]
 fn usage_log_writes_one_line_per_attempt() {
     let run = review(&script(&answer_with_key("Short.")), Opts::default());
@@ -592,6 +600,7 @@ fn a_recorder_that_cannot_start_leaves_the_review_as_with_no_observer() {
             on.stderr()
         );
         // The other observers still run.
+        #[cfg(feature = "usage-log")]
         assert_eq!(on.usage_lines().len(), 2, "{events_at}: {}", on.stderr());
     }
     let run = review(
@@ -627,16 +636,19 @@ fn a_failed_request_logs_and_publishes_the_usage_it_reported() {
         },
     );
     assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
-    let lines = run.usage_lines();
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(
-        lines[1].starts_with(
-            "bytemark-review: usage: request=2 input_tokens=12 cost_usd=0.25 duration_ms="
-        ),
-        "{lines:?}"
-    );
-    assert!(lines[1].ends_with(" error=quota"), "{lines:?}");
-    assert!(!lines[1].contains("spend cap"), "{lines:?}");
+    #[cfg(feature = "usage-log")]
+    {
+        let lines = run.usage_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].starts_with(
+                "bytemark-review: usage: request=2 input_tokens=12 cost_usd=0.25 duration_ms="
+            ),
+            "{lines:?}"
+        );
+        assert!(lines[1].ends_with(" error=quota"), "{lines:?}");
+        assert!(!lines[1].contains("spend cap"), "{lines:?}");
+    }
     let events = run.events();
     let failed = &events[events.len() - 2];
     assert_eq!(failed["event"], "response_received");
@@ -675,13 +687,16 @@ fn a_token_total_past_u64_max_does_not_stop_the_review() {
     assert_eq!(off.code(), Some(0), "stderr: {}", off.stderr());
     assert_eq!(on.code(), Some(0), "stderr: {}", on.stderr());
     assert_eq!(on.outputs(), off.outputs());
-    let lines = on.usage_lines();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert!(
-        lines[0].contains(&format!(" input_tokens={} ", u64::MAX)),
-        "{lines:?}"
-    );
-    assert!(lines[2].contains(" input_tokens=5 "), "{lines:?}");
+    #[cfg(feature = "usage-log")]
+    {
+        let lines = on.usage_lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!(" input_tokens={} ", u64::MAX)),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains(" input_tokens=5 "), "{lines:?}");
+    }
     let finished = on.events().pop().unwrap();
     assert_eq!(finished["status"], "ok");
     assert!(finished.get("input_tokens").is_none(), "{finished}");
@@ -730,7 +745,12 @@ fn an_observer_hitting_the_file_size_limit_cannot_stop_the_review() {
         },
     );
     assert_eq!(off.code(), Some(0));
-    for recorder in [true, false] {
+    let modes: &[bool] = if cfg!(feature = "usage-log") {
+        &[true, false]
+    } else {
+        &[true]
+    };
+    for &recorder in modes {
         let dir = scratch();
         fs::write(dir.join("script"), &script).unwrap();
         // Both review files fit. Only the event recording or the redirected job log fills up.

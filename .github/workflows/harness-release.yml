@@ -59,7 +59,7 @@ jobs:
           RELEASE_PLUGINS: ${{ inputs.plugins }}
         run: |
           python3 harness/scripts/release_harness.py \
-            --resolve-plugins "$RELEASE_PLUGINS" \
+            --resolve-plugins="$RELEASE_PLUGINS" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Check all existing repository tags (FF-0002-3)
@@ -93,6 +93,9 @@ jobs:
             if [[ -n "$CARGO_FEATURES" ]]; then
               CARGO_FEATURE_ARGS+=(--features "$CARGO_FEATURES")
             fi
+          elif [[ "$NO_DEFAULT_FEATURES" != "false" ]]; then
+            echo "::error::Invalid no_default_features value: '$NO_DEFAULT_FEATURES' (expected 'true' or 'false')."
+            exit 1
           fi
           TREE_NORMAL=$(cargo tree --manifest-path harness/Cargo.toml -p bytemark-review -e normal --locked "${CARGO_FEATURE_ARGS[@]}")
           if [[ "$TREE_NORMAL" == *plugin-fake-provider* ]]; then
@@ -133,6 +136,9 @@ jobs:
             if [[ -n "$CARGO_FEATURES" ]]; then
               CARGO_FEATURE_ARGS+=(--features "$CARGO_FEATURES")
             fi
+          elif [[ "$NO_DEFAULT_FEATURES" != "false" ]]; then
+            echo "::error::Invalid no_default_features value: '$NO_DEFAULT_FEATURES' (expected 'true' or 'false')."
+            exit 1
           fi
           cargo build \
             --manifest-path harness/Cargo.toml \

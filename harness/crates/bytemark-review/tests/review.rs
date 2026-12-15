@@ -153,10 +153,15 @@ fn the_sink_output_carries_the_kernel_shell_state_beside_schema_version() {
     let result: Value =
         serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
             .unwrap();
+    let expected_reason = if cfg!(feature = "shell") {
+        "sandbox"
+    } else {
+        "operator"
+    };
     assert_eq!(result["schema_version"], Value::from(1));
     assert_eq!(
         result["shell"],
-        serde_json::json!({"state": "denied", "reason": "sandbox"})
+        serde_json::json!({"state": "denied", "reason": expected_reason})
     );
 
     let schema: Value = serde_json::from_str(
@@ -183,12 +188,17 @@ fn a_minimal_block_keeps_only_its_own_keys() {
     let result: Value =
         serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
             .unwrap();
+    let expected_reason = if cfg!(feature = "shell") {
+        "sandbox"
+    } else {
+        "operator"
+    };
     assert_eq!(
         result,
         serde_json::json!({
             "merge_risk": 1,
             "schema_version": 1,
-            "shell": {"state": "denied", "reason": "sandbox"}
+            "shell": {"state": "denied", "reason": expected_reason}
         })
     );
 }
@@ -659,28 +669,32 @@ fn a_run_prints_the_merged_config_with_the_source_of_each_value() {
         stderr.contains("bytemark-review: merged config, secrets removed."),
         "{stderr}"
     );
-    for (line, file) in [
-        (
+    let expected_lines: Vec<(&str, &str)> = [
+        cfg!(feature = "shell").then_some((
             "plugins.tools.disable: shell  # ",
             "inputs.yaml (operator layer, Action inputs)",
-        ),
-        (
+        )),
+        cfg!(feature = "jq").then_some((
             "plugins.tools.disable: jq  # ",
             "operator.yaml (operator layer, operator file)",
-        ),
-        (
+        )),
+        Some((
             "settings.budget.run-time: 10m  # ",
             "repo.yaml (repo layer)",
-        ),
-        (
+        )),
+        Some((
             "plugins.load.skill: skills/[REDACTED].md  # ",
             "repo.yaml (repo layer)",
-        ),
-        (
+        )),
+        Some((
             "providers.opencode: https://opencode.ai/inference, credential from $BYTEMARK_TEST_CREDENTIAL  # ",
             "operator.yaml (operator layer, operator file)",
-        ),
-    ] {
+        )),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for (line, file) in expected_lines {
         let found = stderr
             .lines()
             .any(|l| l.starts_with(&format!("  {line}")) && l.ends_with(file));
@@ -819,7 +833,11 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
     // the value is still a secret. File names, a tool id and a load path carry it.
     let secret = "dummy-token-59";
     let inputs = "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\n";
-    let operator = "version: 1\nproviders: []\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n";
+    let operator = if cfg!(feature = "grep") {
+        "version: 1\nproviders: []\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n"
+    } else {
+        "version: 1\nproviders: []\ngrants:\n  env-allowlist: [RUST_LOG]\n"
+    };
     let op_name = format!("{secret}-op.yaml");
     let repo_name = format!("{secret}-repo.yaml");
     for (repo, code) in [
@@ -892,13 +910,15 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
         );
         if code == 0 {
             let warnings = lines_with(&run, "bytemark-review: warning: grants.");
-            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            let expected_warnings = if cfg!(feature = "grep") { 2 } else { 1 };
+            assert_eq!(warnings.len(), expected_warnings, "{warnings:?}");
             assert!(
                 warnings[0].contains("grants.env-allowlist[0] passes `RUST_LOG`"),
                 "{warnings:?}"
             );
             assert!(
-                warnings[1].contains("[REDACTED]-op.yaml (operator layer, operator file)"),
+                warnings[expected_warnings - 1]
+                    .contains("[REDACTED]-op.yaml (operator layer, operator file)"),
                 "{warnings:?}"
             );
         }
@@ -1021,7 +1041,8 @@ fn a_granted_value_that_is_not_utf8_fails_and_an_unset_name_is_left_out() {
 
 #[test]
 fn a_config_error_names_the_exact_key() {
-    for (repo, expect) in [
+    #[cfg_attr(not(feature = "in-diff"), allow(unused_mut))]
+    let mut cases = vec![
         (
             "plugins:\n  tools:\n    disable: [shel]\n",
             "repo.yaml (repo layer): plugins.tools.disable[0]: `shel` is not a known tool",
@@ -1046,11 +1067,13 @@ fn a_config_error_names_the_exact_key() {
             "plugins:\n  load:\n    - rules: r.yml\n      command: x\n",
             "(repo layer): plugins.load[0].command: `command` registers or runs a command",
         ),
-        (
-            "plugins:\n  filters:\n    order: [schema]\n",
-            "repo.yaml (repo layer): plugins.filters.order: the enabled filter `in-diff` is missing",
-        ),
-    ] {
+    ];
+    #[cfg(feature = "in-diff")]
+    cases.push((
+        "plugins:\n  filters:\n    order: [schema]\n",
+        "repo.yaml (repo layer): plugins.filters.order: the enabled filter `in-diff` is missing",
+    ));
+    for (repo, expect) in cases {
         let repo = format!("version: 1\n{repo}");
         let run = review_with_config(&[("--repo-config", "repo.yaml", &repo)], &[]);
         let stderr = run.stderr();
@@ -1060,6 +1083,7 @@ fn a_config_error_names_the_exact_key() {
     }
 }
 
+#[cfg(feature = "in-diff")]
 #[test]
 fn a_later_load_list_and_filter_order_replace_the_earlier_ones() {
     let run = review_with_config(
@@ -1156,6 +1180,7 @@ fn review_with_events(
     (run, events)
 }
 
+#[cfg(feature = "usage-log")]
 fn loaded_plugins(events: &[Value]) -> Vec<String> {
     events
         .iter()
@@ -1164,6 +1189,7 @@ fn loaded_plugins(events: &[Value]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(all(feature = "grep", feature = "read"))]
 #[test]
 fn run_started_names_each_active_grant_and_no_value() {
     let operator = "version: 1\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n    read: 1024\n";
@@ -1209,6 +1235,7 @@ fn run_started_names_each_active_grant_and_no_value() {
     );
 }
 
+#[cfg(feature = "usage-log")]
 #[test]
 fn turning_off_usage_log_stops_its_lines_and_leaves_the_review_unchanged() {
     let usage = |run: &Run| lines_with(run, "bytemark-review: usage:");

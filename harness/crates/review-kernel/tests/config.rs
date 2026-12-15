@@ -2525,3 +2525,146 @@ fn declarative_rules_entries_skip_profile_loader_and_require_repo_for_repo_layer
     assert_eq!(err.path.as_deref(), Some("plugins.load[0].rules"), "{err}");
     assert!(err.message.contains("--repo"), "{err}");
 }
+
+#[test]
+fn compiled_out_plugins_allow_disable_preserve_shell_operator_denial_and_reject_enable_or_require()
+{
+    use plugin_api::ShellDenial;
+
+    let mut ids = PluginIds::default();
+    ids.add(PluginKind::Tools, "read");
+    ids.require(PluginKind::Guards, "budget");
+    ids.require(PluginKind::Filters, "schema");
+    ids.add(PluginKind::Sinks, "json-file");
+    ids = ids
+        .with_unavailable(PluginKind::Tools, "shell")
+        .with_unavailable(PluginKind::Tools, "grep")
+        .with_unavailable(PluginKind::Observers, "telemetry-log");
+
+    // Unavailable plugins stay inactive in defaults, and a compiled-out `shell` preserves
+    // ShellDenial::Operator.
+    let defaults = Config::defaults(&ids);
+    assert!(!defaults.is_active(PluginKind::Tools, "shell"));
+    assert!(!defaults.is_active(PluginKind::Tools, "grep"));
+    assert!(!defaults.is_active(PluginKind::Observers, "telemetry-log"));
+    assert_eq!(
+        review_kernel::config_shell_denial(&defaults),
+        Some(ShellDenial::Operator)
+    );
+
+    let dir = Dir::new();
+    let inputs_path = dir.file(
+        "action-inputs.yaml",
+        "version: 1\nplugins:\n  tools:\n    disable: [shell, grep]\n  observers:\n    disable: [telemetry-log]\n",
+    );
+    let repo_layer = RepoLayer::from_text(
+        "repo.yaml",
+        "version: 1\nplugins:\n  tools:\n    disable: [shell, grep]\n  observers:\n    disable: [telemetry-log]\n",
+    );
+    let loaded = config::load(
+        &Sources {
+            action_inputs: Some(inputs_path),
+            operator_file: None,
+        },
+        Some(repo_layer.clone()),
+        &ids,
+        &ModelCatalog::empty(),
+    )
+    .config
+    .expect("disabling compiled-out plugins must succeed as a no-op");
+    assert!(!loaded.is_active(PluginKind::Tools, "shell"));
+    assert!(!loaded.is_active(PluginKind::Tools, "grep"));
+    assert!(!loaded.is_active(PluginKind::Observers, "telemetry-log"));
+    assert_eq!(
+        review_kernel::config_shell_denial(&loaded),
+        Some(ShellDenial::Operator)
+    );
+
+    // Even when only repo config lists `plugins.tools.disable: [shell]`, a compiled-out `shell`
+    // still reports ShellDenial::Operator rather than RepoConfig.
+    let repo_only = config::load(
+        &Sources::default(),
+        Some(repo_layer),
+        &ids,
+        &ModelCatalog::empty(),
+    )
+    .config
+    .expect("repo disable of compiled-out plugins must succeed as a no-op");
+    assert_eq!(
+        review_kernel::config_shell_denial(&repo_only),
+        Some(ShellDenial::Operator)
+    );
+
+    // Enabling, requiring, or setting bounds on a compiled-out plugin fails clearly.
+    for (yaml, expected_path) in [
+        (
+            "version: 1\nplugins:\n  tools:\n    enable: [shell]\n",
+            "plugins.tools.enable[0]",
+        ),
+        (
+            "version: 1\nplugins:\n  tools:\n    require: [shell]\n",
+            "plugins.tools.require[0]",
+        ),
+        (
+            "version: 1\nplugins:\n  tools:\n    enable: [grep]\n",
+            "plugins.tools.enable[0]",
+        ),
+        (
+            "version: 1\nplugins:\n  tools:\n    require: [grep]\n",
+            "plugins.tools.require[0]",
+        ),
+        (
+            "version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\n",
+            "plugins.observers.enable[0]",
+        ),
+        (
+            "version: 1\nplugins:\n  observers:\n    require: [telemetry-log]\n",
+            "plugins.observers.require[0]",
+        ),
+        (
+            "version: 1\ngrants:\n  output-bounds:\n    grep: 32768\n",
+            "grants.output-bounds.grep",
+        ),
+    ] {
+        let op = dir.file("op.yaml", yaml);
+        let err = config::load(
+            &Sources {
+                operator_file: Some(op),
+                action_inputs: None,
+            },
+            None,
+            &ids,
+            &ModelCatalog::empty(),
+        )
+        .config
+        .expect_err("compiled-out plugin must be rejected outside disable");
+        assert_names(&err, expected_path, "op.yaml", FILE);
+        assert!(
+            err.message.contains("not compiled into this binary"),
+            "{err}"
+        );
+    }
+
+    // Wrong-kind disable still fails even for a compiled-out plugin.
+    let wrong_kind = dir.file(
+        "wrong-kind.yaml",
+        "version: 1\nplugins:\n  tools:\n    disable: [telemetry-log]\n",
+    );
+    let err = config::load(
+        &Sources {
+            operator_file: Some(wrong_kind),
+            action_inputs: None,
+        },
+        None,
+        &ids,
+        &ModelCatalog::empty(),
+    )
+    .config
+    .expect_err("wrong-kind disable of compiled-out plugin must fail");
+    assert_names(&err, "plugins.tools.disable[0]", "wrong-kind.yaml", FILE);
+    assert!(
+        err.message
+            .contains("`telemetry-log` is a observer, not a tool; move it to `plugins.observers`"),
+        "{err}"
+    );
+}

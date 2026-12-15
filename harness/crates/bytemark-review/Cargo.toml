@@ -94,7 +94,7 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "telemetry"
-required-features = ["test-provider", "telemetry-log"]
+required-features = ["test-provider", "telemetry-log", "read", "usage-log"]
 
 [[test]]
 name = "repo"

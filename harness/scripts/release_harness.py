@@ -71,6 +71,7 @@ def _load_sibling_module(filename: str, module_name: str) -> Any:
     if spec is None or spec.loader is None:
         raise ToolError(f"cannot load helper script {path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -512,31 +513,325 @@ def _run_cmd(
     return proc
 
 
+def _display_path(path: Path, repo_root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(repo_root.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def _helper_script_arg(filename: str, repo_root: Path) -> str:
+    return _display_path(SCRIPT_DIR / filename, repo_root)
+
+
+def _gh_repo_args(repo_slug: str | None) -> list[str]:
+    return ["--repo", repo_slug] if repo_slug else []
+
+
+def _build_cargo_update_cmd(workspace_cargo_arg: str) -> list[str]:
+    return ["cargo", "update", "--workspace", "--manifest-path", workspace_cargo_arg]
+
+
+def _build_cargo_metadata_cmd(workspace_cargo_arg: str) -> list[str]:
+    return [
+        "cargo",
+        "metadata",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        workspace_cargo_arg,
+        "--locked",
+    ]
+
+
+def _build_check_harness_tag_cmd(
+    check_tag_script_arg: str,
+    tag: str,
+    workspace_cargo_arg: str,
+) -> list[str]:
+    return [
+        "python3",
+        check_tag_script_arg,
+        "--mode",
+        "harness",
+        "--tag",
+        tag,
+        "--cargo-toml",
+        workspace_cargo_arg,
+    ]
+
+
+def _build_bump_pr_title(target_version: str) -> str:
+    return f"chore(harness): bump harness version to {target_version}"
+
+
+def _build_bump_pr_body(target_version: str, tag: str, selection: PluginSelection) -> str:
+    return (
+        f"Bump harness workspace version to `{target_version}` for release `{tag}` "
+        f"(plugins: `{selection.summary}`)."
+    )
+
+
+def _build_bump_git_cmds(
+    *,
+    bump_branch: str,
+    workspace_cargo_arg: str,
+    workspace_lock_arg: str,
+    target_version: str,
+) -> list[list[str]]:
+    return [
+        ["git", "checkout", "-b", bump_branch],
+        ["git", "add", workspace_cargo_arg, workspace_lock_arg],
+        ["git", "commit", "-m", _build_bump_pr_title(target_version)],
+        ["git", "push", "-u", "origin", bump_branch],
+    ]
+
+
+def _build_bump_pr_create_cmd(
+    *,
+    repo_slug: str | None,
+    base_branch: str,
+    bump_branch: str,
+    target_version: str,
+    tag: str,
+    selection: PluginSelection,
+) -> list[str]:
+    return [
+        "gh",
+        "pr",
+        "create",
+        *_gh_repo_args(repo_slug),
+        "--base",
+        base_branch,
+        "--head",
+        bump_branch,
+        "--title",
+        _build_bump_pr_title(target_version),
+        "--body",
+        _build_bump_pr_body(target_version, tag, selection),
+    ]
+
+
+def _build_dispatch_cmd(
+    *,
+    repo_slug: str | None,
+    dispatch_ref: str,
+    tag: str,
+    selection: PluginSelection,
+) -> list[str]:
+    return [
+        "gh",
+        "workflow",
+        "run",
+        WORKFLOW_FILENAME,
+        *_gh_repo_args(repo_slug),
+        "--ref",
+        dispatch_ref,
+        "-f",
+        f"tag={tag}",
+        "-f",
+        f"plugins={selection.workflow_input}",
+    ]
+
+
+def _build_watch_run_cmd(run_id: str | int, repo_slug: str | None) -> list[str]:
+    return ["gh", "run", "watch", str(run_id), *_gh_repo_args(repo_slug), "--exit-status"]
+
+
+def _build_update_pin_cmd(
+    *,
+    update_pin_script_arg: str,
+    checksums: Path,
+    target_version: str,
+    tag: str,
+    pin_file_arg: str,
+) -> list[str]:
+    return [
+        "python3",
+        update_pin_script_arg,
+        "--checksums",
+        str(checksums),
+        "--version",
+        target_version,
+        "--tag",
+        tag,
+        "--pin-file",
+        pin_file_arg,
+        "--print-markdown-table",
+    ]
+
+
+def _build_pin_pr_list_cmd(repo_slug: str | None, pin_branch: str) -> list[str]:
+    return [
+        "gh",
+        "pr",
+        "list",
+        *_gh_repo_args(repo_slug),
+        "--head",
+        pin_branch,
+        "--state",
+        "open",
+        "--json",
+        "number,url,title,headRefName",
+    ]
+
+
+def _build_check_action_tag_cmd(check_tag_script_arg: str, action_semver_tag: str) -> list[str]:
+    return [
+        "python3",
+        check_tag_script_arg,
+        "--mode",
+        "action",
+        "--tag",
+        action_semver_tag,
+    ]
+
+
+def _build_action_tag_cmds(
+    action_semver_tag: str,
+    action_major_tag: str | None,
+) -> list[list[str]]:
+    cmds: list[list[str]] = [
+        ["git", "tag", "-a", action_semver_tag, "-m", f"Release {action_semver_tag}"],
+        ["git", "push", "origin", action_semver_tag],
+    ]
+    if action_major_tag is not None:
+        cmds.append(["git", "tag", "-f", action_major_tag, action_semver_tag])
+        cmds.append(["git", "push", "--force", "origin", action_major_tag])
+    return cmds
+
+
+def _build_action_release_create_cmd(
+    *,
+    action_semver_tag: str,
+    repo_slug: str | None,
+    tag: str,
+    selection: PluginSelection,
+) -> list[str]:
+    return [
+        "gh",
+        "release",
+        "create",
+        action_semver_tag,
+        *_gh_repo_args(repo_slug),
+        "--latest=true",
+        "--title",
+        action_semver_tag,
+        "--notes",
+        f"ByteMark Action release `{action_semver_tag}` pinning harness `{tag}` ({selection.summary}).",
+    ]
+
+
+def _build_followup_dispatch_cmd(
+    *,
+    release_script_arg: str,
+    target_version: str,
+    selection: PluginSelection,
+    dispatch_ref: str,
+    repo_slug: str | None,
+    wait: bool,
+) -> str:
+    cmd = [
+        "python3",
+        release_script_arg,
+        "--stage",
+        "dispatch",
+        "--skip-bump",
+        "--version",
+        target_version,
+    ]
+    if selection.mode != "default":
+        cmd.extend(["--plugins", selection.workflow_input])
+    if dispatch_ref != "main":
+        cmd.extend(["--ref", dispatch_ref])
+    if repo_slug:
+        cmd.extend(["--repo", repo_slug])
+    if wait:
+        cmd.append("--wait")
+    return shlex.join(cmd)
+
+
+def _build_followup_pin_cmd(
+    *,
+    release_script_arg: str,
+    target_version: str,
+    repo_slug: str | None,
+    pin_file: Path,
+    repo_root: Path,
+) -> str:
+    cmd = [
+        "python3",
+        release_script_arg,
+        "--stage",
+        "pin",
+        "--version",
+        target_version,
+    ]
+    if repo_slug:
+        cmd.extend(["--repo", repo_slug])
+    default_pin = (repo_root / DEFAULT_PIN_FILE).resolve()
+    if pin_file.resolve() != default_pin:
+        cmd.extend(["--pin-file", _display_path(pin_file, repo_root)])
+    cmd.append("--wait")
+    return shlex.join(cmd)
+
+
+def _build_followup_action_cmd(
+    *,
+    release_script_arg: str,
+    target_version: str,
+    action_version: str,
+    selection: PluginSelection,
+    repo_slug: str | None,
+    pin_file: Path,
+    repo_root: Path,
+) -> str:
+    cmd = [
+        "python3",
+        release_script_arg,
+        "--stage",
+        "action",
+        "--version",
+        target_version,
+        "--action-version",
+        action_version,
+        "--tag-action",
+    ]
+    if selection.mode != "default":
+        cmd.extend(["--plugins", selection.workflow_input])
+    if repo_slug:
+        cmd.extend(["--repo", repo_slug])
+    default_pin = (repo_root / DEFAULT_PIN_FILE).resolve()
+    if pin_file.resolve() != default_pin:
+        cmd.extend(["--pin-file", _display_path(pin_file, repo_root)])
+    return shlex.join(cmd)
+
+
+def _run_helper_cmd(cmd: Sequence[str], *, cwd: Path, capture: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = _run_cmd(cmd, cwd=cwd, capture=capture, check=False)
+    if proc.returncode == 1:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise ReleaseError(detail or f"validation failed: {shlex.join(cmd)}")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise ToolError(f"command failed (exit {proc.returncode}): {shlex.join(cmd)}\n{detail}")
+    return proc
+
+
 def sync_cargo_lock_and_verify(
     repo_root: Path,
     workspace_cargo: Path,
     tag: str,
 ) -> None:
     """Refresh workspace entries in `harness/Cargo.lock` and verify `--locked` + FF-0002-3."""
-    _run_cmd(
-        ["cargo", "update", "--workspace", "--manifest-path", str(workspace_cargo)],
+    workspace_cargo_arg = _display_path(workspace_cargo, repo_root)
+    check_tag_script_arg = _helper_script_arg("check_release_tag.py", repo_root)
+    _run_cmd(_build_cargo_update_cmd(workspace_cargo_arg), cwd=repo_root)
+    _run_cmd(_build_cargo_metadata_cmd(workspace_cargo_arg), cwd=repo_root)
+    _run_helper_cmd(
+        _build_check_harness_tag_cmd(check_tag_script_arg, tag, workspace_cargo_arg),
         cwd=repo_root,
     )
-    _run_cmd(
-        [
-            "cargo",
-            "metadata",
-            "--format-version",
-            "1",
-            "--manifest-path",
-            str(workspace_cargo),
-            "--locked",
-        ],
-        cwd=repo_root,
-    )
-    violations = CHECK_TAG.check_harness_tag(tag, cargo_toml=workspace_cargo)
-    if violations:
-        raise ReleaseError("; ".join(violations))
 
 
 def build_release_plan(
@@ -557,6 +852,8 @@ def build_release_plan(
     action_semver_tag: str | None,
     action_major_tag: str | None,
     wait: bool,
+    repo_root: Path = DEFAULT_REPO_ROOT,
+    workspace_cargo: Path | None = None,
 ) -> dict[str, Any]:
     """Construct a deterministic, JSON-serializable execution plan."""
     version_bump_needed = target_version != current_version
@@ -565,40 +862,40 @@ def build_release_plan(
     do_pin = stage in ("all", "pin")
     pin_branch = f"chore/bump-harness-pin-{target_version}"
 
-    repo_args = ["--repo", repo_slug] if repo_slug else []
+    resolved_workspace_cargo = workspace_cargo or (repo_root / DEFAULT_WORKSPACE_CARGO)
+    workspace_cargo_arg = _display_path(resolved_workspace_cargo, repo_root)
+    workspace_lock_arg = _display_path(resolved_workspace_cargo.parent / "Cargo.lock", repo_root)
+    pin_file_arg = _display_path(pin_file, repo_root)
+    check_tag_script_arg = _helper_script_arg("check_release_tag.py", repo_root)
+    update_pin_script_arg = _helper_script_arg("update_harness_pin.py", repo_root)
 
     steps: list[dict[str, Any]] = []
     if do_bump:
         bump_cmds = [
-            f"edit harness/Cargo.toml ([workspace.package] version {current_version} -> {target_version})",
-            "cargo update --workspace --manifest-path harness/Cargo.toml",
-            "cargo metadata --format-version 1 --manifest-path harness/Cargo.toml --locked",
-            f"python3 harness/scripts/check_release_tag.py --mode harness --tag {tag} --cargo-toml harness/Cargo.toml",
+            f"edit {workspace_cargo_arg} ([workspace.package] version {current_version} -> {target_version})",
+            shlex.join(_build_cargo_update_cmd(workspace_cargo_arg)),
+            shlex.join(_build_cargo_metadata_cmd(workspace_cargo_arg)),
+            shlex.join(_build_check_harness_tag_cmd(check_tag_script_arg, tag, workspace_cargo_arg)),
         ]
         if not local_only:
-            bump_cmds.extend(
-                [
-                    shlex.join(["git", "checkout", "-b", bump_branch]),
-                    shlex.join(["git", "add", "harness/Cargo.toml", "harness/Cargo.lock"]),
-                    shlex.join(["git", "commit", "-m", f"chore(harness): bump harness version to {target_version}"]),
-                    shlex.join(["git", "push", "-u", "origin", bump_branch]),
-                    shlex.join(
-                        [
-                            "gh",
-                            "pr",
-                            "create",
-                            *repo_args,
-                            "--base",
-                            base_branch,
-                            "--head",
-                            bump_branch,
-                            "--title",
-                            f"chore(harness): bump harness version to {target_version}",
-                            "--body",
-                            f"Prepare harness release `{tag}` (plugins: `{selection.summary}`).",
-                        ]
-                    ),
-                ]
+            for git_cmd in _build_bump_git_cmds(
+                bump_branch=bump_branch,
+                workspace_cargo_arg=workspace_cargo_arg,
+                workspace_lock_arg=workspace_lock_arg,
+                target_version=target_version,
+            ):
+                bump_cmds.append(shlex.join(git_cmd))
+            bump_cmds.append(
+                shlex.join(
+                    _build_bump_pr_create_cmd(
+                        repo_slug=repo_slug,
+                        base_branch=base_branch,
+                        bump_branch=bump_branch,
+                        target_version=target_version,
+                        tag=tag,
+                        selection=selection,
+                    )
+                )
             )
         steps.append(
             {
@@ -609,36 +906,30 @@ def build_release_plan(
             }
         )
     elif stage in ("all", "bump"):
-        reason = "skipped via --skip-bump" if skip_bump else f"harness/Cargo.toml is already at {target_version}"
+        reason = "skipped via --skip-bump" if skip_bump else f"{workspace_cargo_arg} is already at {target_version}"
         steps.append(
             {
                 "stage": "bump",
                 "summary": f"No version bump needed ({reason})",
                 "commands": [
-                    f"python3 harness/scripts/check_release_tag.py --mode harness --tag {tag} --cargo-toml harness/Cargo.toml"
+                    shlex.join(_build_check_harness_tag_cmd(check_tag_script_arg, tag, workspace_cargo_arg))
                 ],
             }
         )
 
     if do_dispatch:
-        dispatch_cmd = [
-            "gh",
-            "workflow",
-            "run",
-            WORKFLOW_FILENAME,
-            *repo_args,
-            "--ref",
-            dispatch_ref,
-            "-f",
-            f"tag={tag}",
-            "-f",
-            f"plugins={selection.workflow_input}",
-        ]
-        dispatch_cmds = [shlex.join(dispatch_cmd)]
-        if wait:
-            dispatch_cmds.append(
-                shlex.join(["gh", "run", "watch", "<run-id>", *repo_args, "--exit-status"])
+        dispatch_cmds = [
+            shlex.join(
+                _build_dispatch_cmd(
+                    repo_slug=repo_slug,
+                    dispatch_ref=dispatch_ref,
+                    tag=tag,
+                    selection=selection,
+                )
             )
+        ]
+        if wait:
+            dispatch_cmds.append(shlex.join(_build_watch_run_cmd("<run-id>", repo_slug)))
         steps.append(
             {
                 "stage": "dispatch",
@@ -649,39 +940,22 @@ def build_release_plan(
 
     if do_pin:
         if checksums is not None:
-            pin_cmd = [
-                "python3",
-                "harness/scripts/update_harness_pin.py",
-                "--checksums",
-                str(checksums),
-                "--version",
-                target_version,
-                "--tag",
-                tag,
-                "--pin-file",
-                str(pin_file),
-                "--print-markdown-table",
-            ]
+            pin_cmd = _build_update_pin_cmd(
+                update_pin_script_arg=update_pin_script_arg,
+                checksums=checksums,
+                target_version=target_version,
+                tag=tag,
+                pin_file_arg=pin_file_arg,
+            )
             steps.append(
                 {
                     "stage": "pin",
-                    "summary": f"Update {pin_file} from {checksums}",
+                    "summary": f"Update {pin_file_arg} from {checksums}",
                     "commands": [shlex.join(pin_cmd)],
                 }
             )
         else:
-            pr_list_cmd = [
-                "gh",
-                "pr",
-                "list",
-                *repo_args,
-                "--head",
-                pin_branch,
-                "--state",
-                "open",
-                "--json",
-                "number,url,title,headRefName",
-            ]
+            pr_list_cmd = _build_pin_pr_list_cmd(repo_slug, pin_branch)
             steps.append(
                 {
                     "stage": "pin",
@@ -693,29 +967,18 @@ def build_release_plan(
     action_commands: list[str] = []
     if action_semver_tag is not None:
         action_commands.append(
-            shlex.join(["python3", "harness/scripts/check_release_tag.py", "--mode", "action", "--tag", action_semver_tag])
+            shlex.join(_build_check_action_tag_cmd(check_tag_script_arg, action_semver_tag))
         )
-        action_commands.append(
-            shlex.join(["git", "tag", "-a", action_semver_tag, "-m", f"Release {action_semver_tag}"])
-        )
-        action_commands.append(shlex.join(["git", "push", "origin", action_semver_tag]))
-        if action_major_tag is not None:
-            action_commands.append(shlex.join(["git", "tag", "-f", action_major_tag, action_semver_tag]))
-            action_commands.append(shlex.join(["git", "push", "--force", "origin", action_major_tag]))
+        for tag_cmd in _build_action_tag_cmds(action_semver_tag, action_major_tag):
+            action_commands.append(shlex.join(tag_cmd))
         action_commands.append(
             shlex.join(
-                [
-                    "gh",
-                    "release",
-                    "create",
-                    action_semver_tag,
-                    *repo_args,
-                    "--latest=true",
-                    "--title",
-                    action_semver_tag,
-                    "--notes",
-                    f"ByteMark Action release `{action_semver_tag}` pinning harness `{tag}` ({selection.summary}).",
-                ]
+                _build_action_release_create_cmd(
+                    action_semver_tag=action_semver_tag,
+                    repo_slug=repo_slug,
+                    tag=tag,
+                    selection=selection,
+                )
             )
         )
         steps.append(
@@ -776,10 +1039,6 @@ def format_plan_text(plan: dict[str, Any], *, dry_run: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _gh_repo_args(repo_slug: str | None) -> list[str]:
-    return ["--repo", repo_slug] if repo_slug else []
-
-
 def _check_tag_does_not_exist(repo_root: Path, tag: str) -> None:
     proc = _run_cmd(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], cwd=repo_root, check=False)
     if proc.returncode == 0:
@@ -798,13 +1057,26 @@ def _execute_bump_stage(
     bump_branch: str,
     repo_slug: str | None,
     local_only: bool,
-) -> None:
+) -> bool:
+    """Perform the version bump stage. Returns True if a bump was created/modified."""
+    workspace_cargo_arg = _display_path(workspace_cargo, repo_root)
+    workspace_lock_arg = _display_path(workspace_cargo.parent / "Cargo.lock", repo_root)
+    check_tag_script_arg = _helper_script_arg("check_release_tag.py", repo_root)
+
     if target_version == current_version:
-        violations = CHECK_TAG.check_harness_tag(tag, cargo_toml=workspace_cargo)
-        if violations:
-            raise ReleaseError("; ".join(violations))
-        print(f"harness/Cargo.toml is already at {target_version}; no version bump needed.")
-        return
+        _run_helper_cmd(
+            _build_check_harness_tag_cmd(check_tag_script_arg, tag, workspace_cargo_arg),
+            cwd=repo_root,
+        )
+        print(f"{workspace_cargo_arg} is already at {target_version}; no version bump needed.")
+        return False
+
+    git_cmds = _build_bump_git_cmds(
+        bump_branch=bump_branch,
+        workspace_cargo_arg=workspace_cargo_arg,
+        workspace_lock_arg=workspace_lock_arg,
+        target_version=target_version,
+    )
 
     if not local_only:
         status = _run_cmd(["git", "status", "--porcelain"], cwd=repo_root).stdout.strip()
@@ -812,40 +1084,31 @@ def _execute_bump_stage(
             raise ReleaseError(
                 "working tree has uncommitted changes; commit/stash them or pass --local-only before bumping"
             )
-        _run_cmd(["git", "checkout", "-b", bump_branch], cwd=repo_root)
+        _run_cmd(git_cmds[0], cwd=repo_root)
 
     update_workspace_cargo_version(workspace_cargo, target_version)
     sync_cargo_lock_and_verify(repo_root, workspace_cargo, tag)
-    print(f"Updated {workspace_cargo} and harness/Cargo.lock to {target_version} ({tag}).")
+    print(f"Updated {workspace_cargo_arg} and {workspace_lock_arg} to {target_version} ({tag}).")
 
     if local_only:
-        return
+        return True
 
-    _run_cmd(["git", "add", "harness/Cargo.toml", "harness/Cargo.lock"], cwd=repo_root)
-    _run_cmd(
-        ["git", "commit", "-m", f"chore(harness): bump harness version to {target_version}"],
-        cwd=repo_root,
-    )
-    _run_cmd(["git", "push", "-u", "origin", bump_branch], cwd=repo_root)
+    for git_cmd in git_cmds[1:]:
+        _run_cmd(git_cmd, cwd=repo_root)
     pr_proc = _run_cmd(
-        [
-            "gh",
-            "pr",
-            "create",
-            *_gh_repo_args(repo_slug),
-            "--base",
-            base_branch,
-            "--head",
-            bump_branch,
-            "--title",
-            f"chore(harness): bump harness version to {target_version}",
-            "--body",
-            f"Bump harness workspace version to `{target_version}` for release `{tag}` (plugins: `{selection.summary}`).",
-        ],
+        _build_bump_pr_create_cmd(
+            repo_slug=repo_slug,
+            base_branch=base_branch,
+            bump_branch=bump_branch,
+            target_version=target_version,
+            tag=tag,
+            selection=selection,
+        ),
         cwd=repo_root,
     )
     if pr_proc.stdout.strip():
         print(f"Opened version-bump PR: {pr_proc.stdout.strip()}")
+    return True
 
 
 def _list_workflow_run_ids(repo_root: Path, dispatch_ref: str, repo_slug: str | None) -> list[dict[str, Any]]:
@@ -898,19 +1161,12 @@ def _execute_dispatch_stage(
         }
 
     _run_cmd(
-        [
-            "gh",
-            "workflow",
-            "run",
-            WORKFLOW_FILENAME,
-            *_gh_repo_args(repo_slug),
-            "--ref",
-            dispatch_ref,
-            "-f",
-            f"tag={tag}",
-            "-f",
-            f"plugins={selection.workflow_input}",
-        ],
+        _build_dispatch_cmd(
+            repo_slug=repo_slug,
+            dispatch_ref=dispatch_ref,
+            tag=tag,
+            selection=selection,
+        ),
         cwd=repo_root,
     )
     print(f"Dispatched {WORKFLOW_FILENAME} on {dispatch_ref!r} for {tag} (plugins={selection.workflow_input}).")
@@ -937,7 +1193,7 @@ def _execute_dispatch_stage(
         raise ToolError(f"timed out after {timeout}s waiting for {WORKFLOW_FILENAME} run to appear")
 
     _run_cmd(
-        ["gh", "run", "watch", str(run_id), *_gh_repo_args(repo_slug), "--exit-status"],
+        _build_watch_run_cmd(run_id, repo_slug),
         cwd=repo_root,
         capture=False,
     )
@@ -955,45 +1211,29 @@ def _execute_pin_stage(
     wait: bool,
     poll_interval: int,
     timeout: int,
-) -> None:
+) -> str:
+    """Execute the pin stage. Returns `'updated_from_checksums'` or `'open_pr'`."""
     if checksums is not None:
-        rc = UPDATE_PIN.main(
-            [
-                "--checksums",
-                str(checksums),
-                "--version",
-                target_version,
-                "--tag",
-                tag,
-                "--pin-file",
-                str(pin_file),
-                "--print-markdown-table",
-            ]
+        update_pin_script_arg = _helper_script_arg("update_harness_pin.py", repo_root)
+        pin_file_arg = _display_path(pin_file, repo_root)
+        _run_helper_cmd(
+            _build_update_pin_cmd(
+                update_pin_script_arg=update_pin_script_arg,
+                checksums=checksums,
+                target_version=target_version,
+                tag=tag,
+                pin_file_arg=pin_file_arg,
+            ),
+            cwd=repo_root,
+            capture=False,
         )
-        if rc == 1:
-            raise ReleaseError("update_harness_pin.py failed validation")
-        if rc != 0:
-            raise ToolError(f"update_harness_pin.py exited with status {rc}")
-        return
+        return "updated_from_checksums"
 
     pin_branch = f"chore/bump-harness-pin-{target_version}"
     deadline = time.monotonic() + (timeout if wait else 0)
+    pr_list_cmd = _build_pin_pr_list_cmd(repo_slug, pin_branch)
     while True:
-        proc = _run_cmd(
-            [
-                "gh",
-                "pr",
-                "list",
-                *_gh_repo_args(repo_slug),
-                "--head",
-                pin_branch,
-                "--state",
-                "open",
-                "--json",
-                "number,url,title,headRefName",
-            ],
-            cwd=repo_root,
-        )
+        proc = _run_cmd(pr_list_cmd, cwd=repo_root)
         try:
             prs = json.loads(proc.stdout or "[]")
         except ValueError as exc:
@@ -1001,10 +1241,67 @@ def _execute_pin_stage(
         if prs:
             pr = prs[0]
             print(f"Found pin-bump PR #{pr.get('number')}: {pr.get('url')} ({pr.get('title')})")
-            return
+            return "open_pr"
         if not wait or time.monotonic() >= deadline:
             raise ToolError(f"no open pin-bump PR found for branch {pin_branch!r}")
         time.sleep(poll_interval)
+
+
+def _verify_action_release_preconditions(
+    repo_root: Path,
+    *,
+    action_semver_tag: str,
+    target_version: str,
+    tag: str,
+    pin_file: Path,
+) -> None:
+    """Enforce F4 integrity checks before tagging or publishing an Action release."""
+    status = _run_cmd(["git", "status", "--porcelain"], cwd=repo_root).stdout.strip()
+    if status:
+        raise ReleaseError(
+            "working tree has uncommitted changes; commit or stash them before running --tag-action"
+        )
+
+    local_tag = _run_cmd(
+        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{action_semver_tag}"],
+        cwd=repo_root,
+        check=False,
+    )
+    if local_tag.returncode == 0:
+        raise ReleaseError(f"action tag {action_semver_tag!r} already exists locally")
+
+    remote_tag = _run_cmd(
+        ["git", "ls-remote", "--tags", "origin", f"refs/tags/{action_semver_tag}"],
+        cwd=repo_root,
+    )
+    if remote_tag.stdout.strip():
+        raise ReleaseError(f"action tag {action_semver_tag!r} already exists on origin")
+
+    if not pin_file.is_file():
+        raise ReleaseError(f"pin file {pin_file} does not exist")
+    try:
+        pin_text = pin_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ToolError(f"cannot read pin file {pin_file}: {exc}") from exc
+    try:
+        pin_data = json.loads(pin_text)
+    except ValueError as exc:
+        raise ReleaseError(f"pin file {pin_file} is not valid JSON: {exc}") from exc
+
+    pin_errors = UPDATE_PIN.validate_pin(pin_data, allow_empty_sha256=False)
+    if pin_errors:
+        raise ReleaseError(f"{pin_file} failed pin validation: {'; '.join(pin_errors)}")
+    if pin_data.get("tag") != tag or pin_data.get("version") != target_version:
+        raise ReleaseError(
+            f"{pin_file} pins {pin_data.get('tag')!r} (version {pin_data.get('version')!r}), "
+            f"expected {tag!r} (version {target_version!r}); merge the pin-bump PR before running --tag-action"
+        )
+
+    check_tag_script_arg = _helper_script_arg("check_release_tag.py", repo_root)
+    _run_helper_cmd(
+        _build_check_action_tag_cmd(check_tag_script_arg, action_semver_tag),
+        cwd=repo_root,
+    )
 
 
 def _execute_action_release(
@@ -1012,28 +1309,28 @@ def _execute_action_release(
     *,
     action_semver_tag: str,
     action_major_tag: str | None,
+    target_version: str,
     tag: str,
+    pin_file: Path,
     selection: PluginSelection,
     repo_slug: str | None,
 ) -> None:
-    _run_cmd(["git", "tag", "-a", action_semver_tag, "-m", f"Release {action_semver_tag}"], cwd=repo_root)
-    _run_cmd(["git", "push", "origin", action_semver_tag], cwd=repo_root)
-    if action_major_tag is not None:
-        _run_cmd(["git", "tag", "-f", action_major_tag, action_semver_tag], cwd=repo_root)
-        _run_cmd(["git", "push", "--force", "origin", action_major_tag], cwd=repo_root)
+    _verify_action_release_preconditions(
+        repo_root,
+        action_semver_tag=action_semver_tag,
+        target_version=target_version,
+        tag=tag,
+        pin_file=pin_file,
+    )
+    for tag_cmd in _build_action_tag_cmds(action_semver_tag, action_major_tag):
+        _run_cmd(tag_cmd, cwd=repo_root)
     _run_cmd(
-        [
-            "gh",
-            "release",
-            "create",
-            action_semver_tag,
-            *_gh_repo_args(repo_slug),
-            "--latest=true",
-            "--title",
-            action_semver_tag,
-            "--notes",
-            f"ByteMark Action release `{action_semver_tag}` pinning harness `{tag}` ({selection.summary}).",
-        ],
+        _build_action_release_create_cmd(
+            action_semver_tag=action_semver_tag,
+            repo_slug=repo_slug,
+            tag=tag,
+            selection=selection,
+        ),
         cwd=repo_root,
     )
     print(f"Published Action release {action_semver_tag}.")
@@ -1109,7 +1406,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage",
-        choices=("all", "bump", "dispatch", "pin"),
+        choices=("all", "bump", "dispatch", "pin", "action"),
         default="all",
         help="release stage to plan or run (default: all)",
     )
@@ -1252,6 +1549,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.tag_action and not args.action_version:
             raise ReleaseError("--tag-action requires --action-version X.Y.Z")
+        if args.stage == "action" and not args.action_version:
+            raise ReleaseError("--stage action requires --action-version X.Y.Z")
 
         current_version, target_version, tag = resolve_target_version(
             workspace_cargo,
@@ -1266,6 +1565,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         action_semver_tag, action_major_tag = resolve_action_tags(args.action_version)
         bump_branch = args.bump_branch or f"chore/release-{tag}"
+        release_script_arg = _helper_script_arg("release_harness.py", repo_root)
 
         plan = build_release_plan(
             current_version=current_version,
@@ -1284,6 +1584,8 @@ def main(argv: list[str] | None = None) -> int:
             action_semver_tag=action_semver_tag,
             action_major_tag=action_major_tag,
             wait=args.wait,
+            repo_root=repo_root,
+            workspace_cargo=workspace_cargo,
         )
 
         if args.dry_run:
@@ -1294,7 +1596,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.stage in ("all", "bump") and not args.skip_bump:
-            _execute_bump_stage(
+            bumped = _execute_bump_stage(
                 repo_root,
                 workspace_cargo,
                 current_version=current_version,
@@ -1306,6 +1608,20 @@ def main(argv: list[str] | None = None) -> int:
                 repo_slug=args.repo_slug,
                 local_only=args.local_only,
             )
+            if bumped and args.stage == "all":
+                followup = _build_followup_dispatch_cmd(
+                    release_script_arg=release_script_arg,
+                    target_version=target_version,
+                    selection=selection,
+                    dispatch_ref=args.dispatch_ref,
+                    repo_slug=args.repo_slug,
+                    wait=args.wait,
+                )
+                print(
+                    f"Stopping before workflow dispatch until the version bump to {target_version} is merged into {args.dispatch_ref!r}."
+                )
+                print(f"Next step once merged:\n  $ {followup}")
+                return 0
 
         if args.stage in ("all", "dispatch"):
             _execute_dispatch_stage(
@@ -1318,9 +1634,23 @@ def main(argv: list[str] | None = None) -> int:
                 poll_interval=args.poll_interval,
                 timeout=args.timeout,
             )
+            if args.stage == "all" and not args.wait and args.checksums is None:
+                followup = _build_followup_pin_cmd(
+                    release_script_arg=release_script_arg,
+                    target_version=target_version,
+                    repo_slug=args.repo_slug,
+                    pin_file=pin_file,
+                    repo_root=repo_root,
+                )
+                print(
+                    "Workflow dispatched asynchronously (--wait not set); skipping immediate pin-bump PR lookup."
+                )
+                print(f"Next step to track the pin-bump PR:\n  $ {followup}")
+                return 0
 
+        pin_status: str | None = None
         if args.stage in ("all", "pin"):
-            _execute_pin_stage(
+            pin_status = _execute_pin_stage(
                 repo_root,
                 target_version=target_version,
                 tag=tag,
@@ -1334,11 +1664,27 @@ def main(argv: list[str] | None = None) -> int:
 
         if action_semver_tag is not None:
             if args.tag_action:
+                if pin_status == "open_pr":
+                    followup = _build_followup_action_cmd(
+                        release_script_arg=release_script_arg,
+                        target_version=target_version,
+                        action_version=args.action_version.strip(),
+                        selection=selection,
+                        repo_slug=args.repo_slug,
+                        pin_file=pin_file,
+                        repo_root=repo_root,
+                    )
+                    raise ReleaseError(
+                        "refusing --tag-action while the pin-bump PR is still open/unmerged; "
+                        f"merge the pin-bump PR, update {args.base_branch!r}, and run:\n  $ {followup}"
+                    )
                 _execute_action_release(
                     repo_root,
                     action_semver_tag=action_semver_tag,
                     action_major_tag=action_major_tag,
+                    target_version=target_version,
                     tag=tag,
+                    pin_file=pin_file,
                     selection=selection,
                     repo_slug=args.repo_slug,
                 )

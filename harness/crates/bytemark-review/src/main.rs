@@ -869,9 +869,42 @@ const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[
     (PluginKind::Observers, plugin_telemetry_log::ID),
 ];
 
+/// Optional selectable built-in plugins whose Cargo feature is not compiled into this binary.
+/// They remain inactive in built-in defaults (so omitting `shell` preserves
+/// `ShellDenial::Operator`), `plugins.<kind>.disable` accepts them as a clean no-op, and
+/// `enable`/`require` reject them as not compiled into this binary.
+const COMPILED_OUT_PLUGINS: &[(PluginKind, &str)] = &[
+    #[cfg(not(feature = "read"))]
+    (PluginKind::Tools, "read"),
+    #[cfg(not(feature = "grep"))]
+    (PluginKind::Tools, "grep"),
+    #[cfg(not(feature = "find"))]
+    (PluginKind::Tools, "find"),
+    #[cfg(not(feature = "jq"))]
+    (PluginKind::Tools, "jq"),
+    #[cfg(not(feature = "diff"))]
+    (PluginKind::Tools, "diff"),
+    #[cfg(not(feature = "git-log"))]
+    (PluginKind::Tools, "git-log"),
+    #[cfg(not(feature = "git-blame"))]
+    (PluginKind::Tools, "git-blame"),
+    #[cfg(not(feature = "github-pr"))]
+    (PluginKind::Tools, "github-pr"),
+    #[cfg(not(feature = "shell"))]
+    (PluginKind::Tools, "shell"),
+    #[cfg(not(feature = "pr-context"))]
+    (PluginKind::ContextPacks, "pr-context"),
+    #[cfg(not(feature = "in-diff"))]
+    (PluginKind::Filters, "in-diff"),
+    #[cfg(not(feature = "usage-log"))]
+    (PluginKind::Observers, "usage-log"),
+    #[cfg(not(feature = "telemetry-log"))]
+    (PluginKind::Observers, "telemetry-log"),
+];
+
 /// The plugin ids that config may name: each registered plugin with a `plugins` block, the
-/// reserved v1 ids, and the built-in opt-in plugins. The defaults, the id checks, `active` and
-/// FF-0003-7 all read it.
+/// reserved v1 ids, the built-in opt-in plugins, and the compiled-out optional plugins. The
+/// defaults, the id checks, `active` and FF-0003-7 all read it.
 fn plugin_ids(registry: &[Registered]) -> PluginIds {
     let mut ids = PluginIds::default();
     for entry in registry {
@@ -889,6 +922,9 @@ fn plugin_ids(registry: &[Registered]) -> PluginIds {
     }
     for (kind, id) in REQUIRED {
         ids.require(*kind, id);
+    }
+    for (kind, id) in COMPILED_OUT_PLUGINS {
+        ids.add_unavailable(*kind, id);
     }
     ids
 }
@@ -3070,5 +3106,115 @@ mod feature_selection_tests {
             tools::BUILT_IN_TOOLS.iter().any(|tool| tool.id == "grep"),
             cfg!(feature = "grep")
         );
+    }
+
+    #[test]
+    fn compiled_out_optional_plugins_accept_disable_and_reject_enable_or_require() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = Args {
+            out_dir: dir.path().join("out"),
+            provider: Some("openai-chat".to_string()),
+            tier: None,
+            route: None,
+            bundle_dir: None,
+            attempt_summary: None,
+            telemetry_log: None,
+            config: Sources::default(),
+            repo: None,
+            github: None,
+            #[cfg(feature = "test-provider")]
+            fake: FakeArgs {
+                answer: None,
+                script: None,
+                events: None,
+                requests: None,
+                observers: None,
+                github_fixture: None,
+            },
+        };
+        let setup_out = setup(&args, &Secrets::default(), vec![]).expect("setup succeeds");
+        let ids = plugin_ids(&setup_out.registry);
+
+        // `allow-bash: false` writes `plugins.tools.disable: [shell]` to Action inputs.
+        let allow_bash_false = dir.path().join("action-inputs.yaml");
+        fs::write(
+            &allow_bash_false,
+            "version: 1\nplugins:\n  tools:\n    disable: [shell]\n",
+        )
+        .unwrap();
+        let cfg = config::load(
+            &Sources {
+                action_inputs: Some(allow_bash_false),
+                operator_file: None,
+            },
+            None,
+            &ids,
+            &ModelCatalog::empty(),
+        )
+        .config
+        .expect("allow-bash: false must succeed whether or not `shell` is compiled in");
+        assert!(!cfg.is_active(PluginKind::Tools, "shell"));
+        assert_eq!(
+            review_kernel::config_shell_denial(&cfg),
+            Some(plugin_api::ShellDenial::Operator)
+        );
+
+        // Every compiled-out optional plugin accepts `disable` as a clean no-op and rejects
+        // `enable` and `require` with "not compiled into this binary".
+        let defaults = Config::defaults(&ids);
+        for &(kind, id) in COMPILED_OUT_PLUGINS {
+            assert!(
+                !defaults.is_active(kind, id),
+                "compiled-out `{id}` must stay inactive in defaults"
+            );
+            let disable_path = dir.path().join(format!("disable-{id}.yaml"));
+            fs::write(
+                &disable_path,
+                format!(
+                    "version: 1\nplugins:\n  {}:\n    disable: [{id}]\n",
+                    kind.key()
+                ),
+            )
+            .unwrap();
+            let merged = config::load(
+                &Sources {
+                    operator_file: Some(disable_path),
+                    action_inputs: None,
+                },
+                None,
+                &ids,
+                &ModelCatalog::empty(),
+            )
+            .config
+            .unwrap_or_else(|e| panic!("disable of compiled-out `{id}` must succeed: {e}"));
+            assert!(!merged.is_active(kind, id));
+
+            for key in ["enable", "require"] {
+                let path = dir.path().join(format!("{key}-{id}.yaml"));
+                fs::write(
+                    &path,
+                    format!(
+                        "version: 1\nplugins:\n  {}:\n    {key}: [{id}]\n",
+                        kind.key()
+                    ),
+                )
+                .unwrap();
+                let err = config::load(
+                    &Sources {
+                        operator_file: Some(path),
+                        action_inputs: None,
+                    },
+                    None,
+                    &ids,
+                    &ModelCatalog::empty(),
+                )
+                .config
+                .expect_err("compiled-out plugin must fail");
+                assert!(
+                    err.message.contains("not compiled into this binary"),
+                    "{key} `{id}`: {err}"
+                );
+            }
+        }
     }
 }
