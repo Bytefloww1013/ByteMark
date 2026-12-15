@@ -90,7 +90,7 @@ fn usage() -> String {
          \x20                      [--attempt-summary <file>]\n\
          \x20                      [--repo <dir> --base <rev> --head <rev> [--repo-config <path>]\n\
          \x20                       [--pr-author <trust>] [--pr-from <origin>]]\n\
-         \x20                      [--scan-results-dir <dir> --scan-metadata <file>]\n\
+         \x20                      [--skills-root <dir> --scan-metadata <file>]\n\
          \x20                      [--pr <number> --github-repo <owner/name>\n\
          \x20                       [--github-api-url <https-origin>]]{fake}\n\
          \x20      bytemark-review --check-bundle --bundle-dir <path>\n\n\
@@ -125,7 +125,7 @@ fn usage() -> String {
          \x20                       trusted author in the same repository.\n\
          \x20 --pr-author <trust>   trusted or untrusted. The default is untrusted.\n\
          \x20 --pr-from <origin>    same-repo or fork. The default is fork.\n\
-         \x20 --scan-results-dir <dir>\n\
+         \x20 --skills-root <dir>\n\
          \x20                       Trusted read-only skills root directory outside the reviewed\n\
          \x20                       checkout. Requires `--scan-metadata`.\n\
          \x20 --scan-metadata <file>\n\
@@ -252,7 +252,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             }
             "--operator-config" => &mut operator_config,
             "--action-inputs" => &mut action_inputs,
-            "--scan-results-dir" => &mut trusted_skills_dir,
+            "--skills-root" => &mut trusted_skills_dir,
             "--scan-metadata" => &mut scan_metadata,
             "--repo-config" => &mut repo_config,
             "--repo" => &mut repo,
@@ -298,9 +298,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         return Err("`--provider`, `--tier` or `--route` is required".to_string());
     }
     if trusted_skills_dir.is_some() != scan_metadata.is_some() {
-        return Err(
-            "`--scan-results-dir` and `--scan-metadata` must be given together".to_string(),
-        );
+        return Err("`--skills-root` and `--scan-metadata` must be given together".to_string());
     }
     let repo = parse_repo(repo, base, head, repo_config, pr_author, pr_from)?;
     let has_fixture = github_fixture.is_some();
@@ -2787,7 +2785,7 @@ mod private_path_tests {
         let argv = [
             OsString::from("--provider"),
             OsString::from("fake"),
-            OsString::from("--scan-results-dir"),
+            OsString::from("--skills-root"),
             root.join("skills").into_os_string(),
             OsString::from("--scan-metadata"),
             scan_metadata.clone().into_os_string(),

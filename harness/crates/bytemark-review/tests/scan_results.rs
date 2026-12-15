@@ -138,7 +138,7 @@ fn run_script(
         .arg("--repo")
         .arg(repo)
         .args(["--base", base, "--head", head])
-        .arg("--scan-results-dir")
+        .arg("--skills-root")
         .arg(scan_root)
         .arg("--scan-metadata")
         .arg(metadata);
@@ -335,7 +335,7 @@ fn symlinked_and_in_repo_scan_directories_are_rejected() {
             .arg("--repo")
             .arg(&repo)
             .args(["--base", &base, "--head", &base])
-            .arg("--scan-results-dir")
+            .arg("--skills-root")
             .arg(scan_dir)
             .arg("--scan-metadata")
             .arg(&metadata)

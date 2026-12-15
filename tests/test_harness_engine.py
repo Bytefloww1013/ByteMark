@@ -433,6 +433,7 @@ def _make_stub_harness_binary(
     harmless_cargo_comment: bool = False,
     supports_scan_flags: bool = True,
     reject_unknown_args: bool = False,
+    help_exit_code: int = 0,
 ) -> bytes:
     """Create an executable stub harness binary that records its launches and writes sink outputs."""
     shell_obj = shell_state or {"state": "on"}
@@ -441,7 +442,7 @@ def _make_stub_harness_binary(
     comment = "# Harmless mention of cargo in comment only.\n" if harmless_cargo_comment else ""
     usage = "Usage: bytemark-review --out-dir <dir> --route <file> --bundle-dir <path>"
     if supports_scan_flags:
-        usage += " --scan-results-dir <dir> --scan-metadata <file>"
+        usage += " --skills-root <dir> --scan-metadata <file>"
     reject_snippet = (
         "known = {'--route','--bundle-dir','--tier','--operator-config','--action-inputs',"
         "'--out-dir','--attempt-summary','--repo','--base','--head','--pr-author','--pr-from',"
@@ -460,6 +461,9 @@ def _make_stub_harness_binary(
         "args = sys.argv[1:]\n"
         f"USAGE = {usage!r}\n"
         "if '--help' in args or '-h' in args:\n"
+        f"    if {help_exit_code} != 0:\n"
+        "        sys.stderr.write('probe failed\\n')\n"
+        f"        raise SystemExit({help_exit_code})\n"
         "    sys.stdout.write(USAGE + '\\n')\n"
         "    raise SystemExit(0)\n"
         f"{reject_snippet}"
@@ -3352,8 +3356,8 @@ class TestScanForwarding(unittest.TestCase):
                 trusted_skills_dir=tmp / "skills",
                 scan_metadata_file=tmp / "scan-metadata.json",
             )
-            self.assertIn("--scan-results-dir", cmd)
-            self.assertEqual(cmd[cmd.index("--scan-results-dir") + 1], str(tmp / "skills"))
+            self.assertIn("--skills-root", cmd)
+            self.assertEqual(cmd[cmd.index("--skills-root") + 1], str(tmp / "skills"))
             self.assertIn("--scan-metadata", cmd)
             self.assertEqual(cmd[cmd.index("--scan-metadata") + 1], str(tmp / "scan-metadata.json"))
 
@@ -3367,7 +3371,7 @@ class TestScanForwarding(unittest.TestCase):
                 repo_root=tmp / "repo",
                 route_data=SAMPLE_ROUTE,
             )
-            self.assertNotIn("--scan-results-dir", cmd_without)
+            self.assertNotIn("--skills-root", cmd_without)
             self.assertNotIn("--scan-metadata", cmd_without)
 
     def test_main_run_stages_validated_scan_metadata_and_forwards_paths(self) -> None:
@@ -3441,8 +3445,8 @@ class TestScanForwarding(unittest.TestCase):
             launches = [json.loads(line) for line in launch_log.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual(len(launches), 1)
             argv = launches[0]
-            self.assertIn("--scan-results-dir", argv)
-            passed_dir = Path(argv[argv.index("--scan-results-dir") + 1])
+            self.assertIn("--skills-root", argv)
+            passed_dir = Path(argv[argv.index("--skills-root") + 1])
             self.assertEqual(passed_dir, skills_dir.resolve())
             self.assertIn("--scan-metadata", argv)
             metadata_path = Path(argv[argv.index("--scan-metadata") + 1])
@@ -3520,13 +3524,116 @@ class TestScanForwarding(unittest.TestCase):
             ]
             self.assertEqual(len(launches), 1)
             argv = launches[0]
-            self.assertNotIn("--scan-results-dir", argv)
+            self.assertNotIn("--skills-root", argv)
             self.assertNotIn("--scan-metadata", argv)
             notice = stdout.getvalue()
             self.assertIn("::notice::", notice)
             self.assertIn("does not accept", notice)
             self.assertIn("0.2.1", notice)
             self.assertFalse(list(run_dir.rglob("scan-metadata.json")))
+
+    def test_main_run_probe_failure_warns_and_skips_scan_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+            launch_log = tmp / "launches.jsonl"
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            tag = "harness-v0.3.0"
+            stub_bytes = _make_stub_harness_binary(
+                launch_log, help_exit_code=1, reject_unknown_args=True
+            )
+            (action_copy / "bytemark" / "harness-pin.json").write_text(
+                json.dumps(
+                    {
+                        "version": "0.3.0",
+                        "tag": tag,
+                        "targets": {
+                            target_key: {
+                                "asset": asset_name,
+                                "sha256": hashlib.sha256(stub_bytes).hexdigest(),
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            iso_home = tmp / "iso-home"
+            (iso_home / ".config" / "opencode" / "skills").mkdir(parents=True)
+            run_dir = tmp / "run-out"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            try:
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    rc = harness.main_run(
+                        env={
+                            "ACTION_PATH": str(action_copy),
+                            "ROUTE_FILE": str(route_file),
+                            "REPO_ROOT": str(repo),
+                            "RUN_OUTPUT_DIR": str(run_dir),
+                            "ISOLATED_HOME": str(iso_home),
+                            "SCAN_STATUSES": "[]",
+                            "SCAN_PHASE": "done",
+                            "PATH": os.environ.get("PATH", ""),
+                            harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
+                        }
+                    )
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertEqual(rc, 0, stderr.getvalue())
+            launches = [
+                json.loads(line)
+                for line in launch_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(launches), 1)
+            argv = launches[0]
+            self.assertNotIn("--skills-root", argv)
+            self.assertNotIn("--scan-metadata", argv)
+            self.assertNotIn("does not accept", stdout.getvalue())
+            self.assertIn("::warning::", stderr.getvalue())
+            self.assertIn("probe", stderr.getvalue())
+            self.assertIn("failed", stderr.getvalue())
+            self.assertIn("exited with status 1", stderr.getvalue())
+            self.assertIn("0.3.0", stderr.getvalue())
+            self.assertFalse(list(run_dir.rglob("scan-metadata.json")))
+
+    def test_probe_scan_flags_reports_supported_unsupported_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            supported = tmp / "supported"
+            supported.write_text("#!/bin/sh\necho '--skills-root --scan-metadata'\n", encoding="utf-8")
+            supported.chmod(0o755)
+            unsupported = tmp / "unsupported"
+            unsupported.write_text("#!/bin/sh\necho '--out-dir'\n", encoding="utf-8")
+            unsupported.chmod(0o755)
+            failing = tmp / "failing"
+            failing.write_text("#!/bin/sh\necho 'probe failed' >&2\nexit 1\n", encoding="utf-8")
+            failing.chmod(0o755)
+
+            self.assertEqual(harness._probe_scan_flags(supported), ("supported", ""))
+            self.assertEqual(harness._probe_scan_flags(unsupported), ("unsupported", ""))
+            self.assertEqual(
+                harness._probe_scan_flags(failing),
+                ("probe-failed", "--help exited with status 1"),
+            )
+            timed_out = tmp / "timed-out"
+            shutil.copy2(supported, timed_out)
+            with mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired([str(timed_out), "--help"], 10),
+            ):
+                state, detail = harness._probe_scan_flags(timed_out)
+            self.assertEqual(state, "probe-failed")
+            self.assertIn("timed out", detail)
 
     def test_validate_trusted_skills_dir_accepts_symlinked_parent_outside_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3771,7 +3878,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                         trusted_skills_dir=scan_dir,
                         scan_metadata_file=scan_metadata,
                     )
-                    self.assertIn("--scan-results-dir", cmd)
+                    self.assertIn("--skills-root", cmd)
                     self.assertIn("--scan-metadata", cmd)
                     run_env = {
                         "PATH": os.environ.get("PATH", ""),

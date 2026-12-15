@@ -245,7 +245,7 @@ mod tests {
         }
         let failed = ToolCtx::new(16_384).with_scan_files(Arc::new(MockScans {
             text: String::new(),
-            error: Some("scan result path is outside the scan results directory".into()),
+            error: Some("scan result path is outside the skills root".into()),
         }));
         let out = run(&failed, r#"{"path":"../x"}"#);
         assert_eq!(out.status, ToolStatus::Error);

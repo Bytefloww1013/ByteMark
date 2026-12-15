@@ -29,7 +29,7 @@ use plugin_api::{
 use review_kernel::config::{self, ModelCatalog, PluginIds, RepoLayer, Sources};
 use review_kernel::sandbox::{
     GitLayout, HOST_ENV_NAMES, Mount, RUNNER_FILE_COMMAND_VARS, SHELL_HOME, SHELL_PASSTHROUGH_ENV,
-    build_bwrap_args, build_bwrap_args_with_scan, build_shell_env, check_mount_sources,
+    build_bwrap_args, build_bwrap_args_with_skills_root, build_shell_env, check_mount_sources,
     check_workspace_holds_no_protected_path, is_allowed_copy_config_key, is_shared_index_name,
     protected_paths, resolve_path, runtime_mounts,
 };
@@ -410,7 +410,7 @@ fn trusted_skills_dir_mounts_readonly_and_rejects_symlink_or_in_repo_paths() {
     let gitconfig = staging.join("gitconfig");
     fs::write(&gitconfig, "").unwrap();
     let plain = build_bwrap_args(&runtime, &repo, &staging.join("workspace"), &gitconfig);
-    let with_scan = build_bwrap_args_with_scan(
+    let with_scan = build_bwrap_args_with_skills_root(
         &runtime,
         &repo,
         &staging.join("workspace"),

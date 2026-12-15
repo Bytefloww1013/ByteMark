@@ -465,9 +465,9 @@ fn is_valid_segment(value: &str) -> bool {
 }
 
 /// Reads a regular file at `path` up to `cap` bytes without following symlinks in any component.
-/// Each directory component is opened with `O_NOFOLLOW | O_DIRECTORY`, the final file is opened
-/// with `O_NOFOLLOW | O_NONBLOCK`, and the opened descriptor is checked as a regular file no
-/// larger than `cap` before reading it.
+/// Each directory component is opened with `O_PATH | O_NOFOLLOW | O_DIRECTORY`, the final file
+/// is opened with `O_NOFOLLOW | O_NONBLOCK`, and the opened descriptor is checked as a regular
+/// file no larger than `cap` before reading it.
 pub fn read_bounded_nofollow(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
     {
@@ -596,7 +596,7 @@ fn open_dir_path_nofollow(path: &Path) -> Result<File, String> {
     let fd = unsafe {
         libc::open(
             root.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -613,7 +613,7 @@ fn open_dir_path_nofollow(path: &Path) -> Result<File, String> {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(part) => {
                 walked.push(part);
-                let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
                 match openat_nofollow(&current, part, flags) {
                     Ok(child) => current = child,
                     Err(err)
@@ -660,9 +660,9 @@ impl ScanStore {
         }
         let input = Path::new(raw);
         let relative = if input.is_absolute() {
-            input.strip_prefix(&self.root).map_err(|_| {
-                format!("scan result path `{raw}` is outside the scan results directory")
-            })?
+            input
+                .strip_prefix(&self.root)
+                .map_err(|_| format!("scan result path `{raw}` is outside the skills root"))?
         } else {
             input
         };
@@ -723,7 +723,7 @@ impl ScanStore {
         let skill_file = openat_nofollow(
             &root_dir,
             skill_name,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
         .map_err(|err| {
             if err.raw_os_error() == Some(libc::ELOOP)
@@ -741,7 +741,7 @@ impl ScanStore {
         let results_file = openat_nofollow(
             &skill_file,
             results_name,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
         .map_err(|err| {
             if err.raw_os_error() == Some(libc::ELOOP)
@@ -992,6 +992,45 @@ mod tests {
                 .expect_err("symlinked scan-results directory refused")
                 .contains("symlink")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_store_reads_through_searchable_but_unlistable_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ancestor = root.join("restricted");
+        let skills = ancestor.join("skills");
+        let scan_dir = skills.join("blast-radius/scan-results");
+        fs::create_dir_all(&scan_dir).unwrap();
+        let scan_file = scan_dir.join("blast-scan.ndjson");
+        fs::write(&scan_file, "{\"kind\":\"scan-result\"}\n").unwrap();
+        let metadata_file = ancestor.join("scan-metadata.json");
+        fs::write(&metadata_file, "{}").unwrap();
+
+        let original_mode = fs::metadata(&ancestor).unwrap().permissions().mode();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o311)).unwrap();
+        let _restore = RestoreMode(ancestor, original_mode);
+        let store = ScanStore::new(skills, Secrets::default());
+        let scan = store
+            .read("blast-radius/scan-results/blast-scan.ndjson")
+            .expect("scan file under a search-only ancestor reads");
+        assert_eq!(scan.text, "{\"kind\":\"scan-result\"}\n");
+        let metadata = read_bounded_nofollow(&metadata_file, 1024)
+            .expect("metadata file under a search-only ancestor reads");
+        assert_eq!(metadata, b"{}");
     }
 
     #[test]

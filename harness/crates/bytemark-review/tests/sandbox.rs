@@ -1918,7 +1918,7 @@ fn scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt() {
         &[
             std::ffi::OsStr::new("--fake-requests"),
             std::ffi::OsStr::new(requests_arg),
-            std::ffi::OsStr::new("--scan-results-dir"),
+            std::ffi::OsStr::new("--skills-root"),
             std::ffi::OsStr::new(scan_root_arg),
             std::ffi::OsStr::new("--scan-metadata"),
             std::ffi::OsStr::new(metadata_arg),

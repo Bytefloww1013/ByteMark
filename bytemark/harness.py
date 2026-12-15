@@ -563,24 +563,32 @@ def fetch_verified(
     return final_path
 
 
-SCAN_RESULTS_FLAG = "--scan-results-dir"
+SKILLS_ROOT_FLAG = "--skills-root"
 SCAN_METADATA_FLAG = "--scan-metadata"
 CAPABILITY_PROBE_TIMEOUT_SECONDS = 10
-_SCAN_FLAG_SUPPORT_CACHE: dict[tuple[str, int, int], bool] = {}
+SCAN_FLAGS_SUPPORTED = "supported"
+SCAN_FLAGS_UNSUPPORTED = "unsupported"
+SCAN_FLAGS_PROBE_FAILED = "probe-failed"
+_SCAN_FLAG_SUPPORT_CACHE: dict[tuple[str, int, int], tuple[str, str]] = {}
 
 
-def _binary_supports_scan_flags(
+def _probe_scan_flags(
     binary_path: str | Path,
     *,
     env: Mapping[str, str] | None = None,
-) -> bool:
-    """Return whether the resolved harness binary's --help lists both scan flags."""
+) -> tuple[str, str]:
+    """Return `(state, detail)` from the binary's `--help` capability probe.
+
+    `state` is `supported` when `--help` lists both scan flags, `unsupported` when
+    `--help` succeeds without them, and `probe-failed` when the probe cannot complete,
+    with a short reason in `detail`.
+    """
     path = Path(binary_path)
     try:
         st = path.stat()
-        key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
-    except OSError:  # quiet-ok: an unreadable binary cannot advertise the flags
-        return False
+    except OSError as exc:  # quiet-ok: the failure is returned as probe-failed with exc as detail
+        return (SCAN_FLAGS_PROBE_FAILED, f"could not inspect binary: {exc}")
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
     cached = _SCAN_FLAG_SUPPORT_CACHE.get(key)
     if cached is not None:
         return cached
@@ -596,15 +604,34 @@ def _binary_supports_scan_flags(
             timeout=CAPABILITY_PROBE_TIMEOUT_SECONDS,
             check=False,
         )
-        supported = (
-            proc.returncode == 0
-            and SCAN_RESULTS_FLAG in proc.stdout
-            and SCAN_METADATA_FLAG in proc.stdout
+    except subprocess.TimeoutExpired:  # quiet-ok: returned as probe-failed with timeout detail
+        result = (
+            SCAN_FLAGS_PROBE_FAILED,
+            f"--help timed out after {CAPABILITY_PROBE_TIMEOUT_SECONDS}s",
         )
-    except (OSError, subprocess.SubprocessError):  # quiet-ok: a failed probe means no scan flags
-        supported = False
-    _SCAN_FLAG_SUPPORT_CACHE[key] = supported
-    return supported
+    except (OSError, subprocess.SubprocessError) as exc:  # quiet-ok: returned as probe-failed with exc detail
+        result = (SCAN_FLAGS_PROBE_FAILED, f"--help could not run: {exc}")
+    else:
+        if proc.returncode != 0:
+            result = (
+                SCAN_FLAGS_PROBE_FAILED,
+                f"--help exited with status {proc.returncode}",
+            )
+        elif SKILLS_ROOT_FLAG in proc.stdout and SCAN_METADATA_FLAG in proc.stdout:
+            result = (SCAN_FLAGS_SUPPORTED, "")
+        else:
+            result = (SCAN_FLAGS_UNSUPPORTED, "")
+    _SCAN_FLAG_SUPPORT_CACHE[key] = result
+    return result
+
+
+def _binary_supports_scan_flags(
+    binary_path: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return whether the resolved harness binary's --help lists both scan flags."""
+    return _probe_scan_flags(binary_path, env=env)[0] == SCAN_FLAGS_SUPPORTED
 
 
 def _dedup_chain(items: list[str]) -> list[str]:
@@ -2777,7 +2804,7 @@ def build_harness_command(
     if operator_config_file is not None and str(operator_config_file):
         cmd.extend(["--operator-config", str(operator_config_file)])
     if trusted_skills_dir is not None and str(trusted_skills_dir):
-        cmd.extend([SCAN_RESULTS_FLAG, str(trusted_skills_dir)])
+        cmd.extend([SKILLS_ROOT_FLAG, str(trusted_skills_dir)])
     if scan_metadata_file is not None and str(scan_metadata_file):
         cmd.extend(["--scan-metadata", str(scan_metadata_file)])
     cmd.extend(
@@ -2942,17 +2969,24 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
 
     scan_flags_supported = False
     if trusted_skills_dir is not None or scan_metadata_payload is not None:
-        scan_flags_supported = _binary_supports_scan_flags(binary_path, env=source)
+        probe_state, probe_detail = _probe_scan_flags(binary_path, env=source)
+        scan_flags_supported = probe_state == SCAN_FLAGS_SUPPORTED
         if not scan_flags_supported:
             try:
                 pin_version = str(read_pin(action_path).get("version") or "")
             except HarnessError:  # quiet-ok: the pin was verified; the notice omits its label
                 pin_version = ""
             pin_label = f" harness-v{pin_version}" if pin_version else ""
-            common.notice(
-                f"Pinned{pin_label} binary does not accept {SCAN_RESULTS_FLAG} and "
-                f"{SCAN_METADATA_FLAG}; running without forwarded scan results."
-            )
+            if probe_state == SCAN_FLAGS_UNSUPPORTED:
+                common.notice(
+                    f"Pinned{pin_label} binary does not accept {SKILLS_ROOT_FLAG} and "
+                    f"{SCAN_METADATA_FLAG}; running without forwarded scan results."
+                )
+            else:
+                common.warn(
+                    f"Capability probe for the pinned{pin_label} binary failed: "
+                    f"{probe_detail}; running without forwarded scan results."
+                )
 
     try:
         action_inputs_path, _ = write_action_inputs(

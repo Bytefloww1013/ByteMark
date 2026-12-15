@@ -585,7 +585,7 @@ impl Sandbox {
         all_mounts.push(Mount::bind(&workspace_copy, &checkout));
         check_mount_sources(&all_mounts, &protected, &approved)?;
 
-        let base_args = build_bwrap_args_with_scan(
+        let base_args = build_bwrap_args_with_skills_root(
             &runtime,
             &checkout,
             &workspace_copy,
@@ -1403,12 +1403,12 @@ pub fn build_bwrap_args(
     workspace_copy: &Path,
     gitconfig: &Path,
 ) -> Vec<OsString> {
-    build_bwrap_args_with_scan(runtime, checkout, workspace_copy, gitconfig, None)
+    build_bwrap_args_with_skills_root(runtime, checkout, workspace_copy, gitconfig, None)
 }
 
 /// [`build_bwrap_args`] with an optional trusted skills root directory mounted read-only at the
 /// same absolute path inside the sandbox.
-pub fn build_bwrap_args_with_scan(
+pub fn build_bwrap_args_with_skills_root(
     runtime: &[Mount],
     checkout: &Path,
     workspace_copy: &Path,
