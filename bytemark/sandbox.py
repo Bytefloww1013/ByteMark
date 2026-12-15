@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -473,6 +474,7 @@ def run_probe(wrapper: str, workspace: str, host_env: Mapping[str, str], run: Ru
 
 
 RG_PACKAGE = "ripgrep"
+RIPGREP_INSTALL_TIMEOUT_SECONDS = 300
 
 
 def _quiet_run(run: Runner, cmd: Sequence[str], timeout: int = APT_TIMEOUT_SECONDS) -> bool:
@@ -488,13 +490,6 @@ def _quiet_run(run: Runner, cmd: Sequence[str], timeout: int = APT_TIMEOUT_SECON
     except (OSError, subprocess.TimeoutExpired):
         return False  # quiet-ok: provisioning is best effort; the probe decides
     return res.returncode == 0
-
-
-def _find_executable(name: str, env: Mapping[str, str]) -> str | None:
-    found = shutil.which(name, path=common.env_str(env, "PATH"))
-    if not found or not os.path.isabs(found):
-        return None
-    return os.path.abspath(found)
 
 
 def _sandbox_mount_roots(env: Mapping[str, str]) -> list[tuple[str, str]]:
@@ -530,29 +525,39 @@ def _effective_uid(euid: int | None = None) -> int:
 
 
 def _apt_command(env: Mapping[str, str], run: Runner, euid: int | None = None) -> list[str] | None:
-    apt_get = _find_executable("apt-get", env)
-    if apt_get is None:
-        return None
     if _effective_uid(euid) == 0:
-        return [apt_get]
-    sudo = _find_executable("sudo", env)
-    if sudo is None:
+        return ["apt-get"]
+    if not can_provision(env, run):
         return None
-    if not _quiet_run(run, [sudo, "-n", "true"], timeout=30):
-        return None
-    return [sudo, "-n", apt_get]
+    return ["sudo", "-n", "apt-get"]
 
 
 def install_ripgrep(env: Mapping[str, str], run: Runner = subprocess.run, euid: int | None = None) -> bool:
-    """Install ripgrep with apt-get through the same timeout and clean environment as bubblewrap."""
+    """Install ripgrep with apt-get within one deadline shared by its apt calls."""
+    deadline = time.monotonic() + RIPGREP_INSTALL_TIMEOUT_SECONDS
     prefix = _apt_command(env, run, euid)
     if prefix is None:
         return False
     install = [*prefix, "install", "-y", "-q", "--no-install-recommends", RG_PACKAGE]
-    if _quiet_run(run, install):
+
+    def remaining() -> int | None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        return max(1, int(left))
+
+    timeout = remaining()
+    if timeout is None:
+        return False
+    if _quiet_run(run, install, timeout=timeout):
         return True
-    _quiet_run(run, [*prefix, "update", "-q"])
-    return _quiet_run(run, install)
+    timeout = remaining()
+    if timeout is not None:
+        _quiet_run(run, [*prefix, "update", "-q"], timeout=timeout)
+    timeout = remaining()
+    if timeout is None:
+        return False
+    return _quiet_run(run, install, timeout=timeout)
 
 
 def ensure_ripgrep(env: Mapping[str, str], *, run: Runner = subprocess.run, euid: int | None = None) -> str | None:
@@ -564,22 +569,38 @@ def ensure_ripgrep(env: Mapping[str, str], *, run: Runner = subprocess.run, euid
     return visible_rg_path(env)
 
 
+def _usable_rg_outside_checkout(env: Mapping[str, str]) -> str | None:
+    """Return the first absolute rg on PATH outside GITHUB_WORKSPACE, or None."""
+    found = shutil.which("rg", path=common.env_str(env, "PATH"))
+    if not found or not os.path.isabs(found):
+        return None
+    workspace = common.env_str(env, "GITHUB_WORKSPACE")
+    if workspace and _is_within(_real(found), _real(workspace)):
+        return None
+    return os.path.abspath(found)
+
+
 def main_ensure_rg(
     env: Mapping[str, str] | None = None,
     *,
     run: Runner = subprocess.run,
     euid: int | None = None,
 ) -> int:
-    """CLI entry point for `ensure-rg`: install ripgrep and fail clearly when it is still unavailable."""
+    """CLI entry point for `ensure-rg`: make rg visible to the sandbox or report what is missing."""
     source = os.environ if env is None else env
     path = ensure_ripgrep(source, run=run, euid=euid)
     if path is None:
+        usable = _usable_rg_outside_checkout(source)
+        if usable is not None:
+            common.warn(
+                f"Found rg at {usable}, but the sandboxed shell cannot see rg: it is outside the directories "
+                "the shell sandbox mounts. The harness grep tool still uses it."
+            )
+            return 0
         found = shutil.which("rg", path=common.env_str(source, "PATH"))
         hint = ""
         if found:
-            hint = (
-                f" Found rg at {found}, but it is outside the directories the shell sandbox mounts."
-            )
+            hint = f" Found rg at {found}, but it is not an absolute path outside the checkout."
         common.error(
             "ripgrep (rg) is required for engine: harness and could not be installed automatically. "
             "Install ripgrep on the runner or use a GitHub-hosted Ubuntu runner." + hint

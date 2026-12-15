@@ -86,17 +86,30 @@ const NO_REPO_CODE_FLAGS: &[&str] = &["--no-textconv", "--no-ext-diff", "--no-sh
 /// A failure of the git service. The message is the service's own, never git's output, so it
 /// cannot quote repository text.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GitError(String);
+pub struct GitError {
+    message: String,
+    timed_out: bool,
+}
 
 impl GitError {
     fn new(message: impl Into<String>) -> Self {
-        GitError(message.into())
+        GitError {
+            message: message.into(),
+            timed_out: false,
+        }
+    }
+
+    fn timed_out(message: impl Into<String>) -> Self {
+        GitError {
+            message: message.into(),
+            timed_out: true,
+        }
     }
 }
 
 impl fmt::Display for GitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -310,7 +323,7 @@ impl Git {
         for chunk in unique_paths.chunks(LS_TREE_CHUNK) {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                return Err(GitError::new(
+                return Err(GitError::timed_out(
                     "git timed out listing the files in the commit",
                 ));
             }
@@ -330,7 +343,14 @@ impl Git {
                 command.arg(path);
             }
             let (listing, truncated) = run_bounded_timed(command, LIST_OUTPUT_CAP, remaining)
-                .map_err(|_| GitError::new("git cannot list the files in the commit"))?;
+                .map_err(|err| match err {
+                    TimedRunError::TimedOut => {
+                        GitError::timed_out("git timed out listing the files in the commit")
+                    }
+                    TimedRunError::Failed => {
+                        GitError::new("git cannot list the files in the commit")
+                    }
+                })?;
             if truncated {
                 return Err(GitError::new("git tree listing exceeded size limit"));
             }
@@ -388,7 +408,7 @@ impl Git {
         }
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(GitError::new(
+            return Err(GitError::timed_out(
                 "git timed out reading the files in the commit",
             ));
         }
@@ -450,7 +470,7 @@ impl Git {
         let _ = writer.join();
         let parsed = reader.join();
         if timed_out {
-            return Err(GitError::new(
+            return Err(GitError::timed_out(
                 "git timed out reading the files in the commit",
             ));
         }
@@ -509,7 +529,12 @@ impl Git {
             LIST_OUTPUT_CAP,
             timeout,
         )
-        .map_err(|_| GitError::new("git cannot list the tree in the commit"))?;
+        .map_err(|err| match err {
+            TimedRunError::TimedOut => {
+                GitError::timed_out("git timed out listing the tree in the commit")
+            }
+            TimedRunError::Failed => GitError::new("git cannot list the tree in the commit"),
+        })?;
         parse_listing(&listing, truncated, prefix)
     }
 
@@ -1184,7 +1209,15 @@ fn map_read_error(error: ReadError) -> RepoReadError {
     match error {
         ReadError::TooLarge { cap } => RepoReadError::TooLarge { cap },
         ReadError::NotAFile(what) => RepoReadError::NotAFile(what.to_string()),
-        ReadError::Git(err) => RepoReadError::Git(err.to_string()),
+        ReadError::Git(err) => map_git_error(err),
+    }
+}
+
+fn map_git_error(err: GitError) -> RepoReadError {
+    if err.timed_out {
+        RepoReadError::TimedOut
+    } else {
+        RepoReadError::Git(err.to_string())
     }
 }
 
@@ -1234,7 +1267,7 @@ impl RepoFiles for HeadTreeHandle {
         self.repo
             .git
             .list_tree_with_timeout(&self.repo.head, prefix, timeout)
-            .map_err(|e| RepoReadError::Git(e.to_string()))
+            .map_err(map_git_error)
     }
 
     fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
@@ -1258,7 +1291,7 @@ impl RepoFiles for HeadTreeHandle {
             .repo
             .git
             .read_files_batch(&self.repo.head, paths, cap, timeout)
-            .map_err(|e| RepoReadError::Git(e.to_string()))?;
+            .map_err(map_git_error)?;
         Ok(results
             .into_iter()
             .map(|result| match result {
@@ -1817,23 +1850,28 @@ fn kill_child_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+enum TimedRunError {
+    TimedOut,
+    Failed,
+}
+
 /// Runs `command` with a timeout, reading up to `cap` bytes of standard output. Output beyond
 /// `cap` kills the command and returns the bytes read so far with `truncated = true`.
 fn run_bounded_timed(
     mut command: Command,
     cap: usize,
     timeout: Duration,
-) -> Result<(Vec<u8>, bool), ()> {
+) -> Result<(Vec<u8>, bool), TimedRunError> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     configure_process_group(&mut command);
-    let mut child = command.spawn().map_err(|_| ())?;
+    let mut child = command.spawn().map_err(|_| TimedRunError::Failed)?;
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(());
+        return Err(TimedRunError::Failed);
     };
     let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
     let hit_cap = Arc::new(AtomicBool::new(false));
@@ -1896,11 +1934,11 @@ fn run_bounded_timed(
         return Ok((out, true));
     }
     if timed_out {
-        return Err(());
+        return Err(TimedRunError::TimedOut);
     }
     match exit_status {
         Some(status) if status.success() => Ok((bytes, false)),
-        _ => Err(()),
+        _ => Err(TimedRunError::Failed),
     }
 }
 

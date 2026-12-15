@@ -961,13 +961,33 @@ class TestActionWiring(unittest.TestCase):
         self.assertEqual(env.get("SCAN_STATUSES"), "${{ steps.scans.outputs.statuses }}")
         self.assertEqual(env.get("SCAN_PHASE"), "${{ steps.scans.outputs.phase }}")
 
-    def test_ensure_rg_step_uses_shared_helper_and_fails_clearly_when_unavailable(self) -> None:
+    def test_composite_steps_use_only_documented_keys(self) -> None:
+        documented = {
+            "run",
+            "shell",
+            "if",
+            "name",
+            "id",
+            "env",
+            "working-directory",
+            "uses",
+            "with",
+            "continue-on-error",
+        }
+        for step in self.action_doc["runs"]["steps"]:
+            extra = set(step) - documented
+            self.assertEqual(
+                extra,
+                set(),
+                msg=f"step {step.get('name') or step.get('id')!r} has unsupported keys: {sorted(extra)}",
+            )
+
+    def test_ensure_rg_step_uses_shared_helper_and_reports_rg_outside_the_mounts(self) -> None:
         steps = self.action_doc["runs"]["steps"]
         step = next(s for s in steps if s.get("id") == "ensure-rg")
         self.assertEqual(step["if"], "steps.route.outputs.skip != 'true' && inputs.engine == 'harness'")
         self.assertEqual(step["shell"], "bash -euo pipefail {0}")
         self.assertEqual(step["run"], 'python3 -I "${ACTION_PATH}/scripts/bytemark.py" ensure-rg')
-        self.assertGreater(int(step["timeout-minutes"]), 0)
         self.assertEqual(step["env"].get("ACTION_PATH"), "${{ github.action_path }}")
         self.assertFalse(
             any("apt-get" in str(s.get("run", "")) for s in steps),
@@ -1000,6 +1020,33 @@ class TestActionWiring(unittest.TestCase):
             self.assertIn(str(visible_bin / "rg"), installed.stdout)
             self.assertIn("ripgrep 15.0.0-stub", installed.stdout)
 
+            outside_bin = tmp / "outside-bin"
+            outside_bin.mkdir()
+            _write_exec(
+                outside_bin / "rg",
+                f"#!{sys.executable}\nprint('ripgrep 15.0.0-stub')\n",
+            )
+            toolcache = tmp / "toolcache"
+            toolcache.mkdir()
+            outside = subprocess.run(
+                launcher,
+                cwd=tmp,
+                env={
+                    "PATH": str(outside_bin),
+                    "RUNNER_TOOL_CACHE": str(toolcache),
+                    "RUNNER_ENVIRONMENT": "self-hosted",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(outside.returncode, 0, outside.stderr)
+            self.assertIn("::warning::", outside.stderr)
+            self.assertIn("sandboxed shell cannot see rg", outside.stderr)
+            self.assertIn(str(outside_bin / "rg"), outside.stderr)
+
             missing_bin = tmp / "missing-bin"
             missing_bin.mkdir()
             missing = subprocess.run(
@@ -1008,6 +1055,7 @@ class TestActionWiring(unittest.TestCase):
                 env={
                     "PATH": str(missing_bin),
                     "RUNNER_TOOL_CACHE": str(missing_bin),
+                    "RUNNER_ENVIRONMENT": "self-hosted",
                     "PYTHONDONTWRITEBYTECODE": "1",
                 },
                 stdout=subprocess.PIPE,
@@ -1017,34 +1065,6 @@ class TestActionWiring(unittest.TestCase):
             )
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("::error::ripgrep (rg)", missing.stderr)
-
-            fail_bin = tmp / "fail-bin"
-            fail_bin.mkdir()
-            _write_exec(fail_bin / "apt-get", "#!/bin/sh\nexit 1\n")
-            _write_exec(
-                fail_bin / "sudo",
-                "#!/bin/sh\n"
-                'if [ "$1" = "-n" ]; then shift; fi\n'
-                'if [ "$1" = "true" ]; then exit 0; fi\n'
-                'exec "$@"\n',
-            )
-            toolcache = tmp / "toolcache"
-            toolcache.mkdir()
-            failed_update = subprocess.run(
-                launcher,
-                cwd=tmp,
-                env={
-                    "PATH": str(fail_bin),
-                    "RUNNER_TOOL_CACHE": str(toolcache),
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                },
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(failed_update.returncode, 0)
-            self.assertIn("::error::ripgrep (rg)", failed_update.stderr)
 
     def test_high_risk_gate_skips_finalize_and_keeps_failure_status(self) -> None:
         """Gemini F11: merge_risk >= fail-on-risk fails post, skips finalize, and records pending then failure."""

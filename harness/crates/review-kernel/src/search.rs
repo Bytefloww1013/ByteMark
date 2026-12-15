@@ -10,7 +10,8 @@
 //!   oversized blobs are skipped), scoped to the request's `path` prefix, never reading the work
 //!   tree. It reads the selected files in bounded chunks, keeps the files already written when a
 //!   time or byte limit stops the build, and bounds snapshots at 512 MiB each and 512 MiB across
-//!   the cached scopes (at most four). Empty and failed snapshots are not cached;
+//!   the cached scopes (at most four). Eviction removes scoped snapshots before the
+//!   whole-repository snapshot. Empty and failed snapshots are not cached;
 //! - runs `rg` with fixed read-only flags (`--no-config`, `--no-follow`, `--no-pre`,
 //!   `--no-search-zip`, no raw flags, always `--` before pattern and path), a clean environment
 //!   with no secrets, and a bounded timeout;
@@ -168,7 +169,7 @@ impl HeadSearch {
             && built.stored_bytes <= self.max_cached_bytes
         {
             while guard.len() >= self.max_scopes {
-                let Some(evict) = guard.keys().next().cloned() else {
+                let Some(evict) = guard.keys().next_back().cloned() else {
                     break;
                 };
                 guard.remove(&evict);
@@ -177,7 +178,7 @@ impl HeadSearch {
             while !guard.is_empty()
                 && cached_bytes.saturating_add(built.stored_bytes) > self.max_cached_bytes
             {
-                let Some(evict) = guard.keys().next().cloned() else {
+                let Some(evict) = guard.keys().next_back().cloned() else {
                     break;
                 };
                 if let Some(removed) = guard.remove(&evict) {
@@ -438,7 +439,7 @@ fn format_byte_limit(bytes: u64) -> String {
 }
 
 fn is_timeout_error(err: &RepoReadError) -> bool {
-    matches!(err, RepoReadError::Git(reason) if reason.contains("timed out"))
+    matches!(err, RepoReadError::TimedOut)
 }
 
 struct SnapshotBuilder<'a> {

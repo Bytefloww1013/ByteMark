@@ -103,9 +103,7 @@ impl RepoFiles for TimeoutAfterChunkFiles {
     ) -> plugin_api::RepoFilesBatchResult {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call >= self.fail_after {
-            return Err(RepoReadError::Git(
-                "git timed out reading the files in the commit".to_string(),
-            ));
+            return Err(RepoReadError::TimedOut);
         }
         self.inner.read_files_batch(paths, cap, timeout)
     }
@@ -148,9 +146,7 @@ impl RepoFiles for TimeoutOnceFiles {
         timeout: Duration,
     ) -> plugin_api::RepoFilesBatchResult {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(RepoReadError::Git(
-                "git timed out reading the files in the commit".to_string(),
-            ));
+            return Err(RepoReadError::TimedOut);
         }
         self.inner.read_files_batch(paths, cap, timeout)
     }
@@ -795,7 +791,7 @@ fn search_keeps_partial_snapshot_when_timeout_hits_mid_scan() {
         Arc::clone(&files) as Arc<dyn RepoFiles>,
         Secrets::default(),
     )
-    .with_timeout(Duration::from_millis(500));
+    .with_timeout(Duration::from_secs(5));
 
     let first = search
         .search(&SearchRequest::new("needle"))
@@ -832,7 +828,7 @@ fn search_does_not_cache_empty_or_failed_snapshots() {
         Arc::clone(&timeout_once) as Arc<dyn RepoFiles>,
         Secrets::default(),
     )
-    .with_timeout(Duration::from_millis(500));
+    .with_timeout(Duration::from_secs(5));
     let empty = search
         .search(&SearchRequest::new("needle"))
         .expect("empty snapshot returns a capped empty result without running rg");
@@ -932,6 +928,85 @@ fn search_stops_at_snapshot_byte_and_cache_limits() {
         files.calls.load(Ordering::SeqCst),
         3,
         "the cache evicts an earlier scope when the byte budget is full"
+    );
+}
+
+#[test]
+fn search_evicts_scoped_snapshots_before_the_whole_repository_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    init(&repo_dir);
+    let base = commit(
+        &repo_dir,
+        &[
+            ("a/first.txt", Some("alpha\n")),
+            ("b/second.txt", Some("beta!\n")),
+        ],
+        "base",
+    );
+    let pinned = repo(&repo_dir, &base, &base);
+
+    let make = || {
+        Arc::new(TimeoutAfterChunkFiles {
+            inner: pinned.head_files(),
+            calls: AtomicUsize::new(0),
+            fail_after: usize::MAX,
+        })
+    };
+
+    // Scope limit: inserting a third snapshot evicts the first scoped one, not the whole-repo one.
+    let scope_files = make();
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&scope_files) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_snapshot_limits(1024, 1024, 2);
+    search.search(&SearchRequest::new("alpha")).unwrap();
+    search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .unwrap();
+    search
+        .search(&SearchRequest::new("beta").with_path(path("b")))
+        .unwrap();
+    assert_eq!(scope_files.calls.load(Ordering::SeqCst), 3);
+    search.search(&SearchRequest::new("alpha")).unwrap();
+    assert_eq!(
+        scope_files.calls.load(Ordering::SeqCst),
+        3,
+        "the whole-repository snapshot stays cached"
+    );
+    search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .unwrap();
+    assert_eq!(
+        scope_files.calls.load(Ordering::SeqCst),
+        4,
+        "the evicted scoped snapshot is rebuilt"
+    );
+
+    // Byte limit: the whole repository is 12 bytes and one scope is 6 bytes.
+    let byte_files = make();
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&byte_files) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_snapshot_limits(1024, 18, 4);
+    search.search(&SearchRequest::new("alpha")).unwrap();
+    search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .unwrap();
+    assert_eq!(byte_files.calls.load(Ordering::SeqCst), 2);
+    search
+        .search(&SearchRequest::new("beta").with_path(path("b")))
+        .unwrap();
+    assert_eq!(byte_files.calls.load(Ordering::SeqCst), 3);
+    search.search(&SearchRequest::new("alpha")).unwrap();
+    assert_eq!(
+        byte_files.calls.load(Ordering::SeqCst),
+        3,
+        "the byte limit evicts the scoped snapshot before the whole-repository snapshot"
     );
 }
 

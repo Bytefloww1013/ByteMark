@@ -72,6 +72,7 @@ jobs:
 
   probe-rg:
     # Issue #133: record whether rg is in the runner image, on PATH, or inside the Rust harness sandbox.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -79,11 +80,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+
+      - name: Select the harness checks
+        id: selector
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 .github/scripts/harness_select.py
 
       - name: Build bytemark-review for the Rust sandbox probe
+        if: steps.selector.outputs.run == 'true'
         run: cargo build --manifest-path harness/Cargo.toml -p bytemark-review --features test-provider --locked
 
       - name: Probe rg outside and inside the Rust harness sandbox
+        if: steps.selector.outputs.run == 'true'
         env:
           PROBE_OS: ${{ matrix.os }}
         run: python3 .github/scripts/probe_rg.py harness/target/debug/bytemark-review
@@ -156,12 +167,7 @@ jobs:
 
       - name: Ensure ripgrep (rg) is available for the grep tool
         if: steps.selector.outputs.run == 'true'
-        run: |
-          if ! command -v rg >/dev/null 2>&1; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q --no-install-recommends ripgrep
-          fi
-          rg --version
+        run: python3 scripts/bytemark.py ensure-rg
 
       - name: Provision the shell sandbox as prepare does (FF-0003-10)
         if: steps.selector.outputs.run == 'true'

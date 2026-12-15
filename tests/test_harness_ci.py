@@ -140,11 +140,14 @@ class SelectorTests(unittest.TestCase):
     def assert_steps_follow(self, outputs: dict[str, dict[str, str]], expected: bool) -> None:
         if yaml is None:
             return
-        steps = load_workflow()["jobs"]["harness"]["steps"]
-        later = steps[2:]
-        self.assertTrue(later)
-        for step in later:
-            self.assertEqual(evaluate(step["if"], outputs), expected, step.get("name"))
+        workflow = load_workflow()
+        for job_name in ("harness", "probe-rg"):
+            later = workflow["jobs"][job_name]["steps"][2:]
+            self.assertTrue(later, job_name)
+            for step in later:
+                self.assertEqual(
+                    evaluate(step["if"], outputs), expected, f"{job_name}: {step.get('name')}"
+                )
 
     def pull_request(self, changes: list[dict[str, str | None]], name: str = "pr") -> tuple[Path, str, str]:
         head = self.repo.branch(self.repo.base, f"{name}-head", changes)
@@ -350,9 +353,18 @@ class WorkflowValueTests(unittest.TestCase):
     def test_probe_rg_job_runs_the_rust_sandbox_probe_on_both_runner_images(self) -> None:
         job = self.workflow["jobs"].get("probe-rg")
         self.assertIsNotNone(job)
+        self.assertEqual(job["timeout-minutes"], 20)
         self.assertEqual(job["strategy"]["matrix"]["os"], ["ubuntu-latest", "ubuntu-24.04"])
         self.assertEqual(job["runs-on"], "${{ matrix.os }}")
-        runs = [str(step.get("run", "")) for step in job["steps"]]
+        checkout, selector, later = job["steps"][0], job["steps"][1], job["steps"][2:]
+        self.assertEqual(checkout["with"], {"fetch-depth": 2})
+        self.assertEqual(selector.get("id"), "selector")
+        self.assertEqual(selector.get("run"), SELECTOR_RUN)
+        self.assertEqual(selector.get("env"), SELECTOR_ENV)
+        self.assertTrue(later)
+        for step in later:
+            self.assertEqual(step.get("if"), RUN_IF, step.get("name"))
+        runs = [str(step.get("run", "")) for step in later]
         self.assertTrue(
             any("cargo build" in run and "test-provider" in run for run in runs), runs
         )
@@ -363,6 +375,13 @@ class WorkflowValueTests(unittest.TestCase):
             ),
             runs,
         )
+
+    def test_harness_job_ensures_rg_with_the_shared_command(self) -> None:
+        job = self.workflow["jobs"]["harness"]
+        ensure_steps = [step for step in job["steps"] if "ensure-rg" in str(step.get("run", ""))]
+        self.assertEqual(len(ensure_steps), 1, ensure_steps)
+        self.assertEqual(ensure_steps[0]["run"], "python3 scripts/bytemark.py ensure-rg")
+        self.assertFalse(any("apt-get" in str(step.get("run", "")) for step in job["steps"]))
 
     def test_probe_rg_script_uses_the_harness_binary_and_fails_when_rg_is_missing_inside(self) -> None:
         script = ROOT / ".github" / "scripts" / "probe_rg.py"
@@ -381,6 +400,9 @@ class WorkflowValueTests(unittest.TestCase):
                 f"#!{sys.executable}\n"
                 "import json, os, pathlib, sys\n"
                 "args = sys.argv[1:]\n"
+                "err = os.environ.get('PROBE_STUB_STDERR')\n"
+                "if err:\n"
+                "    sys.stderr.write(err)\n"
                 "log = os.environ.get('PROBE_STUB_LOG')\n"
                 "if log:\n"
                 "    pathlib.Path(log).write_text(json.dumps(args), encoding='utf-8')\n"
@@ -422,15 +444,22 @@ class WorkflowValueTests(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
             self.assertIn("outside bwrap: command -v rg ->", ok.stdout)
+            self.assertIn("inside bwrap before ensure-rg: command -v rg -> /usr/bin/rg", ok.stdout)
             self.assertIn("inside bwrap: command -v rg -> /usr/bin/rg", ok.stdout)
+            self.assertIn("inside bwrap before ensure-rg: command -v rg -> /usr/bin/rg", summary.read_text(encoding="utf-8"))
             self.assertIn("inside bwrap: command -v rg -> /usr/bin/rg", summary.read_text(encoding="utf-8"))
             self.assertIn("--provider", json.loads(log.read_text(encoding="utf-8")))
 
             summary.unlink()
+            long_stderr = "EARLY_MARKER" + "s" * 300 + "TAIL_MARKER"
             missing = subprocess.run(
                 [sys.executable, str(script), str(fake_binary)],
                 cwd=tmp,
-                env={**env, "PROBE_STUB_INSIDE": "command -v rg -> not found"},
+                env={
+                    **env,
+                    "PROBE_STUB_INSIDE": "command -v rg -> not found",
+                    "PROBE_STUB_STDERR": long_stderr,
+                },
                 capture_output=True,
                 text=True,
                 check=False,
@@ -439,6 +468,8 @@ class WorkflowValueTests(unittest.TestCase):
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("::error::", missing.stderr)
             self.assertIn("not visible inside the harness shell sandbox", missing.stderr)
+            self.assertIn("TAIL_MARKER", missing.stderr)
+            self.assertNotIn("EARLY_MARKER", missing.stderr)
             self.assertIn("not visible inside the harness shell sandbox", summary.read_text(encoding="utf-8"))
 
             summary.unlink()
@@ -449,6 +480,7 @@ class WorkflowValueTests(unittest.TestCase):
                     **env,
                     "PROBE_STUB_STATUS": "error",
                     "PROBE_STUB_INSIDE": "the shell sandbox is not available for this review",
+                    "PROBE_STUB_STDERR": "UNAVAILABLE_TAIL",
                 },
                 capture_output=True,
                 text=True,
@@ -458,6 +490,7 @@ class WorkflowValueTests(unittest.TestCase):
             self.assertNotEqual(unavailable.returncode, 0)
             self.assertIn("::error::", unavailable.stderr)
             self.assertIn("shell tool failed inside the sandbox", unavailable.stderr)
+            self.assertIn("UNAVAILABLE_TAIL", unavailable.stderr)
 
     def test_verify_runs_the_layout_check_without_a_path_filter(self) -> None:
         verify = self.workflow["jobs"]["verify"]

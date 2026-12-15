@@ -3,10 +3,11 @@
 
 Usage: python3 .github/scripts/probe_rg.py <path-to-bytemark-review>
 
-The script prints the host PATH and the rg location it finds before provisioning. It then runs
-the Action's `ensure-rg` path under `engine: harness`, runs `command -v rg` through the
-`bytemark-review` binary's shell tool, and records the result in the job log and step summary.
-It exits 1 when the Rust sandbox cannot run the command or when rg is missing inside it.
+The script prints the host PATH and the rg location it finds before provisioning. It then
+checks `command -v rg` through the `bytemark-review` binary's shell tool, runs the Action's
+`ensure-rg` path under `engine: harness`, and checks `command -v rg` inside the shell tool
+again. It records each result in the job log and step summary. It exits 1 when the Rust
+sandbox cannot run the command or when rg is missing inside it.
 """
 
 from __future__ import annotations
@@ -109,7 +110,8 @@ def _version_line(rg: str, env: dict[str, str]) -> str:
 
 def _run_inside_probe(
     binary: Path, root: Path, repo: Path, head: str, env: dict[str, str]
-) -> tuple[dict[str, str] | None, int, str]:
+) -> tuple[dict[str, str] | None, int, str, str]:
+    root.mkdir(parents=True, exist_ok=True)
     script_path = root / "script.json"
     script = {
         "turns": [
@@ -160,12 +162,18 @@ def _run_inside_probe(
             timeout=180,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, 1, f"cannot run the harness binary: {exc}"
+        return None, 1, f"cannot run the harness binary: {exc}", ""
+    stderr_tail = result.stderr[-300:] if result.stderr else ""
     if result.returncode != 0:
         detail = common.format_stderr_detail(result.stderr)
-        return None, result.returncode, f"bytemark-review exited with {result.returncode}{detail}"
+        return (
+            None,
+            result.returncode,
+            f"bytemark-review exited with {result.returncode}{detail}",
+            stderr_tail,
+        )
     if not events_path.is_file():
-        return None, 1, "bytemark-review wrote no event log"
+        return None, 1, "bytemark-review wrote no event log", stderr_tail
     for raw in events_path.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
@@ -174,18 +182,26 @@ def _run_inside_probe(
         except json.JSONDecodeError:
             continue
         if event.get("event") == "tool_result" and event.get("call") == "probe-rg":
-            return event, 0, ""
-    return None, 1, "the harness shell tool returned no result"
+            return event, 0, "", stderr_tail
+    return None, 1, "the harness shell tool returned no result", stderr_tail
+
+
+def _inside_lines(event: dict[str, str]) -> list[str]:
+    output = str(event.get("result", ""))
+    return [line.strip() for line in output.splitlines() if line.strip()]
 
 
 def probe(binary: Path, env: dict[str, str]) -> int:
     lines: list[str] = []
+    binary_stderr = ""
 
     def emit(line: str) -> None:
         lines.append(line)
         print(line, flush=True)
 
     def fail(message: str) -> int:
+        if binary_stderr:
+            message = f"{message} (stderr tail: {binary_stderr})"
         line = f"::error::{common.escape_annotation(message)}"
         lines.append(line)
         print(line, file=sys.stderr, flush=True)
@@ -206,26 +222,45 @@ def probe(binary: Path, env: dict[str, str]) -> int:
     provisioned = sandbox.provision(env)
     emit(f"bwrap provisioned: {provisioned}")
 
-    rg_path = sandbox.ensure_ripgrep(env)
-    if rg_path is None:
-        return fail(RG_ERROR)
-    emit(f"outside bwrap after ensure-rg: command -v rg -> {rg_path}")
-    emit(f"outside bwrap after ensure-rg: rg --version -> {_version_line(rg_path, env) or 'unavailable'}")
-
     with tempfile.TemporaryDirectory(prefix="bytemark-rg-probe-") as td:
         root = Path(td)
         try:
             repo, head = _make_repo(root, env)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             return fail(f"cannot create the probe repository: {exc}")
-        event, code, detail = _run_inside_probe(binary, root, repo, head, env)
+
+        event, code, detail, binary_stderr = _run_inside_probe(binary, root / "before", repo, head, env)
+        if event is None:
+            emit(f"inside bwrap before ensure-rg: probe failed: {detail or f'exit {code}'}")
+        elif event.get("status") != "ok":
+            output = str(event.get("result", ""))
+            emit(f"inside bwrap before ensure-rg: shell tool failed: {output[:300]}")
+        else:
+            before_lines = _inside_lines(event)
+            if before_lines and before_lines[0].startswith("/"):
+                emit(f"inside bwrap before ensure-rg: command -v rg -> {before_lines[0]}")
+                if len(before_lines) > 1:
+                    emit(f"inside bwrap before ensure-rg: rg --version -> {before_lines[1]}")
+            elif before_lines:
+                for line in before_lines:
+                    emit(f"inside bwrap before ensure-rg: {line}")
+            else:
+                emit("inside bwrap before ensure-rg: no output")
+
+        rg_path = sandbox.ensure_ripgrep(env)
+        if rg_path is None:
+            return fail(RG_ERROR)
+        emit(f"outside bwrap after ensure-rg: command -v rg -> {rg_path}")
+        emit(f"outside bwrap after ensure-rg: rg --version -> {_version_line(rg_path, env) or 'unavailable'}")
+
+        event, code, detail, binary_stderr = _run_inside_probe(binary, root / "after", repo, head, env)
         if event is None:
             return fail(detail or f"the Rust sandbox probe failed with exit {code}")
         status = event.get("status")
         output = str(event.get("result", ""))
         if status != "ok":
             return fail(f"the harness shell tool failed inside the sandbox: {output[:300]}")
-        raw_lines = [line.strip() for line in output.splitlines() if line.strip()]
+        raw_lines = _inside_lines(event)
         rg_inside = raw_lines[0] if raw_lines else ""
         if not rg_inside or not rg_inside.startswith("/"):
             for line in raw_lines:
