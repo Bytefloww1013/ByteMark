@@ -908,3 +908,59 @@ fn grep_blocks_symlink_escapes_and_path_traversal() {
         "src/a.txt:1: inside needle"
     );
 }
+
+#[test]
+fn grep_finds_a_match_past_five_hundred_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    init(&repo_dir);
+    let mut files: Vec<(String, String)> = (0..505)
+        .map(|index| {
+            (
+                format!("src/file{index:04}.txt"),
+                "nothing here\n".to_string(),
+            )
+        })
+        .collect();
+    files.push((
+        "z/target.txt".to_string(),
+        "needle past five hundred files\n".to_string(),
+    ));
+    let entries: Vec<(&str, Option<&str>)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), Some(text.as_str())))
+        .collect();
+    let sha = commit(&repo_dir, &entries, "many files");
+
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {"id": "c-grep", "tool": "grep", "arguments": r#"{"pattern":"needle"}"#}
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run = run_script(
+        &root,
+        "past-500",
+        RepoRef {
+            dir: &repo_dir,
+            base: &sha,
+            head: &sha,
+        },
+        &script,
+        None,
+        None,
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let results = run.tool_results();
+    let grep = by_call(&results, "c-grep");
+    assert_eq!(grep["status"], "ok", "{grep}");
+    assert_eq!(
+        grep["result"].as_str().unwrap(),
+        "z/target.txt:1: needle past five hundred files"
+    );
+}

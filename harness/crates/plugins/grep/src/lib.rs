@@ -158,11 +158,11 @@ fn format_result(result: SearchResult, max_matches: usize, max_output_bytes: usi
     }
     if let Some(reason) = &result.scan_capped {
         notes.push(format!(
-            "search stopped at the {reason} after {} files",
+            "partial search: stopped at the {reason} after {} files. Narrow `path` to search the rest",
             result.files_scanned
         ));
     }
-    if result.timed_out {
+    if result.timed_out && result.scan_capped.as_deref() != Some("time limit") {
         notes.push(format!(
             "search stopped at the time limit after {} files",
             result.files_scanned
@@ -190,7 +190,11 @@ fn format_result(result: SearchResult, max_matches: usize, max_output_bytes: usi
     }
 
     if result.matches.is_empty() {
-        let mut out = "no matches found".to_string();
+        let mut out = if result.scan_capped.is_some() {
+            "no matches in the files searched".to_string()
+        } else {
+            "no matches found".to_string()
+        };
         if !notes.is_empty() {
             out.push_str(&format!("\n[{}]", notes.join("; ")));
         }
@@ -408,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_failing_and_missing_file_reads_and_counts_them_against_file_cap() {
+    fn reports_failing_and_missing_file_reads_and_time_limit_notes() {
         // 1. All-candidate snapshot failure returns an error instead of silent "no matches".
         let only_failing = run(
             &mock_ctx(FakeSearch::err(SearchError::Failed(
@@ -459,22 +463,49 @@ mod tests {
         );
         assert!(partial.text.contains("src/missing.rs"), "{}", partial.text);
 
-        // 3. A scan cap note reports the searched file count.
+        // 3. A capped search reports that the result is partial and names the searched file count once.
         let capped_fail = run(
             &mock_ctx(FakeSearch::ok(
                 SearchResult::new(vec![])
-                    .with_files_scanned(500)
-                    .with_scan_capped(Some("file scan cap".to_string())),
+                    .with_files_scanned(700)
+                    .with_scan_capped(Some("time limit".to_string()))
+                    .with_timed_out(true),
             )),
             r#"{"pattern":"alpha"}"#,
         );
         assert_eq!(capped_fail.status, ToolStatus::Ok, "{}", capped_fail.text);
+        assert_eq!(
+            capped_fail
+                .text
+                .matches(
+                    "partial search: stopped at the time limit after 700 files. Narrow `path` to search the rest"
+                )
+                .count(),
+            1,
+            "{}",
+            capped_fail.text
+        );
         assert!(
             capped_fail
                 .text
-                .contains("search stopped at the file scan cap after 500 files"),
+                .starts_with("no matches in the files searched\n"),
             "{}",
             capped_fail.text
+        );
+
+        let capped_match = run(
+            &mock_ctx(FakeSearch::ok(
+                SearchResult::new(vec![SearchMatch::new("src/ok.rs", 1, "fn alpha() {}")])
+                    .with_files_scanned(536)
+                    .with_scan_capped(Some("512 MiB snapshot limit".to_string())),
+            )),
+            r#"{"pattern":"alpha"}"#,
+        );
+        assert_eq!(capped_match.status, ToolStatus::Ok, "{}", capped_match.text);
+        assert!(
+            capped_match.text.starts_with("src/ok.rs:1: fn alpha() {}\n[partial search: stopped at the 512 MiB snapshot limit after 536 files. Narrow `path` to search the rest]"),
+            "{}",
+            capped_match.text
         );
 
         // 4. Missing rg is a structured error naming ripgrep.

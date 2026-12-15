@@ -2402,6 +2402,8 @@ pub enum RepoReadError {
     TooLarge { cap: u64 },
     /// The git service failed to read the repository.
     Git(String),
+    /// The git service reached its time limit for the read or listing.
+    TimedOut,
 }
 
 impl fmt::Display for RepoReadError {
@@ -2413,6 +2415,7 @@ impl fmt::Display for RepoReadError {
                 write!(f, "the file is larger than the {cap}-byte cap")
             }
             RepoReadError::Git(reason) => f.write_str(reason),
+            RepoReadError::TimedOut => f.write_str("the repository read timed out"),
         }
     }
 }

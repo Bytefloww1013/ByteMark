@@ -10,6 +10,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use git_fixture::{commit, git, init};
@@ -60,6 +61,140 @@ impl RepoFiles for FailingFiles {
             return Ok(None);
         }
         self.inner.read_file(path, cap)
+    }
+}
+
+struct TimeoutAfterChunkFiles {
+    inner: Arc<dyn RepoFiles>,
+    calls: AtomicUsize,
+    fail_after: usize,
+}
+
+impl RepoFiles for TimeoutAfterChunkFiles {
+    fn base_sha(&self) -> &str {
+        self.inner.base_sha()
+    }
+
+    fn head_sha(&self) -> &str {
+        self.inner.head_sha()
+    }
+
+    fn list_tree(&self, prefix: Option<&RepoPath>) -> Result<RepoListing, RepoReadError> {
+        self.inner.list_tree(prefix)
+    }
+
+    fn list_tree_with_timeout(
+        &self,
+        prefix: Option<&RepoPath>,
+        timeout: Duration,
+    ) -> Result<RepoListing, RepoReadError> {
+        self.inner.list_tree_with_timeout(prefix, timeout)
+    }
+
+    fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.inner.read_file(path, cap)
+    }
+
+    fn read_files_batch(
+        &self,
+        paths: &[RepoPath],
+        cap: u64,
+        timeout: Duration,
+    ) -> plugin_api::RepoFilesBatchResult {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call >= self.fail_after {
+            return Err(RepoReadError::TimedOut);
+        }
+        self.inner.read_files_batch(paths, cap, timeout)
+    }
+}
+
+struct TimeoutOnceFiles {
+    inner: Arc<dyn RepoFiles>,
+    calls: AtomicUsize,
+}
+
+impl RepoFiles for TimeoutOnceFiles {
+    fn base_sha(&self) -> &str {
+        self.inner.base_sha()
+    }
+
+    fn head_sha(&self) -> &str {
+        self.inner.head_sha()
+    }
+
+    fn list_tree(&self, prefix: Option<&RepoPath>) -> Result<RepoListing, RepoReadError> {
+        self.inner.list_tree(prefix)
+    }
+
+    fn list_tree_with_timeout(
+        &self,
+        prefix: Option<&RepoPath>,
+        timeout: Duration,
+    ) -> Result<RepoListing, RepoReadError> {
+        self.inner.list_tree_with_timeout(prefix, timeout)
+    }
+
+    fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.inner.read_file(path, cap)
+    }
+
+    fn read_files_batch(
+        &self,
+        paths: &[RepoPath],
+        cap: u64,
+        timeout: Duration,
+    ) -> plugin_api::RepoFilesBatchResult {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(RepoReadError::TimedOut);
+        }
+        self.inner.read_files_batch(paths, cap, timeout)
+    }
+}
+
+struct ListFailsOnceFiles {
+    inner: Arc<dyn RepoFiles>,
+    calls: AtomicUsize,
+}
+
+impl RepoFiles for ListFailsOnceFiles {
+    fn base_sha(&self) -> &str {
+        self.inner.base_sha()
+    }
+
+    fn head_sha(&self) -> &str {
+        self.inner.head_sha()
+    }
+
+    fn list_tree(&self, prefix: Option<&RepoPath>) -> Result<RepoListing, RepoReadError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(RepoReadError::Git("git cannot list the tree".to_string()));
+        }
+        self.inner.list_tree(prefix)
+    }
+
+    fn list_tree_with_timeout(
+        &self,
+        prefix: Option<&RepoPath>,
+        timeout: Duration,
+    ) -> Result<RepoListing, RepoReadError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(RepoReadError::Git("git cannot list the tree".to_string()));
+        }
+        self.inner.list_tree_with_timeout(prefix, timeout)
+    }
+
+    fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.inner.read_file(path, cap)
+    }
+
+    fn read_files_batch(
+        &self,
+        paths: &[RepoPath],
+        cap: u64,
+        timeout: Duration,
+    ) -> plugin_api::RepoFilesBatchResult {
+        self.inner.read_files_batch(paths, cap, timeout)
     }
 }
 
@@ -409,7 +544,7 @@ fn search_stdout_cap_kill_suppresses_trailing_secret_prefix() {
 }
 
 #[test]
-fn search_snapshot_caps_whole_repo_but_scopes_path_past_file_cap() {
+fn unfiltered_search_finds_matches_past_five_hundred_files() {
     let dir = tempfile::tempdir().unwrap();
     let repo_dir = dir.path().join("repo");
     init(&repo_dir);
@@ -431,11 +566,12 @@ fn search_snapshot_caps_whole_repo_but_scopes_path_past_file_cap() {
     let (_pinned, search) = search_repo(&repo_dir, &base, &head, Secrets::default());
 
     let whole = search.search(&SearchRequest::new("needle")).unwrap();
-    assert!(whole.matches.is_empty(), "{:?}", whole.matches);
-    assert_eq!(whole.files_scanned, 500);
-    assert_eq!(whole.scan_capped.as_deref(), Some("file scan cap"));
+    assert_eq!(whole.matches.len(), 1, "{:?}", whole.matches);
+    assert_eq!(whole.matches[0].path, "z/target.txt");
+    assert_eq!(whole.files_scanned, 507);
+    assert_eq!(whole.scan_capped, None);
 
-    // The requested path scope gets its own 500-file cap and finds the target past file #500.
+    // The requested path scope still finds the target.
     let scoped = search
         .search(&SearchRequest::new("needle").with_path(path("z")))
         .unwrap();
@@ -447,7 +583,7 @@ fn search_snapshot_caps_whole_repo_but_scopes_path_past_file_cap() {
 }
 
 #[test]
-fn search_snapshot_enforces_byte_and_per_file_size_caps_and_skips_binary_files() {
+fn search_scans_more_than_sixteen_mebibytes_and_skips_oversized_and_binary_files() {
     let dir = tempfile::tempdir().unwrap();
     let repo_dir = dir.path().join("repo");
     init(&repo_dir);
@@ -470,7 +606,8 @@ fn search_snapshot_enforces_byte_and_per_file_size_caps_and_skips_binary_files()
     assert_eq!(out.files_scanned, 3);
     assert_eq!(out.scan_capped, None);
 
-    // A second repository crosses the 16 MiB byte cap with 16 one-MiB files.
+    // A second repository holds more than 16 MiB of regular files; the needle past that
+    // boundary must still be found.
     let byte_dir = tempfile::tempdir().unwrap();
     let byte_repo = byte_dir.path().join("repo");
     init(&byte_repo);
@@ -479,13 +616,15 @@ fn search_snapshot_enforces_byte_and_per_file_size_caps_and_skips_binary_files()
     for index in 0..17 {
         fs::write(byte_repo.join(format!("f{index:02}.txt")), &megabyte).unwrap();
     }
+    fs::write(byte_repo.join("z.txt"), "needle past sixteen mebibytes\n").unwrap();
     let base = git(&byte_repo, &["rev-parse", "HEAD"]);
     let head = commit(&byte_repo, &[], "many bytes");
     let (_pinned, search) = search_repo(&byte_repo, &base, &head, Secrets::default());
     let out = search.search(&SearchRequest::new("needle")).unwrap();
-    assert!(out.matches.is_empty());
-    assert_eq!(out.files_scanned, 16);
-    assert_eq!(out.scan_capped.as_deref(), Some("byte scan cap"));
+    assert_eq!(out.matches.len(), 1, "{:?}", out.matches);
+    assert_eq!(out.matches[0].path, "z.txt");
+    assert_eq!(out.files_scanned, 19);
+    assert_eq!(out.scan_capped, None);
 }
 
 #[test]
@@ -551,7 +690,7 @@ fn search_reports_all_and_partial_snapshot_read_failures() {
     let out = partial.search(&SearchRequest::new("alpha")).unwrap();
     assert_eq!(out.matches.len(), 1, "{:?}", out.matches);
     assert_eq!(out.matches[0].path, "src/ok.rs");
-    assert_eq!(out.files_scanned, 3);
+    assert_eq!(out.files_scanned, 1);
     assert_eq!(out.failed_files, 2);
     let failure = out.first_failure.as_deref().unwrap();
     assert!(failure.contains("src/bad.rs"), "{failure}");
@@ -622,6 +761,298 @@ fn search_glob_starting_with_dash_is_passed_as_a_value_not_a_flag() {
         assert_eq!(out.matches.len(), 1, "glob {glob}: {:?}", out.matches);
         assert_eq!(out.matches[0].path, glob);
     }
+}
+
+#[test]
+fn search_keeps_partial_snapshot_when_timeout_hits_mid_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    init(&repo_dir);
+    let base = commit(&repo_dir, &[("seed.txt", Some("seed\n"))], "base");
+    fs::create_dir_all(repo_dir.join("a")).unwrap();
+    fs::write(repo_dir.join("a/needle.txt"), "needle early\n").unwrap();
+    fs::create_dir_all(repo_dir.join("b")).unwrap();
+    for index in 0..300 {
+        fs::write(
+            repo_dir.join(format!("b/f{index:04}.txt")),
+            "nothing here\n",
+        )
+        .unwrap();
+    }
+    let head = commit(&repo_dir, &[], "many files");
+    let pinned = repo(&repo_dir, &base, &head);
+    let files = Arc::new(TimeoutAfterChunkFiles {
+        inner: pinned.head_files(),
+        calls: AtomicUsize::new(0),
+        fail_after: 1,
+    });
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&files) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_timeout(Duration::from_secs(5));
+
+    let first = search
+        .search(&SearchRequest::new("needle"))
+        .expect("partial snapshot search still succeeds");
+    assert_eq!(first.matches.len(), 1, "{:?}", first.matches);
+    assert_eq!(first.matches[0].path, "a/needle.txt");
+    assert_eq!(first.scan_capped.as_deref(), Some("time limit"));
+    assert_eq!(first.files_scanned, 256);
+    assert_eq!(files.calls.load(Ordering::SeqCst), 2);
+
+    let second = search
+        .search(&SearchRequest::new("needle"))
+        .expect("second search reuses the partial snapshot");
+    assert_eq!(second.matches.len(), 1, "{:?}", second.matches);
+    assert_eq!(second.matches[0].path, "a/needle.txt");
+    assert_eq!(second.scan_capped.as_deref(), Some("time limit"));
+    assert_eq!(files.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn search_does_not_cache_empty_or_failed_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    init(&repo_dir);
+    let base = commit(&repo_dir, &[("a.txt", Some("needle here\n"))], "base");
+    let pinned = repo(&repo_dir, &base, &base);
+
+    let timeout_once = Arc::new(TimeoutOnceFiles {
+        inner: pinned.head_files(),
+        calls: AtomicUsize::new(0),
+    });
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&timeout_once) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_timeout(Duration::from_secs(5));
+    let empty = search
+        .search(&SearchRequest::new("needle"))
+        .expect("empty snapshot returns a capped empty result without running rg");
+    assert!(empty.matches.is_empty(), "{:?}", empty.matches);
+    assert_eq!(empty.scan_capped.as_deref(), Some("time limit"));
+    assert_eq!(empty.files_scanned, 0);
+    let second = search
+        .search(&SearchRequest::new("needle"))
+        .expect("empty timeout snapshot was not cached");
+    assert_eq!(second.matches.len(), 1, "{:?}", second.matches);
+    assert_eq!(second.matches[0].path, "a.txt");
+    assert_eq!(timeout_once.calls.load(Ordering::SeqCst), 2);
+
+    let list_once = Arc::new(ListFailsOnceFiles {
+        inner: pinned.head_files(),
+        calls: AtomicUsize::new(0),
+    });
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&list_once) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    );
+    let err = search
+        .search(&SearchRequest::new("needle"))
+        .expect_err("a failed snapshot build reports an error");
+    assert!(matches!(err, SearchError::Failed(_)), "{err}");
+    let retry = search
+        .search(&SearchRequest::new("needle"))
+        .expect("failed snapshot build was not cached");
+    assert_eq!(retry.matches.len(), 1, "{:?}", retry.matches);
+    assert_eq!(list_once.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn search_stops_at_snapshot_byte_and_cache_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    init(&repo_dir);
+    let base = commit(
+        &repo_dir,
+        &[
+            ("a/first.txt", Some("needle one\n")),
+            ("b/second.txt", Some("other two\n")),
+            ("c/third.txt", Some("other three\n")),
+        ],
+        "base",
+    );
+    let pinned = repo(&repo_dir, &base, &base);
+    let search = HeadSearch::new(&pinned, pinned.head_files(), Secrets::default())
+        .with_snapshot_limits(25, 1024, 4);
+    let capped = search
+        .search(&SearchRequest::new("needle"))
+        .expect("byte-capped partial snapshot still searches");
+    assert_eq!(capped.matches.len(), 1, "{:?}", capped.matches);
+    assert_eq!(capped.matches[0].path, "a/first.txt");
+    assert_eq!(
+        capped.scan_capped.as_deref(),
+        Some("25-byte snapshot limit")
+    );
+    assert_eq!(capped.files_scanned, 2);
+
+    let scoped_dir = tempfile::tempdir().unwrap();
+    let scoped_repo = scoped_dir.path().join("repo");
+    init(&scoped_repo);
+    let base = commit(
+        &scoped_repo,
+        &[
+            ("a/first.txt", Some("alpha\n")),
+            ("b/second.txt", Some("beta!\n")),
+        ],
+        "base",
+    );
+    let pinned = repo(&scoped_repo, &base, &base);
+    let files = Arc::new(TimeoutAfterChunkFiles {
+        inner: pinned.head_files(),
+        calls: AtomicUsize::new(0),
+        fail_after: usize::MAX,
+    });
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&files) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_snapshot_limits(1024, 6, 4);
+    search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .unwrap();
+    assert_eq!(files.calls.load(Ordering::SeqCst), 1);
+    search
+        .search(&SearchRequest::new("beta").with_path(path("b")))
+        .unwrap();
+    assert_eq!(files.calls.load(Ordering::SeqCst), 2);
+    search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .unwrap();
+    assert_eq!(
+        files.calls.load(Ordering::SeqCst),
+        3,
+        "the cache evicts an earlier scope when the byte budget is full"
+    );
+}
+
+#[test]
+fn search_evicts_scoped_snapshots_before_the_whole_repository_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    init(&repo_dir);
+    let base = commit(
+        &repo_dir,
+        &[
+            ("a/first.txt", Some("alpha\n")),
+            ("b/second.txt", Some("beta!\n")),
+        ],
+        "base",
+    );
+    let pinned = repo(&repo_dir, &base, &base);
+
+    let make = || {
+        Arc::new(TimeoutAfterChunkFiles {
+            inner: pinned.head_files(),
+            calls: AtomicUsize::new(0),
+            fail_after: usize::MAX,
+        })
+    };
+
+    // Scope limit: inserting a third snapshot evicts the first scoped one, not the whole-repo one.
+    let scope_files = make();
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&scope_files) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_snapshot_limits(1024, 1024, 2);
+    search.search(&SearchRequest::new("alpha")).unwrap();
+    search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .unwrap();
+    search
+        .search(&SearchRequest::new("beta").with_path(path("b")))
+        .unwrap();
+    assert_eq!(scope_files.calls.load(Ordering::SeqCst), 3);
+    search.search(&SearchRequest::new("alpha")).unwrap();
+    assert_eq!(
+        scope_files.calls.load(Ordering::SeqCst),
+        3,
+        "the whole-repository snapshot stays cached"
+    );
+    search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .unwrap();
+    assert_eq!(
+        scope_files.calls.load(Ordering::SeqCst),
+        4,
+        "the evicted scoped snapshot is rebuilt"
+    );
+
+    // Byte limit: the whole repository is 12 bytes and one scope is 6 bytes.
+    let byte_files = make();
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&byte_files) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_snapshot_limits(1024, 18, 4);
+    search.search(&SearchRequest::new("alpha")).unwrap();
+    search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .unwrap();
+    assert_eq!(byte_files.calls.load(Ordering::SeqCst), 2);
+    search
+        .search(&SearchRequest::new("beta").with_path(path("b")))
+        .unwrap();
+    assert_eq!(byte_files.calls.load(Ordering::SeqCst), 3);
+    search.search(&SearchRequest::new("alpha")).unwrap();
+    assert_eq!(
+        byte_files.calls.load(Ordering::SeqCst),
+        3,
+        "the byte limit evicts the scoped snapshot before the whole-repository snapshot"
+    );
+}
+
+#[test]
+fn scoped_snapshot_that_does_not_fit_beside_whole_repository_is_not_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    init(&repo_dir);
+    let base = commit(
+        &repo_dir,
+        &[
+            ("a/first.txt", Some("alpha\n")),
+            ("b/second.txt", Some("beta!\n")),
+        ],
+        "base",
+    );
+    let pinned = repo(&repo_dir, &base, &base);
+    let files = Arc::new(TimeoutAfterChunkFiles {
+        inner: pinned.head_files(),
+        calls: AtomicUsize::new(0),
+        fail_after: usize::MAX,
+    });
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&files) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_snapshot_limits(1024, 17, 4);
+
+    search
+        .search(&SearchRequest::new("alpha"))
+        .expect("whole-repository snapshot builds and fits");
+    assert_eq!(files.calls.load(Ordering::SeqCst), 1);
+    let scoped = search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .expect("scoped snapshot that does not fit still searches");
+    assert_eq!(scoped.matches.len(), 1, "{:?}", scoped.matches);
+    assert_eq!(files.calls.load(Ordering::SeqCst), 2);
+    search
+        .search(&SearchRequest::new("alpha"))
+        .expect("whole-repository snapshot stays cached");
+    assert_eq!(
+        files.calls.load(Ordering::SeqCst),
+        2,
+        "the scoped snapshot is not cached instead of evicting the whole-repository snapshot"
+    );
 }
 
 #[cfg(unix)]

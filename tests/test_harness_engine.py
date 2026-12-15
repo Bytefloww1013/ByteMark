@@ -57,6 +57,7 @@ REVIEWED_ACTION_STEPS: tuple[dict[str, str], ...] = (
     {"id": "app-token", "name": "Mint GitHub App token (optional)", "kind": "uses", "uses": "actions/create-github-app-token@v3"},
     {"id": "route", "name": "Route PR workflow, door, and re-review mode", "kind": "dispatch", "cmd": "route"},
     {"id": "engine-warnings", "name": "Check engine-specific inputs", "kind": "dispatch", "cmd": "harness-warnings"},
+    {"id": "ensure-rg", "name": "Ensure ripgrep (rg) is installed for the harness grep tool", "kind": "dispatch", "cmd": "ensure-rg"},
     {"id": "version", "name": "Resolve OpenCode version", "kind": "dispatch", "cmd": "version"},
     {"id": "cache", "name": "Cache OpenCode installation", "kind": "uses", "uses": "actions/cache@v6"},
     {"id": "install", "name": "Install OpenCode CLI", "kind": "dispatch", "cmd": "install"},
@@ -420,6 +421,11 @@ def _make_ff0002_5_stub_bin(bin_dir: Path, state_dir: Path) -> dict[str, Path]:
         )
         _write_exec(bin_dir / forbidden, trap)
 
+    _write_exec(
+        bin_dir / "rg",
+        f"#!{sys.executable}\nimport sys\nprint('ripgrep 15.0.0-stub')\n",
+    )
+
     return {"reviews": reviews_log, "statuses": statuses_log, "forbidden": forbidden_log}
 
 
@@ -580,6 +586,11 @@ def _check_step_exec_allowlist(
         elif step_id == "engine-warnings":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "harness-warnings"):
                 continue
+        elif step_id == "ensure-rg":
+            if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "ensure-rg"):
+                continue
+            if ev.path == str(stub_bin / "rg") and ev.argv[1:] == ("--version",):
+                continue
         elif step_id == "prepare":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "prepare"):
                 continue
@@ -688,6 +699,7 @@ def _run_traced_harness_action(
         "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
         "HOME": str(runner_temp / "runner-home"),
         "RUNNER_TEMP": str(runner_temp),
+        "RUNNER_TOOL_CACHE": str(stub_bin),
         "GITHUB_EVENT_PATH": str(event_file),
         "GITHUB_REPOSITORY": str((event_data.get("repository") or {}).get("full_name") or "o/r"),
         "GITHUB_STEP_SUMMARY": str(summary_file),

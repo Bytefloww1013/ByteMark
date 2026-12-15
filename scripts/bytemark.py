@@ -26,6 +26,7 @@ from bytemark import (  # noqa: E402
     prepare_config,
     route,
     run_opencode,
+    sandbox,
     scans,
 )
 
@@ -37,6 +38,7 @@ COMMANDS = {
     "scans": scans.main,
     "run": run_opencode.main,
     "harness-warnings": harness.main_warnings,
+    "ensure-rg": sandbox.main_ensure_rg,
     "harness-run": harness.main_run,
     "harness-normalize": harness.main_normalize,
     "post": post_review.main,

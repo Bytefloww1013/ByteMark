@@ -6,7 +6,7 @@ branding:
 
 inputs:
   engine:
-    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode". Under "harness", ripgrep (`rg`) must be installed on the runner; Ubuntu GitHub-hosted runners include it.
+    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode". Under "harness", the Action installs ripgrep (`rg`) with apt-get on GitHub-hosted runners or as root when `rg` is missing or sits outside the directories the shell sandbox mounts. If `rg` is on PATH outside those mounts and no install runs, the step warns that the sandboxed shell cannot see `rg` and continues. It fails the step when PATH holds no usable `rg`.
     required: false
     default: "opencode"
   opencode-version:
@@ -320,6 +320,14 @@ runs:
         INPUT_TRUST_PR_OPENCODE_CONFIG: ${{ inputs.trust-pr-opencode-config }}
         INPUT_OPERATOR_CONFIG_FILE: ${{ inputs.operator-config-file }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" harness-warnings
+
+    - name: Ensure ripgrep (rg) is installed for the harness grep tool
+      id: ensure-rg
+      if: steps.route.outputs.skip != 'true' && inputs.engine == 'harness'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" ensure-rg
 
     - name: Resolve OpenCode version
       id: version

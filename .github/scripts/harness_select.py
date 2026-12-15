@@ -32,6 +32,9 @@ SHARED_FILES = (
     b"bytemark/common.py",
     # Harness CI provisions bwrap via bytemark.sandbox.provision (FF-0003-10, #64).
     b"bytemark/sandbox.py",
+    # The probe-rg job and the Action dispatch entry use these (#133).
+    b".github/scripts/probe_rg.py",
+    b"scripts/bytemark.py",
     b"schemas/review-result.schema.json",
     # The kernel verdict parity test reads this shared table (#128).
     b"tests/fixtures/verdict-parity.json",

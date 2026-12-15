@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -472,6 +473,10 @@ def run_probe(wrapper: str, workspace: str, host_env: Mapping[str, str], run: Ru
     return False, f"the smoke command failed (exit {res.returncode}{detail})"
 
 
+RG_PACKAGE = "ripgrep"
+RIPGREP_INSTALL_TIMEOUT_SECONDS = 300
+
+
 def _quiet_run(run: Runner, cmd: Sequence[str], timeout: int = APT_TIMEOUT_SECONDS) -> bool:
     try:
         res = run(
@@ -485,6 +490,139 @@ def _quiet_run(run: Runner, cmd: Sequence[str], timeout: int = APT_TIMEOUT_SECON
     except (OSError, subprocess.TimeoutExpired):
         return False  # quiet-ok: provisioning is best effort; the probe decides
     return res.returncode == 0
+
+
+def _sandbox_mount_roots(env: Mapping[str, str]) -> list[tuple[str, str]]:
+    roots = []
+    for mount in runtime_mounts(tool_cache_dirs(env)):
+        dest = os.path.normpath(mount.dest)
+        real_root = _real(mount.dest if mount.op == "symlink" else mount.source)
+        roots.append((dest, real_root))
+    return roots
+
+
+def visible_rg_path(env: Mapping[str, str]) -> str | None:
+    """Return an executable rg on PATH that the shell sandbox can see."""
+    roots = _sandbox_mount_roots(env)
+    for entry in common.env_str(env, "PATH").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        candidate = os.path.normpath(os.path.join(entry, "rg"))
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        resolved = _real(candidate)
+        for dest, real_root in roots:
+            if _is_within(candidate, dest) and _is_within(resolved, real_root):
+                return candidate
+    return None
+
+
+def _effective_uid(euid: int | None = None) -> int:
+    if euid is not None:
+        return euid
+    geteuid = getattr(os, "geteuid", None)
+    return int(geteuid()) if geteuid is not None else 1
+
+
+def _apt_command(env: Mapping[str, str], run: Runner, euid: int | None = None) -> list[str] | None:
+    if _effective_uid(euid) == 0:
+        return ["apt-get"]
+    if not can_provision(env, run):
+        return None
+    return ["sudo", "-n", "apt-get"]
+
+
+def install_ripgrep(env: Mapping[str, str], run: Runner = subprocess.run, euid: int | None = None) -> bool:
+    """Install ripgrep with apt-get within one deadline shared by its apt calls."""
+    deadline = time.monotonic() + RIPGREP_INSTALL_TIMEOUT_SECONDS
+    prefix = _apt_command(env, run, euid)
+    if prefix is None:
+        return False
+    install = [*prefix, "install", "-y", "-q", "--no-install-recommends", RG_PACKAGE]
+
+    def remaining() -> int | None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        return max(1, int(left))
+
+    timeout = remaining()
+    if timeout is None:
+        return False
+    if _quiet_run(run, install, timeout=timeout):
+        return True
+    timeout = remaining()
+    if timeout is not None:
+        _quiet_run(run, [*prefix, "update", "-q"], timeout=timeout)
+    timeout = remaining()
+    if timeout is None:
+        return False
+    return _quiet_run(run, install, timeout=timeout)
+
+
+def ensure_ripgrep(env: Mapping[str, str], *, run: Runner = subprocess.run, euid: int | None = None) -> str | None:
+    """Return an rg path the shell sandbox can see, installing ripgrep with apt-get when needed."""
+    visible = visible_rg_path(env)
+    if visible is not None:
+        return visible
+    install_ripgrep(env, run=run, euid=euid)
+    return visible_rg_path(env)
+
+
+def _usable_rg_outside_checkout(env: Mapping[str, str]) -> str | None:
+    """Return the first executable absolute rg on PATH outside GITHUB_WORKSPACE, or None."""
+    workspace = common.env_str(env, "GITHUB_WORKSPACE")
+    real_workspace = _real(workspace) if workspace else None
+    for entry in common.env_str(env, "PATH").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        candidate = os.path.normpath(os.path.join(entry, "rg"))
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        if real_workspace and _is_within(_real(candidate), real_workspace):
+            continue
+        return candidate
+    return None
+
+
+def main_ensure_rg(
+    env: Mapping[str, str] | None = None,
+    *,
+    run: Runner = subprocess.run,
+    euid: int | None = None,
+) -> int:
+    """CLI entry point for `ensure-rg`: make rg visible to the sandbox or report what is missing."""
+    source = os.environ if env is None else env
+    path = ensure_ripgrep(source, run=run, euid=euid)
+    if path is None:
+        usable = _usable_rg_outside_checkout(source)
+        if usable is not None:
+            common.warn(
+                f"Found rg at {usable}, but the sandboxed shell cannot see rg: it is outside the directories "
+                "the shell sandbox mounts. The harness grep tool still uses it."
+            )
+            return 0
+        found = shutil.which("rg", path=common.env_str(source, "PATH"))
+        hint = ""
+        if found:
+            hint = f" Found rg at {found}, but it is not an absolute path outside the checkout."
+        common.error(
+            "ripgrep (rg) is required for engine: harness and could not be installed automatically. "
+            "Install ripgrep on the runner or use a GitHub-hosted Ubuntu runner." + hint
+        )
+        return 1
+    print(path)
+    try:
+        version = subprocess.run(
+            [path, "--version"], capture_output=True, text=True, check=False, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        version = None  # quiet-ok: the version line is informational; the rg path check decides
+    if version is not None:
+        output = version.stdout.strip() or version.stderr.strip()
+        if output:
+            print(output.splitlines()[0])
+    return 0
 
 
 def can_provision(env: Mapping[str, str], run: Runner = subprocess.run) -> bool:
