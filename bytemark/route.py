@@ -647,9 +647,9 @@ def route_pr(
         critical_model=common.env_str(source, "CRITICAL_MODEL", "anthropic/claude-opus-5-5#high"),
         light_model=common.env_str(source, "LIGHT_MODEL", "opencode-go/muse-ember-1.1-free#max"),
         default_fallback=common.env_str(
-            source, "DEFAULT_FALLBACK_MODEL", "opencode-go/muse-spark-1.3-contributor#xhigh"
+            source, "DEFAULT_FALLBACK_MODEL", "opencode-go/deepseek-v4.1-flash#max"
         ),
-        critical_fallback=common.env_str(source, "CRITICAL_FALLBACK_MODEL", "opencode-go/glm-5.3#max"),
+        critical_fallback=common.env_str(source, "CRITICAL_FALLBACK_MODEL", "opencode-go/deepseek-v4.1-flash#max"),
         last_fallback=common.env_str(source, "LAST_FALLBACK_MODEL", "opencode/deepseek-v4.1-flash-free#max"),
         env=source,
     )

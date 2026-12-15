@@ -139,11 +139,32 @@ class TestRoutingPortedScenarios(unittest.TestCase):
         self.assertEqual(out["primary_workflow"], "bug")
         self.assertEqual(out["agent"], "bug-reviewer")
         self.assertEqual(out["model_tier"], "default")
-        self.assertEqual(out["model_chain"][0], "opencode-go/muse-spark-1.3-contributor#xhigh")
+        self.assertEqual(out["model_chain"][0], "opencode-go/deepseek-v4.1-flash#max")
         self.assertEqual(
             out["model_chain"],
             [
-                "opencode-go/muse-spark-1.3-contributor#xhigh",
+                "opencode-go/deepseek-v4.1-flash#max",
+                "opencode/deepseek-v4.1-flash-free#max",
+            ],
+        )
+
+    def test_03b_critical_fallback_chain_deduplicates_shared_default_fallback(self) -> None:
+        ev = _make_event(self.tmp / "ev-critical-dedup.json", "feat(db): new ledger table")
+        self.issues_file.write_text(
+            json.dumps([{"number": 13, "title": "Ledger schema", "labels": ["feature", "one-way-door"]}]),
+            encoding="utf-8",
+        )
+        out = route.route_pr(
+            ev,
+            str(REPO_ROOT),
+            str(self.tmp),
+            env=self._base_env(OPENCODE_API_KEY="oc-key"),
+        )
+        self.assertEqual(out["model_tier"], "critical")
+        self.assertEqual(
+            out["model_chain"],
+            [
+                "opencode-go/deepseek-v4.1-flash#max",
                 "opencode/deepseek-v4.1-flash-free#max",
             ],
         )

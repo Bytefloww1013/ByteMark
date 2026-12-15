@@ -41,11 +41,11 @@ inputs:
   default-fallback-model:
     description: First fallback provider/model[#variant] for default and light tiers when the primary model fails or has no key.
     required: false
-    default: "opencode-go/muse-spark-1.3-contributor#xhigh"
+    default: "opencode-go/deepseek-v4.1-flash#max"
   critical-fallback-model:
     description: First fallback provider/model[#variant] for critical tier PRs when the primary model fails or has no key.
     required: false
-    default: "opencode-go/glm-5.3#max"
+    default: "opencode-go/deepseek-v4.1-flash#max"
   last-fallback-model:
     description: Final fallback provider/model[#variant] if earlier tiers fail.
     required: false

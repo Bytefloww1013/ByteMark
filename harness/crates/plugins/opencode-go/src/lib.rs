@@ -68,8 +68,8 @@ impl Catalog for OpenCodeGoCatalog {
                 &["status:beta"],
             ),
             row(
-                "opencode-go/muse-spark-1.3-contributor",
-                WireFormat::OpenAiResponses,
+                "opencode-go/deepseek-v4.1-flash",
+                WireFormat::OpenAiChat,
                 &[],
             ),
         ]
@@ -109,6 +109,10 @@ mod tests {
         assert_eq!(
             find("opencode-go/muse-ember-1.1-free").wire_format,
             WireFormat::OpenAiResponses
+        );
+        assert_eq!(
+            find("opencode-go/deepseek-v4.1-flash").wire_format,
+            WireFormat::OpenAiChat
         );
     }
 }
