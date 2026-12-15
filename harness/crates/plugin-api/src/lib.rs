@@ -1792,19 +1792,30 @@ impl LoadedRules {
     }
 }
 
-/// Renders untrusted data as a compact JSON value inside a Markdown fenced block. Newlines and
-/// control characters are JSON-escaped, and backticks, `</`, heading markers, and Unicode line
-/// separators are escaped too, so a value cannot close the fence or start a prompt section,
-/// heading, or label line of its own.
+/// Escapes a serialized JSON value with valid RFC 8259 escapes so it cannot close a Markdown
+/// fence or break the prompt framing. JSON string escaping keeps the value on one line. Runs of
+/// three or more backticks, `</`, control characters, and Unicode line and paragraph separators
+/// become `\uXXXX` or `\/` escapes.
+fn escape_untrusted_json(encoded: &str) -> String {
+    let mut escaped = String::with_capacity(encoded.len());
+    for ch in encoded.chars() {
+        if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+            escaped.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+        .replace("```", "\\u0060\\u0060\\u0060")
+        .replace("</", "<\\/")
+}
+
+/// Renders untrusted data as a compact JSON value inside a Markdown fenced block. JSON string
+/// escaping keeps the value on one line; see `escape_untrusted_json` for the extra escapes that
+/// stop a value from closing the fence.
 pub fn render_untrusted_data(value: &serde_json::Value) -> String {
     let encoded = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
-    let safe = encoded
-        .replace('`', "\\u0060")
-        .replace("</", "<\\/")
-        .replace('#', "\\u0023")
-        .replace('\u{0085}', "\\u0085")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
+    let safe = escape_untrusted_json(&encoded);
     format!("```json\n{safe}\n```")
 }
 
@@ -1886,11 +1897,10 @@ pub fn render_structural_rules_block(rules: &[StructuralRule]) -> Result<Option<
         };
         let encoded = serde_json::to_string(&row)
             .map_err(|e| format!("cannot serialize structural rule: {e}"))?;
-        // Escape backticks and closing tag prefixes using valid RFC 8259 JSON escapes so no
-        // string field (`file`, `id`, `paths`, `check`) can close the surrounding Markdown fence
-        // or inject XML-style closing delimiters.
-        let safe = encoded.replace('`', "\\u0060").replace("</", "<\\/");
-        out.push_str(&safe);
+        // Escape fence-breaking runs, closing tag prefixes, control characters, and line
+        // separators with the same rule as `render_untrusted_data`, so no string field (`file`,
+        // `id`, `paths`, `check`) can close the Markdown fence or inject a delimiter.
+        out.push_str(&escape_untrusted_json(&encoded));
         out.push('\n');
     }
     out.push_str("```\n");
@@ -3564,6 +3574,52 @@ mod tests {
             let decoded: WireFormat = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, format);
         }
+    }
+
+    #[test]
+    fn untrusted_data_and_structural_rules_share_one_fence_escape_rule() {
+        let input = "a```b # `c</tag>d\u{2028}e\u{2029}f\u{0085}g";
+        let expected_escaped = serde_json::to_string(&input)
+            .unwrap()
+            .replace("```", "\\u0060\\u0060\\u0060")
+            .replace("</", "<\\/")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
+            .replace('\u{0085}', "\\u0085");
+        // `#` and single backticks stay readable; only framing hazards are escaped.
+        assert!(expected_escaped.contains('#'));
+        assert!(expected_escaped.contains("`c"));
+        assert!(!expected_escaped.contains("```"));
+        assert!(!expected_escaped.contains("</"));
+        for forbidden in ['\u{2028}', '\u{2029}', '\u{0085}'] {
+            assert!(!expected_escaped.contains(forbidden));
+        }
+
+        let rendered = render_untrusted_data(&serde_json::Value::String(input.to_string()));
+        assert_eq!(
+            rendered,
+            format!("```json\n{expected_escaped}\n```"),
+            "{rendered}"
+        );
+
+        let rule = StructuralRule::new(
+            vec!["src/lib.rs".to_string()],
+            input,
+            "rules.yaml",
+            0,
+            Source::Operator,
+        );
+        let block = render_structural_rules_block(&[rule])
+            .unwrap()
+            .expect("rules block");
+        let row = block
+            .lines()
+            .find(|line| line.starts_with('{'))
+            .expect("rule row");
+        assert!(
+            row.ends_with(&format!(",\"check\":{expected_escaped}}}")),
+            "structural rule row must use the same escaping:\n{row}"
+        );
     }
 
     #[test]

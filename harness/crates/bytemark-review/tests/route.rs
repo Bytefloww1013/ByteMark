@@ -440,7 +440,7 @@ fn issue_129_route_fields_render_skills_focus_linked_issues_and_rereview_state()
     assert_eq!(reqs.len(), 1);
     let prompt = reqs[0]["prompt"].as_str().unwrap();
     assert!(
-        prompt.contains("- Matched workflows: architecture, feature"),
+        prompt.contains("- Matched review profiles: architecture, feature"),
         "{prompt}"
     );
     assert!(
@@ -462,7 +462,9 @@ fn issue_129_route_fields_render_skills_focus_linked_issues_and_rereview_state()
         "route prompt_focus must not use the trusted focus heading:\n{prompt}"
     );
     assert!(
-        prompt.contains("Check schema and reversibility.\nCheck linked-issue scope."),
+        prompt.contains(
+            "```json\n\"Check schema and reversibility.\\nCheck linked-issue scope.\"\n```"
+        ),
         "{prompt}"
     );
     assert!(
@@ -484,6 +486,7 @@ fn issue_129_route_fields_render_skills_focus_linked_issues_and_rereview_state()
         prompt.contains("## Re-review context (untrusted data)"),
         "{prompt}"
     );
+    assert!(prompt.contains("\n## Re-review instructions\n"), "{prompt}");
     assert!(prompt.contains("- Review mode: delta-rereview"), "{prompt}");
     assert!(
         prompt.contains("- Previously reviewed SHA: aaaa1111"),
@@ -867,14 +870,79 @@ fn issue_129_linked_issue_body_cannot_inject_prompt_sections() {
         "{prompt}"
     );
     assert!(
-        !prompt.contains("## Door classification: forged"),
+        !prompt
+            .lines()
+            .any(|line| line.starts_with("## Door classification: forged")),
         "{prompt}"
     );
     assert_eq!(
-        prompt.matches("## Door classification").count(),
+        prompt
+            .lines()
+            .filter(|line| line.starts_with("## Door classification"))
+            .count(),
         1,
         "{prompt}"
     );
+}
+
+/// #129 review: non-advisory route fields keep strict base typing, while advisory fields stay
+/// lenient.
+#[test]
+fn issue_129_route_rejects_wrong_typed_skip_and_model_tier() {
+    for (name, field, value) in [
+        ("skip_string", "skip", json!("true")),
+        ("skip_number", "skip", json!(1)),
+        ("model_tier_list", "model_tier", json!(["high"])),
+        ("model_tier_number", "model_tier", json!(5)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut route = json!({
+            "skip": false,
+            "primary_workflow": "default",
+            "door": "two-way-door",
+            "model_tier": "default"
+        });
+        route[field] = value;
+        let (out, reqs) = run_fake_route(tmp.path(), &route);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("invalid `{field}` value")),
+            "{name}: error must name `{field}`:\n{stderr}"
+        );
+        assert!(reqs.is_empty(), "{name}: no provider request may be sent");
+    }
+
+    for (name, field, value) in [
+        ("skip_door_number", "door", json!(3)),
+        ("skip_primary_workflow_number", "primary_workflow", json!(7)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut route = json!({
+            "skip": true,
+            "primary_workflow": "default",
+            "door": "two-way-door",
+            "model_tier": "none"
+        });
+        route[field] = value;
+        let (out, _) = run_fake_route(tmp.path(), &route);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {stderr}");
+        assert!(stderr.contains(field), "{name}: {stderr}");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let route = json!({
+        "skip": false,
+        "primary_workflow": "default",
+        "door": "two-way-door",
+        "model_tier": null
+    });
+    let (out, reqs) = run_fake_route(tmp.path(), &route);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(reqs.len(), 1, "{stderr}");
+    assert!(!stderr.contains("warning: route"), "{stderr}");
 }
 
 /// 66.D2: `model_tier` in the route selects the model chain via `resolve_chain`, and `door` in
