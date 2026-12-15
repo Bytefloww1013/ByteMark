@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import signal
 import stat
 import tempfile
@@ -13,8 +14,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from bytemark import post_review, prepare_config, route, run_opencode
-from tests import patch_unprepared_shell_state
+from bytemark import post_review, prepare_config, route, run_opencode, sandbox
+from tests import patch_unprepared_shell_state, prepare_home_via_main, prepare_main_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -74,7 +75,7 @@ class TestRunAndPostPortedScenarios(unittest.TestCase):
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
             iso_home = tmp / "iso-home"
 
-            cfg_path = prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(iso_home))
+            cfg_path = prepare_home_via_main(str(REPO_ROOT), str(route_file), str(iso_home))
             self.assertTrue(Path(cfg_path).is_file())
             self.assertTrue((iso_home / ".config/opencode/skills/architecture-review/SKILL.md").is_file())
             self.assertTrue((iso_home / ".config/opencode/skills/blast-radius/SKILL.md").is_file())
@@ -90,7 +91,7 @@ class TestRunAndPostPortedScenarios(unittest.TestCase):
             route_file = tmp / "route.json"
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
             iso_home = tmp / "iso-home"
-            prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(iso_home))
+            prepare_home_via_main(str(REPO_ROOT), str(route_file), str(iso_home))
 
             mock_bin = _write_exec(
                 tmp / "mock-opencode",
@@ -465,6 +466,11 @@ printf '{"type":"text","part":{"messageID":"m2","type":"text","text":"## Summary
             (skill_dir / "scans" / "secret.py").write_text("print('scan')\n", encoding="utf-8")
             (fake_action / "agents").mkdir(parents=True)
             (fake_action / "agents" / "demo.md").write_text("# Agent\n", encoding="utf-8")
+            (fake_action / "opencode-plugins").mkdir(parents=True)
+            shutil.copyfile(
+                REPO_ROOT / "opencode-plugins" / sandbox.WRAPPER_SOURCE,
+                fake_action / "opencode-plugins" / sandbox.WRAPPER_SOURCE,
+            )
 
             route_file = tmp / "route.json"
             route_file.write_text(json.dumps({"skills": ["demo-skill"]}), encoding="utf-8")
@@ -480,7 +486,7 @@ printf '{"type":"text","part":{"messageID":"m2","type":"text","text":"## Summary
                 encoding="utf-8",
             )
             iso_home = tmp / "iso"
-            cfg_path = prepare_config.prepare_isolated_home(
+            cfg_path = prepare_home_via_main(
                 str(fake_action),
                 str(route_file),
                 str(iso_home),
@@ -502,10 +508,12 @@ printf '{"type":"text","part":{"messageID":"m2","type":"text","text":"## Summary
             (bad_extra / "evil" / "SKILL.md").write_text("# Evil\n", encoding="utf-8")
             (bad_extra / "evil" / "link").symlink_to("/etc/hosts")
             with redirect_stderr(io.StringIO()):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(
+                rc = prepare_config.main(
+                    prepare_main_env(
                         str(fake_action), str(route_file), str(tmp / "iso2"), extra_skills_dir=str(bad_extra)
                     )
+                )
+            self.assertEqual(rc, 1)
 
     def test_post_review_gh_retry_ladder_and_event_modes(self) -> None:
         self.assertEqual(post_review.determine_review_event(4, 4, "auto"), "REQUEST_CHANGES")
@@ -606,10 +614,12 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             symlink_skills_root.symlink_to(outside)
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(
+                rc = prepare_config.main(
+                    prepare_main_env(
                         str(REPO_ROOT), str(route_file), str(tmp / "iso-a"), extra_skills_dir=str(symlink_skills_root)
                     )
+                )
+            self.assertEqual(rc, 1)
             self.assertIn("::error::", err_buf.getvalue())
 
             # Case B: top-level symlinked skill directory inside extra_skills_dir
@@ -619,10 +629,12 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             iso_b = tmp / "iso-b"
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(
+                rc_b = prepare_config.main(
+                    prepare_main_env(
                         str(REPO_ROOT), str(route_file), str(iso_b), extra_skills_dir=str(extra_skills)
                     )
+                )
+            self.assertEqual(rc_b, 1)
             self.assertIn("::error::", err_buf.getvalue())
             self.assertFalse((iso_b / ".config/opencode/skills/linked-skill/secret.txt").exists())
 
@@ -632,10 +644,12 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             iso_c = tmp / "iso-c"
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(
+                rc_c = prepare_config.main(
+                    prepare_main_env(
                         str(REPO_ROOT), str(route_file), str(iso_c), extra_agents_dir=str(symlink_agents)
                     )
+                )
+            self.assertEqual(rc_c, 1)
             self.assertIn("::error::", err_buf.getvalue())
             self.assertFalse((iso_c / ".config/opencode/agents/secret.txt").exists())
 
@@ -645,8 +659,8 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             iso_d = tmp / "iso-d"
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(str(REPO_ROOT), str(trav_route), str(iso_d))
+                rc_d = prepare_config.main(prepare_main_env(str(REPO_ROOT), str(trav_route), str(iso_d)))
+            self.assertEqual(rc_d, 1)
             self.assertIn("::error::", err_buf.getvalue())
             self.assertFalse((iso_d / ".config/opencode/workflows").exists())
 
@@ -673,13 +687,15 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                 iso_s = tmp / f"iso-skills-{len(suffix)}-{suffix.count('.')}"
                 err_buf = io.StringIO()
                 with redirect_stderr(err_buf):
-                    with self.assertRaises(ValueError, msg=f"Expected ValueError for extra_skills_dir suffix {suffix!r}"):
-                        prepare_config.prepare_isolated_home(
+                    rc_s = prepare_config.main(
+                        prepare_main_env(
                             str(REPO_ROOT),
                             str(route_file),
                             str(iso_s),
                             extra_skills_dir=f"{symlink_skills_root}{suffix}",
                         )
+                    )
+                self.assertEqual(rc_s, 1, msg=f"Expected prepare failure for extra_skills_dir suffix {suffix!r}")
                 self.assertIn("::error::", err_buf.getvalue())
                 self.assertFalse((iso_s / ".config/opencode/skills/nested-skill/secret.txt").exists())
 
@@ -689,13 +705,15 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                 iso_a = tmp / f"iso-agents-{len(suffix)}-{suffix.count('.')}"
                 err_buf = io.StringIO()
                 with redirect_stderr(err_buf):
-                    with self.assertRaises(ValueError, msg=f"Expected ValueError for extra_agents_dir suffix {suffix!r}"):
-                        prepare_config.prepare_isolated_home(
+                    rc_a = prepare_config.main(
+                        prepare_main_env(
                             str(REPO_ROOT),
                             str(route_file),
                             str(iso_a),
                             extra_agents_dir=f"{symlink_agents}{suffix}",
                         )
+                    )
+                self.assertEqual(rc_a, 1, msg=f"Expected prepare failure for extra_agents_dir suffix {suffix!r}")
                 self.assertIn("::error::", err_buf.getvalue())
                 self.assertFalse((iso_a / ".config/opencode/agents/secret.txt").exists())
 
@@ -703,10 +721,10 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             symlink_iso.symlink_to(outside)
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(
-                        str(REPO_ROOT), str(route_file), f"{symlink_iso}/"
-                    )
+                rc_iso = prepare_config.main(
+                    prepare_main_env(str(REPO_ROOT), str(route_file), f"{symlink_iso}/")
+                )
+            self.assertEqual(rc_iso, 1)
             self.assertIn("::error::", err_buf.getvalue())
 
             # Positive control: real non-symlink directories with trailing slashes still succeed.
@@ -717,7 +735,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             real_agents.mkdir()
             (real_agents / "custom.md").write_text("# Custom Agent\n", encoding="utf-8")
             iso_ok = tmp / "iso-ok"
-            cfg = prepare_config.prepare_isolated_home(
+            cfg = prepare_home_via_main(
                 str(REPO_ROOT),
                 str(route_file),
                 f"{iso_ok}/",
@@ -748,7 +766,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                 encoding="utf-8",
             )
             iso_home = tmp / "iso-ok"
-            cfg = prepare_config.prepare_isolated_home(
+            cfg = prepare_home_via_main(
                 str(REPO_ROOT),
                 str(route_file),
                 str(iso_home),
@@ -767,10 +785,12 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                 bad_route.write_text(json.dumps({**SAMPLE_ROUTE, "skills": [bad_name]}), encoding="utf-8")
                 err_buf = io.StringIO()
                 with redirect_stderr(err_buf):
-                    with self.assertRaises(ValueError, msg=f"Expected ValueError for bad skill name {bad_name!r}"):
-                        prepare_config.prepare_isolated_home(
+                    rc_bad = prepare_config.main(
+                        prepare_main_env(
                             str(REPO_ROOT), str(bad_route), str(tmp / "iso-bad"), extra_skills_dir=str(extra_skills)
                         )
+                    )
+                self.assertEqual(rc_bad, 1, msg=f"Expected prepare failure for bad skill name {bad_name!r}")
                 self.assertIn("::error::", err_buf.getvalue())
 
     def test_prepare_and_run_main_emit_error_on_invalid_route_json(self) -> None:
@@ -1022,7 +1042,7 @@ print(
             route_file.write_text(json.dumps({**SAMPLE_ROUTE, "skills": ["merge-risk"]}), encoding="utf-8")
 
             iso_home = tmp / "iso-home"
-            cfg = prepare_config.prepare_isolated_home(
+            cfg = prepare_home_via_main(
                 str(REPO_ROOT),
                 str(route_file),
                 str(iso_home),
@@ -1036,16 +1056,12 @@ print(
             iso_cli = tmp / "iso-cli"
             gh_out = tmp / "gh_out.txt"
             err_buf = io.StringIO()
+            cli_env = prepare_main_env(
+                str(REPO_ROOT), str(route_file), str(iso_cli), extra_skills_dir=str(extra_skills)
+            )
+            cli_env["GITHUB_OUTPUT"] = str(gh_out)
             with redirect_stderr(err_buf):
-                rc = prepare_config.main(
-                    {
-                        "ACTION_PATH": str(REPO_ROOT),
-                        "ROUTE_FILE": str(route_file),
-                        "ISOLATED_HOME": str(iso_cli),
-                        "EXTRA_SKILLS_DIR": str(extra_skills),
-                        "GITHUB_OUTPUT": str(gh_out),
-                    }
-                )
+                rc = prepare_config.main(cli_env)
             self.assertEqual(rc, 0, f"prepare_config.main failed: {err_buf.getvalue()}")
             self.assertTrue((iso_cli / ".config/opencode/skills" / backslash_name / "SKILL.md").is_file())
 
@@ -1053,13 +1069,12 @@ print(
             bad_route = tmp / "bad-route.json"
             bad_route.write_text(json.dumps({**SAMPLE_ROUTE, "skills": [backslash_name]}), encoding="utf-8")
             with redirect_stderr(io.StringIO()):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(
-                        str(REPO_ROOT),
-                        str(bad_route),
-                        str(tmp / "iso-bad"),
-                        extra_skills_dir=str(extra_skills),
+                rc_bad = prepare_config.main(
+                    prepare_main_env(
+                        str(REPO_ROOT), str(bad_route), str(tmp / "iso-bad"), extra_skills_dir=str(extra_skills)
                     )
+                )
+            self.assertEqual(rc_bad, 1)
 
     def test_oversized_model_fields_stay_within_github_limit_and_preserve_fixed_sections(self) -> None:
         """Fix4 E2: oversized model-supplied values in every fixed section are visibly cut so the review always fits."""

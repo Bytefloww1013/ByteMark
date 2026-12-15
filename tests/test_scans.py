@@ -19,6 +19,7 @@ from typing import Any
 from unittest import mock
 
 from bytemark import post_review, prepare_config, route, run_opencode, scans
+from tests import prepare_home_via_main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -530,7 +531,7 @@ class TestFitnessFunctionsFF4FF5FF6(unittest.TestCase):
                 encoding="utf-8",
             )
             iso_home = tmp / "iso"
-            prepare_config.prepare_isolated_home(
+            prepare_home_via_main(
                 str(action_dir), str(route_file), str(iso_home), extra_skills_dir=str(extra_skills)
             )
             out_buf = io.StringIO()
@@ -1235,7 +1236,7 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
             route_file = tmp / "route.json"
             route_file.write_text(json.dumps(out), encoding="utf-8")
             iso_home = tmp / "iso"
-            prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(iso_home))
+            prepare_home_via_main(str(REPO_ROOT), str(route_file), str(iso_home))
             summaries = scans.run_scans(
                 route_file,
                 REPO_ROOT,

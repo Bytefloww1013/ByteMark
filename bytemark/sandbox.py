@@ -88,7 +88,6 @@ APT_TIMEOUT_SECONDS = 600
 APPARMOR_USERNS_SYSCTL = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
 APPARMOR_BWRAP_PROFILE = "/usr/share/apparmor/extra-profiles/bwrap-userns-restrict"
 
-GIT_SAFE_FLAGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 # Config keys the private copy keeps. Everything else (credentials, extraheader, include, hooks, fsmonitor,
 # sshCommand, remotes, aliases, filters) is dropped.
 COPY_CONFIG_KEY_RE = re.compile(
@@ -303,7 +302,7 @@ def shell_env(host_env: Mapping[str, str], runtime: Sequence[Mount]) -> dict[str
 
 def _git(args: Sequence[str], env: Mapping[str, str], run: Runner) -> str:
     res = run(
-        ["git", *GIT_SAFE_FLAGS, *args],
+        ["git", *common.GIT_SAFE_FLAGS, *args],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
