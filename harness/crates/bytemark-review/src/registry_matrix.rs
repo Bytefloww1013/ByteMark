@@ -53,7 +53,7 @@ impl Case {
             attempt_summary: None,
             telemetry_log: None,
             config,
-            scan_results_dir: None,
+            trusted_skills_dir: None,
             scan_metadata: None,
             repo: None,
             github: None,

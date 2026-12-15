@@ -773,7 +773,7 @@ impl Host {
         }
     }
 
-    /// Attaches the forwarded scan metadata and trusted scan-results directory. The kernel
+    /// Attaches the forwarded scan metadata and trusted skills root. The kernel
     /// renders the scan summary into the prompt and gives the read-only handle only to the
     /// built-in `scan-read` tool.
     pub fn with_scan_context(mut self, context: scan::ScanContext) -> Self {
@@ -785,7 +785,7 @@ impl Host {
     fn refresh_scan_handle(&mut self) {
         if let Some(context) = &self.scan {
             self.scan_files = Some(Arc::new(scan::ScanStore::new(
-                context.results_dir().to_path_buf(),
+                context.skills_dir().to_path_buf(),
                 self.secrets.clone(),
             )));
         }
@@ -1241,18 +1241,18 @@ impl Host {
             append_block(&mut packed_request.prompt, text);
         }
         if let Some(scan) = &self.scan {
-            let raw = scan::render_prompt(scan);
-            if !raw.trim().is_empty() {
-                let (mut text, bytes_cut) = clean_text(&self.secrets, &raw, scan::MAX_PROMPT_BYTES);
-                if bytes_cut > 0 {
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    text.push_str(&format!(
-                        "[scan results truncated at the {}-byte bound; {bytes_cut} bytes omitted]",
-                        scan::MAX_PROMPT_BYTES
-                    ));
+            let scan_read_available = packed_request
+                .tools
+                .iter()
+                .any(|tool| tool.name == SCAN_READ_TOOL_ID);
+            let mut text = scan::render_prompt_bounded(&self.secrets, scan);
+            if !scan_read_available {
+                let footer = format!("{}\n", scan::SCAN_READ_USAGE_LINE);
+                if let Some(stripped) = text.strip_suffix(&footer) {
+                    text = stripped.trim_end_matches('\n').to_string();
                 }
+            }
+            if !text.trim().is_empty() {
                 append_block(&mut packed_request.prompt, &text);
             }
         }

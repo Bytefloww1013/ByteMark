@@ -4,7 +4,7 @@ description: ADR-0003 deciding the harness kernel-plus-plugins architecture and 
 
 # A small kernel owns the safety rules, and every review feature is a plugin behind one of nine traits
 
-- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool).
+- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount).
 - Decides: [Accept the kernel-plus-plugins shape?](https://github.com/Bytefloww1013/ByteMark/issues/20), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Decision type: Type 1
 - Deciders: the ByteMark maintainer delegated this decision to the 2026-12-12 review run, which took it following the [recommendation on #20](https://github.com/Bytefloww1013/ByteMark/issues/20#issuecomment-7637957369); agent-drafted: yes
@@ -75,6 +75,7 @@ The resolution of #13 listed two more v1 grants. Under the maintainer's delegati
 | 12 | kernel `sandboxed-exec` check → the built-in `shell` plugin | Identity | across crates | 1 plugin | Fix | The binary crate's registry gives each plugin its form. The kernel accepts `sandboxed-exec` only from form built-in with id `shell`, and the `shell` plugin reaches the sandbox only through a handle in its `ToolCtx`, whose trait lives in `plugin-api`. FF-0003-12 checks both halves |
 | 13 | kernel shell state (on, or denied by the operator, by repo config or by a sandbox setup failure) → sinks | Value | across modules | every sink | Watch | The kernel records the state once per run and passes it to sinks. No sink reads it from model output. Under the #49 decision, the `json-file` sink writes it beside `schema_version`, and the build ticket names the key (FF-0003-11) |
 | 14 | kernel hardened `rg` search handle → the built-in `grep` tool | Identity | across crates | 1 plugin | Fix | The binary crate's registry gives each plugin its form. The kernel accepts no new effect for `grep`: it injects the typed `TextSearch` handle into `ToolCtx` only for form built-in with id `grep`. A host test checks both halves (amendment 2026-12-14) |
+| 15 | kernel read-only scan-files handle → the built-in `scan-read` tool | Identity | across crates | 1 plugin | Fix | The binary crate's registry gives each plugin its form. The kernel accepts no new effect for `scan-read`: it injects the typed `ScanFiles` handle into `ToolCtx` only for form built-in with id `scan-read`. A host test checks both halves (amendment 2026-12-15) |
 
 Identity: tokens have one owner, the kernel's secret store, and plugins get origin-bound handles, not the token value. No shared mutable singletons cross a boundary.
 
@@ -125,7 +126,7 @@ Type 1. The plugin API, the manifest, the config format and the trust boundary b
 
 | ID | Invariant | Check | Runs in |
 |---|---|---|---|
-| FF-0003-1 | No built-in tool declares `write`. No built-in tool declares `exec` or `net` without a named operator grant, and no v1 grant allows them. Only the built-in `shell` tool declares `sandboxed-exec`, and only the built-in `grep` tool receives the kernel-owned ripgrep search handle | `const` assertion over the built-in tool table, plus a `cargo test` that loads every built-in manifest and a host test asserting only built-in `grep` receives the search handle | CI |
+| FF-0003-1 | No built-in tool declares `write`. No built-in tool declares `exec` or `net` without a named operator grant, and no v1 grant allows them. Only the built-in `shell` tool declares `sandboxed-exec`; only the built-in `grep` tool receives the kernel-owned ripgrep search handle, and only the built-in `scan-read` tool receives the kernel-owned read-only scan-files handle | `const` assertion over the built-in tool table, plus a `cargo test` that loads every built-in manifest and host tests asserting only built-in `grep` receives the search handle and `only_built_in_scan_read_receives_scan_files_handle` | CI |
 | FF-0003-2 | Plugin crates never depend on `review-kernel`; `review-kernel` never depends on a plugin crate | `cargo metadata --format-version 1` read by a test script that walks the dependency graph and fails on a forbidden edge | CI |
 | FF-0003-3 | The loop core has no HTTP or git crate in its dependency tree | Same script: fail if `review-core` depends on `reqwest`, `gix`, `git2` or `octocrab` | CI |
 | FF-0003-4 | Applies once the later process form ships. A process plugin's environment holds only allowlisted names and no token | Integration test with a fixture MCP server that reports its environment | CI |
@@ -226,6 +227,28 @@ This amendment adds the `TextSearch` handle to `plugin-api`, the `HeadSearch` se
 
 `rg` runs as a direct kernel child process rather than inside bwrap. It is an allowlisted runner binary outside the repository, runs with a clean secret-free environment, reads only a redacted pinned-HEAD snapshot, cannot spawn a preprocessor or other command, and receives no model-chosen flags. The threat model trusts runner-installed binaries such as `git` and `rg`; a repository cannot replace or configure them.
 
+## Amendment 2026-12-15: kernel-owned scan results handle and mount
+
+On 2026-12-15, [#131](https://github.com/Bytefloww1013/ByteMark/issues/131) forwarded precomputed scan results into harness reviews. The ByteMark Action runs bundled scans before the harness starts and forwards bounded scan metadata and the isolated skills root to the harness. This amendment records the handle and sandbox boundaries for that change. It changes no safety default, adds no operator grant, and adds no effect to any manifest.
+
+### Why `scan-read` gets a handle from the kernel
+
+`scan-read` stays a built-in `Tool` plugin behind the `Tool` trait. It validates model arguments and formats line-numbered pages, and it never reads the host filesystem itself: `plugin-scan-read` depends on `plugin-api` only and declares no effect. `review-kernel` owns the read path in `ScanStore`, exposed through a new typed `plugin_api::ScanFiles` handle on `ToolCtx`, in the same shape as `TextSearch`, `RepoFiles`, `RepoHistory` and `SandboxExec`.
+
+The kernel injects the scan handle only into the `ToolCtx` of the built-in plugin with id `scan-read`. Every other built-in tool, and a declarative plugin that reuses the id, gets `None`. This follows connascence row 15 and the same identity check as `shell` in row 12 and `grep` in row 14. `harness/crates/review-kernel/tests/host.rs::only_built_in_scan_read_receives_scan_files_handle` checks both halves.
+
+`ScanStore` resolves every requested path to `<skill>/scan-results/<scan>.ndjson`, opens each directory component with `O_NOFOLLOW | O_DIRECTORY` and the file with `O_NOFOLLOW`, checks the opened descriptor is a regular file no larger than 256 KiB, and redacts secrets before returning text. The path resolution accepts symlinks in parent components outside the checkout, so a relocated `RUNNER_TEMP` works, but refuses a symlink at the final scan directory, a symlink inside the skills root, and any path that resolves into the reviewed checkout.
+
+### The read-only mount of the isolated skills root
+
+Under `engine: harness`, the mount source is the isolated skills root at `<ISOLATED_HOME>/.config/opencode/skills`. The root holds only the routed bundled skills, copied without their `scans/` folders, and the `scan-results/*.ndjson` files published by the Action. It holds no provider token, GitHub token, auth file, or other content from the isolated home. The sandbox mounts it read-only at the same host path, so a shell command can read the files named in the scan summary but cannot write them. `SandboxConfig.trusted_skills_dir` and `build_bwrap_args_with_scan` carry the path.
+
+The mount source sits under `RUNNER_TEMP`, a protected category under `FF-0003-10`. This amendment approves that one resolved directory as an exception. The sandbox still cannot see `RUNNER_TEMP` apart from this approved read-only directory, and `check_mount_sources` refuses any path that resolves inside the reviewed checkout.
+
+### What changes
+
+This amendment adds the `ScanFiles` handle to `plugin-api`, the `ScanStore` service and scan metadata parsing to `review-kernel`, the built-in `scan-read` tool, the scan context wiring in the host and prompt, and the read-only skills-root mount in the sandbox. It changes the `FF-0003-1` row to mention the scan handle check, adds connascence row 15, and updates `docs/harness-v1-spec.md` and `README.md`. The earlier invariants, the shell and grep amendments, and `FF-0003-2` to `FF-0003-12` stay unchanged.
+
 ## Implementation status
 
 This section tracks which fitness functions run. It changes no decision above.
@@ -233,4 +256,5 @@ This section tracks which fitness functions run. It changes no decision above.
 - **FF-0003-2 and FF-0003-3** run since #57 in the `harness` job through `harness/scripts/check_crate_graph.py`, which reads `cargo metadata`. `tests/test_harness_crate_graph.py` plants each forbidden edge in a copy of the workspace.
 - **FF-0003-12** has its manifest half since #57. `harness/crates/review-kernel/tests/host.rs` loads a declarative fixture plugin that declares `sandboxed-exec` and checks that the error names the effect. No sandbox service exists yet, so the kernel refuses every `sandboxed-exec` declaration. The `ToolCtx` half starts with the `shell` Tool.
 - **FF-0003-1 grep handle check** runs since #108: `harness/crates/review-kernel/tests/host.rs` asserts that only the built-in `grep` tool receives `ctx.search()`, while every other built-in tool and any declarative plugin named `"grep"` receive `None`. `harness/crates/review-kernel/tests/search.rs` and `harness/crates/bytemark-review/tests/tools.rs` cover the hardened `rg` boundary.
+- **FF-0003-1 scan handle check** runs since #131: `harness/crates/review-kernel/tests/host.rs` asserts that only the built-in `scan-read` tool receives `ctx.scan_files()`, while other built-in tools and any declarative plugin named `"scan-read"` receive `None`. `harness/crates/review-kernel/src/scan.rs` and `harness/crates/bytemark-review/tests/scan_results.rs` cover the read path and prompt summary.
 - The other checks start with the code they guard.

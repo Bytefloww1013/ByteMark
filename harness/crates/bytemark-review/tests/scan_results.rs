@@ -263,6 +263,38 @@ fn scan_summary_prompt_and_scan_read_tool_work_when_shell_is_disabled() {
 }
 
 #[test]
+fn disabled_scan_read_tool_is_not_named_in_the_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let base = commit(&repo, &[("src/a.rs", Some("fn a() {}\n"))], "base");
+    let head = commit(&repo, &[("src/a.rs", Some("fn b() {}\n"))], "head");
+    let (scan_root, _) = create_scan_root(&root);
+    let metadata = write_metadata(&root);
+    let script = json!({"turns": [{"text": FINAL_ANSWER}]});
+    let no_scan_read = "version: 1\nplugins:\n  tools:\n    disable: [scan-read]\n";
+    let run = run_script(
+        &root,
+        "disabled-scan-read",
+        &repo,
+        &base,
+        &head,
+        &script,
+        Some(no_scan_read),
+        &scan_root,
+        &metadata,
+    );
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let prompt = run.first_prompt();
+    assert!(
+        prompt.contains("## Scan results (ByteMark ran these before you started)"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Use the `scan-read` tool"), "{prompt}");
+}
+
+#[test]
 fn symlinked_and_in_repo_scan_directories_are_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
@@ -286,7 +318,11 @@ fn symlinked_and_in_repo_scan_directories_are_rejected() {
             in_repo.as_path(),
             "inside the reviewed repository checkout",
         ),
-        ("in-repo-link", inside_link.as_path(), "symlink"),
+        (
+            "in-repo-link",
+            inside_link.as_path(),
+            "inside the reviewed repository checkout",
+        ),
     ] {
         let out = root.join(format!("out-{label}"));
         let script_path = root.join(format!("script-{label}.json"));
@@ -313,7 +349,7 @@ fn symlinked_and_in_repo_scan_directories_are_rejected() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("scan-results directory") && stderr.contains(expected),
+            stderr.contains("trusted skills directory") && stderr.contains(expected),
             "{label}: {stderr}"
         );
     }

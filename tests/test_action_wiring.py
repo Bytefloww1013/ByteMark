@@ -790,6 +790,9 @@ class TestActionWiring(unittest.TestCase):
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
                 "args = sys.argv[1:]\n"
+                "if '--help' in args or '-h' in args:\n"
+                "    print('Usage: bytemark-review --out-dir <dir> --scan-results-dir <dir> --scan-metadata <file>')\n"
+                "    raise SystemExit(0)\n"
                 "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
                 "out_dir.mkdir(parents=True, exist_ok=True)\n"
                 "summary = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
@@ -1128,9 +1131,12 @@ class TestActionWiring(unittest.TestCase):
             stub_harness_bytes = (
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--help' in args or '-h' in args:\n"
+                "    print('Usage: bytemark-review --out-dir <dir> --scan-results-dir <dir> --scan-metadata <file>')\n"
+                "    raise SystemExit(0)\n"
                 f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
                 "    fh.write(json.dumps(sys.argv) + '\\n')\n"
-                "args = sys.argv[1:]\n"
                 "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
                 "out_dir.mkdir(parents=True, exist_ok=True)\n"
                 'res = {"schema_version": 1, "shell": {"state": "on"}, "merge_risk": 2, "max_severity": "low", '

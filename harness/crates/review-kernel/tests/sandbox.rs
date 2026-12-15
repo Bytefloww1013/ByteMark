@@ -307,7 +307,7 @@ fn bound_credential_names_never_enter_the_shell_environment() {
 }
 
 #[test]
-fn scan_results_dir_mounts_readonly_and_rejects_symlink_or_in_repo_paths() {
+fn trusted_skills_dir_mounts_readonly_and_rejects_symlink_or_in_repo_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
@@ -329,7 +329,7 @@ fn scan_results_dir_mounts_readonly_and_rejects_symlink_or_in_repo_paths() {
         SandboxConfig::new(&repo, NO_CREDENTIALS)
             .with_bwrap_path(&fake_bwrap)
             .with_host_env(host_env.clone())
-            .with_scan_results_dir(&scan_root),
+            .with_trusted_skills_dir(&scan_root),
     )
     .expect("scan directory under a protected runner temp parent is approved read-only");
     let args: Vec<String> = sandbox
@@ -350,6 +350,29 @@ fn scan_results_dir_mounts_readonly_and_rejects_symlink_or_in_repo_paths() {
         "scan mount must not be writable: {args:?}"
     );
 
+    // A symlinked parent outside the checkout is resolved, so a relocated RUNNER_TEMP works.
+    let runner_link = root.join("runner-temp-link");
+    std::os::unix::fs::symlink(root.join("runner-temp"), &runner_link).unwrap();
+    let scan_via_link = runner_link.join("scan-home/.config/opencode/skills");
+    let linked_sandbox = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(host_env.clone())
+            .with_trusted_skills_dir(&scan_via_link),
+    )
+    .expect("scan directory through a symlinked parent is approved read-only");
+    let linked_args: Vec<String> = linked_sandbox
+        .base_args()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        linked_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", scan.as_str(), scan.as_str()]),
+        "missing read-only scan mount through symlinked parent: {linked_args:?}"
+    );
+
     // A symlinked scan directory is refused before any mount.
     let link = root.join("scan-link");
     std::os::unix::fs::symlink(&scan_root, &link).unwrap();
@@ -357,7 +380,7 @@ fn scan_results_dir_mounts_readonly_and_rejects_symlink_or_in_repo_paths() {
         SandboxConfig::new(&repo, NO_CREDENTIALS)
             .with_bwrap_path(&fake_bwrap)
             .with_host_env(host_env.clone())
-            .with_scan_results_dir(&link),
+            .with_trusted_skills_dir(&link),
     )
     .expect_err("symlink scan dir");
     assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
@@ -370,7 +393,7 @@ fn scan_results_dir_mounts_readonly_and_rejects_symlink_or_in_repo_paths() {
         SandboxConfig::new(&repo, NO_CREDENTIALS)
             .with_bwrap_path(&fake_bwrap)
             .with_host_env(host_env)
-            .with_scan_results_dir(&in_repo),
+            .with_trusted_skills_dir(&in_repo),
     )
     .expect_err("in-repo scan dir");
     assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");

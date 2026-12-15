@@ -3109,7 +3109,7 @@ pub trait TextSearch: Send + Sync {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanFile {
-    /// The path relative to the scan-results directory (`<skill>/scan-results/<scan>.ndjson`).
+    /// The path relative to the trusted skills root (`<skill>/scan-results/<scan>.ndjson`).
     pub path: String,
     /// The file's UTF-8 text, with any held secret redacted.
     pub text: String,
@@ -3128,7 +3128,7 @@ impl ScanFile {
 /// harness started.
 ///
 /// Only the built-in `scan-read` tool receives this handle in its [`ToolCtx`]. The plugin passes
-/// only a path; the kernel resolves it inside the trusted scan-results directory, refuses
+/// only a path; the kernel resolves it inside the trusted skills root, refuses
 /// symlinks and paths outside that directory, and returns bounded, secret-redacted text.
 pub trait ScanFiles: Send + Sync {
     /// Reads one scan result file named by its path from the scan summary or a relative

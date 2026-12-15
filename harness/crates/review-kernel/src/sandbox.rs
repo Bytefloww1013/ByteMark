@@ -258,8 +258,9 @@ pub struct SandboxConfig {
     /// Harness-owned private paths (such as `--out-dir` and operator config files) that must
     /// never be exposed inside the sandbox.
     pub harness_private_paths: Vec<PathBuf>,
-    /// Trusted read-only scan-results directory to mount at the same path inside the sandbox.
-    pub scan_results_dir: Option<PathBuf>,
+    /// Trusted read-only skills root directory (holding each skill's `scan-results/` files) to
+    /// mount at the same path inside the sandbox.
+    pub trusted_skills_dir: Option<PathBuf>,
     /// Extra operator-granted environment variables (seam for #65 `grants.env-allowlist`).
     pub extra_env: Vec<(String, String)>,
     /// The credential variables that the operator layer binds, from both of its sources, and the
@@ -291,7 +292,7 @@ impl SandboxConfig {
             run_deadline: None,
             output_cap: (DEFAULT_OUTPUT_BOUND as usize).saturating_add(READ_CAP_MARGIN_BYTES),
             harness_private_paths: Vec::new(),
-            scan_results_dir: None,
+            trusted_skills_dir: None,
             extra_env: Vec::new(),
             credential_envs: credential_envs.into_iter().map(Into::into).collect(),
             host_env: None,
@@ -332,8 +333,8 @@ impl SandboxConfig {
         self
     }
 
-    pub fn with_scan_results_dir(mut self, path: impl Into<PathBuf>) -> Self {
-        self.scan_results_dir = Some(path.into());
+    pub fn with_trusted_skills_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.trusted_skills_dir = Some(path.into());
         self
     }
 
@@ -459,9 +460,9 @@ impl Sandbox {
                 config.checkout.display()
             ))
         })?;
-        let scan_results_dir = match config.scan_results_dir.as_deref() {
+        let trusted_skills_dir = match config.trusted_skills_dir.as_deref() {
             Some(raw) => Some(
-                crate::scan::resolve_scan_results_dir(raw, Some(&checkout))
+                crate::scan::resolve_trusted_skills_dir(raw, Some(&checkout))
                     .map_err(SetupError::protected_path)?,
             ),
             None => None,
@@ -570,16 +571,16 @@ impl Sandbox {
         budget_left(deadline)?;
 
         let mut approved = vec![workspace_copy.clone(), gitconfig.clone()];
-        if let Some(scan_dir) = &scan_results_dir {
-            approved.push(scan_dir.clone());
+        if let Some(skills_dir) = &trusted_skills_dir {
+            approved.push(skills_dir.clone());
         }
         let mut all_mounts = runtime.clone();
         all_mounts.push(Mount::ro_bind(
             &gitconfig,
             format!("{SHELL_HOME}/.gitconfig"),
         ));
-        if let Some(scan_dir) = &scan_results_dir {
-            all_mounts.push(Mount::ro_bind(scan_dir, scan_dir));
+        if let Some(skills_dir) = &trusted_skills_dir {
+            all_mounts.push(Mount::ro_bind(skills_dir, skills_dir));
         }
         all_mounts.push(Mount::bind(&workspace_copy, &checkout));
         check_mount_sources(&all_mounts, &protected, &approved)?;
@@ -589,7 +590,7 @@ impl Sandbox {
             &checkout,
             &workspace_copy,
             &gitconfig,
-            scan_results_dir.as_deref(),
+            trusted_skills_dir.as_deref(),
         );
         let env = build_shell_env(
             &host_env,
@@ -1405,14 +1406,14 @@ pub fn build_bwrap_args(
     build_bwrap_args_with_scan(runtime, checkout, workspace_copy, gitconfig, None)
 }
 
-/// [`build_bwrap_args`] with an optional trusted scan-results directory mounted read-only at the
+/// [`build_bwrap_args`] with an optional trusted skills root directory mounted read-only at the
 /// same absolute path inside the sandbox.
 pub fn build_bwrap_args_with_scan(
     runtime: &[Mount],
     checkout: &Path,
     workspace_copy: &Path,
     gitconfig: &Path,
-    scan_results_dir: Option<&Path>,
+    trusted_skills_dir: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--unshare-user",
@@ -1458,10 +1459,10 @@ pub fn build_bwrap_args_with_scan(
     args.push(gitconfig.as_os_str().to_os_string());
     args.push(OsString::from(format!("{SHELL_HOME}/.gitconfig")));
 
-    if let Some(scan_dir) = scan_results_dir {
+    if let Some(skills_dir) = trusted_skills_dir {
         args.push(OsString::from("--ro-bind"));
-        args.push(scan_dir.as_os_str().to_os_string());
-        args.push(scan_dir.as_os_str().to_os_string());
+        args.push(skills_dir.as_os_str().to_os_string());
+        args.push(skills_dir.as_os_str().to_os_string());
     }
 
     args.push(OsString::from("--bind"));

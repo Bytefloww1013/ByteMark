@@ -563,6 +563,50 @@ def fetch_verified(
     return final_path
 
 
+SCAN_RESULTS_FLAG = "--scan-results-dir"
+SCAN_METADATA_FLAG = "--scan-metadata"
+CAPABILITY_PROBE_TIMEOUT_SECONDS = 10
+_SCAN_FLAG_SUPPORT_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _binary_supports_scan_flags(
+    binary_path: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return whether the resolved harness binary's --help lists both scan flags."""
+    path = Path(binary_path)
+    try:
+        st = path.stat()
+        key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:  # quiet-ok: an unreadable binary cannot advertise the flags
+        return False
+    cached = _SCAN_FLAG_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [str(path), "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=_harness_subprocess_env(os.environ if env is None else env, pass_github_token=False),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=CAPABILITY_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+        supported = (
+            proc.returncode == 0
+            and SCAN_RESULTS_FLAG in proc.stdout
+            and SCAN_METADATA_FLAG in proc.stdout
+        )
+    except (OSError, subprocess.SubprocessError):  # quiet-ok: a failed probe means no scan flags
+        supported = False
+    _SCAN_FLAG_SUPPORT_CACHE[key] = supported
+    return supported
+
+
 def _dedup_chain(items: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -1044,35 +1088,62 @@ def _validate_stage_parent_outside_repo(
     )
 
 
-def _validate_scan_results_dir(isolated_home: str, *, repo_root: str | Path) -> Path:
-    """Validate the isolated home's skills directory as the trusted scan-results directory."""
+def _validate_trusted_skills_dir(isolated_home: str, *, repo_root: str | Path) -> Path:
+    """Validate the isolated home's skills root as the trusted read-only directory."""
     if not isolated_home:
         raise HarnessError("ISOLATED_HOME is required to forward scan results.")
-    candidate = os.path.join(isolated_home, ".config", "opencode", "skills")
-    resolved = _resolve_outside_repo(
-        candidate,
+    normalized = os.path.normpath(os.path.abspath(isolated_home))
+    parent = os.path.dirname(normalized) or os.sep
+    home_name = os.path.basename(normalized)
+    if not home_name or home_name in (".", ".."):
+        raise HarnessError(f"Invalid trusted skills directory '{isolated_home}'.")
+    # Resolve symlinks in every parent component first so a relocated RUNNER_TEMP works.
+    resolved_parent = _resolve_outside_repo(
+        os.path.realpath(parent),
         repo_root=repo_root,
         raw_path=isolated_home,
-        label="scan-results directory",
-        subject="scan-results",
+        label="trusted skills directory",
+        subject="trusted skills",
     )
-    lexical = os.path.normpath(os.path.abspath(candidate))
-    if str(resolved) != lexical:
+    current = resolved_parent
+    st = None
+    for part in (home_name, ".config", "opencode", "skills"):
+        current = os.path.join(current, part)
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            raise HarnessError(
+                f"Invalid trusted skills directory '{isolated_home}': '{current}': {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise HarnessError(
+                f"Unsafe trusted skills directory '{isolated_home}': '{current}' must not be a symlink."
+            )
+        if part != "skills" and not stat.S_ISDIR(st.st_mode):
+            raise HarnessError(
+                f"Invalid trusted skills directory '{isolated_home}': '{current}' is not a directory."
+            )
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        raise HarnessError(f"Invalid trusted skills directory '{isolated_home}': not a directory.")
+    resolved = Path(current)
+    # Re-check the resolved skills path against the checkout: the isolated home could be the repo.
+    checked = _resolve_outside_repo(
+        str(resolved),
+        repo_root=repo_root,
+        raw_path=isolated_home,
+        label="trusted skills directory",
+        subject="trusted skills",
+    )
+    if str(checked) != str(resolved):
         raise HarnessError(
-            f"Unsafe scan-results directory '{candidate}': path must not traverse a symlink."
+            f"Unsafe trusted skills directory '{isolated_home}': path must not traverse a symlink."
         )
-    try:
-        st = os.lstat(str(resolved))
-    except OSError as exc:
-        raise HarnessError(f"Invalid scan-results directory '{candidate}': {exc}") from exc
-    if not stat.S_ISDIR(st.st_mode):
-        raise HarnessError(f"Invalid scan-results directory '{candidate}': not a directory.")
     for dirpath, dirnames, filenames in os.walk(str(resolved), followlinks=False):
         for name in dirnames + filenames:
             entry_path = os.path.join(dirpath, name)
             if os.path.islink(entry_path):
                 raise HarnessError(
-                    f"Unsafe scan-results directory '{candidate}': '{entry_path}' is a symlink."
+                    f"Unsafe trusted skills directory '{isolated_home}': '{entry_path}' is a symlink."
                 )
     return resolved
 
@@ -2682,7 +2753,7 @@ def build_harness_command(
     repo_root: str | Path,
     route_data: Mapping[str, Any],
     operator_config_file: str | Path | None = None,
-    scan_results_dir: str | Path | None = None,
+    trusted_skills_dir: str | Path | None = None,
     scan_metadata_file: str | Path | None = None,
 ) -> tuple[list[str], bool]:
     """Assemble the CLI argument vector for `bytemark-review`; returns `(argv, pass_github_token)`."""
@@ -2705,8 +2776,8 @@ def build_harness_command(
     ]
     if operator_config_file is not None and str(operator_config_file):
         cmd.extend(["--operator-config", str(operator_config_file)])
-    if scan_results_dir is not None and str(scan_results_dir):
-        cmd.extend(["--scan-results-dir", str(scan_results_dir)])
+    if trusted_skills_dir is not None and str(trusted_skills_dir):
+        cmd.extend([SCAN_RESULTS_FLAG, str(trusted_skills_dir)])
     if scan_metadata_file is not None and str(scan_metadata_file):
         cmd.extend(["--scan-metadata", str(scan_metadata_file)])
     cmd.extend(
@@ -2838,11 +2909,11 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     raw_scan_statuses = common.env_str(source, "SCAN_STATUSES", "")
     raw_scan_phase = common.env_str(source, "SCAN_PHASE", "")
     phase_present = "SCAN_PHASE" in source
-    scan_results_dir: Path | None = None
+    trusted_skills_dir: Path | None = None
     scan_metadata_payload: dict[str, Any] | None = None
     if isolated_home or raw_scan_statuses or raw_scan_phase:
         try:
-            scan_results_dir = _validate_scan_results_dir(isolated_home, repo_root=repo_root)
+            trusted_skills_dir = _validate_trusted_skills_dir(isolated_home, repo_root=repo_root)
             scan_metadata_payload = _normalize_scan_metadata(
                 raw_scan_statuses,
                 raw_scan_phase if phase_present else None,
@@ -2869,6 +2940,20 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error(str(exc))
         return 1
 
+    scan_flags_supported = False
+    if trusted_skills_dir is not None or scan_metadata_payload is not None:
+        scan_flags_supported = _binary_supports_scan_flags(binary_path, env=source)
+        if not scan_flags_supported:
+            try:
+                pin_version = str(read_pin(action_path).get("version") or "")
+            except HarnessError:  # quiet-ok: the pin was verified; the notice omits its label
+                pin_version = ""
+            pin_label = f" harness-v{pin_version}" if pin_version else ""
+            common.notice(
+                f"Pinned{pin_label} binary does not accept {SCAN_RESULTS_FLAG} and "
+                f"{SCAN_METADATA_FLAG}; running without forwarded scan results."
+            )
+
     try:
         action_inputs_path, _ = write_action_inputs(
             stage_dir,
@@ -2887,7 +2972,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         return 1
 
     scan_metadata_path: Path | None = None
-    if scan_metadata_payload is not None:
+    if scan_metadata_payload is not None and scan_flags_supported:
         try:
             scan_metadata_path = write_scan_metadata(
                 stage_dir,
@@ -2912,7 +2997,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         repo_root=repo_root,
         route_data=route_data,
         operator_config_file=operator_config_path,
-        scan_results_dir=scan_results_dir,
+        trusted_skills_dir=trusted_skills_dir if scan_flags_supported else None,
         scan_metadata_file=scan_metadata_path,
     )
     sub_env = _harness_subprocess_env(source, pass_github_token=pass_github_token)

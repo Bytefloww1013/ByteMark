@@ -126,7 +126,7 @@ fn usage() -> String {
          \x20 --pr-author <trust>   trusted or untrusted. The default is untrusted.\n\
          \x20 --pr-from <origin>    same-repo or fork. The default is fork.\n\
          \x20 --scan-results-dir <dir>\n\
-         \x20                       Trusted read-only scan-results directory outside the reviewed\n\
+         \x20                       Trusted read-only skills root directory outside the reviewed\n\
          \x20                       checkout. Requires `--scan-metadata`.\n\
          \x20 --scan-metadata <file>\n\
          \x20                       JSON scan status metadata staged by the ByteMark Action.\n\
@@ -150,7 +150,7 @@ struct Args {
     attempt_summary: Option<PathBuf>,
     telemetry_log: Option<PathBuf>,
     config: Sources,
-    scan_results_dir: Option<PathBuf>,
+    trusted_skills_dir: Option<PathBuf>,
     scan_metadata: Option<PathBuf>,
     repo: Option<RepoArgs>,
     github: Option<GitHubArgs>,
@@ -203,7 +203,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut telemetry_log: Option<OsString> = None;
     let mut operator_config = None;
     let mut action_inputs = None;
-    let mut scan_results_dir = None;
+    let mut trusted_skills_dir = None;
     let mut scan_metadata = None;
     let mut repo_config = None;
     let mut repo = None;
@@ -252,7 +252,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             }
             "--operator-config" => &mut operator_config,
             "--action-inputs" => &mut action_inputs,
-            "--scan-results-dir" => &mut scan_results_dir,
+            "--scan-results-dir" => &mut trusted_skills_dir,
             "--scan-metadata" => &mut scan_metadata,
             "--repo-config" => &mut repo_config,
             "--repo" => &mut repo,
@@ -297,7 +297,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     if provider.is_none() && tier.is_none() && route.is_none() {
         return Err("`--provider`, `--tier` or `--route` is required".to_string());
     }
-    if scan_results_dir.is_some() != scan_metadata.is_some() {
+    if trusted_skills_dir.is_some() != scan_metadata.is_some() {
         return Err(
             "`--scan-results-dir` and `--scan-metadata` must be given together".to_string(),
         );
@@ -351,7 +351,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             operator_file: operator_config.map(PathBuf::from),
             action_inputs: action_inputs.map(PathBuf::from),
         },
-        scan_results_dir: scan_results_dir.map(PathBuf::from),
+        trusted_skills_dir: trusted_skills_dir.map(PathBuf::from),
         scan_metadata: scan_metadata.map(PathBuf::from),
         repo,
         github,
@@ -1653,54 +1653,17 @@ fn read_scan_metadata_file(
     path: &Path,
     checkout: Option<&Path>,
 ) -> Result<review_kernel::scan::ScanMetadata, String> {
-    use std::io::Read;
-
     let resolved = review_kernel::scan::resolve_trusted_scan_path(
         path,
         checkout,
         "scan metadata file",
         false,
     )?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(&resolved)
-        .map_err(|err| format!("cannot open scan metadata file {}: {err}", path.display()))?;
-    let meta = file.metadata().map_err(|err| {
-        format!(
-            "cannot inspect scan metadata file {}: {err}",
-            path.display()
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(format!(
-            "scan metadata path {} is not a regular file",
-            path.display()
-        ));
-    }
-    if meta.len() > review_kernel::scan::MAX_METADATA_BYTES {
-        return Err(format!(
-            "scan metadata file {} is larger than the {}-byte cap",
-            path.display(),
-            review_kernel::scan::MAX_METADATA_BYTES
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(review_kernel::scan::MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("cannot read scan metadata file {}: {err}", path.display()))?;
-    if bytes.len() as u64 > review_kernel::scan::MAX_METADATA_BYTES {
-        return Err(format!(
-            "scan metadata file {} is larger than the {}-byte cap",
-            path.display(),
-            review_kernel::scan::MAX_METADATA_BYTES
-        ));
-    }
+    let bytes = review_kernel::scan::read_bounded_nofollow(
+        &resolved,
+        review_kernel::scan::MAX_METADATA_BYTES,
+    )
+    .map_err(|err| format!("scan metadata file {}: {err}", path.display()))?;
     review_kernel::scan::parse_metadata(&bytes)
         .map_err(|err| format!("scan metadata file {} is invalid: {err}", path.display()))
 }
@@ -2125,14 +2088,14 @@ fn run(
     plugin_json_file::check_fresh(&args.out_dir)
         .map_err(|e| invalid(format!("invalid input or config: {}", e.message())))?;
 
-    let scan_context = match (&args.scan_results_dir, &args.scan_metadata) {
+    let scan_context = match (&args.trusted_skills_dir, &args.scan_metadata) {
         (Some(results_dir), Some(metadata_path)) => {
             let checkout = args.repo.as_ref().map(|repo| repo.dir.as_path());
-            let results_dir = review_kernel::scan::resolve_scan_results_dir(results_dir, checkout)
+            let skills_dir = review_kernel::scan::resolve_trusted_skills_dir(results_dir, checkout)
                 .map_err(|e| invalid(format!("invalid input: {e}")))?;
             let metadata = read_scan_metadata_file(metadata_path, checkout)
                 .map_err(|e| invalid(format!("invalid input: {e}")))?;
-            Some(review_kernel::scan::ScanContext::new(metadata, results_dir))
+            Some(review_kernel::scan::ScanContext::new(metadata, skills_dir))
         }
         _ => None,
     };
@@ -2292,7 +2255,8 @@ fn run(
                 .with_harness_private_paths(harness_private_paths(args, &private_operator_paths))
                 .with_extra_env(granted_env);
         if let Some(scan) = &scan_context {
-            sandbox_config = sandbox_config.with_scan_results_dir(scan.results_dir().to_path_buf());
+            sandbox_config =
+                sandbox_config.with_trusted_skills_dir(scan.skills_dir().to_path_buf());
         }
         match run_deadline {
             Some(deadline) => sandbox_config.with_run_deadline(deadline),
@@ -3513,7 +3477,7 @@ mod provider_dispatch_tests {
                 operator_file: Some(operator),
                 ..Sources::default()
             },
-            scan_results_dir: None,
+            trusted_skills_dir: None,
             scan_metadata: None,
             repo: None,
             github: None,
@@ -3631,7 +3595,7 @@ mod feature_selection_tests {
             attempt_summary: None,
             telemetry_log: None,
             config: Sources::default(),
-            scan_results_dir: None,
+            trusted_skills_dir: None,
             scan_metadata: None,
             repo: None,
             github: None,
@@ -3707,7 +3671,7 @@ mod feature_selection_tests {
             attempt_summary: None,
             telemetry_log: None,
             config: Sources::default(),
-            scan_results_dir: None,
+            trusted_skills_dir: None,
             scan_metadata: None,
             repo: None,
             github: None,

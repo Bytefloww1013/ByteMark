@@ -12,6 +12,25 @@ pub const EFFECTS: &[Effect] = &[];
 const DEFAULT_OFFSET: usize = 1;
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 400;
+const TRUNCATED_LINE_MARKER: &str = "[line truncated at output bound]";
+
+fn trailer(offset: usize, last_line: usize, total: usize) -> String {
+    format!(
+        "\n[showing lines {offset}-{last_line} of {total}; next offset: {}]",
+        last_line + 1
+    )
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,21 +114,58 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
             lines.len()
         ));
     }
+    let bound = usize::try_from(ctx.output_bound()).unwrap_or(usize::MAX);
+    let total = lines.len();
     let start = offset - 1;
-    let end = (start + limit).min(lines.len());
+    let max_end = (start + limit).min(total);
     let mut out = String::new();
-    for (idx, line) in lines[start..end].iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
+    let mut included = 0usize;
+    for (idx, line) in lines.iter().enumerate().take(max_end).skip(start) {
+        let line = *line;
+        let line_no = idx + 1;
+        let trailer_if_more = if idx + 1 < total {
+            trailer(offset, line_no, total)
+        } else {
+            String::new()
+        };
+        let sep_len = usize::from(included > 0);
+        let prefix = format!("{line_no}: ");
+        let candidate_len = out
+            .len()
+            .saturating_add(sep_len)
+            .saturating_add(prefix.len())
+            .saturating_add(line.len())
+            .saturating_add(trailer_if_more.len());
+        if candidate_len <= bound {
+            if included > 0 {
+                out.push('\n');
+            }
+            out.push_str(&prefix);
+            out.push_str(line);
+            included += 1;
+            continue;
         }
-        out.push_str(&format!("{}: {line}", offset + idx));
+        if included == 0 {
+            // Always return at least one line, cut to fit with the trailer.
+            let available = bound.saturating_sub(prefix.len() + trailer_if_more.len());
+            out.push_str(&prefix);
+            if available > TRUNCATED_LINE_MARKER.len() {
+                let keep = available - TRUNCATED_LINE_MARKER.len() - 1;
+                out.push_str(truncate_utf8(line, keep));
+                out.push(' ');
+                out.push_str(TRUNCATED_LINE_MARKER);
+            } else if available >= TRUNCATED_LINE_MARKER.len() {
+                out.push_str(TRUNCATED_LINE_MARKER);
+            } else {
+                out.push_str(truncate_utf8(line, available));
+            }
+            included = 1;
+        }
+        break;
     }
-    if end < lines.len() {
-        out.push_str(&format!(
-            "\n[showing lines {offset}-{end} of {}; next offset: {}]",
-            lines.len(),
-            end + 1
-        ));
+    let last_line = start + included;
+    if last_line < total {
+        out.push_str(&trailer(offset, last_line, total));
     }
     ToolOutput::ok(out)
 }
@@ -194,6 +250,59 @@ mod tests {
         let out = run(&failed, r#"{"path":"../x"}"#);
         assert_eq!(out.status, ToolStatus::Error);
         assert!(out.text.contains("outside"), "{}", out.text);
+    }
+
+    #[test]
+    fn default_page_of_52_kb_file_fits_output_bound_and_keeps_next_offset_trailer() {
+        let mut text = String::new();
+        for index in 0..180 {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                r#"{{"kind":"scan-result","record":{index},"pad":"{}"}}"#,
+                "x".repeat(260)
+            ));
+        }
+        assert!(text.len() > 52_000, "fixture is {} bytes", text.len());
+        let ctx = ctx_with(&text);
+        let out = run(
+            &ctx,
+            r#"{"path":"blast-radius/scan-results/blast-scan.ndjson"}"#,
+        );
+        assert_eq!(out.status, ToolStatus::Ok);
+        assert!(
+            out.text.len() <= 16_384,
+            "output is {} bytes",
+            out.text.len()
+        );
+        assert!(out.text.starts_with("1: {"), "{}", out.text);
+        let trailer_line = out.text.lines().last().unwrap();
+        assert!(
+            trailer_line.starts_with("[showing lines 1-")
+                && trailer_line.contains(" of 180; next offset: "),
+            "{trailer_line}"
+        );
+    }
+
+    #[test]
+    fn over_long_single_line_is_cut_with_marker_and_keeps_trailer() {
+        let text = format!("{}\nshort", "y".repeat(5000));
+        let ctx = ToolCtx::new(1024).with_scan_files(Arc::new(MockScans { text, error: None }));
+        let out = run(
+            &ctx,
+            r#"{"path":"blast-radius/scan-results/blast-scan.ndjson"}"#,
+        );
+        assert_eq!(out.status, ToolStatus::Ok);
+        assert!(out.text.len() <= 1024, "output is {} bytes", out.text.len());
+        assert!(out.text.contains("1: y"), "{}", out.text);
+        assert!(out.text.contains(TRUNCATED_LINE_MARKER), "{}", out.text);
+        assert!(
+            out.text
+                .ends_with("\n[showing lines 1-1 of 2; next offset: 2]"),
+            "{}",
+            out.text
+        );
     }
 
     #[test]

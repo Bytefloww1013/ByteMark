@@ -1900,8 +1900,10 @@ fn scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt() {
         ]
     });
     let run_dir = root.join("run");
+    let requests_path = root.join("scan-requests.jsonl");
     let scan_root_arg = scan_root.to_str().unwrap();
     let metadata_arg = metadata.to_str().unwrap();
+    let requests_arg = requests_path.to_str().unwrap();
     let run = run_binary_with_args(
         &run_dir,
         RepoRef {
@@ -1914,6 +1916,8 @@ fn scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt() {
         None,
         &[],
         &[
+            std::ffi::OsStr::new("--fake-requests"),
+            std::ffi::OsStr::new(requests_arg),
             std::ffi::OsStr::new("--scan-results-dir"),
             std::ffi::OsStr::new(scan_root_arg),
             std::ffi::OsStr::new("--scan-metadata"),
@@ -1922,6 +1926,23 @@ fn scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt() {
     );
     let stderr = run.stderr();
     assert_eq!(run.code(), Some(0), "scan sandbox run failed:\n{stderr}");
+    let first_request: Value = serde_json::from_str(
+        fs::read_to_string(&requests_path)
+            .expect("recorded provider requests")
+            .lines()
+            .next()
+            .expect("first recorded provider request"),
+    )
+    .unwrap();
+    let prompt = first_request["prompt"].as_str().unwrap_or("");
+    assert!(
+        prompt.contains("## Scan results (ByteMark ran these before you started)"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(&scan_file.display().to_string()),
+        "{prompt}"
+    );
     let results = run.tool_results();
     let outcome = results
         .iter()

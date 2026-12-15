@@ -431,16 +431,38 @@ def _make_stub_harness_binary(
     stderr_lines: list[str] | None = None,
     shell_state: dict[str, str] | None = None,
     harmless_cargo_comment: bool = False,
+    supports_scan_flags: bool = True,
+    reject_unknown_args: bool = False,
 ) -> bytes:
     """Create an executable stub harness binary that records its launches and writes sink outputs."""
     shell_obj = shell_state or {"state": "on"}
     extra_stdout = "".join(f"sys.stdout.write({line!r} + '\\n')\n" for line in (stdout_lines or []))
     extra_stderr = "".join(f"sys.stderr.write({line!r} + '\\n')\n" for line in (stderr_lines or []))
     comment = "# Harmless mention of cargo in comment only.\n" if harmless_cargo_comment else ""
+    usage = "Usage: bytemark-review --out-dir <dir> --route <file> --bundle-dir <path>"
+    if supports_scan_flags:
+        usage += " --scan-results-dir <dir> --scan-metadata <file>"
+    reject_snippet = (
+        "known = {'--route','--bundle-dir','--tier','--operator-config','--action-inputs',"
+        "'--out-dir','--attempt-summary','--repo','--base','--head','--pr-author','--pr-from',"
+        "'--pr','--github-repo'}\n"
+        "for arg in args:\n"
+        "    if arg.startswith('-') and arg not in known:\n"
+        "        sys.stderr.write(f'unknown argument: {arg}\\n')\n"
+        "        raise SystemExit(2)\n"
+        if reject_unknown_args
+        else ""
+    )
     body = (
         f"#!{sys.executable}\n"
         f"{comment}"
         "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        f"USAGE = {usage!r}\n"
+        "if '--help' in args or '-h' in args:\n"
+        "    sys.stdout.write(USAGE + '\\n')\n"
+        "    raise SystemExit(0)\n"
+        f"{reject_snippet}"
         f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps(sys.argv) + '\\n')\n"
         f"{extra_stdout}"
@@ -583,12 +605,14 @@ def _check_step_exec_allowlist(
             # Allow ONLY the exact verified pinned asset under the run's verified bin directory.
             if expected_binary is not None:
                 if ev.path == expected_binary and ev.argv and ev.argv[0] == expected_binary:
-                    verified_exec_count += 1
+                    if ev.argv[1:] != ("--help",):
+                        verified_exec_count += 1
                     continue
             else:
                 expected_suffix = f"{os.sep}bin{os.sep}{expected_asset}"
                 if ev.path.startswith(f"{temp_str}{os.sep}") and ev.path.endswith(expected_suffix):
-                    verified_exec_count += 1
+                    if ev.argv[1:] != ("--help",):
+                        verified_exec_count += 1
                     continue
         elif step_id == "harness-normalize":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "harness-normalize"):
@@ -3325,7 +3349,7 @@ class TestScanForwarding(unittest.TestCase):
                 attempt_summary_file=tmp / "summary.md",
                 repo_root=tmp / "repo",
                 route_data=SAMPLE_ROUTE,
-                scan_results_dir=tmp / "skills",
+                trusted_skills_dir=tmp / "skills",
                 scan_metadata_file=tmp / "scan-metadata.json",
             )
             self.assertIn("--scan-results-dir", cmd)
@@ -3432,6 +3456,97 @@ class TestScanForwarding(unittest.TestCase):
             self.assertEqual(metadata["statuses"][0]["records"]["kept"], 3)
             # Statuses stay out of argv; only the staged metadata file path crosses argv.
             self.assertTrue(all("second line" not in arg for arg in argv))
+
+    def test_main_run_old_binary_without_scan_flags_skips_them_and_logs_notice(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+            launch_log = tmp / "launches.jsonl"
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            tag = "harness-v0.2.1"
+            stub_bytes = _make_stub_harness_binary(
+                launch_log, supports_scan_flags=False, reject_unknown_args=True
+            )
+            (action_copy / "bytemark" / "harness-pin.json").write_text(
+                json.dumps(
+                    {
+                        "version": "0.2.1",
+                        "tag": tag,
+                        "targets": {
+                            target_key: {
+                                "asset": asset_name,
+                                "sha256": hashlib.sha256(stub_bytes).hexdigest(),
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            iso_home = tmp / "iso-home"
+            (iso_home / ".config" / "opencode" / "skills").mkdir(parents=True)
+            run_dir = tmp / "run-out"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            try:
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    rc = harness.main_run(
+                        env={
+                            "ACTION_PATH": str(action_copy),
+                            "ROUTE_FILE": str(route_file),
+                            "REPO_ROOT": str(repo),
+                            "RUN_OUTPUT_DIR": str(run_dir),
+                            "ISOLATED_HOME": str(iso_home),
+                            "SCAN_STATUSES": "[]",
+                            "SCAN_PHASE": "done",
+                            "PATH": os.environ.get("PATH", ""),
+                            harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
+                        }
+                    )
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertEqual(rc, 0, stderr.getvalue())
+            launches = [
+                json.loads(line)
+                for line in launch_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(launches), 1)
+            argv = launches[0]
+            self.assertNotIn("--scan-results-dir", argv)
+            self.assertNotIn("--scan-metadata", argv)
+            notice = stdout.getvalue()
+            self.assertIn("::notice::", notice)
+            self.assertIn("does not accept", notice)
+            self.assertIn("0.2.1", notice)
+            self.assertFalse(list(run_dir.rglob("scan-metadata.json")))
+
+    def test_validate_trusted_skills_dir_accepts_symlinked_parent_outside_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+            real_runner = root / "real-runner-temp"
+            skills = real_runner / "scan-home" / ".config" / "opencode" / "skills"
+            (skills / "blast-radius" / "scan-results").mkdir(parents=True)
+            link = root / "runner-temp-link"
+            os.symlink(real_runner, link)
+            resolved = harness._validate_trusted_skills_dir(
+                str(link / "scan-home"), repo_root=repo
+            )
+            self.assertEqual(resolved, skills.resolve())
+            # A symlink in the isolated home itself is still refused.
+            home_link = root / "home-link"
+            os.symlink(real_runner / "scan-home", home_link)
+            with self.assertRaisesRegex(harness.HarnessError, "symlink"):
+                harness._validate_trusted_skills_dir(str(home_link), repo_root=repo)
 
     def test_main_run_rejects_symlinked_in_repo_or_invalid_scan_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3600,6 +3715,13 @@ class TestRealBinaryCompatibility(unittest.TestCase):
             _git(repo, "add", ".")
             _git(repo, "commit", "-q", "-m", "feat: head")
             head_sha = _git(repo, "rev-parse", "HEAD")
+            scan_dir = tmp / "skills"
+            (scan_dir / "blast-radius" / "scan-results").mkdir(parents=True)
+            scan_metadata = tmp / "scan-metadata.json"
+            scan_metadata.write_text(
+                '{"version":1,"phase":"done","statuses":[]}', encoding="utf-8"
+            )
+            self.assertTrue(harness._binary_supports_scan_flags(default_bin))
 
             base_route: dict[str, Any] = {
                 "skip": False,
@@ -3646,7 +3768,11 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                         attempt_summary_file=vdir / "attempt-summary.md",
                         repo_root=repo,
                         route_data=route_data,
+                        trusted_skills_dir=scan_dir,
+                        scan_metadata_file=scan_metadata,
                     )
+                    self.assertIn("--scan-results-dir", cmd)
+                    self.assertIn("--scan-metadata", cmd)
                     run_env = {
                         "PATH": os.environ.get("PATH", ""),
                         "HOME": str(vdir),
