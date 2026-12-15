@@ -175,9 +175,14 @@ impl HeadSearch {
                 guard.remove(&evict);
             }
             let mut cached_bytes: u64 = guard.values().map(|s| s.stored_bytes).sum();
+            let mut cache = true;
             while !guard.is_empty()
                 && cached_bytes.saturating_add(built.stored_bytes) > self.max_cached_bytes
             {
+                if key.is_some() && guard.len() == 1 && guard.contains_key(&None) {
+                    cache = false;
+                    break;
+                }
                 let Some(evict) = guard.keys().next_back().cloned() else {
                     break;
                 };
@@ -185,7 +190,9 @@ impl HeadSearch {
                     cached_bytes = cached_bytes.saturating_sub(removed.stored_bytes);
                 }
             }
-            guard.insert(key, Arc::clone(&built));
+            if cache {
+                guard.insert(key, Arc::clone(&built));
+            }
         }
         Ok(built)
     }

@@ -570,14 +570,19 @@ def ensure_ripgrep(env: Mapping[str, str], *, run: Runner = subprocess.run, euid
 
 
 def _usable_rg_outside_checkout(env: Mapping[str, str]) -> str | None:
-    """Return the first absolute rg on PATH outside GITHUB_WORKSPACE, or None."""
-    found = shutil.which("rg", path=common.env_str(env, "PATH"))
-    if not found or not os.path.isabs(found):
-        return None
+    """Return the first executable absolute rg on PATH outside GITHUB_WORKSPACE, or None."""
     workspace = common.env_str(env, "GITHUB_WORKSPACE")
-    if workspace and _is_within(_real(found), _real(workspace)):
-        return None
-    return os.path.abspath(found)
+    real_workspace = _real(workspace) if workspace else None
+    for entry in common.env_str(env, "PATH").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        candidate = os.path.normpath(os.path.join(entry, "rg"))
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        if real_workspace and _is_within(_real(candidate), real_workspace):
+            continue
+        return candidate
+    return None
 
 
 def main_ensure_rg(

@@ -1010,6 +1010,51 @@ fn search_evicts_scoped_snapshots_before_the_whole_repository_snapshot() {
     );
 }
 
+#[test]
+fn scoped_snapshot_that_does_not_fit_beside_whole_repository_is_not_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    init(&repo_dir);
+    let base = commit(
+        &repo_dir,
+        &[
+            ("a/first.txt", Some("alpha\n")),
+            ("b/second.txt", Some("beta!\n")),
+        ],
+        "base",
+    );
+    let pinned = repo(&repo_dir, &base, &base);
+    let files = Arc::new(TimeoutAfterChunkFiles {
+        inner: pinned.head_files(),
+        calls: AtomicUsize::new(0),
+        fail_after: usize::MAX,
+    });
+    let search = HeadSearch::new(
+        &pinned,
+        Arc::clone(&files) as Arc<dyn RepoFiles>,
+        Secrets::default(),
+    )
+    .with_snapshot_limits(1024, 17, 4);
+
+    search
+        .search(&SearchRequest::new("alpha"))
+        .expect("whole-repository snapshot builds and fits");
+    assert_eq!(files.calls.load(Ordering::SeqCst), 1);
+    let scoped = search
+        .search(&SearchRequest::new("alpha").with_path(path("a")))
+        .expect("scoped snapshot that does not fit still searches");
+    assert_eq!(scoped.matches.len(), 1, "{:?}", scoped.matches);
+    assert_eq!(files.calls.load(Ordering::SeqCst), 2);
+    search
+        .search(&SearchRequest::new("alpha"))
+        .expect("whole-repository snapshot stays cached");
+    assert_eq!(
+        files.calls.load(Ordering::SeqCst),
+        2,
+        "the scoped snapshot is not cached instead of evicting the whole-repository snapshot"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn head_tree_batch_read_enforces_head_and_regular_files() {

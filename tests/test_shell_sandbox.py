@@ -715,6 +715,51 @@ class TestProvisioningRipgrep(unittest.TestCase):
             self.assertIn("sandboxed shell cannot see rg", stderr.getvalue())
             self.assertIn(str(rg), stderr.getvalue())
 
+    def test_rg_lookup_skips_workspace_and_relative_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            workspace = tmp / "workspace"
+            rg_inside = self._exec(workspace / "bin" / "rg", "#!/bin/sh\necho inside rg\n")
+            relative_dir = tmp / "relative-bin"
+            rg_relative = self._exec(relative_dir / "rg", "#!/bin/sh\necho relative rg\n")
+            outside = tmp / "home-bin"
+            rg_outside = self._exec(outside / "rg", "#!/bin/sh\necho outside rg\n")
+            toolcache = tmp / "toolcache"
+            toolcache.mkdir()
+            relative_entry = os.path.relpath(relative_dir, os.getcwd())
+            for name, path in (
+                ("workspace-first", f"{workspace / 'bin'}{os.pathsep}{outside}"),
+                ("relative-first", f"{relative_entry}{os.pathsep}{outside}"),
+            ):
+                with self.subTest(layout=name):
+                    env = {
+                        "PATH": path,
+                        "GITHUB_WORKSPACE": str(workspace),
+                        "RUNNER_ENVIRONMENT": "self-hosted",
+                        "RUNNER_TOOL_CACHE": str(toolcache),
+                    }
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        rc = sandbox.main_ensure_rg(env, run=self._recording_run([]), euid=1000)
+                    self.assertEqual(rc, 0)
+                    self.assertIn("::warning::", stderr.getvalue())
+                    self.assertIn(str(rg_outside), stderr.getvalue())
+                    self.assertNotIn(str(rg_inside), stderr.getvalue())
+                    self.assertNotIn(str(rg_relative), stderr.getvalue())
+
+            relative_only = {
+                "PATH": relative_entry,
+                "GITHUB_WORKSPACE": str(workspace),
+                "RUNNER_ENVIRONMENT": "self-hosted",
+                "RUNNER_TOOL_CACHE": str(toolcache),
+            }
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc = sandbox.main_ensure_rg(relative_only, run=self._recording_run([]), euid=1000)
+            self.assertEqual(rc, 1)
+            self.assertIn("::error::ripgrep (rg)", stderr.getvalue())
+            self.assertIn(os.path.join(relative_entry, "rg"), stderr.getvalue())
+
     def test_rg_missing_from_path_errors_and_names_a_found_path_inside_the_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

@@ -178,6 +178,8 @@ class SelectorTests(unittest.TestCase):
                 "bytemark/harness.py",
                 "bytemark/common.py",
                 "bytemark/sandbox.py",
+                ".github/scripts/probe_rg.py",
+                "scripts/bytemark.py",
                 "schemas/review-result.schema.json",
                 "tests/fixtures/verdict-parity.json",
             )
