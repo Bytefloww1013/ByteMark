@@ -42,6 +42,30 @@ fn require_sandbox() -> bool {
     std::env::var("BYTEMARK_REQUIRE_SANDBOX").as_deref() == Ok("1")
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
+fn copy_bundle(dst: &Path) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve ByteMark repository root");
+    for dir in ["workflows", "agents", "skills"] {
+        copy_dir_recursive(&root.join(dir), &dst.join(dir));
+    }
+}
+
 struct Run {
     output: Output,
     events: Vec<Value>,
@@ -770,14 +794,14 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
 }
 
 #[test]
-fn ff_0003_10_trusted_skills_mount_runs_quote_check_and_denies_writes() {
+fn ff_0003_10_bundled_skills_mount_runs_quote_check_and_denies_writes() {
     if !bwrap_available() {
         assert!(
             !require_sandbox(),
             "FF-0003-10: BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
         );
         eprintln!(
-            "skipping ff_0003_10_trusted_skills_mount_runs_quote_check_and_denies_writes: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+            "skipping ff_0003_10_bundled_skills_mount_runs_quote_check_and_denies_writes: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
         );
         return;
     }
@@ -796,10 +820,8 @@ fn ff_0003_10_trusted_skills_mount_runs_quote_check_and_denies_writes() {
     );
     let head = commit(&repo, &[("README.md", Some("hello world\n"))], "head");
 
-    let bundle_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()
-        .expect("resolve ByteMark repository root");
+    let bundle_root = root.join("bundle");
+    copy_bundle(&bundle_root);
     let quote_check = bundle_root.join("skills/docs-drift-review/scripts/quote_check.py");
     let original_script = fs::read_to_string(&quote_check).expect("read quote_check.py");
     let quote_check_arg = quote_check.display().to_string().replace('\'', "'\\''");
@@ -865,7 +887,7 @@ fn ff_0003_10_trusted_skills_mount_runs_quote_check_and_denies_writes() {
         ],
     );
     let stderr = run.stderr();
-    assert_eq!(run.code(), Some(0), "trusted skills run failed:\n{stderr}");
+    assert_eq!(run.code(), Some(0), "bundled skills run failed:\n{stderr}");
     let results = run.tool_results();
     let by_call = |id: &str| -> &Value {
         results

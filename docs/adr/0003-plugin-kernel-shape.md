@@ -4,7 +4,7 @@ description: ADR-0003 deciding the harness kernel-plus-plugins architecture and 
 
 # A small kernel owns the safety rules, and every review feature is a plugin behind one of nine traits
 
-- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount). Amended again on 2026-12-15: see [Amendment 2026-12-15: Action-provisioned `rg` and bounded snapshots](#amendment-2026-12-15-action-provisioned-rg-and-bounded-snapshots).
+- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount), [Amendment 2026-12-15: Action-provisioned `rg` and bounded snapshots](#amendment-2026-12-15-action-provisioned-rg-and-bounded-snapshots), and [Amendment 2026-12-15: a read-only mount for the bundled skills directory](#amendment-2026-12-15-a-read-only-mount-for-the-bundled-skills-directory).
 - Decides: [Accept the kernel-plus-plugins shape?](https://github.com/Bytefloww1013/ByteMark/issues/20), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Decision type: Type 1
 - Deciders: the ByteMark maintainer delegated this decision to the 2026-12-12 review run, which took it following the [recommendation on #20](https://github.com/Bytefloww1013/ByteMark/issues/20#issuecomment-7637957369); agent-drafted: yes
@@ -258,6 +258,16 @@ On 2026-12-15, [#133](https://github.com/Bytefloww1013/ByteMark/issues/133) fixe
 - **Bounded partial snapshots.** `HeadSearch` no longer stops building a snapshot at 500 files or 16 MiB. It reads candidates in chunks of at most 256 files or 32 MiB and writes each chunk before reading the next, so memory stays bounded by one chunk. Each snapshot has a 512 MiB total byte budget and a 10-second timeout that reserves a quarter of the budget for `rg`. When the time or byte limit stops the build, the snapshot keeps the files already written and searches them, then reports `scan_capped` with the reason and `files_scanned`, which counts files written or sniffed. An empty snapshot returns an empty result with the cap note without starting `rg`. The cache holds at most four scopes and 512 MiB of snapshots, evicts scoped snapshots before the whole-repository snapshot, and uses up to 1 GiB of disk with the snapshot under construction. Failed and empty snapshots are not cached. Secret redaction, symlink and repo-planted binary protection, and the `FF-0003-1`, `FF-0003-2`, `FF-0003-3`, `FF-0003-10` and `FF-0003-11` checks stay unchanged.
 
 When the harness binary runs without `rg` on `PATH` (for example outside the Action), `grep` still returns the structured `SearchError::Unavailable` error and the review continues.
+
+## Amendment 2026-12-15: a read-only mount for the bundled skills directory
+
+On 2026-12-15, [#130](https://github.com/Bytefloww1013/ByteMark/issues/130) added a read-only mount for the trusted Action bundle's `skills/` directory so a bundled skill script such as `skills/docs-drift-review/scripts/quote_check.py` can run inside the shell sandbox. Skill text resolves `<this-skill-dir>` to the skill directory, so the script is unreachable inside the sandbox without that mount.
+
+The mount keeps the four safety rules. It goes through `check_mount_sources`, and the approved mount sources include the bundled skills directory only when it is a resolved real directory outside the checkout, outside `RUNNER_TEMP`, and outside every harness private path. A symlinked path is refused. The mount uses `--ro-bind` with the same source and destination, so a command cannot write to the mounted directory and the host bundle stays unchanged. The path comes from the trusted bundle that the binary loads, never from repo config or pull request content. A bundle loaded from the base commit has no on-disk skills root and adds no mount. The mount adds no operator grant and no plugin effect. In `SandboxConfig`, the field is `bundled_skills_dir` and the builder is `with_bundled_skills_dir`.
+
+The FF-0003-10 CI step runs `ff_0003_10_bundled_skills_mount_runs_quote_check_and_denies_writes` with real bwrap. The test runs `quote_check.py` through the mount and checks that a write to the mounted copy fails.
+
+This amendment records this mount. It changes no earlier invariant, no connascence row, and no fitness function.
 
 ## Implementation status
 

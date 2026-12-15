@@ -548,7 +548,7 @@ struct PreparedSubagentPass {
     denylist: BTreeSet<String>,
     clock: RunClock,
     token_limit: Option<u64>,
-    is_final: bool,
+    run_all_filters: bool,
 }
 
 /// The commits that `run_started` names.
@@ -1285,7 +1285,7 @@ impl Host {
         sub: &ReviewPass,
         prior: &Review,
         pack_texts: &[String],
-        is_final: bool,
+        run_all_filters: bool,
     ) -> Result<PreparedSubagentPass, RunError> {
         let sub_name = sub.reviewer.as_deref().unwrap_or(sub.profile.as_str());
         stop_if_expired(
@@ -1310,7 +1310,7 @@ impl Host {
             denylist,
             clock: sub_clock,
             token_limit,
-            is_final,
+            run_all_filters,
         })
     }
 
@@ -1355,13 +1355,22 @@ impl Host {
             &mut requests,
             &mut rng_state,
         )?;
-        let runnable = runnable_subagents(subagents, &review);
-
-        for (idx, sub) in runnable.iter().enumerate() {
-            let is_final = idx + 1 == runnable.len();
+        for (idx, sub) in subagents.iter().enumerate() {
+            if let Some(rule) = candidate_rule(sub)
+                && !result_has_candidates(rule, &review.result)
+            {
+                continue;
+            }
+            let run_all_filters = subagent_runs_all_filters(sub, &subagents[idx + 1..]);
             let prior_review = review;
-            let prepared =
-                self.prepare_subagent_pass(bus, clock, sub, &prior_review, &pack_texts, is_final)?;
+            let prepared = self.prepare_subagent_pass(
+                bus,
+                clock,
+                sub,
+                &prior_review,
+                &pack_texts,
+                run_all_filters,
+            )?;
             let next = self.run_single_pass(
                 bus,
                 tally,
@@ -1373,7 +1382,7 @@ impl Host {
                 prepared.token_limit,
                 diff_lines.as_ref(),
                 github_pr.as_ref(),
-                prepared.is_final,
+                prepared.run_all_filters,
                 &mut requests,
                 &mut rng_state,
             )?;
@@ -1575,13 +1584,22 @@ impl Host {
             &mut resends_in_run,
             &mut rng_state,
         )?;
-        let runnable = runnable_subagents(subagents, &review);
-
-        for (idx, sub) in runnable.iter().enumerate() {
-            let is_final = idx + 1 == runnable.len();
+        for (idx, sub) in subagents.iter().enumerate() {
+            if let Some(rule) = candidate_rule(sub)
+                && !result_has_candidates(rule, &review.result)
+            {
+                continue;
+            }
+            let run_all_filters = subagent_runs_all_filters(sub, &subagents[idx + 1..]);
             let prior_review = review;
-            let prepared =
-                self.prepare_subagent_pass(bus, clock, sub, &prior_review, &pack_texts, is_final)?;
+            let prepared = self.prepare_subagent_pass(
+                bus,
+                clock,
+                sub,
+                &prior_review,
+                &pack_texts,
+                run_all_filters,
+            )?;
             let next = self.run_chain_pass(
                 bus,
                 tally,
@@ -1594,7 +1612,7 @@ impl Host {
                 prepared.token_limit,
                 diff_lines.as_ref(),
                 github_pr.as_ref(),
-                prepared.is_final,
+                prepared.run_all_filters,
                 &session_id,
                 &mut requests,
                 &mut resends_in_run,
@@ -2018,14 +2036,10 @@ fn result_has_candidates(rule: &CandidateRule, result: &ReviewResult) -> bool {
         .any(|finding| rule.matches(finding))
 }
 
-fn runnable_subagents<'a>(subagents: &'a [ReviewPass], primary: &Review) -> Vec<&'a ReviewPass> {
-    subagents
-        .iter()
-        .filter(|sub| match candidate_rule(sub) {
-            Some(rule) => result_has_candidates(rule, &primary.result),
-            None => true,
-        })
-        .collect()
+/// A pass runs every filter when it is not candidate-only and every subagent after it is
+/// candidate-only, so its review is the kept review or the primary the candidate-only passes keep.
+fn subagent_runs_all_filters(sub: &ReviewPass, later: &[ReviewPass]) -> bool {
+    candidate_rule(sub).is_none() && later.iter().all(|sub| candidate_rule(sub).is_some())
 }
 
 fn candidate_payload(rule: &CandidateRule, prior: &Review) -> Vec<serde_json::Value> {
@@ -2062,22 +2076,25 @@ fn candidate_payload(rule: &CandidateRule, prior: &Review) -> Vec<serde_json::Va
 }
 
 fn same_location(a: &Finding, b: &Finding) -> bool {
-    a.file == b.file && a.line == b.line && a.end_line == b.end_line
+    let a_file = a.file.strip_prefix("./").unwrap_or(&a.file);
+    let b_file = b.file.strip_prefix("./").unwrap_or(&b.file);
+    a_file == b_file && a.line == b.line
 }
 
 fn append_refuter_line(markdown: &mut String, label: &str, refuted_ids: &[String]) {
+    if refuted_ids.is_empty() {
+        return;
+    }
     if !markdown.is_empty() {
         if !markdown.ends_with('\n') {
             markdown.push('\n');
         }
         markdown.push('\n');
     }
-    let ids = if refuted_ids.is_empty() {
-        "none".to_string()
-    } else {
+    markdown.push_str(&format!(
+        "{label} refuted candidate ids: {}.\n",
         refuted_ids.join(", ")
-    };
-    markdown.push_str(&format!("{label} refuted candidate ids: {ids}.\n"));
+    ));
 }
 
 /// Keeps the prior review as the final review and removes only candidate findings that a
@@ -2702,11 +2719,10 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         if let Some(diff) = self.diff_lines {
             filter_ctx = filter_ctx.with_diff(diff.clone());
         }
-        let run_all_filters = self.run_all_filters;
         let mut dropped_this_pass: BTreeMap<String, u64> = BTreeMap::new();
         let mut dropped_events: Vec<(String, Finding)> = Vec::new();
         for loaded in self.filters {
-            if !run_all_filters && loaded.id != "schema" {
+            if !self.run_all_filters && loaded.id != "schema" {
                 continue;
             }
             if deadline_expired(self.deadline) {

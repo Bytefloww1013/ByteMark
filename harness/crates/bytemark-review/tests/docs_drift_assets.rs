@@ -316,8 +316,8 @@ fn renumbered_refuter_answer_keeps_primary_candidates_and_notes_mismatch() {
     let body = fs::read_to_string(run.out_dir.join("review-body.md")).unwrap();
     assert!(body.contains("BODY_OF_PRIMARY"), "{body}");
     assert!(
-        body.contains("docs-refuter refuted candidate ids: none."),
-        "{body}"
+        !body.contains("refuted candidate ids"),
+        "a fail-open answer must not add a refuted line:\n{body}"
     );
     assert!(!body.contains("BODY_OF_REFUTER"), "{body}");
 }
@@ -405,8 +405,8 @@ fn primary_filters_run_before_refuter_same_as_when_refuter_is_skipped() {
     let body_a = fs::read_to_string(run_a.out_dir.join("review-body.md")).unwrap();
     assert!(body_a.contains("BODY_OF_PRIMARY"), "{body_a}");
     assert!(
-        body_a.contains("docs-refuter refuted candidate ids: none."),
-        "{body_a}"
+        !body_a.contains("refuted candidate ids"),
+        "an all-upheld answer must not add a refuted line:\n{body_a}"
     );
     assert!(!body_a.contains("BODY_OF_REFUTER"), "{body_a}");
 

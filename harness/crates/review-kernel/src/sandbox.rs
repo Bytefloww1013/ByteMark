@@ -342,7 +342,7 @@ impl SandboxConfig {
     }
 
     /// Mounts the bundled skills directory read-only inside the sandbox at the same path so
-    /// skill helper scripts such as `docs-drift-review/scripts/quote_check.py` can run.
+    /// skill helper scripts such as a bundled skill's `scripts/quote_check.py` can run.
     pub fn with_bundled_skills_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.bundled_skills_dir = Some(path.into());
         self
@@ -628,14 +628,14 @@ impl Sandbox {
         write_shell_gitconfig(&gitconfig, &checkout, &hardened_git)?;
         budget_left(deadline)?;
 
-        let mut approved = vec![workspace_copy.clone(), gitconfig.clone()];
-        if let Some(skills_dir) = &trusted_skills_dir {
-            approved.push(skills_dir.clone());
-        }
         let bundled_mounts: Vec<Mount> = bundled_skills_dir
             .iter()
             .map(|dir| Mount::ro_bind(dir, dir))
             .collect();
+        let mut approved = vec![workspace_copy.clone(), gitconfig.clone()];
+        if let Some(skills_dir) = &trusted_skills_dir {
+            approved.push(skills_dir.clone());
+        }
         approved.extend(bundled_skills_dir.iter().cloned());
         let mut all_mounts = runtime.clone();
         all_mounts.push(Mount::ro_bind(

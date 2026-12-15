@@ -2310,7 +2310,7 @@ fn issue_83_sandbox_redacts_timeout_prefixes_and_lossy_utf8_across_cap() {
 }
 
 #[test]
-fn trusted_skills_dir_mounts_read_only_and_rejects_inside_checkout_or_symlink() {
+fn bundled_skills_dir_mounts_read_only_and_rejects_inside_checkout_or_symlink() {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
