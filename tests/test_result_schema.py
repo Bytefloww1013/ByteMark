@@ -89,6 +89,35 @@ class TestResultSchema(unittest.TestCase):
         VALIDATOR.validate(block)
         self.assertEqual(run_opencode.validate_and_normalize_result(json.dumps(block))["verdict"], "CLEAN")
 
+    def test_normalizer_verdict_matches_shared_kernel_parity_table(self) -> None:
+        table_path = Path(__file__).resolve().parent / "fixtures" / "verdict-parity.json"
+        table = json.loads(table_path.read_text(encoding="utf-8"))
+        rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+        names = {0: "none", 1: "low", 2: "medium", 3: "high", 4: "critical"}
+        for case in table["cases"]:
+            severities = case["severities"]
+            highest = max((rank[severity] for severity in severities), default=0)
+            block = {
+                "merge_risk": case["merge_risk"],
+                "max_severity": names[highest],
+                "findings": [
+                    {
+                        "id": f"F-{index}",
+                        "file": "src/lib.rs",
+                        "line": 2,
+                        "severity": severity,
+                        "title": f"Finding {index}",
+                        "summary": "Finding.",
+                    }
+                    for index, severity in enumerate(severities)
+                ],
+            }
+            with self.subTest(case=case["name"]):
+                normalized = run_opencode.validate_and_normalize_result(block, door="unspecified")
+                self.assertEqual(normalized["max_severity"], names[highest])
+                self.assertEqual(normalized["merge_risk"], case["expected_merge_risk"])
+                self.assertEqual(normalized["verdict"], case["expected_verdict"])
+
 
 if __name__ == "__main__":
     unittest.main()

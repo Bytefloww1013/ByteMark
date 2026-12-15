@@ -108,6 +108,36 @@ impl FindingFilter for DropFilter {
     }
 }
 
+/// A filter that drops one severity and adds a planted finding, which keeps the finding count
+/// unchanged when one finding of `drop` is present.
+struct ReplaceFilter {
+    manifest: Manifest,
+    drop: Severity,
+    plant: Finding,
+}
+
+impl Plugin for ReplaceFilter {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl FindingFilter for ReplaceFilter {
+    fn filter<'a>(
+        &'a self,
+        _ctx: &'a FilterCtx,
+        mut answer: Answer,
+    ) -> BoxFuture<'a, Result<Answer, PluginError>> {
+        if let Some(result) = answer.result.as_mut()
+            && let Some(findings) = result.findings.as_mut()
+        {
+            findings.retain(|finding| finding.severity != self.drop);
+            findings.push(self.plant.clone());
+        }
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
 /// A finding whose `end_line` is lower than its `line`.
 fn backwards_finding() -> Finding {
     let mut finding = Finding::new("F9", "a.rs", Severity::Low, "T", "S.");
@@ -574,6 +604,17 @@ fn drop_filter(id: &str, severities: &[Severity]) -> Registered {
     )
 }
 
+fn replace_filter(id: &str, drop: Severity, plant: Finding) -> Registered {
+    Registered::new(
+        Form::BuiltIn,
+        PluginSlot::FindingFilter(Box::new(ReplaceFilter {
+            manifest: Manifest::new(id, API_VERSION, []),
+            drop,
+            plant,
+        })),
+    )
+}
+
 /// A host with the fixture provider, the given filters in order and a recording sink.
 fn host_with_filters(answer: &str, filters: Vec<Registered>) -> (Host, &'static Fixture) {
     let sink: &'static Fixture =
@@ -755,6 +796,108 @@ fn reconciled_verdict_follows_the_remaining_merge_risk() {
         );
         assert!(result.risk_breakdown.is_none(), "risk {risk}");
     }
+}
+
+#[test]
+fn reconciled_verdict_applies_severity_floors_without_changing_merge_risk() {
+    for (severity, expected_max, factor, expected_verdict) in [
+        (Severity::High, MaxSeverity::High, 4, "FIX_BEFORE_MERGE"),
+        (Severity::Critical, MaxSeverity::Critical, 5, "BLOCK"),
+    ] {
+        let block = format!(
+            r#"{{"merge_risk":2,"max_severity":"low","verdict":"MERGE_WITH_NOTES","risk_breakdown":{{"finding_severity":2}},"findings":[{{"id":"F-low","file":"a.rs","line":1,"severity":"low","title":"Low","summary":"Low."}},{{"id":"F-keep","file":"a.rs","line":2,"severity":"{}","title":"Keep","summary":"Keep."}}]}}"#,
+            severity.as_str()
+        );
+        let (host, _) = host_with_filters(
+            &answer_with(&block),
+            vec![drop_filter("drop-low", &[Severity::Low])],
+        );
+        let result = host
+            .review("fixture-provider", &Request::default(), Path::new("unused"))
+            .unwrap();
+        let name = severity.as_str();
+        assert_eq!(result.findings().len(), 1, "{name}");
+        assert_eq!(result.merge_risk, 2, "{name}");
+        assert_eq!(result.max_severity, Some(expected_max), "{name}");
+        assert_eq!(result.verdict.as_deref(), Some(expected_verdict), "{name}");
+        assert_eq!(
+            result.risk_breakdown.as_ref().unwrap()["finding_severity"],
+            factor,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_same_count_replacement_reconciles_summary() {
+    for (plant, expected_max, expected_factor, expected_verdict) in [
+        (
+            Finding::new("F1", "a.rs", Severity::Medium, "Med", "Med."),
+            MaxSeverity::Medium,
+            3,
+            "MERGE_WITH_NOTES",
+        ),
+        (
+            Finding::new("F2", "a.rs", Severity::High, "High", "High."),
+            MaxSeverity::High,
+            4,
+            "FIX_BEFORE_MERGE",
+        ),
+    ] {
+        let block = r#"{
+          "merge_risk": 2,
+          "max_severity": "low",
+          "verdict": "MERGE_WITH_NOTES",
+          "risk_breakdown": {"finding_severity": 2},
+          "findings": [
+            {"id": "F1", "file": "a.rs", "line": 1, "severity": "low", "title": "Low", "summary": "Low."}
+          ]
+        }"#;
+        let (host, _) = host_with_filters(
+            &answer_with(block),
+            vec![replace_filter("replace-low", Severity::Low, plant)],
+        );
+        let result = host
+            .review("fixture-provider", &Request::default(), Path::new("unused"))
+            .unwrap();
+        assert_eq!(result.findings().len(), 1);
+        assert_eq!(result.merge_risk, 2);
+        assert_eq!(result.max_severity, Some(expected_max));
+        assert_eq!(result.verdict.as_deref(), Some(expected_verdict));
+        assert_eq!(
+            result.risk_breakdown.as_ref().unwrap()["finding_severity"],
+            expected_factor
+        );
+    }
+}
+
+#[test]
+fn a_declarative_drop_lowers_a_declared_max_severity() {
+    let block = r#"{
+      "merge_risk": 2,
+      "max_severity": "high",
+      "verdict": "FIX_BEFORE_MERGE",
+      "risk_breakdown": {"finding_severity": 4},
+      "findings": [
+        {"id": "F-low", "file": "a.rs", "line": 1, "severity": "low", "title": "Low", "summary": "Low."},
+        {"id": "F-med", "file": "b.rs", "line": 2, "severity": "medium", "title": "Med", "summary": "Med."}
+      ]
+    }"#;
+    let (host, _) = host_with_filters(
+        &answer_with(block),
+        vec![drop_filter("drop-low", &[Severity::Low])],
+    );
+    let result = host
+        .review("fixture-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    assert_eq!(result.findings().len(), 1);
+    assert_eq!(result.merge_risk, 2);
+    assert_eq!(result.max_severity, Some(MaxSeverity::Medium));
+    assert_eq!(result.verdict.as_deref(), Some("MERGE_WITH_NOTES"));
+    assert_eq!(
+        result.risk_breakdown.as_ref().unwrap()["finding_severity"],
+        3
+    );
 }
 
 #[test]

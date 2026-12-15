@@ -641,7 +641,7 @@ Four severities.
         .collect();
     assert_eq!(ids, vec!["F-high", "F-crit"], "{res_all}");
     assert_eq!(res_all["max_severity"], "critical", "{res_all}");
-    assert_eq!(res_all["verdict"], "MERGE_WITH_NOTES", "{res_all}");
+    assert_eq!(res_all["verdict"], "BLOCK", "{res_all}");
 
     // Case 2: understated `merge_risk: 1` + `max_severity: "low"` with one `low` and one `high`
     // finding -> pass `result.json` through the real Python Action normalizer and verify floor 4!
@@ -695,7 +695,7 @@ Understated score.
     assert_eq!(res_high["findings"].as_array().unwrap().len(), 1);
     assert_eq!(res_high["findings"][0]["id"], "F-high");
     assert_eq!(res_high["max_severity"], "high");
-    assert_eq!(res_high["verdict"], "MERGE_WITH_NOTES");
+    assert_eq!(res_high["verdict"], "FIX_BEFORE_MERGE");
 
     // Feed `result.json` straight into `bytemark.run_opencode.validate_and_normalize_result`.
     let py = Command::new("python3")
@@ -721,6 +721,169 @@ Understated score.
     assert_eq!(normalized["merge_risk"], 4, "{normalized}");
     assert_eq!(normalized["verdict"], "FIX_BEFORE_MERGE", "{normalized}");
     assert_eq!(normalized["max_severity"], "high", "{normalized}");
+}
+
+/// The kernel's recomputed verdict matches the Python Action normalizer's verdict for every row
+/// of the shared parity table when the door adds no floor, and the kernel leaves `merge_risk`
+/// unchanged.
+#[test]
+fn kernel_verdict_ladder_matches_python_normalizer_across_shared_fixture_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    git_fixture::init(&repo_dir);
+
+    let base = git_fixture::commit(
+        &repo_dir,
+        &[
+            (
+                "review.yaml",
+                Some("version: 1\nplugins:\n  load:\n    - rules: rules.yaml\n"),
+            ),
+            (
+                "rules.yaml",
+                Some("api: 1\nfilters:\n  - id: drop-fixture\n    paths: [\"dropped/**\"]\n"),
+            ),
+            ("src/lib.rs", Some("fn a() {}\n")),
+        ],
+        "base",
+    );
+    let head = git_fixture::commit(
+        &repo_dir,
+        &[("src/lib.rs", Some("fn a() {}\nfn b() {}\n"))],
+        "head",
+    );
+
+    let table_path = repo_root().join("tests/fixtures/verdict-parity.json");
+    let table: Value = serde_json::from_str(&fs::read_to_string(&table_path).unwrap()).unwrap();
+    let cases = table["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+
+    for (index, case) in cases.iter().enumerate() {
+        let name = case["name"].as_str().unwrap();
+        let merge_risk = case["merge_risk"].as_u64().unwrap();
+        let severities = case["severities"].as_array().unwrap();
+        let highest = severities
+            .iter()
+            .map(|severity| match severity.as_str().unwrap() {
+                "low" => 1,
+                "medium" => 2,
+                "high" => 3,
+                "critical" => 4,
+                other => panic!("{name}: unknown fixture severity {other}"),
+            })
+            .max()
+            .unwrap_or(0);
+        let max_severity = match highest {
+            1 => "low",
+            2 => "medium",
+            3 => "high",
+            4 => "critical",
+            _ => "none",
+        };
+        let mut findings = Vec::new();
+        for (finding_index, severity) in severities.iter().enumerate() {
+            findings.push(json!({
+                "id": format!("F-{finding_index}"),
+                "file": "src/lib.rs",
+                "line": 2,
+                "severity": severity,
+                "title": format!("Finding {finding_index}"),
+                "summary": "Finding.",
+            }));
+        }
+        findings.push(json!({
+            "id": "F-drop",
+            "file": "dropped/drop.rs",
+            "line": 1,
+            "severity": "low",
+            "title": "Drop",
+            "summary": "Dropped by the filter.",
+        }));
+        let block = json!({
+            "merge_risk": merge_risk,
+            "max_severity": max_severity,
+            "verdict": "CLEAN",
+            "findings": findings,
+        });
+        let answer_file = root.join(format!("answer-{index}.md"));
+        fs::write(
+            &answer_file,
+            format!("## Summary\nParity case.\n\n```opencode-review-result\n{block}\n```\n"),
+        )
+        .unwrap();
+        let out_dir = root.join(format!("out-{index}"));
+        let out = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer_file)
+            .arg("--repo")
+            .arg(&repo_dir)
+            .args([
+                "--base",
+                &base,
+                "--head",
+                &head,
+                "--repo-config",
+                "review.yaml",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{name}: {stderr}");
+        let result_path = out_dir.join("result.json");
+        let result: Value =
+            serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+        assert_eq!(
+            result["findings"].as_array().unwrap().len(),
+            severities.len(),
+            "{name}: {result}"
+        );
+        assert_eq!(result["merge_risk"], merge_risk, "{name}: {result}");
+        assert_eq!(result["max_severity"], max_severity, "{name}: {result}");
+        assert_eq!(
+            result["verdict"], case["expected_verdict"],
+            "{name}: {result}"
+        );
+
+        let py = Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .current_dir(repo_root())
+            .args([
+                "-c",
+                "import json, sys; from bytemark import run_opencode; \
+                 raw = json.loads(open(sys.argv[1], encoding='utf-8').read()); \
+                 norm = run_opencode.validate_and_normalize_result(raw, door='unspecified'); \
+                 print(json.dumps({'merge_risk': norm['merge_risk'], 'verdict': norm['verdict'], 'max_severity': norm['max_severity']}))",
+            ])
+            .arg(&result_path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            py.status.code(),
+            Some(0),
+            "{name}: python normalizer failed: {}",
+            String::from_utf8_lossy(&py.stderr)
+        );
+        let normalized: Value = serde_json::from_slice(&py.stdout).unwrap();
+        assert_eq!(
+            result["verdict"], normalized["verdict"],
+            "{name}: kernel {result}, normalizer {normalized}"
+        );
+        assert_eq!(
+            normalized["verdict"], case["expected_verdict"],
+            "{name}: {normalized}"
+        );
+        assert_eq!(
+            normalized["merge_risk"], case["expected_merge_risk"],
+            "{name}: {normalized}"
+        );
+        assert_eq!(
+            normalized["max_severity"], max_severity,
+            "{name}: {normalized}"
+        );
+    }
 }
 
 /// A declarative drop rule removes both findings, so the kernel lowers `max_severity` and

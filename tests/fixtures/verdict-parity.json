@@ -1,0 +1,102 @@
+{
+  "cases": [
+    {
+      "name": "no findings at merge_risk 1 is clean",
+      "merge_risk": 1,
+      "severities": [],
+      "expected_merge_risk": 1,
+      "expected_verdict": "CLEAN"
+    },
+    {
+      "name": "no findings at merge_risk 2 is clean",
+      "merge_risk": 2,
+      "severities": [],
+      "expected_merge_risk": 2,
+      "expected_verdict": "CLEAN"
+    },
+    {
+      "name": "no findings at merge_risk 3 is caution",
+      "merge_risk": 3,
+      "severities": [],
+      "expected_merge_risk": 3,
+      "expected_verdict": "MERGE_WITH_CAUTION"
+    },
+    {
+      "name": "no findings at merge_risk 4 is fix before merge",
+      "merge_risk": 4,
+      "severities": [],
+      "expected_merge_risk": 4,
+      "expected_verdict": "FIX_BEFORE_MERGE"
+    },
+    {
+      "name": "no findings at merge_risk 5 is block",
+      "merge_risk": 5,
+      "severities": [],
+      "expected_merge_risk": 5,
+      "expected_verdict": "BLOCK"
+    },
+    {
+      "name": "low finding at merge_risk 1 is notes",
+      "merge_risk": 1,
+      "severities": ["low"],
+      "expected_merge_risk": 1,
+      "expected_verdict": "MERGE_WITH_NOTES"
+    },
+    {
+      "name": "medium finding at merge_risk 2 is notes",
+      "merge_risk": 2,
+      "severities": ["medium"],
+      "expected_merge_risk": 2,
+      "expected_verdict": "MERGE_WITH_NOTES"
+    },
+    {
+      "name": "low and medium findings at merge_risk 3 is caution",
+      "merge_risk": 3,
+      "severities": ["low", "medium"],
+      "expected_merge_risk": 3,
+      "expected_verdict": "MERGE_WITH_CAUTION"
+    },
+    {
+      "name": "high finding floors merge_risk 1 to 4",
+      "merge_risk": 1,
+      "severities": ["high"],
+      "expected_merge_risk": 4,
+      "expected_verdict": "FIX_BEFORE_MERGE"
+    },
+    {
+      "name": "high finding floors merge_risk 2 to 4",
+      "merge_risk": 2,
+      "severities": ["high"],
+      "expected_merge_risk": 4,
+      "expected_verdict": "FIX_BEFORE_MERGE"
+    },
+    {
+      "name": "high finding at merge_risk 4 stays fix before merge",
+      "merge_risk": 4,
+      "severities": ["high"],
+      "expected_merge_risk": 4,
+      "expected_verdict": "FIX_BEFORE_MERGE"
+    },
+    {
+      "name": "critical finding floors merge_risk 1 to 5",
+      "merge_risk": 1,
+      "severities": ["critical"],
+      "expected_merge_risk": 5,
+      "expected_verdict": "BLOCK"
+    },
+    {
+      "name": "critical finding floors merge_risk 4 to 5",
+      "merge_risk": 4,
+      "severities": ["high", "critical"],
+      "expected_merge_risk": 5,
+      "expected_verdict": "BLOCK"
+    },
+    {
+      "name": "medium finding at merge_risk 5 stays block",
+      "merge_risk": 5,
+      "severities": ["medium"],
+      "expected_merge_risk": 5,
+      "expected_verdict": "BLOCK"
+    }
+  ]
+}

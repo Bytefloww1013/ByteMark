@@ -1828,6 +1828,24 @@ fn finding_count(answer: &Answer) -> u64 {
     answer.result.as_ref().map_or(0, |r| r.findings().len()) as u64
 }
 
+/// The finding ids and severity ranks used to detect a filter changing the finding set without
+/// changing how many findings remain.
+fn finding_signature(answer: &Answer) -> Vec<(String, u8)> {
+    let mut signature: Vec<(String, u8)> = answer
+        .result
+        .as_ref()
+        .map(|result| {
+            result
+                .findings()
+                .iter()
+                .map(|finding| (finding.id.clone(), severity_rank(finding.severity)))
+                .collect()
+        })
+        .unwrap_or_default();
+    signature.sort();
+    signature
+}
+
 fn severity_rank(severity: Severity) -> u8 {
     match severity {
         Severity::Low => 1,
@@ -1838,8 +1856,13 @@ fn severity_rank(severity: Severity) -> u8 {
     }
 }
 
-/// Recomputes `max_severity`, `risk_breakdown.finding_severity`, and `verdict` from the findings
-/// that remain after a filter drops any, so the summary claims never contradict `findings`.
+/// Recomputes `max_severity`, `risk_breakdown.finding_severity`, and `verdict` after a filter
+/// changes the finding set, so the summary claims never contradict `findings`. This covers a drop
+/// that lowers the count and a same-count replacement or severity change. A filter that leaves
+/// the finding set unchanged leaves the summary claims alone. The verdict uses the higher of
+/// `merge_risk` and the floor for the remaining maximum severity (`high` floors to 4 and
+/// `critical` to 5), matching the Action normalizer; `merge_risk` itself stays as reported. The
+/// `one-way-door` floor stays with the Action, because the kernel does not know the door.
 fn reconcile_summary_after_drop(answer: &mut Answer) {
     let Some(result) = answer.result.as_mut() else {
         return;
@@ -1864,12 +1887,18 @@ fn reconcile_summary_after_drop(answer: &mut Answer) {
             serde_json::Value::from(finding_factor),
         );
     }
+    let floor = match max_severity {
+        MaxSeverity::Critical => 5,
+        MaxSeverity::High => 4,
+        _ => 1,
+    };
+    let risk = result.merge_risk.max(floor);
     let has_findings = !result.findings().is_empty();
-    let verdict = if result.merge_risk >= 5 {
+    let verdict = if risk >= 5 {
         "BLOCK"
-    } else if result.merge_risk >= 4 {
+    } else if risk >= 4 {
         "FIX_BEFORE_MERGE"
-    } else if result.merge_risk == 3 {
+    } else if risk == 3 {
         "MERGE_WITH_CAUTION"
     } else if has_findings {
         "MERGE_WITH_NOTES"
@@ -2418,6 +2447,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 return FinalCheck::Fatal(msg);
             }
             let before = finding_count(&answer);
+            let before_findings = finding_signature(&answer);
             let bus_active = self.bus.active();
             let Some(filtered) =
                 block_on_until(loaded.filter.filter(&filter_ctx, answer), self.deadline)
@@ -2446,7 +2476,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 }
             };
             let after = finding_count(&answer);
-            if after < before {
+            if finding_signature(&answer) != before_findings {
                 reconcile_summary_after_drop(&mut answer);
             }
             if self.run_all_filters && bus_active {
