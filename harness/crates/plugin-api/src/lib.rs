@@ -461,6 +461,10 @@ pub struct PriorTurn {
     pub assistant_text: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_results: Vec<ToolOutcome>,
+    /// Opaque provider-owned content blocks (for example, Anthropic `thinking` and
+    /// `redacted_thinking` blocks serialized as JSON) replayed verbatim on subsequent turns of
+    /// the same model pass.
+    pub provider_blocks: Vec<String>,
 }
 
 impl PriorTurn {
@@ -473,7 +477,13 @@ impl PriorTurn {
             assistant_text: assistant_text.into(),
             tool_calls,
             tool_results,
+            provider_blocks: Vec::new(),
         }
+    }
+
+    pub fn with_provider_blocks(mut self, provider_blocks: Vec<String>) -> Self {
+        self.provider_blocks = provider_blocks;
+        self
     }
 }
 
@@ -855,13 +865,15 @@ impl ToolOutcome {
     }
 }
 
-/// A provider's answer to one request: text, the tool calls the model plans, and usage.
+/// A provider's answer to one request: text, the tool calls the model plans, usage, and any
+/// opaque provider-owned content blocks to replay on subsequent turns.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Response {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<Usage>,
+    pub provider_blocks: Vec<String>,
 }
 
 impl Response {
@@ -870,6 +882,7 @@ impl Response {
             text: text.into(),
             tool_calls: Vec::new(),
             usage: None,
+            provider_blocks: Vec::new(),
         }
     }
 
@@ -880,6 +893,11 @@ impl Response {
 
     pub fn with_usage(mut self, usage: Usage) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    pub fn with_provider_blocks(mut self, provider_blocks: Vec<String>) -> Self {
+        self.provider_blocks = provider_blocks;
         self
     }
 }

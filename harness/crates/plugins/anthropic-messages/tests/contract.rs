@@ -110,6 +110,13 @@ fn success_parses_text_usage_effort_and_sends_x_api_key_auth() {
     let resp = block_now(provider.send(&ctx, &req)).unwrap();
     assert!(resp.text.contains("## Summary\nLooks clean."));
     assert!(resp.tool_calls.is_empty());
+    assert_eq!(resp.provider_blocks.len(), 1);
+    let captured_thinking: Value = serde_json::from_str(&resp.provider_blocks[0]).unwrap();
+    assert_eq!(captured_thinking["type"], "thinking");
+    assert_eq!(
+        captured_thinking["thinking"],
+        "Checking the diff for error handling issues."
+    );
     let usage = resp.usage.expect("usage present");
     // 1240 uncached + 600 cache_read_input_tokens = 1840 total input tokens.
     assert_eq!(usage.input_tokens, Some(1840));
@@ -131,27 +138,46 @@ fn success_parses_text_usage_effort_and_sends_x_api_key_auth() {
 
     let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
     assert_eq!(body["model"], "claude-sonnet-5-5");
-    assert_eq!(body["thinking"]["type"], "enabled");
-    assert_eq!(body["thinking"]["budget_tokens"], 16384);
-    assert!(
-        body["max_tokens"].as_u64().unwrap() > body["thinking"]["budget_tokens"].as_u64().unwrap()
+    assert_eq!(body["thinking"], serde_json::json!({ "type": "adaptive" }));
+    assert!(body["thinking"].get("budget_tokens").is_none());
+    assert_eq!(
+        body["output_config"],
+        serde_json::json!({ "effort": "high" })
+    );
+    assert!(body["max_tokens"].as_u64().unwrap() >= 20480);
+    assert_eq!(body["system"].as_array().unwrap().len(), 1);
+    assert_eq!(body["system"][0]["type"], "text");
+    assert_eq!(
+        body["system"][0]["cache_control"],
+        serde_json::json!({ "type": "ephemeral" })
     );
     assert!(
-        body["system"]
+        body["system"][0]["text"]
             .as_str()
             .unwrap()
             .contains("You are a careful code reviewer.")
     );
     assert!(
-        body["system"]
+        body["system"][0]["text"]
             .as_str()
             .unwrap()
             .contains("Check auth boundaries.")
     );
     assert_eq!(body["tools"][0]["name"], "read");
     assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+    assert_eq!(
+        body["tools"][0]["cache_control"],
+        serde_json::json!({ "type": "ephemeral" })
+    );
     assert_eq!(body["messages"][0]["role"], "user");
-    assert_eq!(body["messages"][0]["content"], "Review this PR.");
+    assert_eq!(
+        body["messages"][0]["content"],
+        serde_json::json!([{
+            "type": "text",
+            "text": "Review this PR.",
+            "cache_control": { "type": "ephemeral" }
+        }])
+    );
 }
 
 #[test]
@@ -223,8 +249,13 @@ fn parses_tool_use_and_serializes_multi_turn_history_and_repair_feedback() {
     assert_eq!(msgs[3]["role"], "assistant");
     assert_eq!(msgs[3]["content"], "## Summary\nMissing block.");
     assert_eq!(msgs[4]["role"], "user");
+    assert_eq!(msgs[4]["content"][0]["type"], "text");
+    assert_eq!(
+        msgs[4]["content"][0]["cache_control"],
+        serde_json::json!({ "type": "ephemeral" })
+    );
     assert!(
-        msgs[4]["content"]
+        msgs[4]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("the final answer holds no parsed result block")

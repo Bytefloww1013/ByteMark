@@ -2920,6 +2920,83 @@ mod provider_dispatch_tests {
         assert_eq!(recorded.lock().unwrap().len(), 1);
     }
 
+    #[cfg(feature = "read")]
+    #[test]
+    fn anthropic_multi_turn_replays_thinking_blocks_with_adaptive_effort_and_cache_control() {
+        let registry = vec![
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Tool(Box::new(plugin_read::ReadTool::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(
+                    plugin_anthropic_messages::AnthropicMessagesProvider::new(),
+                )),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Guard(Box::new(plugin_budget::BudgetGuard::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+            ),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(plugin_json_file::JsonFileSink::new())),
+            ),
+        ];
+
+        let turn1 = br#"{"id":"msg_1","type":"message","role":"assistant","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"Need to read README.","signature":"sig_turn_1"},{"type":"redacted_thinking","data":"opaque_turn_1"},{"type":"text","text":"Reading README.md"},{"type":"tool_use","id":"t1","name":"read","input":{"path":"README.md"}}],"usage":{"input_tokens":100,"output_tokens":40,"cache_creation_input_tokens":200,"cache_read_input_tokens":0}}"#;
+        let turn2 = br###"{"id":"msg_2","type":"message","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"## Summary\nLooks good.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n"}],"usage":{"input_tokens":50,"output_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":300}}"###;
+        let (transport, recorded) = ScriptedTransport::new(
+            "https://api.anthropic.com",
+            vec![
+                Ok(HttpResponse::new(200, vec![], turn1.to_vec())),
+                Ok(HttpResponse::new(200, vec![], turn2.to_vec())),
+            ],
+        );
+        let chain = vec![CatalogRow::new(
+            "anthropic/claude-sonnet-5-5#high",
+            WireFormat::AnthropicMessages,
+            "https://api.anthropic.com",
+        )];
+        let out = tempfile::tempdir().unwrap();
+        let host = Host::load(registry).unwrap().with_http_transport(transport);
+        let req = Request::new("Review this repo.").with_system_prompt("Be thorough.");
+        let result = host
+            .review_chain(&chain, None, &req, &out.path().join("out"))
+            .unwrap();
+        assert_eq!(result.merge_risk, 1);
+
+        let sent = recorded.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+
+        let body1: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body1["thinking"], serde_json::json!({ "type": "adaptive" }));
+        assert_eq!(
+            body1["output_config"],
+            serde_json::json!({ "effort": "high" })
+        );
+        assert!(body1["max_tokens"].as_u64().unwrap() >= 20480);
+
+        let body2: serde_json::Value = serde_json::from_slice(&sent[1].body).unwrap();
+        let assistant_blocks = body2["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks.len(), 4, "{body2}");
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert_eq!(assistant_blocks[0]["thinking"], "Need to read README.");
+        assert_eq!(assistant_blocks[0]["signature"], "sig_turn_1");
+        assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
+        assert_eq!(assistant_blocks[1]["data"], "opaque_turn_1");
+        assert_eq!(assistant_blocks[2]["type"], "text");
+        assert_eq!(assistant_blocks[3]["type"], "tool_use");
+        assert_eq!(
+            body2["messages"][2]["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+    }
+
     #[cfg(all(feature = "read", feature = "grep"))]
     #[test]
     fn real_setup_passes_enabled_tool_schemas_and_omits_disabled_tools() {
