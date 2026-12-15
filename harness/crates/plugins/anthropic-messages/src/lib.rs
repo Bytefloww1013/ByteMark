@@ -276,6 +276,37 @@ fn is_cacheable_block(block: &Map<String, Value>) -> bool {
     true
 }
 
+fn append_trailing_notice(messages: &mut Vec<AnthropicMessage>, notice: &str) {
+    let Some(index) = messages.iter().rposition(|message| message.role == "user") else {
+        messages.push(AnthropicMessage {
+            role: "user",
+            content: Value::String(notice.to_string()),
+        });
+        return;
+    };
+    if index == 0 {
+        // Keep the initial prompt message unchanged so its cached prefix stays valid.
+        messages.push(AnthropicMessage {
+            role: "user",
+            content: Value::String(notice.to_string()),
+        });
+        return;
+    }
+    let block = serde_json::json!({ "type": "text", "text": notice });
+    let content = std::mem::replace(&mut messages[index].content, Value::Null);
+    messages[index].content = match content {
+        Value::Array(mut blocks) => {
+            blocks.push(block);
+            Value::Array(blocks)
+        }
+        Value::String(text) => serde_json::json!([
+            { "type": "text", "text": text },
+            block,
+        ]),
+        other => Value::Array(vec![other, block]),
+    };
+}
+
 fn attach_last_user_cache_control(messages: &mut [AnthropicMessage]) {
     let Some(last_user) = messages.iter_mut().rev().find(|m| m.role == "user") else {
         return;
@@ -433,8 +464,8 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
     }
 
     if let Some(repair) = &req.repair {
-        let mut assistant_blocks = thinking_blocks(&repair.provider_blocks);
         if !repair.failed_answer.is_empty() {
+            let mut assistant_blocks = thinking_blocks(&repair.provider_blocks);
             if assistant_blocks.is_empty() {
                 messages.push(AnthropicMessage {
                     role: "assistant",
@@ -445,13 +476,11 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
                     "type": "text",
                     "text": repair.failed_answer,
                 }));
+                messages.push(AnthropicMessage {
+                    role: "assistant",
+                    content: Value::Array(assistant_blocks),
+                });
             }
-        }
-        if !assistant_blocks.is_empty() {
-            messages.push(AnthropicMessage {
-                role: "assistant",
-                content: Value::Array(assistant_blocks),
-            });
         }
         messages.push(AnthropicMessage {
             role: "user",
@@ -460,6 +489,10 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
                 repair.reason
             )),
         });
+    }
+
+    if let Some(notice) = req.notice.as_deref().filter(|notice| !notice.is_empty()) {
+        append_trailing_notice(&mut messages, notice);
     }
 
     attach_last_user_cache_control(&mut messages);
@@ -1175,6 +1208,33 @@ mod tests {
         assert_eq!(messages[2]["role"], "user");
         assert!(
             messages[2]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("missing result block")
+        );
+    }
+
+    #[test]
+    fn repair_with_no_failed_answer_never_sends_a_thinking_only_assistant_message() {
+        let row = CatalogRow::new(
+            "anthropic/claude-sonnet-5-5#high",
+            WireFormat::AnthropicMessages,
+            "https://api.anthropic.com",
+        );
+        let req = Request::new("Review this PR.").with_repair(
+            RepairFeedback::new("", "missing result block").with_provider_blocks(vec![
+                r#"{"type":"thinking","thinking":"Only thinking.","signature":"sig_1"}"#
+                    .to_string(),
+                r#"{"type":"redacted_thinking","data":"opaque"}"#.to_string(),
+            ]),
+        );
+        let body = serde_json::to_value(build_request_body(&row, &req)).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2, "{body}");
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["role"], "user");
+        assert!(
+            messages[1]["content"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("missing result block")

@@ -9,13 +9,19 @@ use std::time::Duration;
 
 use plugin_api::{
     PlannedCall, PluginError, PriorTurn, Provider, ProviderCtx, RepairFeedback, Request, Response,
-    SendError, ToolCall, ToolOutcome, Verdict,
+    SendError, ToolCall, ToolOutcome, ToolStatus, Verdict,
 };
 
 /// The default turn limit for one review pass when no configuration or guard overrides it.
 pub const MAX_TURNS: u32 = 30;
 
-/// The notice added to the prompt on the penultimate turn of a pass.
+/// Maximum accumulated tool output bytes one model pass sends back to the model. Once a pass
+/// reaches this total, further tool calls are refused with a message to return the final review.
+/// 256 KiB is roughly 64k tokens of text, leaving room for prompts, history and responses in a
+/// 200k-token context window.
+pub const MAX_TOOL_OUTPUT_BYTES_PER_PASS: usize = 256 * 1024;
+
+/// The notice added as trailing user content on the penultimate turn of a pass.
 pub const WRAP_UP_NOTICE: &str = "[review turn limit: this pass is near its turn limit. Stop calling tools and return your final review with a valid result block now. Tool calls on the final turn are refused and the pass stops with BudgetSpent.]";
 
 /// The six failure classes from the #45 decision.
@@ -350,6 +356,11 @@ pub trait Turns {
     fn on_failure(&mut self, attempt: u32, error: &SendError, decision: &Decision);
     /// Runs one planned tool call through the gate and returns how it ended.
     fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome;
+    /// Answers a tool call that the loop refuses without running it, for example after the pass
+    /// reaches [`MAX_TOOL_OUTPUT_BYTES_PER_PASS`].
+    fn refuse_tool_call(&mut self, call: &ToolCall, reason: &str) -> ToolOutcome {
+        ToolOutcome::new(&call.id, ToolStatus::Refused, reason)
+    }
     /// Validates a final answer (with no tool calls) against the contract and filters.
     fn check_final(&mut self, text: &str) -> FinalCheck;
     /// The maximum provider turns allowed in this pass, when the loop knows the limit.
@@ -414,6 +425,7 @@ pub async fn run(
     let mut history: Vec<PriorTurn> = Vec::new();
     let mut repair_used = false;
     let mut is_repair = false;
+    let mut tool_output_bytes = 0usize;
     let model_name = ctx.model.as_ref().map(|m| m.model.clone());
 
     'turns: for turn in 1u32.. {
@@ -421,9 +433,8 @@ pub async fn run(
             && max_turns >= 2
             && turn == max_turns - 1
         {
-            let notice = format!("\n\n{WRAP_UP_NOTICE}");
-            base.prompt.push_str(&notice);
-            next.prompt.push_str(&notice);
+            base.notice = Some(WRAP_UP_NOTICE.to_string());
+            next.notice = Some(WRAP_UP_NOTICE.to_string());
         }
         let planned = PlannedCall::turn(turn, model_name.clone(), is_repair);
 
@@ -533,11 +544,19 @@ pub async fn run(
 
         if !response.tool_calls.is_empty() {
             turns.response_received(attempt, false, &Ok(response.clone()));
-            let outcomes: Vec<ToolOutcome> = response
-                .tool_calls
-                .iter()
-                .map(|call| turns.call_tool(call))
-                .collect();
+            let mut outcomes = Vec::with_capacity(response.tool_calls.len());
+            for call in &response.tool_calls {
+                let outcome = if tool_output_bytes >= MAX_TOOL_OUTPUT_BYTES_PER_PASS {
+                    let reason = format!(
+                        "tool output budget exceeded: this pass has collected {tool_output_bytes} of {MAX_TOOL_OUTPUT_BYTES_PER_PASS} bytes of tool output; stop calling tools and return your final review with a valid result block now"
+                    );
+                    turns.refuse_tool_call(call, &reason)
+                } else {
+                    turns.call_tool(call)
+                };
+                tool_output_bytes = tool_output_bytes.saturating_add(outcome.output.len());
+                outcomes.push(outcome);
+            }
             history.push(
                 PriorTurn::new(response.text, response.tool_calls, outcomes.clone())
                     .with_provider_blocks(response.provider_blocks),
@@ -1220,25 +1239,164 @@ mod tests {
         );
         let seen = provider.seen_requests.lock().unwrap();
         assert_eq!(seen.len(), 4);
+        for request in seen.iter() {
+            assert_eq!(request.prompt, "review");
+            assert!(!request.prompt.contains(WRAP_UP_NOTICE));
+        }
+        assert!(seen[0].notice.is_none(), "{:?}", seen[0].notice);
+        assert!(seen[1].notice.is_none(), "{:?}", seen[1].notice);
+        assert_eq!(seen[2].notice.as_deref(), Some(WRAP_UP_NOTICE));
+        assert_eq!(seen[3].notice.as_deref(), Some(WRAP_UP_NOTICE));
+    }
+
+    #[test]
+    fn wrap_up_notice_is_absent_at_one_turn_and_present_on_a_repair_turn() {
+        let provider = Scripted::new(vec![Ok(Response::new("final answer"))]);
+        let mut turns = TestTurns {
+            max_turns: 1,
+            ..Default::default()
+        };
+        let outcome = ready(run(
+            &provider,
+            &ProviderCtx::new(),
+            &Request::new("review"),
+            &RetryLimits::default(),
+            false,
+            0,
+            &mut turns,
+        ));
         assert!(
-            !seen[0].prompt.contains(WRAP_UP_NOTICE),
+            matches!(outcome, PassOutcome::Accepted { ref text, .. } if text == "final answer"),
+            "{outcome:?}"
+        );
+        {
+            let seen = provider.seen_requests.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].notice.is_none());
+        }
+
+        let provider = Scripted::new(vec![
+            Ok(Response::new("bad answer")),
+            Ok(Response::new("fixed answer")),
+        ]);
+        let mut turns = TestTurns {
+            max_turns: 3,
+            checks: VecDeque::from([
+                FinalCheck::Repairable("missing result block".into()),
+                FinalCheck::Accepted,
+            ]),
+            ..Default::default()
+        };
+        let outcome = ready(run(
+            &provider,
+            &ProviderCtx::new(),
+            &Request::new("review"),
+            &RetryLimits::default(),
+            false,
+            0,
+            &mut turns,
+        ));
+        assert!(
+            matches!(outcome, PassOutcome::Accepted { ref text, .. } if text == "fixed answer"),
+            "{outcome:?}"
+        );
+        let seen = provider.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].notice.is_none());
+        assert_eq!(seen[1].notice.as_deref(), Some(WRAP_UP_NOTICE));
+        assert!(seen[1].repair.is_some());
+        assert_eq!(seen[0].prompt, "review");
+        assert_eq!(seen[1].prompt, "review");
+    }
+
+    #[test]
+    fn refuses_tool_calls_once_a_pass_reaches_the_tool_output_budget() {
+        struct BudgetTurns {
+            calls: u32,
+            output_bytes: usize,
+        }
+        impl Turns for BudgetTurns {
+            fn remaining_budget(&self) -> Duration {
+                budget()
+            }
+            fn sleep(&mut self, _wait: Duration) {}
+            fn next_jitter(&mut self) -> f64 {
+                0.0
+            }
+            fn gate(&mut self, _call: &PlannedCall) -> Result<(), (String, String)> {
+                Ok(())
+            }
+            fn is_quota_code(&self, _failure: &SendError) -> bool {
+                false
+            }
+            fn request_sent(&mut self, _turn: u32, _attempt: u32, _request: &Request) {}
+            fn response_received(
+                &mut self,
+                _attempt: u32,
+                _moved_to_next: bool,
+                _result: &Result<Response, SendError>,
+            ) {
+            }
+            fn on_failure(&mut self, _attempt: u32, _error: &SendError, _decision: &Decision) {}
+            fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
+                self.calls += 1;
+                ToolOutcome::new(&call.id, ToolStatus::Ok, "x".repeat(self.output_bytes))
+            }
+            fn check_final(&mut self, _text: &str) -> FinalCheck {
+                FinalCheck::Accepted
+            }
+        }
+
+        let provider = Scripted::new(vec![
+            Ok(Response::new("turn 1").with_tool_calls(vec![ToolCall::new("c1", "read", "{}")])),
+            Ok(Response::new("turn 2").with_tool_calls(vec![ToolCall::new("c2", "read", "{}")])),
+            Ok(Response::new("turn 3").with_tool_calls(vec![ToolCall::new("c3", "read", "{}")])),
+            Ok(Response::new("final answer")),
+        ]);
+        let output_bytes = MAX_TOOL_OUTPUT_BYTES_PER_PASS / 2 + 1;
+        let mut turns = BudgetTurns {
+            calls: 0,
+            output_bytes,
+        };
+        let outcome = ready(run(
+            &provider,
+            &ProviderCtx::new(),
+            &Request::new("review"),
+            &RetryLimits::default(),
+            false,
+            0,
+            &mut turns,
+        ));
+        assert!(
+            matches!(outcome, PassOutcome::Accepted { ref text, .. } if text == "final answer"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            turns.calls, 2,
+            "the third call must be refused without running"
+        );
+        let seen = provider.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let final_history = &seen[3].history;
+        assert_eq!(final_history.len(), 3);
+        assert_eq!(final_history[0].tool_results[0].status, ToolStatus::Ok);
+        assert_eq!(
+            final_history[0].tool_results[0].output.len(),
+            output_bytes,
+            "the call that crosses the budget is returned whole"
+        );
+        assert_eq!(final_history[1].tool_results[0].status, ToolStatus::Ok);
+        let refused = &final_history[2].tool_results[0];
+        assert_eq!(refused.status, ToolStatus::Refused);
+        assert!(
+            refused.output.contains("tool output budget exceeded"),
             "{}",
-            seen[0].prompt
+            refused.output
         );
         assert!(
-            !seen[1].prompt.contains(WRAP_UP_NOTICE),
+            refused.output.contains("return your final review"),
             "{}",
-            seen[1].prompt
-        );
-        assert!(
-            seen[2].prompt.contains(WRAP_UP_NOTICE),
-            "{}",
-            seen[2].prompt
-        );
-        assert!(
-            seen[3].prompt.contains(WRAP_UP_NOTICE),
-            "{}",
-            seen[3].prompt
+            refused.output
         );
     }
 

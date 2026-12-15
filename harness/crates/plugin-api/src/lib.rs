@@ -753,6 +753,9 @@ pub struct Request {
     pub history: Vec<PriorTurn>,
     /// Set on a repair turn after a final answer failed schema or contract validation.
     pub repair: Option<RepairFeedback>,
+    /// Optional notice delivered after the newest user content (after the latest tool results or
+    /// repair message), leaving the initial prompt unchanged as the cached prefix.
+    pub notice: Option<String>,
 }
 
 impl Request {
@@ -765,6 +768,7 @@ impl Request {
             tool_results: Vec::new(),
             history: Vec::new(),
             repair: None,
+            notice: None,
         }
     }
 
@@ -795,6 +799,11 @@ impl Request {
 
     pub fn with_repair(mut self, repair: RepairFeedback) -> Self {
         self.repair = Some(repair);
+        self
+    }
+
+    pub fn with_notice(mut self, notice: impl Into<String>) -> Self {
+        self.notice = Some(notice.into());
         self
     }
 }

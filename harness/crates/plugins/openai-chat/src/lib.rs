@@ -327,6 +327,15 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> ChatRequest {
         });
     }
 
+    if let Some(notice) = req.notice.as_deref().filter(|notice| !notice.is_empty()) {
+        messages.push(ChatMessage {
+            role: "user",
+            content: Some(notice.to_string()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+    }
+
     let tools = req
         .tools
         .iter()
@@ -748,5 +757,33 @@ mod tests {
             endpoint_path("https://opencode.ai/inference/go"),
             "/openai/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn renders_notice_as_a_trailing_user_message_without_changing_messages_0() {
+        let row = CatalogRow::new(
+            "openai/gpt-4.1",
+            WireFormat::OpenAiChat,
+            "https://api.openai.com",
+        );
+        let history = vec![plugin_api::PriorTurn::new(
+            "Step.",
+            vec![ToolCall::new("t1", "read", "{}")],
+            vec![plugin_api::ToolOutcome::new(
+                "t1",
+                plugin_api::ToolStatus::Ok,
+                "a",
+            )],
+        )];
+        let req = Request::new("Review this PR.")
+            .with_history(history)
+            .with_notice("wrap up");
+        let body = serde_json::to_value(build_request_body(&row, &req)).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "Review this PR.");
+        let last = messages.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"], "wrap up");
     }
 }

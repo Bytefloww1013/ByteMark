@@ -2326,6 +2326,26 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         );
     }
 
+    fn refuse_tool_call(&mut self, call: &ToolCall, reason: &str) -> ToolOutcome {
+        let active = self.bus.emit(|full| {
+            Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
+        });
+        let started = active.then(Instant::now);
+        let outcome = ToolOutcome::new(&call.id, ToolStatus::Refused, reason);
+        self.bus.emit(|full| {
+            Event::tool_result(
+                &call.id,
+                outcome.status,
+                elapsed_ms(started),
+                outcome.output.len() as u64,
+                0,
+                Some("budget".to_string()),
+                full.then(|| outcome.output.clone()),
+            )
+        });
+        outcome
+    }
+
     fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
         if let Some(reason) = &self.budget_exceeded {
             return ToolOutcome::new(&call.id, ToolStatus::Refused, reason.clone());

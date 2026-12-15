@@ -80,6 +80,8 @@ struct RecordedRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     system_prompt: Option<&'a str>,
     prompt: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<&'a str>,
     skills: Vec<RecordedSkill<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_results: Vec<RecordedToolResult<'a>>,
@@ -119,6 +121,7 @@ impl Provider for FakeProvider {
                 model: ctx.model.as_ref().map(|m| m.model.as_str()),
                 system_prompt: req.system_prompt.as_deref(),
                 prompt: &req.prompt,
+                notice: req.notice.as_deref(),
                 skills: req
                     .skills
                     .iter()

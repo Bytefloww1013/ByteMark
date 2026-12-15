@@ -11,7 +11,7 @@ use plugin_anthropic_messages::{ANTHROPIC_VERSION, AnthropicMessagesProvider};
 use plugin_api::{
     BoxFuture, CatalogRow, HttpAuth, HttpMethod, HttpRequest, HttpResponse, HttpTransport,
     ModelLimits, PluginError, PriorTurn, Provider, ProviderCtx, RepairFeedback, Request, Skill,
-    Source, ToolDefinition, ToolOutcome, ToolStatus, WireFormat,
+    Source, ToolCall, ToolDefinition, ToolOutcome, ToolStatus, WireFormat,
 };
 use serde_json::Value;
 
@@ -349,6 +349,93 @@ fn adaptive_thinking_repair_turn_replays_thinking_and_redacted_thinking_blocks_o
             .as_str()
             .unwrap()
             .contains("missing result block")
+    );
+}
+
+#[test]
+fn notice_is_trailing_user_content_and_leaves_messages_0_byte_identical() {
+    let notice = "[review turn limit: stop calling tools and return the final review]";
+    let transport = MockTransport::new(
+        "https://api.anthropic.com",
+        vec![
+            Ok(HttpResponse::new(200, vec![], fixture("success_text.json"))),
+            Ok(HttpResponse::new(200, vec![], fixture("success_text.json"))),
+            Ok(HttpResponse::new(200, vec![], fixture("success_text.json"))),
+            Ok(HttpResponse::new(200, vec![], fixture("success_text.json"))),
+        ],
+    );
+    let provider = AnthropicMessagesProvider::new();
+    let ctx = ProviderCtx::new()
+        .with_model(row(
+            "anthropic/claude-sonnet-5-5#high",
+            "https://api.anthropic.com",
+        ))
+        .with_transport(transport.clone());
+
+    let turn1 = PriorTurn::new(
+        "First.",
+        vec![ToolCall::new("t1", "read", r#"{"path":"a.rs"}"#)],
+        vec![ToolOutcome::new("t1", ToolStatus::Ok, "a")],
+    );
+    let turn2 = PriorTurn::new(
+        "Second.",
+        vec![ToolCall::new("t2", "read", r#"{"path":"b.rs"}"#)],
+        vec![ToolOutcome::new("t2", ToolStatus::Ok, "b")],
+    );
+    let before = Request::new("Review this PR.").with_history(vec![turn1.clone()]);
+    let after = Request::new("Review this PR.")
+        .with_history(vec![turn1, turn2])
+        .with_notice(notice);
+    let repair = Request::new("Review this PR.")
+        .with_repair(RepairFeedback::new("## Summary", "missing result block"))
+        .with_notice(notice);
+    let no_history = Request::new("Review this PR.").with_notice(notice);
+
+    for req in [&before, &after, &repair, &no_history] {
+        block_now(provider.send(&ctx, req)).unwrap();
+    }
+
+    let sent = transport.take_requests();
+    assert_eq!(sent.len(), 4);
+    let bodies: Vec<Value> = sent
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    let first_before = serde_json::to_vec(&bodies[0]["messages"][0]).unwrap();
+    for body in &bodies[1..] {
+        let first = serde_json::to_vec(&body["messages"][0]).unwrap();
+        assert_eq!(first, first_before, "{body}");
+        assert_eq!(body["messages"][0]["content"], "Review this PR.", "{body}");
+    }
+
+    let last_text = |body: &Value| -> String {
+        let messages = body["messages"].as_array().unwrap();
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .expect("last user message");
+        let blocks = last_user["content"]
+            .as_array()
+            .expect("user content blocks");
+        let last = blocks.last().expect("a trailing block");
+        assert_eq!(last["type"], "text", "{body}");
+        last["text"].as_str().unwrap().to_string()
+    };
+    assert_eq!(last_text(&bodies[1]), notice);
+    assert_eq!(last_text(&bodies[2]), notice);
+    assert_eq!(last_text(&bodies[3]), notice);
+    let repair_messages = bodies[2]["messages"].as_array().unwrap();
+    let repair_user = repair_messages.last().unwrap();
+    let repair_blocks = repair_user["content"].as_array().unwrap();
+    assert_eq!(repair_blocks.len(), 2, "{}", bodies[2]);
+    assert!(
+        repair_blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("missing result block"),
+        "{}",
+        bodies[2]
     );
 }
 

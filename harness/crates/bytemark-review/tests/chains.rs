@@ -430,16 +430,21 @@ fn budget_guard_refuses_past_run_time_and_turn_limits_and_sets_refused_by() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(requests.len(), 3, "{requests:?}");
+    let prompt = requests[0]["prompt"].as_str().unwrap();
+    for request in &requests {
+        assert_eq!(request["prompt"].as_str().unwrap(), prompt);
+        assert!(
+            !request["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("[review turn limit:"),
+            "{}",
+            request
+        );
+    }
+    assert!(requests[0].get("notice").is_none(), "{}", requests[0]);
     assert!(
-        !requests[0]["prompt"]
-            .as_str()
-            .unwrap()
-            .contains("[review turn limit:"),
-        "{}",
-        requests[0]
-    );
-    assert!(
-        requests[1]["prompt"]
+        requests[1]["notice"]
             .as_str()
             .unwrap()
             .contains("[review turn limit:"),
@@ -447,7 +452,7 @@ fn budget_guard_refuses_past_run_time_and_turn_limits_and_sets_refused_by() {
         requests[1]
     );
     assert!(
-        requests[2]["prompt"]
+        requests[2]["notice"]
             .as_str()
             .unwrap()
             .contains("[review turn limit:"),
