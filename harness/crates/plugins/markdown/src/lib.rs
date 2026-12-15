@@ -578,13 +578,19 @@ impl Profile for MarkdownProfile {
                 )
             };
 
-        // M2: take skills from the profile named by `primary_workflow` plus `merge-risk`, plus any
-        // extra skills explicitly loaded via `plugins.load`. Never trust `route.skills`.
-        // `merge-risk` is always required on routed passes (`docs/harness-v1-spec.md`).
+        // Take skills from the profile named by `primary_workflow`, any extra skills explicitly
+        // loaded via `plugins.load`, and each `route.skills` request whose name is in the loaded
+        // trusted bundle (an allowlist, never a path). `merge-risk` is always required on routed
+        // passes (`docs/harness-v1-spec.md`).
         let mut skill_names: Vec<String> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for name in profile.skills.iter().chain(self.bundle.extra_skills.iter()) {
             if seen.insert(name.clone()) {
+                skill_names.push(name.clone());
+            }
+        }
+        for name in &route.skills {
+            if self.bundle.skills.contains_key(name) && seen.insert(name.clone()) {
                 skill_names.push(name.clone());
             }
         }
@@ -620,11 +626,31 @@ impl Profile for MarkdownProfile {
             system_prompt.push_str(STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS);
         }
 
+        let merged_focus = if !route.prompt_focus.trim().is_empty() {
+            prompt::WorkflowFocus::Route(route.prompt_focus.clone())
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            for name in &route.matched_workflows {
+                if let Some(spec) = self.bundle.profiles.get(name) {
+                    let focus = spec.focus.trim();
+                    if !focus.is_empty() && !parts.iter().any(|part| part == focus) {
+                        parts.push(focus.to_string());
+                    }
+                }
+            }
+            let focus = if parts.is_empty() {
+                profile.focus.clone()
+            } else {
+                parts.join("\n")
+            };
+            prompt::WorkflowFocus::Bundle(focus)
+        };
         let prompt_text = prompt::build_review_prompt(
             profile,
             reviewer_name,
             &skill_names,
-            route.door,
+            route,
+            &merged_focus,
             &self.schema_text,
             &self.structural_rules,
         )?;

@@ -75,12 +75,12 @@ enum Section {
 fn parse_section(raw: Option<&str>) -> Result<Section, String> {
     match raw.unwrap_or("all") {
         "all" => Ok(Section::All),
-        "pr" | "body" => Ok(Section::PullRequest),
-        "comments" | "issue_comments" => Ok(Section::IssueComments),
-        "review_comments" => Ok(Section::ReviewComments),
+        "summary" | "pr" | "body" => Ok(Section::PullRequest),
+        "issue-comments" | "comments" | "issue_comments" => Ok(Section::IssueComments),
+        "review-comments" | "review_comments" => Ok(Section::ReviewComments),
         "checks" | "check_runs" => Ok(Section::CheckRuns),
         other => Err(format!(
-            "unknown `section` `{other}`; expected one of: all, pr, body, comments, issue_comments, review_comments, checks, check_runs"
+            "unknown `section` `{other}`; expected one of: all, summary, pr, body, issue-comments, comments, issue_comments, review-comments, review_comments, checks, check_runs"
         )),
     }
 }
@@ -395,6 +395,128 @@ mod tests {
             "{}",
             out.text
         );
+    }
+
+    #[test]
+    fn accepts_every_advertised_section_and_existing_aliases() {
+        let ctx = ToolCtx::new(16_384).with_github_pr(Arc::new(FixtureReader {
+            truncated_comments: false,
+        }));
+        let definition: serde_json::Value =
+            serde_json::from_str(&GitHubPrTool::new().definition().parameters).unwrap();
+        let advertised: Vec<&str> = definition["properties"]["section"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            advertised,
+            vec!["summary", "issue-comments", "review-comments", "checks"]
+        );
+        let all_headings = [
+            "## Pull request #63:",
+            "## Issue comments",
+            "## Review comments",
+            "## Check runs on commit",
+        ];
+        let cases: [(&str, &str, &[&str], &str); 11] = [
+            (
+                "summary",
+                all_headings[0],
+                &all_headings[1..],
+                "Adds diff, history, and PR context tools.",
+            ),
+            (
+                "pr",
+                all_headings[0],
+                &all_headings[1..],
+                "Adds diff, history, and PR context tools.",
+            ),
+            (
+                "body",
+                all_headings[0],
+                &all_headings[1..],
+                "Adds diff, history, and PR context tools.",
+            ),
+            (
+                "issue-comments",
+                all_headings[1],
+                &[all_headings[0], all_headings[2], all_headings[3]],
+                "Please confirm symlink handling.",
+            ),
+            (
+                "comments",
+                all_headings[1],
+                &[all_headings[0], all_headings[2], all_headings[3]],
+                "Please confirm symlink handling.",
+            ),
+            (
+                "issue_comments",
+                all_headings[1],
+                &[all_headings[0], all_headings[2], all_headings[3]],
+                "Please confirm symlink handling.",
+            ),
+            (
+                "review-comments",
+                all_headings[2],
+                &[all_headings[0], all_headings[1], all_headings[3]],
+                "src/git.rs:42",
+            ),
+            (
+                "review_comments",
+                all_headings[2],
+                &[all_headings[0], all_headings[1], all_headings[3]],
+                "src/git.rs:42",
+            ),
+            (
+                "checks",
+                all_headings[3],
+                &[all_headings[0], all_headings[1], all_headings[2]],
+                "harness (status=completed, conclusion=success)",
+            ),
+            (
+                "check_runs",
+                all_headings[3],
+                &[all_headings[0], all_headings[1], all_headings[2]],
+                "harness (status=completed, conclusion=success)",
+            ),
+            (
+                "all",
+                all_headings[0],
+                &[],
+                "Please confirm symlink handling.",
+            ),
+        ];
+        for (section, expected, absent, unique) in cases {
+            let out = run(&ctx, &format!(r#"{{"section":"{section}"}}"#));
+            assert_eq!(out.status, ToolStatus::Ok, "{section}: {}", out.text);
+            assert!(
+                out.text.contains(expected),
+                "{section} should contain `{expected}`: {}",
+                out.text
+            );
+            assert!(
+                out.text.contains(unique),
+                "{section} should contain its unique content `{unique}`: {}",
+                out.text
+            );
+            for heading in absent {
+                assert!(
+                    !out.text.contains(heading),
+                    "{section} must not include `{heading}`: {}",
+                    out.text
+                );
+            }
+        }
+        let all = run(&ctx, r#"{"section":"all"}"#);
+        for heading in all_headings {
+            assert!(
+                all.text.contains(heading),
+                "all should contain `{heading}`: {}",
+                all.text
+            );
+        }
     }
 
     #[test]

@@ -580,10 +580,91 @@ impl fmt::Display for Door {
     }
 }
 
+/// One linked closing issue from the Action route JSON, framed as untrusted data in the prompt.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkedIssue {
+    pub number: Option<u64>,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+}
+
+impl LinkedIssue {
+    pub fn new(
+        number: Option<u64>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        labels: Vec<String>,
+    ) -> Self {
+        LinkedIssue {
+            number,
+            title: title.into(),
+            body: body.into(),
+            labels,
+        }
+    }
+}
+
+/// One open finding recorded in the prior review state.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PriorFinding {
+    pub id: String,
+    pub severity: String,
+    pub file: String,
+    pub line: i64,
+    pub title: String,
+}
+
+impl PriorFinding {
+    pub fn new(
+        id: impl Into<String>,
+        severity: impl Into<String>,
+        file: impl Into<String>,
+        line: i64,
+        title: impl Into<String>,
+    ) -> Self {
+        PriorFinding {
+            id: id.into(),
+            severity: severity.into(),
+            file: file.into(),
+            line,
+            title: title.into(),
+        }
+    }
+}
+
+/// The persisted summary of the last trusted review on a pull request.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PriorReviewState {
+    pub reviewed_sha: String,
+    pub merge_risk: Option<String>,
+    pub max_severity: Option<String>,
+    pub open_findings: Vec<PriorFinding>,
+}
+
+impl PriorReviewState {
+    pub fn new(
+        reviewed_sha: impl Into<String>,
+        merge_risk: Option<String>,
+        max_severity: Option<String>,
+        open_findings: Vec<PriorFinding>,
+    ) -> Self {
+        PriorReviewState {
+            reviewed_sha: reviewed_sha.into(),
+            merge_risk,
+            max_severity,
+            open_findings,
+        }
+    }
+}
+
 /// The route fields that the harness consumes from the Action's route JSON file.
 ///
-/// Unrelated fields from `bytemark/route.py` are ignored, and skills come from the profile
-/// named by `primary_workflow` plus `merge-risk`, never from PR-head route overrides.
+/// Unrelated fields from `bytemark/route.py` are ignored. Requested skills are honored only when
+/// their names resolve in the trusted review-profile bundle.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteInput {
@@ -591,6 +672,12 @@ pub struct RouteInput {
     pub door: Door,
     pub model_tier: String,
     pub skip: bool,
+    pub skills: Vec<String>,
+    pub matched_workflows: Vec<String>,
+    pub prompt_focus: String,
+    pub linked_issues: Vec<LinkedIssue>,
+    pub review_mode: String,
+    pub prior_state: Option<PriorReviewState>,
 }
 
 impl RouteInput {
@@ -604,11 +691,47 @@ impl RouteInput {
             door,
             model_tier: model_tier.into(),
             skip: false,
+            skills: Vec::new(),
+            matched_workflows: Vec::new(),
+            prompt_focus: String::new(),
+            linked_issues: Vec::new(),
+            review_mode: "initial".to_string(),
+            prior_state: None,
         }
     }
 
     pub fn with_skip(mut self, skip: bool) -> Self {
         self.skip = skip;
+        self
+    }
+
+    pub fn with_skills(mut self, skills: Vec<String>) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    pub fn with_matched_workflows(mut self, matched_workflows: Vec<String>) -> Self {
+        self.matched_workflows = matched_workflows;
+        self
+    }
+
+    pub fn with_prompt_focus(mut self, prompt_focus: impl Into<String>) -> Self {
+        self.prompt_focus = prompt_focus.into();
+        self
+    }
+
+    pub fn with_linked_issues(mut self, linked_issues: Vec<LinkedIssue>) -> Self {
+        self.linked_issues = linked_issues;
+        self
+    }
+
+    pub fn with_review_mode(mut self, review_mode: impl Into<String>) -> Self {
+        self.review_mode = review_mode.into();
+        self
+    }
+
+    pub fn with_prior_state(mut self, prior_state: impl Into<Option<PriorReviewState>>) -> Self {
+        self.prior_state = prior_state.into();
         self
     }
 }
@@ -1669,6 +1792,36 @@ impl LoadedRules {
     }
 }
 
+/// Escapes a serialized JSON value with valid RFC 8259 escapes so it cannot close a Markdown
+/// fence or break the prompt framing. JSON string escaping keeps the value on one line. Runs of
+/// three or more backticks (every third one), `</`, control characters, and Unicode line and paragraph separators
+/// become `\uXXXX` or `\/` escapes.
+fn escape_untrusted_json(encoded: &str) -> String {
+    let mut escaped = String::with_capacity(encoded.len());
+    for ch in encoded.chars() {
+        if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+            escaped.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped.replace("```", "``\\u0060").replace("</", "<\\/")
+}
+
+/// Renders untrusted data as a compact JSON value inside a Markdown fenced block. JSON string
+/// escaping keeps the value on one line; see `escape_untrusted_json` for the extra escapes that
+/// stop a value from closing the fence.
+pub fn render_untrusted_data(value: &serde_json::Value) -> String {
+    let encoded = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+    let safe = escape_untrusted_json(&encoded);
+    format!("```json\n{safe}\n```")
+}
+
+/// Renders untrusted multi-line text as a JSON string inside [`render_untrusted_data`].
+pub fn render_untrusted_text(text: &str) -> String {
+    render_untrusted_data(&serde_json::Value::String(text.to_string()))
+}
+
 /// Renders `rules` into the framed untrusted-data Markdown block delivered in the user prompt
 /// (never in `system_prompt`), enforcing [`MAX_STRUCTURAL_RULES_BLOCK_BYTES`] on the complete
 /// escaped block including framing and provenance.
@@ -1742,11 +1895,10 @@ pub fn render_structural_rules_block(rules: &[StructuralRule]) -> Result<Option<
         };
         let encoded = serde_json::to_string(&row)
             .map_err(|e| format!("cannot serialize structural rule: {e}"))?;
-        // Escape backticks and closing tag prefixes using valid RFC 8259 JSON escapes so no
-        // string field (`file`, `id`, `paths`, `check`) can close the surrounding Markdown fence
-        // or inject XML-style closing delimiters.
-        let safe = encoded.replace('`', "\\u0060").replace("</", "<\\/");
-        out.push_str(&safe);
+        // Escape fence-breaking runs, closing tag prefixes, control characters, and line
+        // separators with the same rule as `render_untrusted_data`, so no string field (`file`,
+        // `id`, `paths`, `check`) can close the Markdown fence or inject a delimiter.
+        out.push_str(&escape_untrusted_json(&encoded));
         out.push('\n');
     }
     out.push_str("```\n");
@@ -3420,6 +3572,68 @@ mod tests {
             let decoded: WireFormat = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, format);
         }
+    }
+
+    #[test]
+    fn a_backtick_run_never_closes_the_fence_and_grows_at_most_three_fold() {
+        for run in 3..=12 {
+            let input = "`".repeat(run);
+            let rendered = render_untrusted_data(&serde_json::Value::String(input.clone()));
+            let body = rendered
+                .strip_prefix("```json\n")
+                .and_then(|rest| rest.strip_suffix("\n```"))
+                .expect("fenced JSON block");
+            assert!(!body.contains("```"), "{run}: {body}");
+            assert!(body.len() <= 3 * run + 2, "{run}: {} bytes", body.len());
+            let decoded: String = serde_json::from_str(body).unwrap();
+            assert_eq!(decoded, input);
+        }
+    }
+
+    #[test]
+    fn untrusted_data_and_structural_rules_share_one_fence_escape_rule() {
+        let input = "a```b # `c</tag>d\u{2028}e\u{2029}f\u{0085}g";
+        let expected_escaped = serde_json::to_string(&input)
+            .unwrap()
+            .replace("```", "``\\u0060")
+            .replace("</", "<\\/")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
+            .replace('\u{0085}', "\\u0085");
+        // `#` and single backticks stay readable; only framing hazards are escaped.
+        assert!(expected_escaped.contains('#'));
+        assert!(expected_escaped.contains("`c"));
+        assert!(!expected_escaped.contains("```"));
+        assert!(!expected_escaped.contains("</"));
+        for forbidden in ['\u{2028}', '\u{2029}', '\u{0085}'] {
+            assert!(!expected_escaped.contains(forbidden));
+        }
+
+        let rendered = render_untrusted_data(&serde_json::Value::String(input.to_string()));
+        assert_eq!(
+            rendered,
+            format!("```json\n{expected_escaped}\n```"),
+            "{rendered}"
+        );
+
+        let rule = StructuralRule::new(
+            vec!["src/lib.rs".to_string()],
+            input,
+            "rules.yaml",
+            0,
+            Source::Operator,
+        );
+        let block = render_structural_rules_block(&[rule])
+            .unwrap()
+            .expect("rules block");
+        let row = block
+            .lines()
+            .find(|line| line.starts_with('{'))
+            .expect("rule row");
+        assert!(
+            row.ends_with(&format!(",\"check\":{expected_escaped}}}")),
+            "structural rule row must use the same escaping:\n{row}"
+        );
     }
 
     #[test]

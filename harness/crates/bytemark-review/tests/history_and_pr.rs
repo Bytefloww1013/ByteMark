@@ -588,11 +588,11 @@ fn a_read_cut_that_redaction_shrinks_below_the_bound_still_says_it_is_incomplete
     // event text field, so the test sees its end.
     let key = format!("planted-{}", "Q".repeat(9_000));
     let base = commit(&repo, &[("a.txt", Some("old\n"))], "base");
-    for i in 0..2 {
+    for i in 0..629 {
         let subject = format!("filler {i} {}", "f".repeat(1_000));
         commit(&repo, &[("f.txt", Some(&subject))], &subject);
     }
-    for i in 0..4 {
+    for i in 0..629 {
         let name = format!("key_{i}.txt");
         commit(&repo, &[(&name, Some("key\n"))], &key);
     }
@@ -812,10 +812,11 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
     let literal_json = format!(r#"{{"key":"{big_key}"}}"#);
     let parts_json = format!(r#"{{"a":"PLANTED-","b":"{}"}}"#, "Q".repeat(7_000));
 
-    // Calibrate filler filenames for `pr-context` (`stats_cap` ≈ `51_200 - header_bytes`) so
-    // `zzz_{path_key}.txt` genuinely straddles the real `diff --numstat` cap.
+    // Calibrate filler filenames for `pr-context` (`stats_cap` ≈ `51_200 - header_bytes`,
+    // including the bounded PR body) so `zzz_{path_key}.txt` genuinely straddles the real
+    // `diff --numstat` cap.
     let mut pr_files: Vec<(String, String)> = Vec::new();
-    for i in 0..632 {
+    for i in 0..629 {
         pr_files.push((
             format!("dir_{i:03}_{}/file.txt", "p".repeat(58)),
             format!("v{i}\n"),
