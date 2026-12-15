@@ -334,7 +334,7 @@ fn maps_error_fixtures_incomplete_responses_and_truncated_body_to_45_classes() {
         .with_transport(transport);
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
-    let usage = err.usage.expect("usage preserved on incomplete response");
+    let usage = err.usage().expect("usage preserved on incomplete response");
     assert_eq!(usage.input_tokens, Some(500));
     assert_eq!(usage.output_tokens, Some(4096));
 
@@ -377,7 +377,7 @@ fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_handles_o
         .with_transport(transport);
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
-    let usage = err.usage.as_ref().expect("usage preserved");
+    let usage = err.usage().expect("usage preserved");
     assert_eq!(usage.input_tokens, Some(55));
     assert_eq!(usage.output_tokens, Some(9));
     assert_eq!(err.detail().unwrap().should_retry, Some(false));
@@ -397,7 +397,7 @@ fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_handles_o
         .with_transport(transport);
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
-    assert_eq!(err.usage.as_ref().and_then(|u| u.input_tokens), Some(55));
+    assert_eq!(err.usage().and_then(|u| u.input_tokens), Some(55));
 
     // 3. Inline HTTP 200 error preserves x-should-retry: false and retry-after > 60s
     let transport = MockTransport::new(
@@ -479,10 +479,7 @@ fn missing_call_id_and_wrong_type_arguments_reject_turn_and_preserve_usage() {
         .with_transport(transport);
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
-    let usage = err
-        .usage
-        .as_ref()
-        .expect("usage preserved on missing call_id");
+    let usage = err.usage().expect("usage preserved on missing call_id");
     assert_eq!(usage.input_tokens, Some(77));
     assert_eq!(usage.output_tokens, Some(5));
     assert_eq!(err.detail().unwrap().should_retry, Some(false));
@@ -512,8 +509,7 @@ fn missing_call_id_and_wrong_type_arguments_reject_turn_and_preserve_usage() {
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
     let usage = err
-        .usage
-        .as_ref()
+        .usage()
         .expect("usage preserved on typed decode failure");
     assert_eq!(usage.input_tokens, Some(77));
     assert_eq!(usage.output_tokens, Some(5));

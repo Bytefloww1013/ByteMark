@@ -600,7 +600,7 @@ class TestCollectLogs(unittest.TestCase):
             )
             with mock.patch.object(collect_logs, "MAX_LOG_FILE_BYTES", 64):
                 (out_dir / "telemetry.jsonl").write_text(
-                    json.dumps({"token": secret}) + "\n" + ("x" * 200) + "\n",
+                    ("x" * 100) + "\n" + json.dumps({"token": secret}) + "\n",
                     encoding="utf-8",
                 )
                 collected_dir, copied = collect_logs.collect_logs(
@@ -614,7 +614,42 @@ class TestCollectLogs(unittest.TestCase):
             telemetry = (Path(collected_dir) / "telemetry.jsonl").read_text(encoding="utf-8")
             self.assertNotIn(secret, telemetry)
             self.assertIn("***", telemetry)
-            self.assertIn("[bytemark: log truncated]", telemetry)
+            self.assertNotIn("[bytemark: log truncated]", telemetry)
+            records = [json.loads(line) for line in telemetry.splitlines()]
+            self.assertEqual(records[0], {"bytemark_log_truncated": True})
+            self.assertEqual(records[1], {"token": "***"})
+
+    def test_truncated_telemetry_keeps_tail_whole_lines_with_json_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            run_dir = tmp / "run-out"
+            out_dir = run_dir / "out"
+            out_dir.mkdir(parents=True)
+            lines = [json.dumps({"seq": i, "event": f"line_{i}"}) for i in range(1, 6)]
+            lines.append(json.dumps({"seq": 6, "event": "finding_dropped"}))
+            lines.append(json.dumps({"seq": 7, "event": "run_finished"}))
+            payload = "\n".join(lines) + "\n"
+            total = len(payload.encode("utf-8"))
+            first_two = len(("\n".join(lines[:2]) + "\n").encode("utf-8"))
+            # Cut 7 bytes into the third line so the head cut lands mid-line.
+            limit = total - (first_two + 7)
+            tail_lines = "\n".join(lines[-2:]) + "\n"
+            self.assertGreater(limit, len(tail_lines.encode("utf-8")))
+            with mock.patch.object(collect_logs, "MAX_LOG_FILE_BYTES", limit):
+                (out_dir / "telemetry.jsonl").write_text(payload, encoding="utf-8")
+                collected_dir, copied = collect_logs.collect_logs(run_dir, tmp / "collected")
+
+            self.assertEqual(copied, ["telemetry.jsonl"])
+            telemetry = (Path(collected_dir) / "telemetry.jsonl").read_text(encoding="utf-8")
+            self.assertTrue(telemetry.endswith("\n"))
+            records = [json.loads(line) for line in telemetry.splitlines()]
+            self.assertEqual(records[0], {"bytemark_log_truncated": True})
+            self.assertEqual(records[1:], [json.loads(line) for line in lines[3:]])
+            self.assertEqual(records[-1]["event"], "run_finished")
+            self.assertLessEqual(
+                len(telemetry.encode("utf-8")),
+                limit + len(collect_logs.TELEMETRY_TRUNCATION_MARKER),
+            )
 
     def test_nested_out_review_body_without_telemetry_omits_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as td:

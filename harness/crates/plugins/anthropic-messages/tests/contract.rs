@@ -463,10 +463,7 @@ fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_counts_ca
         .with_transport(transport);
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
-    let usage = err
-        .usage
-        .as_ref()
-        .expect("usage preserved on truncated response");
+    let usage = err.usage().expect("usage preserved on truncated response");
     assert_eq!(usage.input_tokens, Some(590));
     assert_eq!(usage.output_tokens, Some(3));
     assert_eq!(usage.cached_input_tokens, Some(500));
@@ -489,7 +486,7 @@ fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_counts_ca
         .with_transport(transport);
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
-    assert_eq!(err.usage.as_ref().and_then(|u| u.input_tokens), Some(590));
+    assert_eq!(err.usage().and_then(|u| u.input_tokens), Some(590));
 
     // 3. Inline HTTP 200 error preserves x-should-retry: false and retry-after > 60s
     let transport = MockTransport::new(

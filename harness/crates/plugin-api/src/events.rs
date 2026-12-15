@@ -177,7 +177,7 @@ impl EventError {
     pub fn from_send_error(failure: &SendError, attempt: Option<u32>) -> Self {
         let mut error = EventError::from(&failure.error);
         error.attempt = attempt;
-        if let Some(detail) = &failure.detail {
+        if let Some(detail) = failure.detail() {
             error.status = detail.status;
             error.provider_code = detail.provider_code.clone();
             error.request_id = detail.request_id.clone();
@@ -349,8 +349,8 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         evidence: Option<Vec<String>>,
     },
-    /// A finding was removed by a finding filter. The kernel emits this before the filter result
-    /// continues through the remaining filters, so a dropped finding stays attributable.
+    /// A finding was removed by a finding filter. The kernel emits this when the pass is accepted,
+    /// before any `finding_produced` event, so a dropped finding stays attributable.
     #[non_exhaustive]
     FindingDropped {
         filter: String,

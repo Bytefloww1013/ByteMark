@@ -731,6 +731,57 @@ fn a_filter_drop_emits_an_attributed_event_and_runs_finish_dropped() {
 }
 
 #[test]
+fn a_pass_rejected_after_a_drop_emits_no_finding_dropped_events() {
+    let (full, seen) = observer("full", Level::Full, Mode::Record);
+    let (mut provider, _) = Counting::new("counting-provider");
+    provider.answer = answer("Short.");
+    let (mut drop_filter, _) = Counting::new("drop-filter");
+    drop_filter.drop_findings = true;
+    let (mut fail_filter, _) = Counting::new("fail-filter");
+    fail_filter.fail = true;
+    let host = Host::load(vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::FindingFilter(Box::new(drop_filter)),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::FindingFilter(Box::new(fail_filter)),
+        ),
+        full,
+    ])
+    .unwrap()
+    .with_secrets(Secrets::new([KEY.to_string()]));
+    let err = host
+        .review(
+            "counting-provider",
+            &Request::new("review"),
+            Path::new("unused"),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, RunError::Plugin { plugin, .. } if plugin == "fail-filter"),
+        "{err}"
+    );
+
+    let events = json(&seen);
+    assert!(
+        !events.iter().any(|e| e["event"] == "finding_dropped"),
+        "{events:?}"
+    );
+    let requests = events
+        .iter()
+        .filter(|e| e["event"] == "request_sent")
+        .count();
+    assert_eq!(requests, 2, "{events:?}");
+    let finished = events.last().unwrap();
+    assert_eq!(finished["event"], "run_finished");
+    assert_eq!(finished["status"], "failed");
+    assert_eq!(finished["findings_dropped"], serde_json::json!({}));
+}
+
+#[test]
 fn run_started_lists_the_grants_that_the_host_was_given() {
     let (registered, seen) = observer("full", Level::Full, Mode::Record);
     let reviews = Arc::new(Mutex::new(Vec::new()));

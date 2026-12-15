@@ -48,8 +48,10 @@ Each line is one `RunEvent` from the harness event schema, serialized as a JSON 
 | `tool_called` | Call id, tool name, and bounded `arguments` |
 | `tool_result` | Call id, status, guard `refused_by`, duration, whole-result `bytes`, cut bytes (`bytes_cut`), and bounded `result` |
 | `finding_produced` | Finding id, file, line range, severity, confidence, title, and bounded summary and evidence. The kernel emits this for each finding that survives every filter. |
-| `finding_dropped` | Filter id, finding id, file, line, severity, and bounded title. The kernel emits this for each finding a filter removes. |
+| `finding_dropped` | Filter id, finding id, file, line, severity, and bounded title. The kernel emits this for each finding a filter removes from the accepted pass. |
 | `run_finished` | Status, optional error, token totals (`input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens`), cost total, findings kept/dropped by filter, and text-cut totals. Totals the run did not report are absent. |
+
+The cache counts `cached_input_tokens` and `cache_creation_input_tokens` are already included in `input_tokens`. Where a provider reports reasoning tokens as part of its output count, `reasoning_tokens` are already included in `output_tokens`. Do not add these counts together.
 
 The kernel event bus removes every secret value it holds and bounds each text field to 4 KiB at a UTF-8 boundary **before** handing the event to the observer. The observer serializes the event unchanged, so held credentials never enter the trace file; each match becomes `[REDACTED]`. The trace has the same redaction and text bounds as the event bus and any `full` observer.
 
@@ -57,7 +59,7 @@ When any finding filter removes findings, the kernel writes one summary line to 
 
 ## Size and privacy trade-offs
 
-- **Size:** the trace grows one line per event. The run's time budget and the turn limit bound the number of requests and tool calls, and each text field is capped at 4 KiB by the kernel; `telemetry-log` adds no separate file-size cap. Each line reports cuts in `text_cut`, and `run_finished` carries the run totals.
+- **Size:** the trace grows one line per event. The run's time budget and the turn limit bound the number of requests and tool calls, and each text field is capped at 4 KiB by the kernel; `telemetry-log` adds no separate file-size cap. The log artifact copy that `collect-logs` uploads is capped at 20 MiB and keeps the tail of `telemetry.jsonl`. Each line reports cuts in `text_cut`, and `run_finished` carries the run totals.
 - **Content:** the trace includes tool arguments and bounded results and finding summaries and evidence, so it can hold source code, model output, and untrusted pull request text even after held credentials are removed. Treat it as sensitive diagnostic data: opt in only when needed, keep it private, and do not publish raw traces.
 - **Secrets outside the store:** redaction covers the credentials the harness holds (provider keys, catalog credentials, and GitHub/runner tokens). A secret that the harness does not hold in its store can still appear in tool text or model output.
 
@@ -72,4 +74,4 @@ Run the same pull requests with the observer on, or with different models or pro
 
 Under `engine: harness`, set `operator-config-file` to an operator `review.yaml` that enables `telemetry-log` (repo config cannot opt in). The trace is written to the harness output directory's `out/telemetry.jsonl` inside the run output directory.
 
-With `upload-logs: "true"`, `collect-logs` includes `out/review-body.md` and, when it exists, `out/telemetry.jsonl` in the redacted log artifact. It reads each as a bounded regular file and refuses symlinks and hard links. The trace is sensitive diagnostic data: keep it private, and enable `telemetry-log` only for runs whose trace you need. With `telemetry-log` off, the harness creates no `out/telemetry.jsonl`.
+With `upload-logs: "true"`, `collect-logs` includes `out/review-body.md` and, when it exists, `out/telemetry.jsonl` in the redacted log artifact. It reads each as a bounded regular file and refuses symlinks and hard links. The collected copy of each log file is capped at 20 MiB. `out/telemetry.jsonl` keeps its last whole JSON lines after a JSON truncation marker line (`{"bytemark_log_truncated": true}`), so `finding_dropped` and `run_finished` survive at the end of the trace. The other log files keep their first 20 MiB and end with `[bytemark: log truncated]`. The trace is sensitive diagnostic data: keep it private, and enable `telemetry-log` only for runs whose trace you need. With `telemetry-log` off, the harness creates no `out/telemetry.jsonl`.

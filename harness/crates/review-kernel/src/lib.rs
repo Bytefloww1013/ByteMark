@@ -1828,6 +1828,10 @@ struct Tally {
     attempts: Vec<AttemptRecord>,
 }
 
+fn finding_count(answer: &Answer) -> u64 {
+    answer.result.as_ref().map_or(0, |r| r.findings().len()) as u64
+}
+
 fn filter_drop_summary(dropped: &BTreeMap<String, u64>) -> Option<String> {
     let counts: Vec<String> = dropped
         .iter()
@@ -2165,7 +2169,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
     }
 
     fn is_quota_code(&self, failure: &SendError) -> bool {
-        let Some(detail) = failure.detail.as_ref() else {
+        let Some(detail) = failure.detail() else {
             return false;
         };
         if detail.known_quota {
@@ -2208,7 +2212,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.turns_completed = self.turns_completed.saturating_add(1);
                 response.usage.as_ref()
             }
-            Err(failure) => failure.usage.as_deref(),
+            Err(failure) => failure.usage(),
         };
         if let Some(usage) = usage {
             self.usage.add(usage);
@@ -2221,11 +2225,9 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         let (outcome, http_status, detail) = match result {
             Ok(_) => ("ok".to_string(), None, None),
             Err(failure) => {
-                let status = failure.detail.as_ref().and_then(|d| d.status);
-                let code = failure
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.provider_code.as_deref());
+                let detail = failure.detail();
+                let status = detail.and_then(|d| d.status);
+                let code = detail.and_then(|d| d.provider_code.as_deref());
                 let msg = failure.error.message();
                 let detail = match code {
                     Some(code) if !msg.is_empty() => format!("{code}: {msg}"),
@@ -2282,7 +2284,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             format!("attempt={attempt}"),
             format!("class={}", error.error.class()),
         ];
-        if let Some(detail) = &error.detail {
+        if let Some(detail) = error.detail() {
             if let Some(status) = detail.status {
                 parts.push(format!("status={status}"));
             }
@@ -2450,6 +2452,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             filter_ctx = filter_ctx.with_diff(diff.clone());
         }
         let mut dropped_this_pass: BTreeMap<String, u64> = BTreeMap::new();
+        let mut dropped_events: Vec<(String, Finding)> = Vec::new();
         for loaded in self.filters {
             if !self.run_all_filters && loaded.id != "schema" {
                 continue;
@@ -2462,8 +2465,10 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.last_run_error = Some(RunError::BudgetSpent(msg.clone()));
                 return FinalCheck::Fatal(msg);
             }
+            let before_count = self.run_all_filters.then(|| finding_count(&answer));
             let before_signature = finding_signature(&answer);
-            let before_findings: Vec<Finding> = if self.run_all_filters {
+            let observe = self.run_all_filters && self.bus.active();
+            let before_findings: Vec<Finding> = if observe {
                 answer
                     .result
                     .as_ref()
@@ -2502,7 +2507,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             if finding_signature(&answer) != before_signature {
                 reconcile_summary(&mut answer);
             }
-            let dropped_findings: Vec<Finding> = if self.run_all_filters {
+            let dropped_findings: Vec<Finding> = if observe {
                 let kept: HashSet<&str> = answer
                     .result
                     .as_ref()
@@ -2521,13 +2526,16 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             } else {
                 Vec::new()
             };
-            if self.run_all_filters {
-                *dropped_this_pass.entry(loaded.id.clone()).or_insert(0) +=
-                    dropped_findings.len() as u64;
-            }
-            for finding in &dropped_findings {
-                self.bus
-                    .emit(|full| Event::finding_dropped(&loaded.id, finding, full));
+            if let Some(before) = before_count {
+                let dropped = if observe {
+                    dropped_findings.len() as u64
+                } else {
+                    before.saturating_sub(finding_count(&answer))
+                };
+                *dropped_this_pass.entry(loaded.id.clone()).or_insert(0) += dropped;
+                for finding in dropped_findings {
+                    dropped_events.push((loaded.id.clone(), finding));
+                }
             }
             // A filter may change the findings, so the contract holds again before the next
             // filter or any sink sees them. A contract violation planted by a filter is not
@@ -2576,6 +2584,10 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             return FinalCheck::Fatal(msg);
         }
 
+        for (filter, finding) in &dropped_events {
+            self.bus
+                .emit(|full| Event::finding_dropped(filter, finding, full));
+        }
         for (id, count) in dropped_this_pass {
             *self.dropped.entry(id).or_insert(0) += count;
         }

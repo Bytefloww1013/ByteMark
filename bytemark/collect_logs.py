@@ -35,6 +35,7 @@ MIN_SECRET_VALUE_LEN = 8
 MAX_LOG_FILE_BYTES = 20 * 1024 * 1024
 MAX_ARTIFACT_NAME_LEN = 120
 MAX_JOB_SEGMENT_LEN = 40
+TELEMETRY_TRUNCATION_MARKER = '{"bytemark_log_truncated": true}\n'
 
 
 def is_allowed_log_filename(name: str) -> bool:
@@ -138,12 +139,16 @@ def redact_text(text: str, env: Mapping[str, str] | None = None) -> str:
     return GITHUB_TOKEN_RE.sub("***", redacted)
 
 
-def _read_regular_fd(fd: int, label: str) -> str:
+def _read_regular_fd(fd: int, label: str, *, keep_tail_jsonl: bool = False) -> str:
     """Read a bounded regular-file descriptor, refusing non-regular or hard-linked files."""
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError(f"not a single-link regular file: {label}")
+        keep_tail = keep_tail_jsonl and info.st_size > MAX_LOG_FILE_BYTES
+        if keep_tail:
+            # Start one byte early so the first byte tells whether the tail begins on a line.
+            os.lseek(fd, info.st_size - MAX_LOG_FILE_BYTES - 1, os.SEEK_SET)
         chunks: list[bytes] = []
         remaining = MAX_LOG_FILE_BYTES + 1
         while remaining > 0:
@@ -155,6 +160,13 @@ def _read_regular_fd(fd: int, label: str) -> str:
         data = b"".join(chunks)
     finally:
         os.close(fd)
+    if keep_tail:
+        if data.startswith(b"\n"):
+            data = data[1:]
+        else:
+            newline = data.find(b"\n")
+            data = data[newline + 1 :] if newline != -1 else b""
+        return TELEMETRY_TRUNCATION_MARKER + data.decode("utf-8", errors="replace")
     text = data[:MAX_LOG_FILE_BYTES].decode("utf-8", errors="replace")
     if len(data) > MAX_LOG_FILE_BYTES:
         text += "\n[bytemark: log truncated]\n"
@@ -181,7 +193,7 @@ def _read_output_log_file(out_dir: Path, name: str) -> str:
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=dir_fd,
         )
-        return _read_regular_fd(fd, name)
+        return _read_regular_fd(fd, name, keep_tail_jsonl=name == "telemetry.jsonl")
     finally:
         os.close(dir_fd)
 

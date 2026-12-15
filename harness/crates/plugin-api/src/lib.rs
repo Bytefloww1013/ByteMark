@@ -199,8 +199,8 @@ impl FailureDetail {
 pub struct SendError {
     pub error: PluginError,
     // Boxed so the error stays small for every provider function that returns `Result<_, SendError>`.
-    pub usage: Option<Box<Usage>>,
-    pub detail: Option<Box<FailureDetail>>,
+    usage: Option<Box<Usage>>,
+    detail: Option<Box<FailureDetail>>,
 }
 
 impl SendError {
@@ -220,6 +220,10 @@ impl SendError {
     pub fn with_detail(mut self, detail: FailureDetail) -> Self {
         self.detail = Some(Box::new(detail));
         self
+    }
+
+    pub fn usage(&self) -> Option<&Usage> {
+        self.usage.as_deref()
     }
 
     pub fn detail(&self) -> Option<&FailureDetail> {
