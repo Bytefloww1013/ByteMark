@@ -770,6 +770,132 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
 }
 
 #[test]
+fn ff_0003_10_trusted_skills_mount_runs_quote_check_and_denies_writes() {
+    if !bwrap_available() {
+        assert!(
+            !require_sandbox(),
+            "FF-0003-10: BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+        );
+        eprintln!(
+            "skipping ff_0003_10_trusted_skills_mount_runs_quote_check_and_denies_writes: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let base = commit(
+        &repo,
+        &[
+            ("README.md", Some("hello world\n")),
+            ("src/code.txt", Some("code line\n")),
+        ],
+        "base",
+    );
+    let head = commit(&repo, &[("README.md", Some("hello world\n"))], "head");
+
+    let bundle_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve ByteMark repository root");
+    let quote_check = bundle_root.join("skills/docs-drift-review/scripts/quote_check.py");
+    let original_script = fs::read_to_string(&quote_check).expect("read quote_check.py");
+    let quote_check_arg = quote_check.display().to_string().replace('\'', "'\\''");
+    let candidates = r#"[{"doc":{"file":"README.md","line":1,"quote":"hello world"},"code":{"file":"src/code.txt","line":1,"quote":"code line"}}]"#;
+    let run_quote_check = format!(
+        "printf '%s' '{}' | python3 -I '{}' --repo .",
+        candidates.replace('\'', "'\\''"),
+        quote_check_arg
+    );
+    let try_write = format!(
+        "if (echo tampered > '{}') 2>/dev/null; then echo WRITE_ALLOWED; else echo WRITE_DENIED; fi",
+        quote_check_arg
+    );
+
+    let route_file = root.join("route.json");
+    fs::write(
+        &route_file,
+        json!({
+            "skip": false,
+            "primary_workflow": "docs",
+            "door": "two-way-door",
+            "model_tier": "light",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let script = json!({
+        "turns": [
+            {
+                "tool_calls": [
+                    {
+                        "id": "c-quote",
+                        "tool": "shell",
+                        "arguments": json!({"command": run_quote_check}).to_string()
+                    },
+                    {
+                        "id": "c-write",
+                        "tool": "shell",
+                        "arguments": json!({"command": try_write}).to_string()
+                    }
+                ]
+            },
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run_dir = root.join("run");
+    let run = run_binary_with_args(
+        &run_dir,
+        RepoRef {
+            dir: &repo,
+            base: &base,
+            head: &head,
+        },
+        &script,
+        None,
+        None,
+        &[],
+        &[
+            "--bundle-dir".as_ref(),
+            bundle_root.as_os_str(),
+            "--route".as_ref(),
+            route_file.as_os_str(),
+        ],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "trusted skills run failed:\n{stderr}");
+    let results = run.tool_results();
+    let by_call = |id: &str| -> &Value {
+        results
+            .iter()
+            .copied()
+            .find(|event| event["call"] == id)
+            .unwrap_or_else(|| panic!("missing tool_result for {id}: {results:?}"))
+    };
+    let quote_result = by_call("c-quote");
+    assert_eq!(quote_result["status"], "ok", "{quote_result}");
+    let quote_text = quote_result["result"].as_str().unwrap();
+    assert!(
+        quote_text.contains(r#""summary":{"total":1,"kept":1,"dropped":0}"#),
+        "quote_check.py did not run through the read-only mount:\n{quote_text}"
+    );
+    let write_result = by_call("c-write");
+    assert_eq!(write_result["status"], "ok", "{write_result}");
+    let write_text = write_result["result"].as_str().unwrap();
+    assert!(
+        write_text.contains("WRITE_DENIED") && !write_text.contains("WRITE_ALLOWED"),
+        "a write to the mounted skills directory must fail:\n{write_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&quote_check).expect("read quote_check.py after run"),
+        original_script,
+        "a sandboxed write reached the host skills directory"
+    );
+}
+
+#[test]
 fn repo_config_raising_shell_timeout_fails_binary_with_exit_2() {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();

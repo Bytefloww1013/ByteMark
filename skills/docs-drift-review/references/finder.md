@@ -13,6 +13,8 @@ Read the precomputed docs manifest at `<this-skill-dir>/scan-results/docs-manife
 - Start with docs that the PR edits directly and docs with exact `cites` matches, opening each file at the cited line numbers.
 - Check docs that match only through `broad` references after exact matches, and only where the listed lines make a concrete claim the diff could invalidate.
 - Copy every `doc.quote` and `code.quote` verbatim from the repository file starting at the exact 1-based `line` number.
+- In the finding's `evidence` array, write each quote as `path:line: quote`, with the doc entry first and the code entry second. The harness sends only findings on `.md` or `.mdx` files that carry drift evidence to the refuter.
+- A finding about a bug in a Markdown file, such as `SKILL.md` or a workflow doc, is not doc drift. Report it without drift `evidence`.
 - Never quote from memory; `quote_check.py` drops any mismatch.
 - Skip style nitpicks that do not affect factual accuracy.
 - Classify each finding's severity honestly:

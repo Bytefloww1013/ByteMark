@@ -430,7 +430,7 @@ pub(crate) fn build_review_prompt(
     prompt.push_str(&format!("- Active skills: {skills_list}\n"));
     if skill_names.iter().any(|name| name == DOCS_DRIFT_SKILL) {
         prompt.push_str(
-            "- Doc-drift candidates: put each finding's verbatim doc and code quotes in its `evidence` array.\n",
+            "- Doc-drift candidates: put each finding's verbatim doc and code quotes in its `evidence` array as `path:line: quote` entries, doc entry first, then the code entry. Findings that are not doc-drift candidates carry no drift `evidence`.\n",
         );
     }
     prompt.push('\n');
@@ -547,7 +547,7 @@ pub(crate) fn build_subagent_prompt(
     if is_docs_refuter {
         prompt.push_str(
             "## Required process\n\
-             1. You receive ONLY doc-drift candidate identifiers, file and line locations, and verbatim doc and code quotes below. The finder's rationale is withheld. Inspect both locations in the real repository files using the available read-only tools. Never modify files.\n\
+             1. You receive ONLY doc-drift candidate identifiers, file and line locations, and verbatim doc and code quotes below. Each `evidence` entry has the form `path:line: quote`, doc entry first, then the code entry. The finder's rationale is withheld. Inspect both locations in the real repository files using the available read-only tools. Never modify files.\n\
              2. For every candidate, try to refute the claim that the documentation contradicts the code: look for another code path, fallback, wrapper, alias, default, scope, version, or intentional high-level wording that makes the doc accurate.\n\
              3. Return ONLY the candidates you uphold in `findings`, keeping each candidate's `id`, `file`, and `line`. Omit every refuted candidate. Never add findings outside the candidate list and never remove unrelated primary-pass findings; the harness combines your upheld candidates with the rest of the primary review.\n\
              4. Each upheld finding must still include the schema-required `severity`, `title`, and `summary` fields derived from the quoted contradiction. Write the final concise review and result block.\n\n",

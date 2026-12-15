@@ -515,6 +515,25 @@ impl Sandbox {
         }
 
         let host_env = config.host_env.unwrap_or_else(read_host_env);
+        if let Some(dir) = &bundled_skills_dir {
+            if let Some(runner_temp) = host_env.get("RUNNER_TEMP").filter(|v| !v.is_empty()) {
+                let runner_temp = resolve_path(Path::new(runner_temp));
+                if is_within(dir, &runner_temp) {
+                    return Err(SetupError::protected_path(format!(
+                        "the bundled skills directory '{}' must not be inside RUNNER_TEMP",
+                        dir.display()
+                    )));
+                }
+            }
+            for private in &config.harness_private_paths {
+                if is_within(dir, &resolve_path(private)) {
+                    return Err(SetupError::protected_path(format!(
+                        "the bundled skills directory '{}' must not be inside a harness private path",
+                        dir.display()
+                    )));
+                }
+            }
+        }
         let path_env = host_env.get("PATH").map(OsString::as_os_str);
         let hardened_git =
             HardenedGit::for_checkout(path_env, &checkout).map_err(SetupError::git_layout)?;

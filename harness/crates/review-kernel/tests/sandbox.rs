@@ -2372,9 +2372,35 @@ fn trusted_skills_dir_mounts_read_only_and_rejects_inside_checkout_or_symlink() 
     let err = Sandbox::setup(
         SandboxConfig::new(&repo, NO_CREDENTIALS)
             .with_bwrap_path(&fake_bwrap)
-            .with_host_env(env)
+            .with_host_env(env.clone())
             .with_bundled_skills_dir(&link),
     )
     .expect_err("symlinked skills directory must be refused");
+    assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+
+    // A skills directory inside RUNNER_TEMP is refused.
+    let in_runner_temp = root.join("runner-temp/skills");
+    fs::create_dir_all(&in_runner_temp).unwrap();
+    let err = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(env.clone())
+            .with_bundled_skills_dir(&in_runner_temp),
+    )
+    .expect_err("skills directory inside RUNNER_TEMP must be refused");
+    assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+
+    // A skills directory inside a harness private path is refused.
+    let private_root = root.join("private");
+    let in_private = private_root.join("skills");
+    fs::create_dir_all(&in_private).unwrap();
+    let err = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(env)
+            .with_harness_private_paths([private_root])
+            .with_bundled_skills_dir(&in_private),
+    )
+    .expect_err("skills directory inside a harness private path must be refused");
     assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
 }

@@ -1673,7 +1673,7 @@ fn read_scan_metadata_file(
 fn load_bundle_for_run(
     bundle_dir: &Path,
     repo: Option<(&Repo, &Path)>,
-) -> Result<plugin_markdown::Bundle, String> {
+) -> Result<(plugin_markdown::Bundle, Vec<String>), String> {
     const MAX_SYMLINK_HOPS: usize = 40;
 
     if let Some((repo, repo_dir)) = repo {
@@ -1810,15 +1810,19 @@ fn load_bundle_for_run(
                 repo_dir.display()
             ));
         }
-        return plugin_markdown::load_all_bundled(&cur).map_err(|e| e.to_string());
+        return plugin_markdown::load_all_bundled(&cur)
+            .map(|bundle| (bundle, Vec::new()))
+            .map_err(|e| e.to_string());
     }
-    plugin_markdown::load_all_bundled(bundle_dir).map_err(|e| e.to_string())
+    plugin_markdown::load_all_bundled(bundle_dir)
+        .map(|bundle| (bundle, Vec::new()))
+        .map_err(|e| e.to_string())
 }
 
 fn load_bundle_from_base_commit(
     repo: &Repo,
     prefix: &str,
-) -> Result<plugin_markdown::Bundle, String> {
+) -> Result<(plugin_markdown::Bundle, Vec<String>), String> {
     let join_repo = |sub: &str| -> String {
         if prefix.is_empty() {
             sub.to_string()
@@ -1942,13 +1946,26 @@ fn load_bundle_from_base_commit(
         Some(repo.base().to_string()),
     )
     .map_err(|e| e.to_string())?;
+    let mut warnings = Vec::new();
     for (skill_dir, name, path) in sk_references {
+        let loaded = bundle
+            .skills
+            .values()
+            .any(|spec| spec.directory.as_deref() == Some(skill_dir.as_str()));
+        if !loaded {
+            warnings.push(format!(
+                "bundle reference `{path}`: no skill loaded from directory `{skill_dir}`; skipping"
+            ));
+            continue;
+        }
         let text = read_base_utf8(&path)?;
-        bundle
-            .add_skill_reference(&skill_dir, &name, text)
-            .map_err(|e| e.to_string())?;
+        if !bundle.add_skill_reference(&skill_dir, &name, text) {
+            warnings.push(format!(
+                "bundle reference `{path}`: no skill loaded from directory `{skill_dir}`; skipping"
+            ));
+        }
     }
-    Ok(bundle)
+    Ok((bundle, warnings))
 }
 
 /// Validates every bundled review profile, reviewer, and skill under `bundle_dir` and verifies
@@ -2179,8 +2196,14 @@ fn run(
     }
 
     let mut bundle = match &args.bundle_dir {
-        Some(dir) => load_bundle_for_run(dir, repo_ref.zip(repo_dir_ref))
-            .map_err(|e| invalid(format!("invalid bundle: {e}")))?,
+        Some(dir) => {
+            let (bundle, warnings) = load_bundle_for_run(dir, repo_ref.zip(repo_dir_ref))
+                .map_err(|e| invalid(format!("invalid bundle: {e}")))?;
+            for warning in warnings {
+                say(log, secrets_slot, "bytemark-review: warning: ", &warning);
+            }
+            bundle
+        }
         None => plugin_markdown::Bundle::empty(),
     };
     for entry in &declarative {

@@ -147,6 +147,13 @@ fn backwards_finding() -> Finding {
     finding
 }
 
+fn refute_markdown_candidates() -> plugin_api::SubagentStrategy {
+    plugin_api::SubagentStrategy::RefuteCandidates(plugin_api::CandidateRule::new(
+        ["md", "mdx"],
+        true,
+    ))
+}
+
 impl Plugin for FixtureFilter {
     fn manifest(&self) -> &Manifest {
         &self.manifest
@@ -3327,6 +3334,7 @@ fn subagent_policy_matches_across_single_and_chain_dispatch() {
 
         let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor)
             .with_reviewer("docs-refuter")
+            .with_subagent_strategy(refute_markdown_candidates())
             .with_tool_allowlist(vec!["allowed-tool".into(), "denied-tool".into()])
             .with_tool_denylist(vec!["denied-tool".into()]);
         let primary_req = Request::new("Primary review.");
@@ -5197,7 +5205,8 @@ fn docs_refuter_is_skipped_without_doc_candidates_and_filters_still_run() {
         .unwrap();
         let req = Request::new("Review this PR.");
         let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor)
-            .with_reviewer("docs-refuter");
+            .with_reviewer("docs-refuter")
+            .with_subagent_strategy(refute_markdown_candidates());
         let result = if use_chain {
             host.review_chain_with_subagents(
                 &chain_rows,
@@ -5232,6 +5241,344 @@ fn docs_refuter_is_skipped_without_doc_candidates_and_filters_still_run() {
 
 #[test]
 fn docs_refuter_sees_only_doc_candidates_and_reconciliation_keeps_primary_code_findings() {
+    use plugin_api::{CatalogRow, Door, MaxSeverity, ReviewPass, WireFormat};
+
+    struct ScriptedProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<Response>>,
+        requests: Arc<Mutex<Vec<Request>>>,
+    }
+    impl Plugin for ScriptedProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for ScriptedProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.requests.lock().unwrap().push(req.clone());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted response");
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    struct ReviewSink {
+        manifest: Manifest,
+        reviews: Arc<Mutex<Vec<Review>>>,
+    }
+    impl Plugin for ReviewSink {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Sink for ReviewSink {
+        fn write<'a>(
+            &'a self,
+            _ctx: &'a SinkCtx,
+            review: &'a Review,
+        ) -> BoxFuture<'a, Result<(), PluginError>> {
+            self.reviews.lock().unwrap().push(review.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let primary_body = concat!(
+        "## Summary\nMixed findings.\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":4,"max_severity":"critical","verdict":"BLOCK","not_checked":["PRIMARY_NOT_CHECKED"],"blast_radius":{"reach":"local","safety_fact":"F","proof_step":4,"proven":true},"findings":[{"id":"D1","file":"README.md","line":5,"severity":"medium","title":"DOC_TITLE_UPHELD","summary":"DOC_SUMMARY_UPHELD","evidence":["README.md:5: DOC_QUOTE","src/lib.rs:3: CODE_QUOTE"]},{"id":"D2","file":"docs/guide.md","line":9,"severity":"low","title":"DOC_TITLE_REFUTED","summary":"DOC_SUMMARY_REFUTED","evidence":["docs/guide.md:9: OTHER_QUOTE"]},{"id":"F1","file":"src/lib.rs","line":3,"severity":"critical","title":"CODE_TITLE","summary":"CODE_SUMMARY"}]}"#,
+        "\n```\n",
+    );
+    let refuter_body = concat!(
+        "## Summary\nUpheld D1 and refuted D2.\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":2,"max_severity":"medium","verdict":"MERGE_WITH_NOTES","findings":[{"id":"D1","file":"README.md","line":5,"severity":"medium","title":"Refuter title","summary":"Refuter summary."}]}"#,
+        "\n```\n",
+    );
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for use_chain in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reviews = Arc::new(Mutex::new(Vec::new()));
+        let provider = ScriptedProvider {
+            manifest: Manifest::new("refuter-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([
+                Response::new(primary_body),
+                Response::new(refuter_body),
+            ])),
+            requests: Arc::clone(&requests),
+        };
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Sink(Box::new(ReviewSink {
+                    manifest: Manifest::new("review-sink", API_VERSION, []),
+                    reviews: Arc::clone(&reviews),
+                })),
+            ),
+        ])
+        .unwrap();
+        let req = Request::new("Review this PR.");
+        let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor)
+            .with_reviewer("docs-refuter")
+            .with_subagent_strategy(refute_markdown_candidates());
+        let result = if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("refuter-provider"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap()
+        } else {
+            host.review_with_subagents("refuter-provider", &req, &[sub], Path::new("unused"))
+                .unwrap()
+        };
+        let ids: Vec<&str> = result
+            .findings()
+            .iter()
+            .map(|finding| finding.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["D1", "F1"], "use_chain={use_chain}: {result:?}");
+        assert_eq!(
+            result.findings()[0].title,
+            "DOC_TITLE_UPHELD",
+            "use_chain={use_chain}: upheld doc finding must keep its primary title"
+        );
+        assert_eq!(
+            result.findings()[0].summary,
+            "DOC_SUMMARY_UPHELD",
+            "use_chain={use_chain}: upheld doc finding must keep its primary summary"
+        );
+        assert_eq!(
+            result.merge_risk, 4,
+            "use_chain={use_chain}: surviving primary code finding must not lose its risk"
+        );
+        assert_eq!(
+            result.max_severity,
+            Some(MaxSeverity::Critical),
+            "use_chain={use_chain}: max_severity must be recomputed from surviving findings"
+        );
+        assert_eq!(
+            result.verdict.as_deref(),
+            Some("BLOCK"),
+            "use_chain={use_chain}: verdict must be recomputed from surviving findings"
+        );
+        assert_eq!(
+            result.not_checked,
+            Some(vec!["PRIMARY_NOT_CHECKED".to_string()]),
+            "use_chain={use_chain}: primary not_checked must survive"
+        );
+        let reviews = reviews.lock().unwrap();
+        assert_eq!(reviews.len(), 1, "use_chain={use_chain}");
+        let body = &reviews[0].markdown;
+        assert!(
+            body.contains("## Summary\nMixed findings."),
+            "use_chain={use_chain}: primary body must survive:\n{body}"
+        );
+        assert!(
+            body.contains("docs-refuter refuted candidate ids: D2."),
+            "use_chain={use_chain}: refuted candidate line missing:\n{body}"
+        );
+        assert!(
+            !body.contains("Upheld D1 and refuted D2."),
+            "use_chain={use_chain}: refuter body must not replace the primary body:\n{body}"
+        );
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "use_chain={use_chain}");
+        let refuter_prompt = &requests[1].prompt;
+        for expected in [
+            "\"id\":\"D1\"",
+            "\"id\":\"D2\"",
+            "README.md",
+            "\"line\":5",
+            "README.md:5: DOC_QUOTE",
+            "src/lib.rs:3: CODE_QUOTE",
+            "docs/guide.md:9: OTHER_QUOTE",
+        ] {
+            assert!(
+                refuter_prompt.contains(expected),
+                "use_chain={use_chain}: missing {expected} in refuter prompt:\n{refuter_prompt}"
+            );
+        }
+        for forbidden in [
+            "F1",
+            "CODE_TITLE",
+            "CODE_SUMMARY",
+            "DOC_TITLE_UPHELD",
+            "DOC_SUMMARY_UPHELD",
+            "DOC_TITLE_REFUTED",
+            "DOC_SUMMARY_REFUTED",
+        ] {
+            assert!(
+                !refuter_prompt.contains(forbidden),
+                "use_chain={use_chain}: refuter prompt leaked {forbidden}:\n{refuter_prompt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn primary_filters_drop_non_doc_findings_before_candidate_refuter() {
+    use plugin_api::{CatalogRow, Door, FindingFilter, MaxSeverity, ReviewPass, WireFormat};
+
+    struct ScriptedProvider {
+        manifest: Manifest,
+        responses: Mutex<VecDeque<Response>>,
+        requests: Arc<Mutex<Vec<Request>>>,
+    }
+    impl Plugin for ScriptedProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for ScriptedProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.requests.lock().unwrap().push(req.clone());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted response");
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    struct DropFindingFilter {
+        manifest: Manifest,
+        drop_id: &'static str,
+        calls: Arc<Mutex<usize>>,
+    }
+    impl Plugin for DropFindingFilter {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl FindingFilter for DropFindingFilter {
+        fn filter<'a>(
+            &'a self,
+            _ctx: &'a FilterCtx,
+            mut answer: Answer,
+        ) -> BoxFuture<'a, Result<Answer, PluginError>> {
+            *self.calls.lock().unwrap() += 1;
+            if let Some(result) = answer.result.as_mut()
+                && let Some(findings) = result.findings.as_mut()
+            {
+                findings.retain(|finding| finding.id != self.drop_id);
+            }
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    let primary_body = concat!(
+        "## Summary\nMixed findings.\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":3,"max_severity":"high","verdict":"FIX_BEFORE_MERGE","findings":[{"id":"D1","file":"README.md","line":2,"severity":"medium","title":"DOC_TITLE","summary":"DOC_SUMMARY","evidence":["README.md:2: doc quote","src/lib.rs:3: code quote"]},{"id":"F-DROP","file":"src/lib.rs","line":3,"severity":"high","title":"DROP_TITLE","summary":"DROP_SUMMARY"}]}"#,
+        "\n```\n",
+    );
+    let refuter_body = concat!(
+        "## Summary\nUpheld D1.\n\n",
+        "```opencode-review-result\n",
+        r#"{"merge_risk":2,"max_severity":"medium","verdict":"MERGE_WITH_NOTES","findings":[{"id":"D1","file":"README.md","line":2,"severity":"medium","title":"Refuter title","summary":"Refuter summary."}]}"#,
+        "\n```\n",
+    );
+    let chain_rows = [CatalogRow::new(
+        "test/model-1",
+        WireFormat::OpenAiChat,
+        "https://api.example.test",
+    )];
+
+    for use_chain in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(0usize));
+        let provider = ScriptedProvider {
+            manifest: Manifest::new("filter-provider", API_VERSION, []),
+            responses: Mutex::new(VecDeque::from([
+                Response::new(primary_body),
+                Response::new(refuter_body),
+            ])),
+            requests: Arc::clone(&requests),
+        };
+        let host = Host::load(vec![
+            Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+            Registered::new(
+                Form::BuiltIn,
+                PluginSlot::FindingFilter(Box::new(DropFindingFilter {
+                    manifest: Manifest::new("drop-code", API_VERSION, []),
+                    drop_id: "F-DROP",
+                    calls: Arc::clone(&calls),
+                })),
+            ),
+        ])
+        .unwrap();
+        let req = Request::new("Review this PR.");
+        let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor)
+            .with_reviewer("docs-refuter")
+            .with_subagent_strategy(refute_markdown_candidates());
+        let result = if use_chain {
+            host.review_chain_with_subagents(
+                &chain_rows,
+                Some("filter-provider"),
+                &req,
+                &[sub],
+                Path::new("unused"),
+            )
+            .unwrap()
+        } else {
+            host.review_with_subagents("filter-provider", &req, &[sub], Path::new("unused"))
+                .unwrap()
+        };
+        let ids: Vec<&str> = result
+            .findings()
+            .iter()
+            .map(|finding| finding.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["D1"],
+            "use_chain={use_chain}: filter must drop F-DROP on the primary pass: {result:?}"
+        );
+        assert_eq!(result.findings()[0].title, "DOC_TITLE");
+        assert_eq!(result.max_severity, Some(MaxSeverity::Medium));
+        assert_eq!(result.verdict.as_deref(), Some("MERGE_WITH_CAUTION"));
+        assert!(
+            *calls.lock().unwrap() >= 1,
+            "use_chain={use_chain}: primary filter must run"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "use_chain={use_chain}");
+        let refuter_prompt = &requests[1].prompt;
+        assert!(refuter_prompt.contains("\"id\":\"D1\""), "{refuter_prompt}");
+        assert!(
+            !refuter_prompt.contains("F-DROP")
+                && !refuter_prompt.contains("DROP_TITLE")
+                && !refuter_prompt.contains("DROP_SUMMARY"),
+            "use_chain={use_chain}: dropped non-doc finding leaked to refuter:\n{refuter_prompt}"
+        );
+    }
+}
+
+#[test]
+fn generic_subagent_receives_full_prior_result_on_both_dispatch_paths() {
     use plugin_api::{CatalogRow, Door, ReviewPass, WireFormat};
 
     struct ScriptedProvider {
@@ -5262,15 +5609,15 @@ fn docs_refuter_sees_only_doc_candidates_and_reconciliation_keeps_primary_code_f
     }
 
     let primary_body = concat!(
-        "## Summary\nMixed findings.\n\n",
+        "## Summary\nPrimary prose.\n\n",
         "```opencode-review-result\n",
-        r#"{"merge_risk":4,"max_severity":"critical","verdict":"BLOCK","findings":[{"id":"D1","file":"README.md","line":5,"severity":"medium","title":"DOC_TITLE_UPHELD","summary":"DOC_SUMMARY_UPHELD","evidence":["DOC_QUOTE","CODE_QUOTE"]},{"id":"D2","file":"docs/guide.md","line":9,"severity":"low","title":"DOC_TITLE_REFUTED","summary":"DOC_SUMMARY_REFUTED","evidence":["OTHER_QUOTE"]},{"id":"F1","file":"src/lib.rs","line":3,"severity":"critical","title":"CODE_TITLE","summary":"CODE_SUMMARY"}]}"#,
+        r#"{"merge_risk":3,"max_severity":"medium","verdict":"MERGE_WITH_CAUTION","findings":[{"id":"F-1","file":"src/a.rs","line":1,"severity":"medium","title":"PRIOR_TITLE_SENTINEL","summary":"PRIOR_SUMMARY_SENTINEL"}]}"#,
         "\n```\n",
     );
-    let refuter_body = concat!(
-        "## Summary\nUpheld D1 and refuted D2.\n\n",
+    let sub_body = concat!(
+        "## Summary\nSubagent clean.\n\n",
         "```opencode-review-result\n",
-        r#"{"merge_risk":2,"max_severity":"medium","verdict":"MERGE_WITH_NOTES","findings":[{"id":"D1","file":"README.md","line":5,"severity":"medium","title":"Refuter title","summary":"Refuter summary."}]}"#,
+        r#"{"merge_risk":1,"max_severity":"none","verdict":"CLEAN","findings":[]}"#,
         "\n```\n",
     );
     let chain_rows = [CatalogRow::new(
@@ -5282,10 +5629,10 @@ fn docs_refuter_sees_only_doc_candidates_and_reconciliation_keeps_primary_code_f
     for use_chain in [false, true] {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let provider = ScriptedProvider {
-            manifest: Manifest::new("refuter-provider", API_VERSION, []),
+            manifest: Manifest::new("generic-sub-provider", API_VERSION, []),
             responses: Mutex::new(VecDeque::from([
                 Response::new(primary_body),
-                Response::new(refuter_body),
+                Response::new(sub_body),
             ])),
             requests: Arc::clone(&requests),
         };
@@ -5295,67 +5642,36 @@ fn docs_refuter_sees_only_doc_candidates_and_reconciliation_keeps_primary_code_f
         )])
         .unwrap();
         let req = Request::new("Review this PR.");
-        let sub = ReviewPass::new("docs", "sys", "Verify claims.", "default", Door::TwoWayDoor)
-            .with_reviewer("docs-refuter");
+        let sub = ReviewPass::new(
+            "follow-up",
+            "sys",
+            "Verify claims.",
+            "default",
+            Door::TwoWayDoor,
+        )
+        .with_reviewer("other-reviewer");
         let result = if use_chain {
             host.review_chain_with_subagents(
                 &chain_rows,
-                Some("refuter-provider"),
+                Some("generic-sub-provider"),
                 &req,
                 &[sub],
                 Path::new("unused"),
             )
             .unwrap()
         } else {
-            host.review_with_subagents("refuter-provider", &req, &[sub], Path::new("unused"))
+            host.review_with_subagents("generic-sub-provider", &req, &[sub], Path::new("unused"))
                 .unwrap()
         };
-        let ids: Vec<&str> = result
-            .findings()
-            .iter()
-            .map(|finding| finding.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["D1", "F1"], "use_chain={use_chain}: {result:?}");
-        assert_eq!(
-            result.findings()[0].title,
-            "DOC_TITLE_UPHELD",
-            "use_chain={use_chain}: upheld doc finding must keep its primary title"
-        );
-        assert_eq!(
-            result.merge_risk, 4,
-            "use_chain={use_chain}: surviving primary code finding must not lose its risk"
-        );
-
+        assert_eq!(result.verdict.as_deref(), Some("CLEAN"));
+        assert!(result.findings.as_deref().is_some_and(|f| f.is_empty()));
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "use_chain={use_chain}");
-        let refuter_prompt = &requests[1].prompt;
-        for expected in [
-            "\"id\":\"D1\"",
-            "\"id\":\"D2\"",
-            "README.md",
-            "\"line\":5",
-            "DOC_QUOTE",
-            "CODE_QUOTE",
-            "OTHER_QUOTE",
-        ] {
-            assert!(
-                refuter_prompt.contains(expected),
-                "use_chain={use_chain}: missing {expected} in refuter prompt:\n{refuter_prompt}"
-            );
-        }
-        for forbidden in [
-            "F1",
-            "CODE_TITLE",
-            "CODE_SUMMARY",
-            "DOC_TITLE_UPHELD",
-            "DOC_SUMMARY_UPHELD",
-            "DOC_TITLE_REFUTED",
-            "DOC_SUMMARY_REFUTED",
-        ] {
-            assert!(
-                !refuter_prompt.contains(forbidden),
-                "use_chain={use_chain}: refuter prompt leaked {forbidden}:\n{refuter_prompt}"
-            );
-        }
+        let sub_prompt = &requests[1].prompt;
+        assert!(
+            sub_prompt.contains("PRIOR_TITLE_SENTINEL")
+                && sub_prompt.contains("PRIOR_SUMMARY_SENTINEL"),
+            "use_chain={use_chain}: generic subagent must receive the full prior result:\n{sub_prompt}"
+        );
     }
 }
