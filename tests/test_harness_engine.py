@@ -3310,6 +3310,251 @@ class TestOperatorConfigFile(unittest.TestCase):
                     self.assertIn("operator-config-file", stderr_buf.getvalue())
 
 
+class TestScanForwarding(unittest.TestCase):
+    """Issue #131: precomputed scan metadata and scan-results paths forwarded to the harness."""
+
+    def test_build_harness_command_forwards_scan_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cmd, _ = harness.build_harness_command(
+                tmp / "bin",
+                route_file=tmp / "route.json",
+                action_path=REPO_ROOT,
+                action_inputs_file=tmp / "inputs.yaml",
+                out_dir=tmp / "out",
+                attempt_summary_file=tmp / "summary.md",
+                repo_root=tmp / "repo",
+                route_data=SAMPLE_ROUTE,
+                scan_results_dir=tmp / "skills",
+                scan_metadata_file=tmp / "scan-metadata.json",
+            )
+            self.assertIn("--scan-results-dir", cmd)
+            self.assertEqual(cmd[cmd.index("--scan-results-dir") + 1], str(tmp / "skills"))
+            self.assertIn("--scan-metadata", cmd)
+            self.assertEqual(cmd[cmd.index("--scan-metadata") + 1], str(tmp / "scan-metadata.json"))
+
+            cmd_without, _ = harness.build_harness_command(
+                tmp / "bin",
+                route_file=tmp / "route.json",
+                action_path=REPO_ROOT,
+                action_inputs_file=tmp / "inputs.yaml",
+                out_dir=tmp / "out",
+                attempt_summary_file=tmp / "summary.md",
+                repo_root=tmp / "repo",
+                route_data=SAMPLE_ROUTE,
+            )
+            self.assertNotIn("--scan-results-dir", cmd_without)
+            self.assertNotIn("--scan-metadata", cmd_without)
+
+    def test_main_run_stages_validated_scan_metadata_and_forwards_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+            launch_log = tmp / "launches.jsonl"
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            tag = "harness-v0.1.0"
+            stub_bytes = _make_stub_harness_binary(launch_log)
+            (action_copy / "bytemark" / "harness-pin.json").write_text(
+                json.dumps(
+                    {
+                        "version": "0.1.0",
+                        "tag": tag,
+                        "targets": {target_key: {"asset": asset_name, "sha256": hashlib.sha256(stub_bytes).hexdigest()}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            iso_home = tmp / "iso-home"
+            skills_dir = iso_home / ".config" / "opencode" / "skills"
+            scan_dir = skills_dir / "blast-radius" / "scan-results"
+            scan_dir.mkdir(parents=True)
+            scan_file = scan_dir / "blast-scan.ndjson"
+            scan_file.write_text('{"kind":"scan-result","grade":"complete"}\n', encoding="utf-8")
+            statuses = [
+                {
+                    "skill": "blast-radius",
+                    "scan": "blast-scan",
+                    "outcome": "ok",
+                    "exit_code": 0,
+                    "seconds": 2,
+                    "reason": "a <b>\nsecond line",
+                    "records": {
+                        "emitted": 3,
+                        "kept": 3,
+                        "shortened": 0,
+                        "over_budget": 0,
+                        "oversize": 0,
+                        "invalid": 0,
+                    },
+                }
+            ]
+            run_dir = tmp / "run-out"
+            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            try:
+                rc = harness.main_run(
+                    env={
+                        "ACTION_PATH": str(action_copy),
+                        "ROUTE_FILE": str(route_file),
+                        "REPO_ROOT": str(repo),
+                        "RUN_OUTPUT_DIR": str(run_dir),
+                        "ISOLATED_HOME": str(iso_home),
+                        "SCAN_STATUSES": json.dumps(statuses),
+                        "SCAN_PHASE": "done",
+                        "PATH": os.environ.get("PATH", ""),
+                        harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
+                    }
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertEqual(rc, 0)
+            launches = [json.loads(line) for line in launch_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(launches), 1)
+            argv = launches[0]
+            self.assertIn("--scan-results-dir", argv)
+            passed_dir = Path(argv[argv.index("--scan-results-dir") + 1])
+            self.assertEqual(passed_dir, skills_dir.resolve())
+            self.assertIn("--scan-metadata", argv)
+            metadata_path = Path(argv[argv.index("--scan-metadata") + 1])
+            self.assertFalse(str(metadata_path.resolve()).startswith(str(repo.resolve()) + os.sep))
+            self.assertEqual(stat.S_IMODE(metadata_path.stat().st_mode), 0o600)
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            self.assertEqual(metadata["version"], 1)
+            self.assertEqual(metadata["phase"], "done")
+            self.assertEqual(metadata["statuses"][0]["skill"], "blast-radius")
+            self.assertEqual(metadata["statuses"][0]["reason"], "a b")
+            self.assertEqual(metadata["statuses"][0]["records"]["kept"], 3)
+            # Statuses stay out of argv; only the staged metadata file path crosses argv.
+            self.assertTrue(all("second line" not in arg for arg in argv))
+
+    def test_main_run_rejects_symlinked_in_repo_or_invalid_scan_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            base_env = {
+                "ACTION_PATH": str(REPO_ROOT),
+                "ROUTE_FILE": str(route_file),
+                "REPO_ROOT": str(repo),
+                "RUN_OUTPUT_DIR": str(tmp / "run-out"),
+                "PATH": os.environ.get("PATH", ""),
+            }
+            good_statuses = json.dumps(
+                [
+                    {
+                        "skill": "blast-radius",
+                        "scan": "blast-scan",
+                        "outcome": "ok",
+                        "exit_code": 0,
+                        "seconds": 0,
+                        "reason": "",
+                        "records": {
+                            "emitted": 0,
+                            "kept": 0,
+                            "shortened": 0,
+                            "over_budget": 0,
+                            "oversize": 0,
+                            "invalid": 0,
+                        },
+                    }
+                ]
+            )
+
+            # Symlinked skills directory.
+            iso_link = tmp / "iso-link"
+            real_skills = tmp / "real-skills"
+            real_skills.mkdir()
+            (iso_link / ".config" / "opencode").mkdir(parents=True)
+            os.symlink(real_skills, iso_link / ".config" / "opencode" / "skills")
+            # Scan directory inside the reviewed checkout.
+            iso_in_repo = repo / "iso"
+            (iso_in_repo / ".config" / "opencode" / "skills").mkdir(parents=True)
+            # Symlinked file inside an otherwise valid scan tree.
+            iso_symlink_file = tmp / "iso-symlink-file"
+            symlink_dir = iso_symlink_file / ".config" / "opencode" / "skills" / "blast-radius" / "scan-results"
+            symlink_dir.mkdir(parents=True)
+            outside_file = tmp / "outside.ndjson"
+            outside_file.write_text("{}\n", encoding="utf-8")
+            os.symlink(outside_file, symlink_dir / "blast-scan.ndjson")
+
+            cases = [
+                (
+                    "symlink-dir",
+                    {"ISOLATED_HOME": str(iso_link), "SCAN_STATUSES": "[]", "SCAN_PHASE": "done"},
+                    "symlink",
+                ),
+                (
+                    "in-repo",
+                    {"ISOLATED_HOME": str(iso_in_repo), "SCAN_STATUSES": "[]", "SCAN_PHASE": "done"},
+                    "inside repository",
+                ),
+                (
+                    "symlink-file",
+                    {"ISOLATED_HOME": str(iso_symlink_file), "SCAN_STATUSES": "[]", "SCAN_PHASE": "done"},
+                    "is a symlink",
+                ),
+                (
+                    "bad-json",
+                    {"ISOLATED_HOME": str(iso_link), "SCAN_STATUSES": "{bad", "SCAN_PHASE": "done"},
+                    "SCAN_STATUSES",
+                ),
+                (
+                    "missing-isolated-home",
+                    {"SCAN_STATUSES": "[]", "SCAN_PHASE": "done"},
+                    "ISOLATED_HOME",
+                ),
+            ]
+            # Use a valid scan tree for statuses validation cases where path checks are not the point.
+            valid_iso = tmp / "valid-iso"
+            (valid_iso / ".config" / "opencode" / "skills").mkdir(parents=True)
+            cases[3] = (
+                "bad-json",
+                {"ISOLATED_HOME": str(valid_iso), "SCAN_STATUSES": "{bad", "SCAN_PHASE": "done"},
+                "SCAN_STATUSES",
+            )
+            traversal = json.dumps(
+                [
+                    {
+                        "skill": "../escape",
+                        "scan": "blast-scan",
+                        "outcome": "ok",
+                        "exit_code": 0,
+                        "seconds": 0,
+                        "reason": "",
+                        "records": {},
+                    }
+                ]
+            )
+            cases.append(
+                (
+                    "traversal-status",
+                    {"ISOLATED_HOME": str(valid_iso), "SCAN_STATUSES": traversal, "SCAN_PHASE": "done"},
+                    "invalid `skill`",
+                )
+            )
+            # Sanity: the valid statuses are accepted by the normalizer.
+            self.assertEqual(
+                harness._normalize_scan_metadata(good_statuses, "done")["statuses"][0]["scan"],
+                "blast-scan",
+            )
+
+            for label, extra_env, expected in cases:
+                with self.subTest(case=label):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        rc = harness.main_run(env={**base_env, **extra_env})
+                    self.assertEqual(rc, 1, f"{label}: {stderr.getvalue()}")
+                    self.assertIn(expected, stderr.getvalue(), label)
+
+
 @unittest.skipUnless(
     os.environ.get("BYTEMARK_HARNESS_CARGO_TESTS") == "1",
     "Set BYTEMARK_HARNESS_CARGO_TESTS=1 to build and verify real bytemark-review binaries",

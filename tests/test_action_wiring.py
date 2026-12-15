@@ -944,6 +944,15 @@ class TestActionWiring(unittest.TestCase):
         route_env = route_step.get("env") or {}
         self.assertEqual(route_env.get("SCAN_TIMEOUT_SECONDS"), "${{ inputs.scan-timeout-seconds }}")
 
+    def test_harness_run_wires_scan_env(self) -> None:
+        """Issue #131: harness-run receives ISOLATED_HOME, SCAN_STATUSES, and SCAN_PHASE."""
+        steps = self.action_doc["runs"]["steps"]
+        harness_step = next(s for s in steps if s.get("id") == "harness-run")
+        env = harness_step.get("env") or {}
+        self.assertEqual(env.get("ISOLATED_HOME"), "${{ steps.prepare.outputs.isolated-home }}")
+        self.assertEqual(env.get("SCAN_STATUSES"), "${{ steps.scans.outputs.statuses }}")
+        self.assertEqual(env.get("SCAN_PHASE"), "${{ steps.scans.outputs.phase }}")
+
     def test_high_risk_gate_skips_finalize_and_keeps_failure_status(self) -> None:
         """Gemini F11: merge_risk >= fail-on-risk fails post, skips finalize, and records pending then failure."""
         with tempfile.TemporaryDirectory() as td:

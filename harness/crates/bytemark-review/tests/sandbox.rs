@@ -1835,3 +1835,106 @@ fn binary_denies_shell_for_linked_protected_files_and_git_symlinks() {
         }
     }
 }
+
+/// Issue #131: with the shell on, the trusted scan-results directory is mounted read-only at the
+/// path named by the scan summary, so a shell command can read it but cannot modify it.
+#[test]
+fn scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt() {
+    if !bwrap_available() {
+        assert!(
+            !require_sandbox(),
+            "BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+        );
+        eprintln!(
+            "skipping scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let base = commit(&repo, &[("src/a.rs", Some("fn a() {}\n"))], "base");
+    let head = commit(&repo, &[("src/a.rs", Some("fn b() {}\n"))], "head");
+    let scan_root = root.join("scan-home/.config/opencode/skills");
+    let scan_dir = scan_root.join("blast-radius/scan-results");
+    fs::create_dir_all(&scan_dir).unwrap();
+    let scan_file = scan_dir.join("blast-scan.ndjson");
+    let scan_line = "{\"kind\":\"scan-result\",\"grade\":\"complete\"}";
+    fs::write(&scan_file, format!("{scan_line}\n")).unwrap();
+    let metadata = root.join("scan-metadata.json");
+    fs::write(
+        &metadata,
+        json!({
+            "version": 1,
+            "phase": "done",
+            "statuses": [{
+                "skill": "blast-radius",
+                "scan": "blast-scan",
+                "outcome": "ok",
+                "exit_code": 0,
+                "seconds": 0,
+                "reason": "",
+                "records": {
+                    "emitted": 1,
+                    "kept": 1,
+                    "shortened": 0,
+                    "over_budget": 0,
+                    "oversize": 0,
+                    "invalid": 0
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let command = format!(
+        "if printf x >> '{}' 2>/dev/null; then echo WRITE_OK; else echo WRITE_BLOCKED; fi; cat '{}'",
+        scan_file.display(),
+        scan_file.display()
+    );
+    let script = json!({
+        "turns": [
+            {"tool_calls": [{"id": "c-shell", "tool": "shell", "arguments": json!({"command": command}).to_string()}]},
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run_dir = root.join("run");
+    let scan_root_arg = scan_root.to_str().unwrap();
+    let metadata_arg = metadata.to_str().unwrap();
+    let run = run_binary_with_args(
+        &run_dir,
+        RepoRef {
+            dir: &repo,
+            base: &base,
+            head: &head,
+        },
+        &script,
+        None,
+        None,
+        &[],
+        &[
+            std::ffi::OsStr::new("--scan-results-dir"),
+            std::ffi::OsStr::new(scan_root_arg),
+            std::ffi::OsStr::new("--scan-metadata"),
+            std::ffi::OsStr::new(metadata_arg),
+        ],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "scan sandbox run failed:\n{stderr}");
+    let results = run.tool_results();
+    let outcome = results
+        .iter()
+        .copied()
+        .find(|e| e["call"] == "c-shell")
+        .expect("shell tool result");
+    assert_eq!(outcome["status"], "ok", "{outcome}");
+    let text = outcome["result"].as_str().unwrap();
+    assert!(text.contains("WRITE_BLOCKED"), "{text}");
+    assert!(text.contains(scan_line), "{text}");
+    assert_eq!(
+        fs::read_to_string(&scan_file).unwrap(),
+        format!("{scan_line}\n"),
+        "host scan result file must be unchanged"
+    );
+}

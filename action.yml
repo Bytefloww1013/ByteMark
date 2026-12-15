@@ -419,6 +419,9 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         REPO_ROOT: ${{ github.workspace }}
         ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        ISOLATED_HOME: ${{ steps.prepare.outputs.isolated-home }}
+        SCAN_STATUSES: ${{ steps.scans.outputs.statuses }}
+        SCAN_PHASE: ${{ steps.scans.outputs.phase }}
         GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         ALLOW_BASH: ${{ inputs.allow-bash }}
         TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}

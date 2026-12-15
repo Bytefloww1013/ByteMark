@@ -3,7 +3,7 @@
 //! Every plugin implements [`Plugin`] and one of the review traits. This crate holds all nine
 //! traits (`Provider`, `Catalog`, `Tool`, `ContextPack`, `Profile`, `Guard`, `FindingFilter`,
 //! `Sink` and `Observer`), the handle traits ([`HttpTransport`], [`RepoFiles`], [`RepoHistory`],
-//! [`GitHubPrReader`], [`SandboxExec`] and [`TextSearch`]), and the run-event types beside
+//! [`GitHubPrReader`], [`SandboxExec`], [`TextSearch`] and [`ScanFiles`]), and the run-event types beside
 //! `Observer`. Every trait
 //! is dyn compatible, uses [`BoxFuture`] for async work, takes context arguments that never hold a
 //! token value, and marks every public type `#[non_exhaustive]`.
@@ -3105,6 +3105,37 @@ pub trait TextSearch: Send + Sync {
     fn search(&self, request: &SearchRequest) -> Result<SearchResult, SearchError>;
 }
 
+/// One precomputed scan result file returned by the kernel's read-only scan reader.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanFile {
+    /// The path relative to the scan-results directory (`<skill>/scan-results/<scan>.ndjson`).
+    pub path: String,
+    /// The file's UTF-8 text, with any held secret redacted.
+    pub text: String,
+}
+
+impl ScanFile {
+    pub fn new(path: impl Into<String>, text: impl Into<String>) -> Self {
+        ScanFile {
+            path: path.into(),
+            text: text.into(),
+        }
+    }
+}
+
+/// Handle to the kernel-owned read-only scan results that the ByteMark Action ran before the
+/// harness started.
+///
+/// Only the built-in `scan-read` tool receives this handle in its [`ToolCtx`]. The plugin passes
+/// only a path; the kernel resolves it inside the trusted scan-results directory, refuses
+/// symlinks and paths outside that directory, and returns bounded, secret-redacted text.
+pub trait ScanFiles: Send + Sync {
+    /// Reads one scan result file named by its path from the scan summary or a relative
+    /// `<skill>/scan-results/<scan>.ndjson` path.
+    fn read(&self, path: &str) -> Result<ScanFile, String>;
+}
+
 /// What a [`Tool`] call returns to the kernel before the kernel applies its output bound.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3149,6 +3180,7 @@ pub struct ToolCtx {
     github_pr: Option<Arc<dyn GitHubPrReader>>,
     sandbox: Option<Arc<dyn SandboxExec>>,
     search: Option<Arc<dyn TextSearch>>,
+    scan_files: Option<Arc<dyn ScanFiles>>,
     output_redactor: Option<Arc<dyn OutputRedactor>>,
     output_bound: u64,
 }
@@ -3161,6 +3193,7 @@ impl ToolCtx {
             github_pr: None,
             sandbox: None,
             search: None,
+            scan_files: None,
             output_redactor: None,
             output_bound,
         }
@@ -3188,6 +3221,11 @@ impl ToolCtx {
 
     pub fn with_search(mut self, search: Arc<dyn TextSearch>) -> Self {
         self.search = Some(search);
+        self
+    }
+
+    pub fn with_scan_files(mut self, scan_files: Arc<dyn ScanFiles>) -> Self {
+        self.scan_files = Some(scan_files);
         self
     }
 
@@ -3222,6 +3260,12 @@ impl ToolCtx {
         self.search.as_deref()
     }
 
+    /// The kernel-owned read-only scan results handle for the built-in `scan-read` tool, or
+    /// `None` for every other tool and when no scan results were forwarded.
+    pub fn scan_files(&self) -> Option<&dyn ScanFiles> {
+        self.scan_files.as_deref()
+    }
+
     /// The kernel-owned bounded output redactor, or `None` in standalone plugin tests.
     pub fn output_redactor(&self) -> Option<&dyn OutputRedactor> {
         self.output_redactor.as_deref()
@@ -3241,6 +3285,7 @@ impl fmt::Debug for ToolCtx {
             .field("has_github_pr", &self.github_pr.is_some())
             .field("has_sandbox", &self.sandbox.is_some())
             .field("has_search", &self.search.is_some())
+            .field("has_scan_files", &self.scan_files.is_some())
             .field("has_output_redactor", &self.output_redactor.is_some())
             .field("output_bound", &self.output_bound)
             .finish()
@@ -3544,6 +3589,7 @@ mod tests {
         fn observer(_: Option<Box<dyn Observer>>) {}
         fn transport(_: Option<Box<dyn HttpTransport>>) {}
         fn text_search(_: Option<Arc<dyn TextSearch>>) {}
+        fn scan_files(_: Option<Arc<dyn ScanFiles>>) {}
         provider(None);
         tool(None);
         context_pack(None);
@@ -3558,6 +3604,7 @@ mod tests {
         observer(None);
         transport(None);
         text_search(None);
+        scan_files(None);
     }
 
     #[test]

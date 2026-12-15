@@ -253,6 +253,7 @@ fn a_scripted_review_emits_the_nine_events_in_seq_order() {
         .collect();
     let expected_ids: Vec<&str> = [
         cfg!(feature = "read").then_some("read"),
+        cfg!(feature = "scan-read").then_some("scan-read"),
         cfg!(feature = "grep").then_some("grep"),
         cfg!(feature = "find").then_some("find"),
         cfg!(feature = "jq").then_some("jq"),

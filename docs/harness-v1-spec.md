@@ -237,6 +237,7 @@ This list holds every plugin that v1 builds. Each is built in. The `markdown` Pr
 | `Catalog` | `opencode`, `opencode-go` | Rows for `opencode.ai/inference` and `/inference/go` | v1 scope and [#18](https://github.com/Bytefloww1013/ByteMark/issues/18#issuecomment-7608898737) |
 | `Catalog` | `custom` | Rows from config for any compatible provider | v1 scope |
 | `Tool` | `read` | Reads the head tree, paged | v1 scope |
+| `Tool` | `scan-read` | Reads the precomputed `scan-results/*.ndjson` files through the kernel's read-only scan handle, paged, when the ByteMark Action forwards them | Issue #131 |
 | `Tool` | `grep` | Searches the pinned PR head tree through the kernel-owned hardened ripgrep (`rg`) runner, with match, output-byte, and timeout caps | v1 scope; [ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool) |
 | `Tool` | `find` | Finds files | v1 scope |
 | `Tool` | `diff` | Returns changed files with hunk context (default 3 lines) from `merge_base(base, head)` to `head` through `RepoHistory` | v1 scope |

@@ -29,7 +29,7 @@ use plugin_api::{
 use review_kernel::config::{self, ModelCatalog, PluginIds, RepoLayer, Sources};
 use review_kernel::sandbox::{
     GitLayout, HOST_ENV_NAMES, Mount, RUNNER_FILE_COMMAND_VARS, SHELL_HOME, SHELL_PASSTHROUGH_ENV,
-    build_bwrap_args, build_shell_env, check_mount_sources,
+    build_bwrap_args, build_bwrap_args_with_scan, build_shell_env, check_mount_sources,
     check_workspace_holds_no_protected_path, is_allowed_copy_config_key, is_shared_index_name,
     protected_paths, resolve_path, runtime_mounts,
 };
@@ -304,6 +304,100 @@ fn bound_credential_names_never_enter_the_shell_environment() {
         let res = sandbox.exec(&ShellRequest::new(probe)).unwrap();
         assert_eq!(res.output.trim(), expected, "credentials {credentials:?}");
     }
+}
+
+#[test]
+fn scan_results_dir_mounts_readonly_and_rejects_symlink_or_in_repo_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    commit(&repo, &[("a.txt", Some("hi\n"))], "init");
+    let fake_bwrap = root.join("fake-bwrap");
+    write_fake_bwrap(&fake_bwrap, None);
+    let host_env = clean_host_env(&root);
+    fs::create_dir_all(root.join("runner-temp")).unwrap();
+    let scan_root = root.join("runner-temp/scan-home/.config/opencode/skills");
+    fs::create_dir_all(scan_root.join("blast-radius/scan-results")).unwrap();
+    fs::write(
+        scan_root.join("blast-radius/scan-results/blast-scan.ndjson"),
+        "{\"kind\":\"scan-result\"}\n",
+    )
+    .unwrap();
+
+    let sandbox = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(host_env.clone())
+            .with_scan_results_dir(&scan_root),
+    )
+    .expect("scan directory under a protected runner temp parent is approved read-only");
+    let args: Vec<String> = sandbox
+        .base_args()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let scan = scan_root.to_string_lossy().into_owned();
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", scan.as_str(), scan.as_str()]),
+        "missing read-only scan mount: {args:?}"
+    );
+    assert!(
+        !args
+            .windows(3)
+            .any(|w| w == ["--bind", scan.as_str(), scan.as_str()]),
+        "scan mount must not be writable: {args:?}"
+    );
+
+    // A symlinked scan directory is refused before any mount.
+    let link = root.join("scan-link");
+    std::os::unix::fs::symlink(&scan_root, &link).unwrap();
+    let err = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(host_env.clone())
+            .with_scan_results_dir(&link),
+    )
+    .expect_err("symlink scan dir");
+    assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+    assert!(err.message.contains("symlink"), "{err}");
+
+    // A scan directory inside the reviewed checkout is refused as well.
+    let in_repo = repo.join("scan-results");
+    fs::create_dir_all(&in_repo).unwrap();
+    let err = Sandbox::setup(
+        SandboxConfig::new(&repo, NO_CREDENTIALS)
+            .with_bwrap_path(&fake_bwrap)
+            .with_host_env(host_env)
+            .with_scan_results_dir(&in_repo),
+    )
+    .expect_err("in-repo scan dir");
+    assert_eq!(err.kind, SetupFailureKind::ProtectedPath, "{err}");
+    assert!(
+        err.message
+            .contains("inside the reviewed repository checkout"),
+        "{err}"
+    );
+
+    // Default construction keeps the function's no-scan behavior.
+    let runtime = runtime_mounts(&[]);
+    let staging = root.join("staging");
+    fs::create_dir_all(staging.join("workspace")).unwrap();
+    let gitconfig = staging.join("gitconfig");
+    fs::write(&gitconfig, "").unwrap();
+    let plain = build_bwrap_args(&runtime, &repo, &staging.join("workspace"), &gitconfig);
+    let with_scan = build_bwrap_args_with_scan(
+        &runtime,
+        &repo,
+        &staging.join("workspace"),
+        &gitconfig,
+        Some(&scan_root),
+    );
+    assert!(!plain.iter().any(|arg| arg == scan_root.as_os_str()));
+    assert!(with_scan.windows(3).any(|w| w[0] == "--ro-bind"
+        && w[1] == scan_root.as_os_str()
+        && w[2] == scan_root.as_os_str()));
 }
 
 /// Path checks resolve each symlink before the `..` that follows it, as the kernel does when it

@@ -176,6 +176,7 @@ dependencies = [
  "plugin-opencode-go",
  "plugin-pr-context",
  "plugin-read",
+ "plugin-scan-read",
  "plugin-schema",
  "plugin-shell",
  "plugin-telemetry-log",
@@ -953,6 +954,15 @@ dependencies = [
 
 [[package]]
 name = "plugin-read"
+version = "0.2.1"
+dependencies = [
+ "plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plugin-scan-read"
 version = "0.2.1"
 dependencies = [
  "plugin-api",
