@@ -1794,7 +1794,7 @@ impl LoadedRules {
 
 /// Escapes a serialized JSON value with valid RFC 8259 escapes so it cannot close a Markdown
 /// fence or break the prompt framing. JSON string escaping keeps the value on one line. Runs of
-/// three or more backticks, `</`, control characters, and Unicode line and paragraph separators
+/// three or more backticks (every third one), `</`, control characters, and Unicode line and paragraph separators
 /// become `\uXXXX` or `\/` escapes.
 fn escape_untrusted_json(encoded: &str) -> String {
     let mut escaped = String::with_capacity(encoded.len());
@@ -1805,9 +1805,7 @@ fn escape_untrusted_json(encoded: &str) -> String {
             escaped.push(ch);
         }
     }
-    escaped
-        .replace("```", "\\u0060\\u0060\\u0060")
-        .replace("</", "<\\/")
+    escaped.replace("```", "``\\u0060").replace("</", "<\\/")
 }
 
 /// Renders untrusted data as a compact JSON value inside a Markdown fenced block. JSON string
@@ -3577,11 +3575,27 @@ mod tests {
     }
 
     #[test]
+    fn a_backtick_run_never_closes_the_fence_and_grows_at_most_three_fold() {
+        for run in 3..=12 {
+            let input = "`".repeat(run);
+            let rendered = render_untrusted_data(&serde_json::Value::String(input.clone()));
+            let body = rendered
+                .strip_prefix("```json\n")
+                .and_then(|rest| rest.strip_suffix("\n```"))
+                .expect("fenced JSON block");
+            assert!(!body.contains("```"), "{run}: {body}");
+            assert!(body.len() <= 3 * run + 2, "{run}: {} bytes", body.len());
+            let decoded: String = serde_json::from_str(body).unwrap();
+            assert_eq!(decoded, input);
+        }
+    }
+
+    #[test]
     fn untrusted_data_and_structural_rules_share_one_fence_escape_rule() {
         let input = "a```b # `c</tag>d\u{2028}e\u{2029}f\u{0085}g";
         let expected_escaped = serde_json::to_string(&input)
             .unwrap()
-            .replace("```", "\\u0060\\u0060\\u0060")
+            .replace("```", "``\\u0060")
             .replace("</", "<\\/")
             .replace('\u{2028}', "\\u2028")
             .replace('\u{2029}', "\\u2029")
