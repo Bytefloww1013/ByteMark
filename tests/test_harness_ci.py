@@ -2,7 +2,7 @@
 
 The selector cases build a fixture repository, clone it at depth 2 over file:// as a runner's
 checkout does, run the real selector and evaluate the job's actual step conditions with its output.
-The loader half of FF-0002-6 comes with the `markdown` Profile.
+The loader half of FF-0002-6 runs in `harness/crates/bytemark-review/tests/route.rs`.
 """
 
 from __future__ import annotations
@@ -167,6 +167,7 @@ class SelectorTests(unittest.TestCase):
                 "harness/Cargo.toml",
                 "agents/new.md",
                 "skills/review/SKILL.md",
+                "skills/docs-drift-review/scans/docs-manifest.py",
                 "workflows/default.json",
                 "bytemark/post_review.py",
                 "bytemark/run_opencode.py",

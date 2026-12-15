@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import subprocess
@@ -49,6 +50,23 @@ def assert_verified_attest_v4_plus(test_case: unittest.TestCase, attest_uses: st
     )
 
 
+def publish_latest_flag_problems(publish_job: dict) -> list[str]:
+    """Validate that `gh release create` and `gh release edit` set `--latest=false` explicitly (FF-0002-4)."""
+    problems: list[str] = []
+    steps = publish_job.get("steps", [])
+    for cmd in ("gh release create", "gh release edit"):
+        matching_runs = [s.get("run", "") for s in steps if cmd in s.get("run", "")]
+        if len(matching_runs) != 1:
+            problems.append(f"expected exactly 1 `{cmd}` step, found {len(matching_runs)}")
+            continue
+        tokens = re.findall(r"--latest\S*", matching_runs[0])
+        if not tokens:
+            problems.append(f"`{cmd}` must pass `--latest=false` explicitly")
+        elif any(token != "--latest=false" for token in tokens):
+            problems.append(f"`{cmd}` must pass only `--latest=false`, found {tokens!r}")
+    return problems
+
+
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
 class HarnessReleaseWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -60,6 +78,9 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertIn("tag", inputs)
         self.assertTrue(inputs["tag"].get("required"))
+        # Issue #50 chose a hand-written release workflow over release-plz defaults.
+        self.assertFalse((ROOT / "release-plz.toml").exists())
+        self.assertFalse((ROOT / "harness" / "release-plz.toml").exists())
 
     def test_job_dependency_order(self) -> None:
         jobs = self.workflow["jobs"]
@@ -131,7 +152,18 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("statically linked", runs)
 
     def test_publish_step_order_draft_upload_attest_publish_and_latest_check(self) -> None:
+        self.assertNotIn("concurrency", self.workflow, "concurrency must scope only to publish, not workflow-wide")
+        self.assertNotIn("concurrency", self.workflow["jobs"]["check-tag"], "check-tag must stay independent")
+        build = self.workflow["jobs"]["build"]
+        self.assertNotIn("concurrency", build, "builds must stay independent")
+        self.assertNotIn("concurrency", self.workflow["jobs"]["pin-bump"], "pin-bump must stay independent")
         publish = self.workflow["jobs"]["publish"]
+        self.assertEqual(
+            publish.get("concurrency"),
+            {"group": "release-publish", "cancel-in-progress": False},
+            "publish job must queue overlapping publications without cancelling any (FF-0002-4)",
+        )
+        self.assertEqual(publish_latest_flag_problems(publish), [])
         self.assertEqual(
             publish["permissions"],
             {"contents": "write", "id-token": "write", "attestations": "write"},
@@ -145,6 +177,9 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
             return -1
 
         idx_sums = find_index(lambda s: "sha256sum" in s.get("run", "") and "review.schema.json" in s.get("run", ""))
+        idx_prior_latest = find_index(
+            lambda s: "check_release_tag.py" in s.get("run", "") and "--print-latest" in s.get("run", "")
+        )
         idx_draft = find_index(
             lambda s: "gh release create" in s.get("run", "")
             and "--draft" in s.get("run", "")
@@ -163,6 +198,7 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
 
         for label, idx in (
             ("sha256sum", idx_sums),
+            ("ff-0002-4-pre-publish-latest", idx_prior_latest),
             ("draft", idx_draft),
             ("upload", idx_upload),
             ("attest", idx_attest),
@@ -171,7 +207,8 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         ):
             self.assertGreaterEqual(idx, 0, f"missing {label} step in publish job")
 
-        self.assertLess(idx_sums, idx_draft)
+        self.assertLess(idx_sums, idx_prior_latest)
+        self.assertLess(idx_prior_latest, idx_draft)
         self.assertLess(idx_draft, idx_upload)
         self.assertLess(idx_upload, idx_attest)
         self.assertLess(idx_attest, idx_publish)
@@ -189,14 +226,61 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(asset, attest_subjects)
 
+        prior_step = steps[idx_prior_latest]
+        prior_id = prior_step.get("id")
+        self.assertTrue(prior_id, "pre-publish Latest step must define an id for step output wiring")
+        prior_run = prior_step.get("run", "")
+        self.assertEqual(prior_step.get("shell"), "bash")
+        self.assertIn("gh api graphql --paginate", prior_run)
+        self.assertIn("isLatest", prior_run)
+        self.assertIn("isDraft", prior_run)
+        self.assertIn("isPrerelease", prior_run)
+        self.assertNotIn("gh release list --limit", prior_run)
+        self.assertNotIn("| python3 harness/scripts/check_release_tag.py", prior_run)
+        self.assertIn('"$PRE_RELEASES_JSON"', prior_run)
+        self.assertIn('"$GITHUB_OUTPUT"', prior_run)
+
         latest_step = steps[idx_latest]
         latest_run = latest_step.get("run", "")
         self.assertEqual(latest_step.get("shell"), "bash")
+        self.assertEqual(
+            latest_step.get("env", {}).get("PRIOR_LATEST"),
+            f"${{{{ steps.{prior_id}.outputs.tag }}}}",
+        )
         self.assertIn("gh api graphql --paginate", latest_run)
         self.assertIn("isLatest", latest_run)
+        self.assertIn("isDraft", latest_run)
+        self.assertIn("isPrerelease", latest_run)
         self.assertNotIn("gh release list --limit", latest_run)
         self.assertNotIn("| python3 harness/scripts/check_release_tag.py", latest_run)
         self.assertIn('"$RELEASES_JSON"', latest_run)
+        self.assertIn('--expected-latest "$PRIOR_LATEST"', latest_run)
+
+    def test_missing_or_wrong_latest_flag_fails_publish_guard(self) -> None:
+        publish = self.workflow["jobs"]["publish"]
+        self.assertEqual(publish_latest_flag_problems(publish), [])
+        for label, target_cmd, replacement in (
+            ("create-missing-flag", "gh release create", ""),
+            ("create-latest-true", "gh release create", "--latest=true"),
+            ("create-latest-TRUE", "gh release create", "--latest=TRUE"),
+            ("create-latest-1", "gh release create", "--latest=1"),
+            ("create-latest-falsehood", "gh release create", "--latest=falsehood"),
+            ("create-bare-latest", "gh release create", "--latest"),
+            ("create-duplicate-override", "gh release create", "--latest=false --latest=true"),
+            ("edit-missing-flag", "gh release edit", ""),
+            ("edit-latest-true", "gh release edit", "--latest=true"),
+            ("edit-latest-TRUE", "gh release edit", "--latest=TRUE"),
+            ("edit-latest-1", "gh release edit", "--latest=1"),
+            ("edit-latest-falsehood", "gh release edit", "--latest=falsehood"),
+            ("edit-bare-latest", "gh release edit", "--latest"),
+            ("edit-duplicate-override", "gh release edit", "--latest=false --latest=true"),
+        ):
+            with self.subTest(label=label):
+                mutated = copy.deepcopy(publish)
+                for step in mutated["steps"]:
+                    if target_cmd in step.get("run", ""):
+                        step["run"] = step["run"].replace("--latest=false", replacement)
+                self.assertTrue(publish_latest_flag_problems(mutated), label)
 
     def test_attest_pin_guard_rejects_v3_and_unreviewed_shas(self) -> None:
         v3_sha = "daf44fb950173508f38bd2406030372c1d1162b1"
@@ -216,6 +300,9 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
 
     def test_interrupted_graphql_pagination_fails_latest_step_and_parser(self) -> None:
         publish = self.workflow["jobs"]["publish"]
+        prior_step = next(
+            s for s in publish["steps"] if "check_release_tag.py" in s.get("run", "") and "--print-latest" in s.get("run", "")
+        )
         latest_step = next(
             s for s in publish["steps"] if "check_release_tag.py" in s.get("run", "") and "--check-not-latest" in s.get("run", "")
         )
@@ -231,22 +318,27 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
                 encoding="utf-8",
             )
             stub_gh.chmod(0o755)
+            github_output = tmp_path / "github-output.txt"
             env = {
                 **os.environ,
                 "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
                 "GITHUB_REPOSITORY": "Bytefloww1013/ByteMark",
+                "GITHUB_OUTPUT": str(github_output),
                 "RELEASE_TAG": "harness-v0.1.0",
+                "PRIOR_LATEST": "v2.0.0",
                 "RUNNER_TEMP": str(tmp_path),
             }
-            proc = subprocess.run(
-                ["bash", "-eo", "pipefail", "-c", latest_step["run"]],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0, "interrupted gh pagination must fail the step")
+            for step_label, step in (("pre-publish", prior_step), ("post-publish", latest_step)):
+                with self.subTest(step=step_label):
+                    proc = subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", step["run"]],
+                        cwd=ROOT,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, f"interrupted gh pagination must fail {step_label} step")
 
             # Even if the file is passed directly, hasNextPage=true on the final page must fail.
             truncated = tmp_path / "truncated.json"
@@ -254,22 +346,96 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
                 '{"data":{"repository":{"releases":{"nodes":[{"tagName":"harness-v0.1.0","isLatest":false}],"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}}}\n',
                 encoding="utf-8",
             )
-            check = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "harness/scripts/check_release_tag.py"),
-                    "--check-not-latest",
-                    str(truncated),
-                    "--tag",
-                    "harness-v0.1.0",
-                ],
+            for flag_args in (
+                ["--print-latest", str(truncated)],
+                ["--check-not-latest", str(truncated), "--tag", "harness-v0.1.0"],
+            ):
+                check = subprocess.run(
+                    [sys.executable, str(ROOT / "harness/scripts/check_release_tag.py"), *flag_args],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(check.returncode, 2, check.stdout + check.stderr)
+                self.assertIn("hasNextPage=true", check.stderr)
+
+    def test_pre_and_post_publish_latest_steps_wire_expected_latest(self) -> None:
+        publish = self.workflow["jobs"]["publish"]
+        prior_step = next(
+            s for s in publish["steps"] if "check_release_tag.py" in s.get("run", "") and "--print-latest" in s.get("run", "")
+        )
+        latest_step = next(
+            s for s in publish["steps"] if "check_release_tag.py" in s.get("run", "") and "--check-not-latest" in s.get("run", "")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            stub_gh = fake_bin / "gh"
+            stub_gh.write_text(
+                '#!/usr/bin/env bash\nprintf \'%s\\n\' "$STUB_GH_JSON"\n',
+                encoding="utf-8",
+            )
+            stub_gh.chmod(0o755)
+            github_output = tmp_path / "github-output.txt"
+            base_env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "GITHUB_REPOSITORY": "Bytefloww1013/ByteMark",
+                "GITHUB_OUTPUT": str(github_output),
+                "RELEASE_TAG": "harness-v0.1.0",
+                "RUNNER_TEMP": str(tmp_path),
+            }
+            pre_json = (
+                '{"data":{"repository":{"releases":{"nodes":['
+                '{"tagName":"v2.0.0","isLatest":true,"isDraft":false,"isPrerelease":false}'
+                '],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}'
+            )
+            pre_proc = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", prior_step["run"]],
                 cwd=ROOT,
+                env={**base_env, "STUB_GH_JSON": pre_json},
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(check.returncode, 2, check.stdout + check.stderr)
-            self.assertIn("hasNextPage=true", check.stderr)
+            self.assertEqual(pre_proc.returncode, 0, pre_proc.stdout + pre_proc.stderr)
+            self.assertEqual(github_output.read_text(encoding="utf-8").strip(), "tag=v2.0.0")
+
+            post_ok_json = (
+                '{"data":{"repository":{"releases":{"nodes":['
+                '{"tagName":"v2.0.0","isLatest":true,"isDraft":false,"isPrerelease":false},'
+                '{"tagName":"harness-v0.1.0","isLatest":false,"isDraft":false,"isPrerelease":false}'
+                '],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}'
+            )
+            post_ok = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", latest_step["run"]],
+                cwd=ROOT,
+                env={**base_env, "PRIOR_LATEST": "v2.0.0", "STUB_GH_JSON": post_ok_json},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(post_ok.returncode, 0, post_ok.stdout + post_ok.stderr)
+
+            post_drifted_json = (
+                '{"data":{"repository":{"releases":{"nodes":['
+                '{"tagName":"v2.0.0","isLatest":false,"isDraft":false,"isPrerelease":false},'
+                '{"tagName":"v2.0.1","isLatest":true,"isDraft":false,"isPrerelease":false},'
+                '{"tagName":"harness-v0.1.0","isLatest":false,"isDraft":false,"isPrerelease":false}'
+                '],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}'
+            )
+            post_drifted = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", latest_step["run"]],
+                cwd=ROOT,
+                env={**base_env, "PRIOR_LATEST": "v2.0.0", "STUB_GH_JSON": post_drifted_json},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(post_drifted.returncode, 1, post_drifted.stdout + post_drifted.stderr)
+            self.assertIn("expected Latest release 'v2.0.0'", post_drifted.stderr)
 
     def test_pin_bump_uses_app_token_updater_and_version_rule(self) -> None:
         pin_bump = self.workflow["jobs"]["pin-bump"]

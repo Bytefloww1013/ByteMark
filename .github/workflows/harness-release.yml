@@ -133,6 +133,9 @@ jobs:
     name: Draft, attest, publish, and verify Latest (FF-0002-4)
     needs: [check-tag, build]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
@@ -177,6 +180,23 @@ jobs:
           RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
         run: python3 harness/scripts/check_release_tag.py --mode harness --tag "$RELEASE_TAG"
 
+      - name: Record current Latest release before publish (FF-0002-4)
+        id: prior-latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          NAME="${GITHUB_REPOSITORY#*/}"
+          PRE_RELEASES_JSON="${RUNNER_TEMP}/harness-releases-pre.json"
+          gh api graphql --paginate \
+            -F owner="$OWNER" \
+            -F name="$NAME" \
+            -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { releases(first: 100, after: $endCursor) { nodes { tagName isLatest isDraft isPrerelease } pageInfo { hasNextPage endCursor } } } }' \
+            > "$PRE_RELEASES_JSON"
+          PRIOR_LATEST=$(python3 harness/scripts/check_release_tag.py --print-latest "$PRE_RELEASES_JSON")
+          echo "tag=$PRIOR_LATEST" >> "$GITHUB_OUTPUT"
+
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -220,6 +240,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.check-tag.outputs.tag }}
+          PRIOR_LATEST: ${{ steps.prior-latest.outputs.tag }}
         run: |
           OWNER="${GITHUB_REPOSITORY%%/*}"
           NAME="${GITHUB_REPOSITORY#*/}"
@@ -227,9 +248,9 @@ jobs:
           gh api graphql --paginate \
             -F owner="$OWNER" \
             -F name="$NAME" \
-            -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { releases(first: 100, after: $endCursor) { nodes { tagName isLatest } pageInfo { hasNextPage endCursor } } } }' \
+            -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { releases(first: 100, after: $endCursor) { nodes { tagName isLatest isDraft isPrerelease } pageInfo { hasNextPage endCursor } } } }' \
             > "$RELEASES_JSON"
-          python3 harness/scripts/check_release_tag.py --check-not-latest "$RELEASES_JSON" --tag "$RELEASE_TAG"
+          python3 harness/scripts/check_release_tag.py --check-not-latest "$RELEASES_JSON" --tag "$RELEASE_TAG" --expected-latest "$PRIOR_LATEST"
 
   pin-bump:
     name: Open harness pin-bump pull request
