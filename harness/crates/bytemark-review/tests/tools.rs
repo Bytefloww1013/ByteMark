@@ -126,12 +126,20 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
         "base",
     );
 
-    // Big file (~20 KiB) exceeds the 16 KiB default kernel output bound.
-    let big_file = (1..=350)
-        .map(|i| format!("line-{i:03}: {}", "x".repeat(55)))
+    // Big file's first 400 lines exceed the 50 KiB default kernel output bound.
+    let big_file = (1..=470)
+        .map(|i| format!("line-{i:03}: {}", "x".repeat(120)))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(big_file.len() > 20_000);
+    assert!(big_file.len() > 60_000);
+    let first_400_bytes: usize = big_file.lines().take(400).map(|line| line.len() + 1).sum();
+    assert!(first_400_bytes > 51_200);
+    // Medium file (~35 KiB) stays under the default bound and is returned in full.
+    let medium_file = (1..=300)
+        .map(|i| format!("medium-{i:03}: {}", "m".repeat(100)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(medium_file.len() > 30_000 && medium_file.len() < 50 * 1024);
 
     let _ = commit(
         &repo_dir,
@@ -146,6 +154,7 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
                 Some(r#"{"version":2,"items":["alpha","beta","gamma"]}"#),
             ),
             ("data/large.txt", Some(&big_file)),
+            ("data/medium.txt", Some(&medium_file)),
         ],
         "head changes",
     );
@@ -177,7 +186,8 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
                     {"id": "c-grep", "tool": "grep", "arguments": r#"{"pattern":"head_needle"}"#},
                     {"id": "c-find", "tool": "find", "arguments": r#"{"pattern":"*.rs"}"#},
                     {"id": "c-jq", "tool": "jq", "arguments": r#"{"path":"data/config.json","filter":".items[]"}"#},
-                    {"id": "c-big", "tool": "read", "arguments": r#"{"path":"data/large.txt","offset":1,"limit":400}"#}
+                    {"id": "c-big", "tool": "read", "arguments": r#"{"path":"data/large.txt","offset":1,"limit":400}"#},
+                    {"id": "c-medium", "tool": "read", "arguments": r#"{"path":"data/medium.txt"}"#}
                 ]
             },
             {"text": FINAL_ANSWER}
@@ -204,7 +214,7 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
     );
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
     let results = run.tool_results();
-    assert_eq!(results.len(), 7, "{results:?}");
+    assert_eq!(results.len(), 8, "{results:?}");
 
     let by_call = |id: &str| -> &Value {
         results
@@ -262,13 +272,31 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
         "\"alpha\"\n\"beta\"\n\"gamma\""
     );
 
-    // Default 16 KiB bound cuts large.txt and records bytes > 16384 and bytes_cut > 0.
+    // Default 50 KiB bound cuts large.txt and records bytes > 51200 and bytes_cut > 0.
     let r_big = by_call("c-big");
     assert_eq!(r_big["status"], "ok");
     let big_bytes = r_big["bytes"].as_u64().unwrap();
     let big_cut = r_big["bytes_cut"].as_u64().unwrap();
-    assert!(big_bytes > 16_384, "{r_big}");
-    assert_eq!(big_cut, big_bytes - 16_384, "{r_big}");
+    assert!(big_bytes > 51_200, "{r_big}");
+    assert_eq!(big_cut, big_bytes - 51_200, "{r_big}");
+
+    // A 35 KiB read stays under the raised default bound and is returned untruncated. The
+    // event copy is cut to 4 KiB, so the byte counts show the tool result was not cut.
+    let r_medium = by_call("c-medium");
+    assert_eq!(r_medium["status"], "ok");
+    assert_eq!(r_medium["bytes_cut"], 0, "{r_medium}");
+    let medium_bytes = r_medium["bytes"].as_u64().unwrap();
+    assert!(
+        medium_bytes > 30_000 && medium_bytes < 50 * 1024,
+        "{r_medium}"
+    );
+    assert!(
+        r_medium["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("1: medium-001: "),
+        "{r_medium}"
+    );
 
     // 2. Lowered bound (200 bytes) proves the truncation note names the tool and bound.
     let small_bound_script = json!({
@@ -302,7 +330,7 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
         "{small_text}"
     );
 
-    // 3. Operator `grants.output-bounds` raises the bound to 32768 so large.txt is NOT cut,
+    // 3. Operator `grants.output-bounds` raises the bound to 65536 so large.txt is NOT cut,
     //    and logs the grant warning naming both the relaxed rule and its trade-off.
     let big_only_script = json!({
         "turns": [
@@ -315,7 +343,7 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
         "granted-bound",
         main_repo,
         &big_only_script,
-        Some("version: 1\ngrants:\n  output-bounds:\n    read: 32768\n"),
+        Some("version: 1\ngrants:\n  output-bounds:\n    read: 65536\n"),
         None,
     );
     assert_eq!(granted.code(), Some(0), "{}", granted.stderr());
@@ -325,12 +353,12 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
     );
     let r_granted = granted.tool_results()[0];
     assert_eq!(r_granted["status"], "ok");
-    assert!(r_granted["bytes"].as_u64().unwrap() > 16_384);
+    assert!(r_granted["bytes"].as_u64().unwrap() > 51_200);
     assert_eq!(r_granted["bytes_cut"], 0, "{r_granted}");
     let stderr = granted.stderr();
     assert!(
         stderr.contains(
-            "bytemark-review: warning: grants.output-bounds.read raises the output bound of `read` from 16384 to 32768 bytes; larger tool outputs use more model context and token budget; set by "
+            "bytemark-review: warning: grants.output-bounds.read raises the output bound of `read` from 51200 to 65536 bytes; larger tool outputs use more model context and token budget; set by "
         ),
         "{stderr}"
     );
@@ -342,7 +370,7 @@ fn scripted_review_calls_read_grep_find_and_jq_on_head_tree_with_bounds_and_gran
         &repo_raise_dir,
         &[(
             "review.yaml",
-            Some("version: 1\nsettings:\n  output-bounds:\n    read: 32768\n"),
+            Some("version: 1\nsettings:\n  output-bounds:\n    read: 65536\n"),
         )],
         "raise output bound",
     );
@@ -425,7 +453,7 @@ fn end_to_end_bounds_unknown_tool_and_jq_limits() {
         "seed",
     );
 
-    let huge_tool = "q".repeat(20_000);
+    let huge_tool = "q".repeat(60_000);
     let script = json!({
         "turns": [
             {

@@ -68,6 +68,11 @@ impl Config {
             &self.run_time.source,
         );
         line(
+            "settings.budget.max-turns",
+            self.max_turns.value.to_string(),
+            &self.max_turns.source,
+        );
+        line(
             "settings.shell.command-timeout",
             self.shell.command_timeout.value.to_string(),
             &self.shell.command_timeout.source,

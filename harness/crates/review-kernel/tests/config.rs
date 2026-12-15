@@ -201,6 +201,8 @@ fn no_files_give_the_built_in_defaults() {
     assert_eq!(config.retry.backoff_max.value, Duration::from_secs(20));
     assert_eq!(config.retry.retry_after_max.value, Duration::from_secs(60));
     assert_eq!(config.run_time.value, Duration::from_secs(1800));
+    assert_eq!(config.max_turns.value, 30);
+    assert!(config.max_turns.value >= 25);
 }
 
 #[test]
@@ -337,6 +339,10 @@ fn a_repo_cannot_raise_a_limit() {
             "settings.budget.run-time",
         ),
         (
+            "settings:\n  budget:\n    max-turns: 31\n",
+            "settings.budget.max-turns",
+        ),
+        (
             "settings:\n  shell:\n    command-timeout: 121s\n",
             "settings.shell.command-timeout",
         ),
@@ -380,6 +386,56 @@ fn a_repo_may_lower_a_limit_and_the_operator_may_raise_one() {
             .contains("it is 10 from the operator layer, operator file"),
         "{e}"
     );
+}
+
+#[test]
+fn max_turns_defaults_to_30_and_is_tighten_only_with_a_positive_limit() {
+    let config = Layers {
+        operator: Some("version: 1\nsettings:\n  budget:\n    max-turns: 45\n"),
+        repo: Some("version: 1\nsettings:\n  budget:\n    max-turns: 10\n"),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(config.max_turns.value, 10);
+    assert_eq!(config.max_turns.source.layer(), REPO);
+    let rendered = config.render().join("\n");
+    assert!(
+        rendered.contains("settings.budget.max-turns: 10  # repo.yaml (repo layer)"),
+        "{rendered}"
+    );
+
+    let defaults = Layers::default().ok();
+    assert_eq!(defaults.max_turns.value, 30);
+    assert!(defaults.max_turns.value >= 25);
+    assert!(
+        defaults
+            .render()
+            .contains(&"settings.budget.max-turns: 30  # built-in defaults".to_string())
+    );
+
+    for bad in [
+        (
+            Layers {
+                operator: Some("version: 1\nsettings:\n  budget:\n    max-turns: 0\n"),
+                ..Default::default()
+            },
+            "operator.yaml",
+            FILE,
+        ),
+        (
+            Layers {
+                operator: Some("version: 1\nsettings:\n  budget:\n    max-turns: 40\n"),
+                repo: Some("version: 1\nsettings:\n  budget:\n    max-turns: 0\n"),
+                ..Default::default()
+            },
+            "repo.yaml",
+            REPO,
+        ),
+    ] {
+        let e = bad.0.err();
+        assert_names(&e, "settings.budget.max-turns", bad.1, bad.2);
+        assert!(e.message.contains("greater than 0"), "{e}");
+    }
 }
 
 #[test]
@@ -648,8 +704,11 @@ fn output_bounds_only_lower_the_kernel_bound_unless_the_operator_grants_more() {
         );
     }
 
+    let granted = DEFAULT_OUTPUT_BOUND + 16384;
     let config = Layers {
-        operator: Some("version: 1\ngrants:\n  output-bounds:\n    grep: 32768\nsettings:\n  output-bounds:\n    grep: 30000\n"),
+        operator: Some(&format!(
+            "version: 1\ngrants:\n  output-bounds:\n    grep: {granted}\nsettings:\n  output-bounds:\n    grep: 60000\n"
+        )),
         repo: Some("version: 1\nsettings:\n  output-bounds:\n    grep: 20000\n"),
         ..Default::default()
     }
@@ -658,7 +717,9 @@ fn output_bounds_only_lower_the_kernel_bound_unless_the_operator_grants_more() {
     let warnings = config.warnings();
     assert_eq!(warnings.len(), 1);
     assert!(
-        warnings[0].contains("raises the output bound of `grep` from 16384 to 32768 bytes"),
+        warnings[0].contains(&format!(
+            "raises the output bound of `grep` from {DEFAULT_OUTPUT_BOUND} to {granted} bytes"
+        )),
         "{}",
         warnings[0]
     );
@@ -670,7 +731,9 @@ fn output_bounds_only_lower_the_kernel_bound_unless_the_operator_grants_more() {
 
     // The repo may not raise the operator's own setting, even under the grant.
     let e = Layers {
-        operator: Some("version: 1\ngrants:\n  output-bounds:\n    grep: 32768\nsettings:\n  output-bounds:\n    grep: 20000\n"),
+        operator: Some(&format!(
+            "version: 1\ngrants:\n  output-bounds:\n    grep: {granted}\nsettings:\n  output-bounds:\n    grep: 20000\n"
+        )),
         repo: Some("version: 1\nsettings:\n  output-bounds:\n    grep: 30000\n"),
         ..Default::default()
     }
@@ -678,8 +741,12 @@ fn output_bounds_only_lower_the_kernel_bound_unless_the_operator_grants_more() {
     assert_names(&e, "settings.output-bounds.grep", "repo.yaml", REPO);
 
     // An invalid operator output bound fails even when repo config tightens it below the default.
+    let above = format!(
+        "version: 1\nsettings:\n  output-bounds:\n    read: {}\n",
+        DEFAULT_OUTPUT_BOUND + 1
+    );
     let e = Layers {
-        operator: Some("version: 1\nsettings:\n  output-bounds:\n    read: 20000\n"),
+        operator: Some(&above),
         repo: Some("version: 1\nsettings:\n  output-bounds:\n    read: 10\n"),
         ..Default::default()
     }
@@ -695,7 +762,9 @@ fn output_bounds_only_lower_the_kernel_bound_unless_the_operator_grants_more() {
     // and repo config may still tighten the valid operator limit.
     let config = Layers {
         inputs: Some("version: 1\nsettings:\n  output-bounds:\n    read: 20000\n"),
-        operator: Some("version: 1\ngrants:\n  output-bounds:\n    read: 32768\n"),
+        operator: Some(&format!(
+            "version: 1\ngrants:\n  output-bounds:\n    read: {granted}\n"
+        )),
         repo: Some("version: 1\nsettings:\n  output-bounds:\n    read: 10\n"),
     }
     .ok();

@@ -270,6 +270,89 @@ fn parses_tool_use_and_serializes_multi_turn_history_and_repair_feedback() {
 }
 
 #[test]
+fn adaptive_thinking_repair_turn_replays_thinking_and_redacted_thinking_blocks_over_http() {
+    let first_body = serde_json::json!({
+        "id": "msg_thinking_repair",
+        "type": "message",
+        "role": "assistant",
+        "stop_reason": "end_turn",
+        "content": [
+            {
+                "type": "thinking",
+                "thinking": "I missed the result block.",
+                "signature": "sig_repair_exact",
+                "extra_meta": "keep"
+            },
+            {
+                "type": "redacted_thinking",
+                "data": "opaque_repair_payload"
+            },
+            {
+                "type": "text",
+                "text": "## Summary\nBad answer."
+            }
+        ],
+        "usage": { "input_tokens": 100, "output_tokens": 20 }
+    })
+    .to_string();
+    let transport = MockTransport::new(
+        "https://api.anthropic.com",
+        vec![
+            Ok(HttpResponse::new(200, vec![], first_body.into_bytes())),
+            Ok(HttpResponse::new(200, vec![], fixture("success_text.json"))),
+        ],
+    );
+    let provider = AnthropicMessagesProvider::new();
+    let model = row(
+        "anthropic/claude-sonnet-5-5#high",
+        "https://api.anthropic.com",
+    );
+    let ctx = ProviderCtx::new()
+        .with_model(model)
+        .with_transport(transport.clone());
+
+    let bad = block_now(provider.send(&ctx, &Request::new("Review this PR."))).unwrap();
+    assert_eq!(bad.text, "## Summary\nBad answer.");
+    assert_eq!(bad.provider_blocks.len(), 2);
+
+    let repair = Request::new("Review this PR.").with_repair(
+        RepairFeedback::new(bad.text, "missing result block")
+            .with_provider_blocks(bad.provider_blocks),
+    );
+    let fixed = block_now(provider.send(&ctx, &repair)).unwrap();
+    assert!(fixed.text.contains("Looks clean."));
+
+    let sent = transport.take_requests();
+    assert_eq!(sent.len(), 2);
+    let body: Value = serde_json::from_slice(&sent[1].body).unwrap();
+    assert_eq!(body["thinking"], serde_json::json!({ "type": "adaptive" }));
+    assert_eq!(
+        body["output_config"],
+        serde_json::json!({ "effort": "high" })
+    );
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{body}");
+    assert_eq!(messages[1]["role"], "assistant");
+    let blocks = messages[1]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 3, "{body}");
+    assert_eq!(blocks[0]["type"], "thinking");
+    assert_eq!(blocks[0]["thinking"], "I missed the result block.");
+    assert_eq!(blocks[0]["signature"], "sig_repair_exact");
+    assert_eq!(blocks[0]["extra_meta"], "keep");
+    assert_eq!(blocks[1]["type"], "redacted_thinking");
+    assert_eq!(blocks[1]["data"], "opaque_repair_payload");
+    assert_eq!(blocks[2]["type"], "text");
+    assert_eq!(blocks[2]["text"], "## Summary\nBad answer.");
+    assert_eq!(messages[2]["role"], "user");
+    assert!(
+        messages[2]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("missing result block")
+    );
+}
+
+#[test]
 fn maps_error_fixtures_headers_quota_codes_and_truncated_body_to_45_classes() {
     let provider = AnthropicMessagesProvider::new();
 

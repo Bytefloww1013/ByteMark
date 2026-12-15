@@ -16,8 +16,8 @@ pub const MAX_BLOB_BYTES: u64 = 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 const DEFAULT_OFFSET: usize = 1;
-const DEFAULT_LIMIT: usize = 200;
-const MAX_LIMIT: usize = 400;
+const DEFAULT_LIMIT: usize = 400;
+const MAX_LIMIT: usize = 1000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +57,7 @@ impl Tool for ReadTool {
         ToolDefinition::new(
             ID,
             "Read a regular file from the PR head tree, numbered and paged by line.",
-            r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository-relative file path"},"offset":{"type":"integer","minimum":1,"description":"1-based starting line number"},"limit":{"type":"integer","minimum":1,"maximum":400,"description":"Maximum number of lines to return"}},"required":["path"],"additionalProperties":false}"#,
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository-relative file path"},"offset":{"type":"integer","minimum":1,"description":"1-based starting line number"},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum number of lines to return"}},"required":["path"],"additionalProperties":false}"#,
         )
     }
 
@@ -242,11 +242,40 @@ mod tests {
             r#"{"path":".git/config"}"#,
             r#"{"path":"a.rs","offset":0}"#,
             r#"{"path":"a.rs","limit":0}"#,
-            r#"{"path":"a.rs","limit":401}"#,
+            r#"{"path":"a.rs","limit":1001}"#,
             r#"{"path":"a.rs","unknown":1}"#,
         ] {
             let out = run(&ctx, bad);
             assert_eq!(out.status, ToolStatus::Error, "{bad}: {}", out.text);
         }
+    }
+
+    #[test]
+    fn defaults_to_400_lines_and_accepts_up_to_1000() {
+        let content = (1..=1200)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ctx = ctx_with(BTreeMap::from([("big.txt".into(), Ok(content.into()))]));
+
+        let default_page = run(&ctx, r#"{"path":"big.txt"}"#);
+        assert_eq!(default_page.status, ToolStatus::Ok);
+        assert!(default_page.text.starts_with("1: line 1\n"));
+        assert!(default_page.text.contains("400: line 400\n"));
+        assert!(
+            default_page
+                .text
+                .ends_with("[showing lines 1-400 of 1200; next offset: 401]")
+        );
+
+        let large_page = run(&ctx, r#"{"path":"big.txt","limit":1000}"#);
+        assert_eq!(large_page.status, ToolStatus::Ok);
+        assert!(large_page.text.starts_with("1: line 1\n"));
+        assert!(large_page.text.contains("1000: line 1000\n"));
+        assert!(
+            large_page
+                .text
+                .ends_with("[showing lines 1-1000 of 1200; next offset: 1001]")
+        );
     }
 }

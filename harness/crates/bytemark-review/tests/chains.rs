@@ -370,23 +370,35 @@ fn budget_guard_refuses_past_run_time_and_turn_limits_and_sets_refused_by() {
     run.assert_wrote_nothing();
     assert_eq!(run.events().last().unwrap()["status"], "budget-spent");
 
-    // Turn budget: 16 tool-call turns -> tool call on turn 16 is refused with refused_by="budget",
-    // then turn 17 stops the run naming the turn budget.
+    // Turn budget: configured max-turns 3 with 3 tool-call turns -> tool call on turn 3 is
+    // refused with refused_by="budget", then turn 4 stops the run naming the turn budget.
+    // The penultimate turn's request and the final turn's request carry the wrap-up notice.
     let tool_turns =
-        vec![json!({"tool_calls": [{"id": "c1", "tool": "read", "arguments": "{}"}]}); 16];
+        vec![json!({"tool_calls": [{"id": "c1", "tool": "read", "arguments": "{}"}]}); 3];
     let dir = scratch();
     let out_dir = dir.join("out");
+    let operator = dir.join("operator.yaml");
     let script_file = dir.join("script.json");
     let events_file = dir.join("events.jsonl");
+    let requests_file = dir.join("requests.jsonl");
+    fs::write(
+        &operator,
+        "version: 1\nsettings:\n  budget:\n    max-turns: 3\n",
+    )
+    .unwrap();
     fs::write(&script_file, json!({"turns": tool_turns}).to_string()).unwrap();
     let output = Command::new(BIN)
         .arg("--out-dir")
         .arg(&out_dir)
         .args(["--provider", "fake"])
+        .arg("--operator-config")
+        .arg(&operator)
         .arg("--fake-script")
         .arg(&script_file)
         .arg("--fake-events")
         .arg(&events_file)
+        .arg("--fake-requests")
+        .arg(&requests_file)
         .output()
         .unwrap();
     let run = Run {
@@ -396,7 +408,7 @@ fn budget_guard_refuses_past_run_time_and_turn_limits_and_sets_refused_by() {
     };
     assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr());
     assert!(
-        run.stderr().contains("turn budget"),
+        run.stderr().contains("turn budget") && run.stderr().contains("3 turn limit"),
         "stderr: {}",
         run.stderr()
     );
@@ -412,6 +424,36 @@ fn budget_guard_refuses_past_run_time_and_turn_limits_and_sets_refused_by() {
         "{refused}"
     );
     assert_eq!(events.last().unwrap()["status"], "budget-spent");
+    let requests: Vec<Value> = fs::read_to_string(&requests_file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(
+        !requests[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("[review turn limit:"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[1]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("[review turn limit:"),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[2]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("[review turn limit:"),
+        "{}",
+        requests[2]
+    );
 }
 
 #[test]

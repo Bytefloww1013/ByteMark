@@ -834,7 +834,7 @@ fn a_bound_credential_never_prints_in_a_warning_an_error_or_a_path() {
     let secret = "dummy-token-59";
     let inputs = "version: 1\nproviders:\n  - id: example\n    origin: https://example.test\n    credential-env: BYTEMARK_TEST_BINDING\n";
     let operator = if cfg!(feature = "grep") {
-        "version: 1\nproviders: []\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n"
+        "version: 1\nproviders: []\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 65536\n"
     } else {
         "version: 1\nproviders: []\ngrants:\n  env-allowlist: [RUST_LOG]\n"
     };
@@ -1192,7 +1192,7 @@ fn loaded_plugins(events: &[Value]) -> Vec<String> {
 #[cfg(all(feature = "grep", feature = "read"))]
 #[test]
 fn run_started_names_each_active_grant_and_no_value() {
-    let operator = "version: 1\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 32768\n    read: 1024\n";
+    let operator = "version: 1\ngrants:\n  env-allowlist: [RUST_LOG]\n  output-bounds:\n    grep: 65536\n    read: 1024\n";
     let (run, events) = review_with_events(
         &with_block(GOOD_BLOCK),
         &[("--operator-config", "operator.yaml", operator)],
@@ -1583,7 +1583,7 @@ fn boolean_credential_names_and_initial_read_errors_never_leak_secrets() {
             (
                 "--operator-config",
                 "operator.yaml",
-                "version: 1\nsettings:\n  output-bounds:\n    read: 20000\n",
+                "version: 1\nsettings:\n  output-bounds:\n    read: 60000\n",
             ),
             (
                 "--repo-config",

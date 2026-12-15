@@ -362,6 +362,10 @@ pub struct BudgetFile {
     /// The time for the whole run, over every model, attempt and wait. Default `30m`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_time: Option<Duration>,
+    /// The maximum number of provider turns in one model pass. Default `30`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub max_turns: Option<u32>,
 }
 
 /// Per-command time limits for the built-in `shell` tool.
