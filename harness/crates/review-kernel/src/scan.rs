@@ -464,8 +464,15 @@ fn is_valid_segment(value: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Opens a directory for lookup only. Linux `O_PATH` needs search permission but not read
+/// permission; other Unix targets have no `O_PATH` and fall back to `O_RDONLY`.
+#[cfg(target_os = "linux")]
+const DIR_LOOKUP_FLAG: libc::c_int = libc::O_PATH;
+#[cfg(all(unix, not(target_os = "linux")))]
+const DIR_LOOKUP_FLAG: libc::c_int = libc::O_RDONLY;
+
 /// Reads a regular file at `path` up to `cap` bytes without following symlinks in any component.
-/// Each directory component is opened with `O_PATH | O_NOFOLLOW | O_DIRECTORY`, the final file
+/// Each directory component is opened with `DIR_LOOKUP_FLAG | O_NOFOLLOW | O_DIRECTORY`, the final file
 /// is opened with `O_NOFOLLOW | O_NONBLOCK`, and the opened descriptor is checked as a regular
 /// file no larger than `cap` before reading it.
 pub fn read_bounded_nofollow(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
@@ -596,7 +603,7 @@ fn open_dir_path_nofollow(path: &Path) -> Result<File, String> {
     let fd = unsafe {
         libc::open(
             root.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            DIR_LOOKUP_FLAG | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -613,7 +620,8 @@ fn open_dir_path_nofollow(path: &Path) -> Result<File, String> {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(part) => {
                 walked.push(part);
-                let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                let flags =
+                    DIR_LOOKUP_FLAG | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
                 match openat_nofollow(&current, part, flags) {
                     Ok(child) => current = child,
                     Err(err)
@@ -723,7 +731,7 @@ impl ScanStore {
         let skill_file = openat_nofollow(
             &root_dir,
             skill_name,
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            DIR_LOOKUP_FLAG | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
         .map_err(|err| {
             if err.raw_os_error() == Some(libc::ELOOP)
@@ -741,7 +749,7 @@ impl ScanStore {
         let results_file = openat_nofollow(
             &skill_file,
             results_name,
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            DIR_LOOKUP_FLAG | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
         .map_err(|err| {
             if err.raw_os_error() == Some(libc::ELOOP)
