@@ -14,7 +14,7 @@
 //! - When no diff is available or the diff is truncated, changed-line membership is unknown and
 //!   unmatched findings stay unchanged.
 //! - Never modifies `merge_risk`, `max_severity`, `verdict`, `blast_radius`, or `risk_breakdown`;
-//!   the kernel reconciles summary claims when a filter drops findings.
+//!   the kernel reconciles summary claims when a filter changes the finding set.
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use plugin_api::{

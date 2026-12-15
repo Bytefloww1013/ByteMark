@@ -1863,7 +1863,7 @@ fn severity_rank(severity: Severity) -> u8 {
 /// `merge_risk` and the floor for the remaining maximum severity (`high` floors to 4 and
 /// `critical` to 5), matching the Action normalizer; `merge_risk` itself stays as reported. The
 /// `one-way-door` floor stays with the Action, because the kernel does not know the door.
-fn reconcile_summary_after_drop(answer: &mut Answer) {
+fn reconcile_summary(answer: &mut Answer) {
     let Some(result) = answer.result.as_mut() else {
         return;
     };
@@ -2477,7 +2477,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             };
             let after = finding_count(&answer);
             if finding_signature(&answer) != before_findings {
-                reconcile_summary_after_drop(&mut answer);
+                reconcile_summary(&mut answer);
             }
             if self.run_all_filters && bus_active {
                 *dropped_this_pass.entry(loaded.id.clone()).or_insert(0) +=

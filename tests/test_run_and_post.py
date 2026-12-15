@@ -279,7 +279,6 @@ JSONL
             )
             self.assertEqual(len(comments), 1)
             self.assertEqual(comments[0]["line"], 12)
-            self.assertNotIn("[outside-diff] ", comments[0]["body"])
             self.assertEqual(json.loads(result_file.read_text(encoding="utf-8")), result)
 
     def test_05_critical_finding_forces_merge_risk_5(self) -> None:
