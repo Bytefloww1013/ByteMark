@@ -109,35 +109,6 @@ def _native_hardening_permissions(
     return rules
 
 
-def prepare_isolated_home(
-    action_path: str,
-    route_file: str,
-    isolated_home: str,
-    extra_skills_dir: str = "",
-    extra_agents_dir: str = "",
-    custom_config_file: str = "",
-    allow_bash_commands: bool = True,
-    allow_web_tools: bool = False,
-    shell_wrapper: str = "",
-) -> str:
-    """Build isolated OpenCode config, copy routed skills, agents, and plugins, and return opencode.json path."""
-    if allow_web_tools:
-        common.warn(
-            "allow-web-tools is enabled; OpenCode may access external URLs via webfetch and websearch during review."
-        )
-    config_dir, skills_dir = populate_isolated_home(
-        action_path, route_file, isolated_home, extra_skills_dir=extra_skills_dir, extra_agents_dir=extra_agents_dir
-    )
-    return write_opencode_config(
-        config_dir,
-        skills_dir,
-        custom_config_file=custom_config_file,
-        allow_bash_commands=allow_bash_commands,
-        allow_web_tools=allow_web_tools,
-        shell_wrapper=shell_wrapper,
-    )
-
-
 def populate_isolated_home(
     action_path: str,
     route_file: str,
@@ -380,7 +351,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
     except json.JSONDecodeError as exc:
         common.error(f"Failed to parse route file '{route_file}': {exc}")
         return 1
-    except ValueError:  # quiet-ok: prepare_isolated_home already emitted ::error::
+    except ValueError:  # quiet-ok: the raise site already emitted ::error::
         return 1
     except OSError as exc:
         common.error(f"Failed to prepare isolated OpenCode home: {exc}")

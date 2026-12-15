@@ -19,8 +19,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
-from bytemark import collect_logs, common, prepare_config, run_opencode
-from tests import patch_unprepared_shell_state
+from bytemark import collect_logs, common, prepare_config, run_opencode, sandbox
+from tests import patch_unprepared_shell_state, prepare_home_via_main, prepare_main_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_FILE = REPO_ROOT / "opencode-plugins" / "bytemark-scrub-env.js"
@@ -84,12 +84,20 @@ class TestPrepareConfigHardening(unittest.TestCase):
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
             iso_home = tmp / "iso"
 
+            env = prepare_main_env(str(REPO_ROOT), str(route_file), str(iso_home))
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                cfg_path = prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(iso_home))
+                rc = prepare_config.main(env)
 
-            self.assertEqual(err_buf.getvalue(), "")
-            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            self.assertEqual(rc, 0)
+            stderr_lines = [line for line in err_buf.getvalue().splitlines() if line.strip()]
+            self.assertNotIn("allow-web-tools", err_buf.getvalue())
+            unexpected_warnings = [
+                line for line in stderr_lines if not line.startswith("::warning::allow-unsandboxed-bash")
+            ]
+            self.assertEqual(unexpected_warnings, [])
+            cfg_path = iso_home / ".config" / "opencode" / "opencode.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             perm = cfg["permission"]
             self.assertEqual(perm["edit"], "deny")
             self.assertEqual(perm["write"], "deny")
@@ -112,20 +120,14 @@ class TestPrepareConfigHardening(unittest.TestCase):
             iso_home = tmp / "iso"
             gh_out = tmp / "gh-out.txt"
 
+            env = prepare_main_env(str(REPO_ROOT), str(route_file), str(iso_home), allow_web_tools=True)
+            env["GITHUB_OUTPUT"] = str(gh_out)
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                rc = prepare_config.main(
-                    {
-                        "ACTION_PATH": str(REPO_ROOT),
-                        "ROUTE_FILE": str(route_file),
-                        "ISOLATED_HOME": str(iso_home),
-                        "ALLOW_WEB_TOOLS": "true",
-                        "GITHUB_OUTPUT": str(gh_out),
-                    }
-                )
+                rc = prepare_config.main(env)
             self.assertEqual(rc, 0)
             self.assertIn("::warning::", err_buf.getvalue())
-            self.assertIn("allow-web-tools", err_buf.getvalue())
+            self.assertEqual(err_buf.getvalue().count("::warning::allow-web-tools is enabled"), 1)
 
             cfg = json.loads((iso_home / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
             self.assertNotIn("webfetch", cfg["permission"])
@@ -157,7 +159,7 @@ class TestPrepareConfigHardening(unittest.TestCase):
                 encoding="utf-8",
             )
             iso_home = tmp / "iso"
-            cfg_path = prepare_config.prepare_isolated_home(
+            cfg_path = prepare_home_via_main(
                 str(REPO_ROOT),
                 str(route_file),
                 str(iso_home),
@@ -187,7 +189,7 @@ class TestPrepareConfigHardening(unittest.TestCase):
             iso_nobash = tmp / "iso-nobash"
             cfg_nobash = json.loads(
                 Path(
-                    prepare_config.prepare_isolated_home(
+                    prepare_home_via_main(
                         str(REPO_ROOT),
                         str(route_file),
                         str(iso_nobash),
@@ -216,8 +218,10 @@ class TestPrepareConfigHardening(unittest.TestCase):
 
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(str(fake_action_1), str(route_file), str(tmp / "iso-1"))
+                rc = prepare_config.main(
+                    prepare_main_env(str(fake_action_1), str(route_file), str(tmp / "iso-1"))
+                )
+            self.assertEqual(rc, 1)
             self.assertIn("::error::", err_buf.getvalue())
 
             # Case 2: symlinked opencode-plugins directory
@@ -231,8 +235,10 @@ class TestPrepareConfigHardening(unittest.TestCase):
 
             err_buf2 = io.StringIO()
             with redirect_stderr(err_buf2):
-                with self.assertRaises(ValueError):
-                    prepare_config.prepare_isolated_home(str(fake_action_2), str(route_file), str(tmp / "iso-2"))
+                rc2 = prepare_config.main(
+                    prepare_main_env(str(fake_action_2), str(route_file), str(tmp / "iso-2"))
+                )
+            self.assertEqual(rc2, 1)
             self.assertIn("::error::", err_buf2.getvalue())
 
 
@@ -245,7 +251,7 @@ class TestRunOpencodeHardening(unittest.TestCase):
             route_file = tmp / "route.json"
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
             iso_home = tmp / "iso"
-            prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(iso_home))
+            prepare_home_via_main(str(REPO_ROOT), str(route_file), str(iso_home))
 
             capture_file = tmp / "captured.json"
             mock_bin = _write_exec(
@@ -643,7 +649,7 @@ class TestLiveOpenCodeHardening(unittest.TestCase):
             route_file = tmp / "route.json"
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
             iso_home = tmp / "iso-home"
-            cfg_path = prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(iso_home))
+            cfg_path = prepare_home_via_main(str(REPO_ROOT), str(route_file), str(iso_home))
 
             planted_secret = "sk-ant-live-test-secret-987654321"
             env = {
@@ -783,6 +789,11 @@ class TestReviewFollowUps(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), common.SECRET_ENV_VAR_PATTERN)
 
+    def test_python_and_js_shell_mode_names_match(self) -> None:
+        js = PLUGIN_FILE.read_text(encoding="utf-8")
+        js_modes = re.findall(r'^const MODE_[A-Z0-9_]+\s*=\s*"([^"]+)";', js, re.MULTILINE)
+        self.assertEqual(sorted(js_modes), sorted(sandbox.SHELL_MODES))
+
     def test_secret_name_rule_covers_cloud_and_short_forms(self) -> None:
         for name in ("AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
                      "OPENAI_KEY", "GH_PAT", "GOOGLE_APPLICATION_CREDENTIALS", "NPM_AUTH", "DB_PASSWORD"):
@@ -818,7 +829,7 @@ class TestReviewFollowUps(unittest.TestCase):
         route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
         custom_cfg = tmp / "custom.json"
         custom_cfg.write_text(json.dumps(custom), encoding="utf-8")
-        cfg_path = prepare_config.prepare_isolated_home(
+        cfg_path = prepare_home_via_main(
             str(REPO_ROOT), str(route_file), str(tmp / "iso"), custom_config_file=str(custom_cfg)
         )
         return json.loads(Path(cfg_path).read_text(encoding="utf-8"))
@@ -838,15 +849,24 @@ class TestReviewFollowUps(unittest.TestCase):
             tmp = Path(td)
             route_file = tmp / "route.json"
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
-            cfg_path = prepare_config.prepare_isolated_home(str(REPO_ROOT), str(route_file), str(tmp / "iso"))
+            cfg_path = prepare_home_via_main(str(REPO_ROOT), str(route_file), str(tmp / "iso"))
             cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
             self.assertIn({"action": "question", "resource": "*", "effect": "deny"}, cfg["permissions"])
 
     def test_non_list_custom_permissions_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            custom_cfg = tmp / "custom.json"
+            custom_cfg.write_text(json.dumps({"permissions": {"shell": "allow"}}), encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(ValueError):
-                    self._prepare(Path(td), {"permissions": {"shell": "allow"}})
+                rc = prepare_config.main(
+                    prepare_main_env(
+                        str(REPO_ROOT), str(route_file), str(tmp / "iso"), custom_config_file=str(custom_cfg)
+                    )
+                )
+            self.assertEqual(rc, 1)
 
     def test_collect_logs_falls_back_to_runner_temp_and_refuses_hard_links(self) -> None:
         with tempfile.TemporaryDirectory() as td:

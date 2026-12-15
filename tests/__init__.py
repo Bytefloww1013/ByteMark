@@ -2,11 +2,130 @@
 
 from __future__ import annotations
 
+import atexit
+import io
 import os
+import shutil
+import subprocess
+import tempfile
 import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
 from unittest import mock
 
 from bytemark import sandbox
+
+_PREPARE_GIT_REPO: str | None = None
+
+
+def prepare_git_repo() -> str:
+    """Return a small read-only git repo with origin/main and a changed HEAD for prepare's trusted diff."""
+    global _PREPARE_GIT_REPO
+    if _PREPARE_GIT_REPO is not None:
+        return _PREPARE_GIT_REPO
+    root = Path(tempfile.mkdtemp(prefix="bytemark-prepare-repo."))
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+
+    def git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr}")
+        return proc.stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    git("add", "app.py")
+    git("commit", "-qm", "base")
+    git("update-ref", "refs/remotes/origin/main", git("rev-parse", "HEAD"))
+    git("checkout", "-q", "-b", "feature")
+    (root / "app.py").write_text("x = 2\n", encoding="utf-8")
+    git("commit", "-qam", "head")
+    _PREPARE_GIT_REPO = str(root)
+    atexit.register(shutil.rmtree, _PREPARE_GIT_REPO, ignore_errors=True)
+    return _PREPARE_GIT_REPO
+
+
+def prepare_main_env(
+    action_path: str,
+    route_file: str,
+    isolated_home: str,
+    *,
+    extra_skills_dir: str = "",
+    extra_agents_dir: str = "",
+    custom_config_file: str = "",
+    allow_bash_commands: bool = True,
+    allow_web_tools: bool = False,
+    repo_root: str = "",
+) -> dict[str, str]:
+    """Build a production prepare env; allow-bash uses the unsandboxed opt-in so tests need no bwrap."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+        "ACTION_PATH": action_path,
+        "ROUTE_FILE": route_file,
+        "ISOLATED_HOME": isolated_home,
+        "REPO_ROOT": repo_root or prepare_git_repo(),
+        "ALLOW_BASH": "true" if allow_bash_commands else "false",
+        "ALLOW_UNSANDBOXED_BASH": "true" if allow_bash_commands else "false",
+    }
+    if extra_skills_dir:
+        env["EXTRA_SKILLS_DIR"] = extra_skills_dir
+    if extra_agents_dir:
+        env["EXTRA_AGENTS_DIR"] = extra_agents_dir
+    if custom_config_file:
+        env["CUSTOM_CONFIG_FILE"] = custom_config_file
+    if allow_web_tools:
+        env["ALLOW_WEB_TOOLS"] = "true"
+    return env
+
+
+def prepare_home_via_main(
+    action_path: str,
+    route_file: str,
+    isolated_home: str,
+    *,
+    extra_skills_dir: str = "",
+    extra_agents_dir: str = "",
+    custom_config_file: str = "",
+    allow_bash_commands: bool = True,
+    allow_web_tools: bool = False,
+    repo_root: str = "",
+) -> str:
+    """Run the production prepare entry point for config tests and return the opencode.json path."""
+    from bytemark import prepare_config
+
+    env = prepare_main_env(
+        action_path,
+        route_file,
+        isolated_home,
+        extra_skills_dir=extra_skills_dir,
+        extra_agents_dir=extra_agents_dir,
+        custom_config_file=custom_config_file,
+        allow_bash_commands=allow_bash_commands,
+        allow_web_tools=allow_web_tools,
+        repo_root=repo_root,
+    )
+    err = io.StringIO()
+    with redirect_stderr(err):
+        rc = prepare_config.main(env)
+    if rc != 0:
+        raise AssertionError(f"prepare_config.main returned {rc}: {err.getvalue().strip()}")
+    return str(Path(isolated_home) / ".config" / "opencode" / "opencode.json")
 
 
 def patch_unprepared_shell_state() -> None:

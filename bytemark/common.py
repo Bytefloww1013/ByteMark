@@ -66,6 +66,7 @@ def secret_env_var_names(env: Mapping[str, str]) -> list[str]:
 
 
 TRUSTED_GIT_ENV_VARS: tuple[str, ...] = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+GIT_SAFE_FLAGS: tuple[str, ...] = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 
 
 def trusted_git_env(source: Mapping[str, str]) -> dict[str, str]:
@@ -142,10 +143,7 @@ def read_git_regular_blob(
         "-C",
         repo_str,
         "--literal-pathspecs",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
+        *GIT_SAFE_FLAGS,
     ]
 
     try:
