@@ -46,15 +46,13 @@ pub const MAX_FILE_BYTES: u64 = 16 * 1024;
 /// The largest declarative profile, prompt, or skill file the loader reads, in bytes.
 pub const MAX_DECLARATIVE_BYTES: u64 = 128 * 1024;
 
-/// The kernel's output bound for a tool, in bytes, when no operator grant changes it.
+/// The kernel's output bound for a tool, in bytes, when no operator grant changes it (50 KiB,
+/// aligned with the OpenCode tool output limit).
 ///
-/// Provisional: no decision sets this number yet (harness v1 spec, "Further notes"), so it may
-/// change before the first release. It bounds one tool's output. It is not the provisional 4 KiB
-/// cut of a run-event text field that #58 adds, and it is not [`MAX_FILE_BYTES`], although both
-/// are 16 KiB today. The
-/// `settings` bounds may only lower it, and only an operator `grants.output-bounds` entry
-/// raises it.
-pub const DEFAULT_OUTPUT_BOUND: u64 = 16 * 1024;
+/// It bounds one tool's output. It is not the provisional 4 KiB cut of a run-event text field
+/// that #58 adds, and it is not [`MAX_FILE_BYTES`]. The `settings` bounds may only lower it, and
+/// only an operator `grants.output-bounds` entry raises it.
+pub const DEFAULT_OUTPUT_BOUND: u64 = 50 * 1024;
 
 /// Default time limit for one shell command (`120s`).
 pub const DEFAULT_SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);

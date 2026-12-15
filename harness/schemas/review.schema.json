@@ -4,6 +4,15 @@
       "additionalProperties": false,
       "description": "The run budget, which the `budget` Guard enforces.",
       "properties": {
+        "max-turns": {
+          "description": "The maximum number of provider turns in one model pass. Default `30`.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "run-time": {
           "anyOf": [
             {

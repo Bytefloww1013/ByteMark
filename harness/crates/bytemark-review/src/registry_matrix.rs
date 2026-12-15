@@ -446,7 +446,8 @@ fn check_provider_rows() {
             .unwrap()
             .with_http_transport(transport)
             .with_retry_limits(config.retry_limits())
-            .with_run_time(config.run_time.value.as_std());
+            .with_run_time(config.run_time.value.as_std())
+            .with_max_turns(config.max_turns.value);
         host.review_chain(&chain, None, &setup_out.request, &case.out())
             .unwrap_or_else(|e| panic!("with provider `{removed_id}` removed, review failed: {e}"));
 
@@ -561,7 +562,8 @@ fn check_catalog_rows() {
         let host = Host::load(registry)
             .unwrap()
             .with_retry_limits(config.retry_limits())
-            .with_run_time(config.run_time.value.as_std());
+            .with_run_time(config.run_time.value.as_std())
+            .with_max_turns(config.max_turns.value);
         host.review_chain(
             &chain,
             Some(plugin_fake_provider::ID),

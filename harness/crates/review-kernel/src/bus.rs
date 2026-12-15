@@ -321,6 +321,7 @@ mod tests {
                 run_start: std::time::Instant::now(),
                 deadline: None,
                 run_time_limit: crate::DEFAULT_RUN_TIME,
+                max_turns: review_core::MAX_TURNS,
                 token_limit: None,
                 turns_completed: 0,
                 resends_in_run: 0,

@@ -59,6 +59,8 @@ fn the_schema_refuses_what_the_loader_refuses() {
         json!({"version": 1, "plugins": {"load": [{"process": "./x"}]}}),
         json!({"version": 1, "plugins": {"tools": {"enable": ["Shell"]}}}),
         json!({"version": 1, "settings": {"budget": {"run-time": "30 minutes"}}}),
+        json!({"version": 1, "settings": {"budget": {"max-turns": 0}}}),
+        json!({"version": 1, "settings": {"budget": {"max-turns": "many"}}}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://u:p@host"}]}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:65536"}]}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:065536"}]}),
@@ -81,6 +83,7 @@ fn the_schema_refuses_what_the_loader_refuses() {
     assert!(
         validator.is_valid(&json!({"version": 1, "plugins": {"tools": {"disable": ["shell"]}}}))
     );
+    assert!(validator.is_valid(&json!({"version": 1, "settings": {"budget": {"max-turns": 30}}})));
     assert!(validator.is_valid(
         &json!({"version": 1, "plugins": {"filters": {"order": ["schema", "in-diff"]}}})
     ));

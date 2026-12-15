@@ -497,6 +497,10 @@ impl PriorTurn {
 pub struct RepairFeedback {
     pub failed_answer: String,
     pub reason: String,
+    /// Opaque provider-owned content blocks (for example, Anthropic `thinking` and
+    /// `redacted_thinking` blocks serialized as JSON) from the failed final answer, replayed
+    /// ahead of `failed_answer` on the repair turn.
+    pub provider_blocks: Vec<String>,
 }
 
 impl RepairFeedback {
@@ -504,7 +508,13 @@ impl RepairFeedback {
         RepairFeedback {
             failed_answer: failed_answer.into(),
             reason: reason.into(),
+            provider_blocks: Vec::new(),
         }
+    }
+
+    pub fn with_provider_blocks(mut self, provider_blocks: Vec<String>) -> Self {
+        self.provider_blocks = provider_blocks;
+        self
     }
 }
 
@@ -743,6 +753,9 @@ pub struct Request {
     pub history: Vec<PriorTurn>,
     /// Set on a repair turn after a final answer failed schema or contract validation.
     pub repair: Option<RepairFeedback>,
+    /// Optional notice delivered after the newest user content (after the latest tool results or
+    /// repair message), leaving the initial prompt unchanged as the cached prefix.
+    pub notice: Option<String>,
 }
 
 impl Request {
@@ -755,6 +768,7 @@ impl Request {
             tool_results: Vec::new(),
             history: Vec::new(),
             repair: None,
+            notice: None,
         }
     }
 
@@ -785,6 +799,11 @@ impl Request {
 
     pub fn with_repair(mut self, repair: RepairFeedback) -> Self {
         self.repair = Some(repair);
+        self
+    }
+
+    pub fn with_notice(mut self, notice: impl Into<String>) -> Self {
+        self.notice = Some(notice.into());
         self
     }
 }
@@ -1112,6 +1131,8 @@ pub struct RunCounters {
     pub output_tokens: Option<u64>,
     /// Optional total token limit across the run.
     pub token_limit: Option<u64>,
+    /// Configured maximum turns per model pass (`settings.budget.max-turns`).
+    pub max_turns: Option<u32>,
     /// Total resends used across the run so far.
     pub resends: u32,
 }
@@ -1125,6 +1146,7 @@ impl RunCounters {
             input_tokens: None,
             output_tokens: None,
             token_limit: None,
+            max_turns: None,
             resends: 0,
         }
     }
@@ -1137,6 +1159,11 @@ impl RunCounters {
 
     pub fn with_token_limit(mut self, limit: Option<u64>) -> Self {
         self.token_limit = limit;
+        self
+    }
+
+    pub fn with_max_turns(mut self, limit: Option<u32>) -> Self {
+        self.max_turns = limit;
         self
     }
 

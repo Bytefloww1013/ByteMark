@@ -135,12 +135,12 @@ fn d1_scripted_review_calls_diff_git_log_and_git_blame_with_bounds_and_safety() 
     fs::write(repo.join("data/bin.dat"), b"BIN\0\x01\x02").unwrap();
     let base = commit(&repo, &[], "add binary in base");
 
-    // Large file to exceed the default 16 KiB output bound in diff.
-    let big_body = (1..=350)
+    // Large file to exceed the default 50 KiB output bound in diff.
+    let big_body = (1..=700)
         .map(|i| format!("pub const ITEM_{i:03}: &str = \"{}\";", "a".repeat(55)))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(big_body.len() > 20_000);
+    assert!(big_body.len() > 60_000);
 
     let _ = commit(
         &repo,
@@ -168,6 +168,8 @@ fn d1_scripted_review_calls_diff_git_log_and_git_blame_with_bounds_and_safety() 
                     {"id": "c-diff-bin", "tool": "diff", "arguments": r#"{"path":"data/bin.dat"}"#},
                     {"id": "c-diff-link", "tool": "diff", "arguments": r#"{"path":"src/link.rs"}"#},
                     {"id": "c-diff-big", "tool": "diff", "arguments": r#"{"path":"src/big.rs"}"#},
+                    {"id": "c-diff-page1", "tool": "diff", "arguments": r#"{"path":"src/big.rs","offset":1,"limit":5}"#},
+                    {"id": "c-diff-page2", "tool": "diff", "arguments": r#"{"path":"src/big.rs","offset":6,"limit":5}"#},
                     {"id": "c-log", "tool": "git-log", "arguments": r#"{"path":"src/lib.rs","max_count":5}"#},
                     {"id": "c-blame", "tool": "git-blame", "arguments": r#"{"path":"src/lib.rs","start_line":1,"end_line":3}"#},
                     {"id": "c-blame-link", "tool": "git-blame", "arguments": r#"{"path":"src/link.rs"}"#}
@@ -215,10 +217,29 @@ fn d1_scripted_review_calls_diff_git_log_and_git_blame_with_bounds_and_safety() 
         "{link_text}"
     );
 
-    // Big diff is cut by the default 16 KiB kernel bound.
+    // Big diff paginates under the default 50 KiB bound without a kernel cut. The event text
+    // is cut to 4 KiB, so inspect the full bounded size through the event byte counts.
     let r_big = run.by_call("c-diff-big");
     assert_eq!(r_big["status"], "ok");
-    assert!(r_big["bytes_cut"].as_u64().unwrap() > 0, "{r_big}");
+    assert_eq!(r_big["bytes_cut"], 0, "{r_big}");
+    let big_bytes = r_big["bytes"].as_u64().unwrap();
+    assert!(
+        big_bytes > 40_000 && big_bytes <= 51_200,
+        "default bound page size: {r_big}"
+    );
+
+    let page1 = run.by_call("c-diff-page1");
+    assert_eq!(page1["status"], "ok");
+    let page1_text = page1["result"].as_str().unwrap();
+    assert!(page1_text.contains("+++ b/src/big.rs"), "{page1_text}");
+    assert!(page1_text.ends_with("next offset: 6]"), "{page1_text}");
+
+    let page2 = run.by_call("c-diff-page2");
+    assert_eq!(page2["status"], "ok");
+    let page2_text = page2["result"].as_str().unwrap();
+    assert!(page2_text.contains("@@ -0,0 +1,700 @@"), "{page2_text}");
+    assert!(page2_text.contains("+pub const ITEM_001:"), "{page2_text}");
+    assert!(page2_text.ends_with("next offset: 11]"), "{page2_text}");
 
     let r_log = run.by_call("c-log");
     assert_eq!(r_log["status"], "ok");
@@ -249,7 +270,7 @@ fn d1_scripted_review_calls_diff_git_log_and_git_blame_with_bounds_and_safety() 
         "{r_blame_link}"
     );
 
-    // Lowered 200-byte bound proves truncation note names `diff` and the bound.
+    // Lowered 200-byte bound keeps the page within the bound and states the next offset.
     let small_script = json!({
         "turns": [
             {"tool_calls": [{"id": "c-small", "tool": "diff", "arguments": r#"{"path":"src/big.rs"}"#}]},
@@ -266,14 +287,10 @@ fn d1_scripted_review_calls_diff_git_log_and_git_blame_with_bounds_and_safety() 
     );
     assert_eq!(lowered.code(), Some(0), "{}", lowered.stderr());
     let r_small = lowered.by_call("c-small");
-    let cut = r_small["bytes_cut"].as_u64().unwrap();
-    assert!(cut > 0, "{r_small}");
-    assert!(
-        r_small["result"].as_str().unwrap().contains(&format!(
-            "[output truncated for `diff` at the 200-byte bound; {cut} bytes omitted]"
-        )),
-        "{r_small}"
-    );
+    assert_eq!(r_small["bytes_cut"], 0, "{r_small}");
+    let small_text = r_small["result"].as_str().unwrap();
+    assert!(small_text.len() <= 200, "{}", small_text.len());
+    assert!(small_text.contains("next offset:"), "{small_text}");
 }
 
 #[test]
@@ -565,18 +582,22 @@ fn a_read_cut_that_redaction_shrinks_below_the_bound_still_says_it_is_incomplete
     let root = fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
     init(&repo);
-    // Two copies of a held secret and plain filler pass the 16 KiB bound plus the 4 KiB read
+    // Several copies of a held secret and plain filler pass the 50 KiB bound plus the 4 KiB read
     // headroom, so git stops at the cap inside the filler. Redaction then leaves less than the
     // bound, so the kernel cuts nothing. The redacted result also fits the 4 KiB cut of an
     // event text field, so the test sees its end.
     let key = format!("planted-{}", "Q".repeat(9_000));
     let base = commit(&repo, &[("a.txt", Some("old\n"))], "base");
-    for i in 0..4 {
+    for i in 0..2 {
         let subject = format!("filler {i} {}", "f".repeat(1_000));
         commit(&repo, &[("f.txt", Some(&subject))], &subject);
     }
+    for i in 0..4 {
+        let name = format!("key_{i}.txt");
+        commit(&repo, &[(&name, Some("key\n"))], &key);
+    }
     let filler = format!("{}\n", "f".repeat(79)).repeat(40);
-    let lines = format!("{key}\n{key}\n{filler}");
+    let lines = format!("{}{filler}", format!("{key}\n").repeat(7));
     commit(&repo, &[("a.txt", Some(&lines))], &key);
     let head = commit(&repo, &[("b.txt", Some("b\n"))], &key);
 
@@ -608,25 +629,29 @@ fn a_read_cut_that_redaction_shrinks_below_the_bound_still_says_it_is_incomplete
     );
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
 
-    for (call, notice) in [
-        (
-            "c-diff",
-            "[diff output truncated at the read cap; later changes are missing]",
-        ),
-        (
-            "c-log",
-            "[git-log output truncated at the read cap; older commits are missing]",
-        ),
-    ] {
-        let result = run.by_call(call);
-        assert_eq!(result["status"], "ok", "{result}");
-        let text = result["result"].as_str().unwrap();
-        assert!(!text.contains(&key), "{call}");
-        assert!(text.contains("[REDACTED]"), "{call}: {text}");
-        // The kernel cut nothing, so only the tool's notice tells the model the result is partial.
-        assert_eq!(result["bytes_cut"], 0, "{call}: {result}");
-        assert!(text.ends_with(notice), "{call}: {text}");
-    }
+    let diff_result = run.by_call("c-diff");
+    assert_eq!(diff_result["status"], "ok", "{diff_result}");
+    let diff_text = diff_result["result"].as_str().unwrap();
+    assert!(!diff_text.contains(&key), "{diff_text}");
+    assert!(diff_text.contains("[REDACTED]"), "{diff_text}");
+    // The kernel cut nothing, so only the tool's notice tells the model the result is partial.
+    assert_eq!(diff_result["bytes_cut"], 0, "{diff_result}");
+    assert!(
+        diff_text.contains("diff output truncated at the read cap"),
+        "{diff_text}"
+    );
+    assert!(diff_text.contains("next offset:"), "{diff_text}");
+
+    let log_result = run.by_call("c-log");
+    assert_eq!(log_result["status"], "ok", "{log_result}");
+    let log_text = log_result["result"].as_str().unwrap();
+    assert!(!log_text.contains(&key), "{log_text}");
+    assert!(log_text.contains("[REDACTED]"), "{log_text}");
+    assert_eq!(log_result["bytes_cut"], 0, "{log_result}");
+    assert!(
+        log_text.ends_with("[git-log output truncated at the read cap; older commits are missing]"),
+        "{log_text}"
+    );
 }
 
 #[test]
@@ -725,7 +750,7 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
     let big_key = format!("PLANTED-{}", "Q".repeat(7_000));
     let big_prefix = "PLANTED-Q";
     // Long filename-safe secret (171 bytes) so `zzz_{path_key}.txt` straddles `pr-context`'s real
-    // ~16 KiB stats cap cleanly.
+    // ~50 KiB stats cap cleanly.
     let path_key = format!("pathsecret-{}", "Z".repeat(160));
     let path_prefix = "pathsecret-ZZZ";
     // Multi-line secret to verify H4 (`git diff`) and M1a (`read`/`grep` line boundaries).
@@ -743,29 +768,41 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
         "base",
     );
 
-    // `git log` lists newest commits first. Put two 7,008-byte copies and ~2,500 bytes of filler
-    // ahead of a third 7,008-byte copy so the third copy straddles `git-log`'s 20,480-byte read
-    // cap (`16,384 + 4,096`). After redaction, the whole output is ~3 KiB, which fits inside the
+    // `git log` lists newest commits first. Put several 7,008-byte copies and ~2,500 bytes of
+    // filler ahead of another copy so one copy straddles `git-log`'s 55,296-byte read cap
+    // (`51,200 + 4,096`). After redaction, the whole output is ~1 KiB, which fits inside the
     // 4,096-byte event text limit so we can inspect the entire output including the cut tail.
-    commit(&repo, &[("log_1.txt", Some("1\n"))], &big_key);
+    commit(
+        &repo,
+        &[("log_1.txt", Some("1\n"))],
+        &format!("{big_key} {big_key} {big_key} {big_key}"),
+    );
     commit(
         &repo,
         &[("log_2.txt", Some("2\n"))],
         &format!("middle-{}", "m".repeat(2_500)),
     );
-    commit(&repo, &[("log_3.txt", Some("3\n"))], &big_key);
-    commit(&repo, &[("log_4.txt", Some("4\n"))], &big_key);
+    commit(
+        &repo,
+        &[("log_3.txt", Some("3\n"))],
+        &format!("{big_key} {big_key}"),
+    );
+    commit(
+        &repo,
+        &[("log_4.txt", Some("4\n"))],
+        &format!("{big_key} {big_key}"),
+    );
 
-    // `diff_target.txt`: two 7,008-byte copies plus ~2,500 bytes of filler followed by a third
-    // 7,008-byte copy so the third copy straddles `diff`'s 20,480-byte read cap; redaction
-    // shrinks the output to ~3 KiB so the full output including the cut tail is visible in events.
+    // `diff_target.txt`: eight 7,008-byte copies plus ~2,500 bytes of filler so a copy straddles
+    // `diff`'s 55,296-byte read cap; redaction shrinks the output to ~3 KiB so the full output
+    // including the cut tail is visible in events.
     let diff_pad = format!("{}\n", "d".repeat(99)).repeat(25); // 2,500 bytes
-    let diff_body = format!("{big_key}\n{big_key}\n{diff_pad}{big_key}\n");
+    let diff_body = format!("{}{diff_pad}{big_key}\n", format!("{big_key}\n").repeat(7));
 
-    // `blame_target.txt`: 19 lines of `big_key` (~7,058 porcelain bytes per line) so line 19
-    // genuinely straddles `git-blame`'s real porcelain cap (`8 * 16_384 = 131_072` bytes), while
-    // post-redaction formatted output (~855 bytes) fits cleanly inside tool and event bounds.
-    let blame_body = format!("{big_key}\n").repeat(19);
+    // `blame_target.txt`: 60 lines of `big_key` (~7,058 porcelain bytes per line) so a line
+    // straddles `git-blame`'s real porcelain cap (`8 * 51_200 = 409_600` bytes), while
+    // post-redaction formatted output (~1 KiB) fits cleanly inside tool and event bounds.
+    let blame_body = format!("{big_key}\n").repeat(60);
 
     // `read_target.txt`: multiline secret on lines 1-2, `REAL_LINE_3` on line 3, `big_key` on line 4.
     let read_body = format!("{multiline_key}\nREAL_LINE_3\n{big_key}\n");
@@ -775,10 +812,10 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
     let literal_json = format!(r#"{{"key":"{big_key}"}}"#);
     let parts_json = format!(r#"{{"a":"PLANTED-","b":"{}"}}"#, "Q".repeat(7_000));
 
-    // Calibrate filler filenames for `pr-context` (`stats_cap` ≈ `16_384 - header_bytes`, ~15,960
-    // bytes) so `zzz_{path_key}.txt` genuinely straddles the real `diff --numstat` cap.
+    // Calibrate filler filenames for `pr-context` (`stats_cap` ≈ `51_200 - header_bytes`) so
+    // `zzz_{path_key}.txt` genuinely straddles the real `diff --numstat` cap.
     let mut pr_files: Vec<(String, String)> = Vec::new();
-    for i in 0..197 {
+    for i in 0..632 {
         pr_files.push((
             format!("dir_{i:03}_{}/file.txt", "p".repeat(58)),
             format!("v{i}\n"),
@@ -800,7 +837,7 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
     let head = commit(&repo, &head_entries, "head with planted secrets");
 
     // M3 calibration assertions: verify from raw git outputs that secrets actually straddle the
-    // real kernel read caps of `diff` (20,480), `git-log` (20,480), and `git-blame` (131,072).
+    // real kernel read caps of `diff` (55,296), `git-log` (55,296), and `git-blame` (409,600).
     let assert_straddles = |reader: &str, raw: &str, needle: &str, cap: usize| {
         let mut from = 0;
         let mut crossed = false;
@@ -824,19 +861,19 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
         &repo,
         &["diff", "-p", "-U3", &base, &head, "--", "diff_target.txt"],
     );
-    assert_straddles("diff", &raw_diff, &big_key, 16_384 + 4_096);
+    assert_straddles("diff", &raw_diff, &big_key, 51_200 + 4_096);
 
     let raw_log = git(
         &repo,
         &["log", "-n", "10", "--format=%H %aI %an | %s", &head],
     );
-    assert_straddles("git-log", &raw_log, &big_key, 16_384 + 4_096);
+    assert_straddles("git-log", &raw_log, &big_key, 51_200 + 4_096);
 
     let raw_blame = git(
         &repo,
         &["blame", "--porcelain", &head, "--", "blame_target.txt"],
     );
-    assert_straddles("git-blame", &raw_blame, &big_key, 16_384 * 8);
+    assert_straddles("git-blame", &raw_blame, &big_key, 51_200 * 8);
 
     let raw_numstat = git(&repo, &["diff", "--numstat", &base, &head]);
 
@@ -902,7 +939,7 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
         .map(|l| l.len() + 1)
         .sum::<usize>()
         .saturating_add(64);
-    let actual_stats_cap = 16_384usize.saturating_sub(header_bytes).max(256);
+    let actual_stats_cap = 51_200usize.saturating_sub(header_bytes).max(256);
     assert_straddles("pr-context", &raw_numstat, &path_key, actual_stats_cap);
     assert!(
         packed_prompt.contains("[diff_stats truncated at kernel cap]"),

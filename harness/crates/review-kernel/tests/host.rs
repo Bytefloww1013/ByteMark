@@ -1359,6 +1359,75 @@ fn tool_output_bound_enforces_min_of_effective_and_tool_ask_and_records_bytes_cu
 }
 
 #[test]
+fn accumulated_tool_output_budget_refuses_further_calls_and_emits_events() {
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![ToolCall::new("c1", "echo", "{}")]),
+            Response::new("").with_tool_calls(vec![ToolCall::new("c2", "echo", "{}")]),
+            Response::new("").with_tool_calls(vec![ToolCall::new("c3", "echo", "{}")]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&seen_outcomes),
+    };
+    let registry = vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(EchoTool {
+                manifest: Manifest::new("echo", API_VERSION, []),
+                payload: "a".repeat(200_000),
+                ask_max_bytes: None,
+                fail_with_plugin_error: false,
+                seen_bound: Arc::new(Mutex::new(None)),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(EventCollector {
+                manifest: Manifest::new("collector", API_VERSION, []),
+                events: Arc::clone(&events),
+            })),
+        ),
+    ];
+    let host = Host::load(registry)
+        .unwrap()
+        .with_output_bounds(BTreeMap::from([("echo".into(), 200_000)]));
+    host.review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+    let seen = seen_outcomes.lock().unwrap();
+    assert_eq!(seen[1][0].status, ToolStatus::Ok);
+    assert_eq!(seen[1][0].output.len(), 200_000);
+    assert_eq!(seen[2][0].status, ToolStatus::Ok);
+    assert_eq!(seen[3][0].status, ToolStatus::Refused);
+    assert!(
+        seen[3][0].output.contains("tool output budget exceeded"),
+        "{}",
+        seen[3][0].output
+    );
+    let events = events.lock().unwrap();
+    let called = events
+        .iter()
+        .any(|event| matches!(&event.event, Event::ToolCalled { call, .. } if call == "c3"));
+    let refused = events.iter().find_map(|event| match &event.event {
+        Event::ToolResult {
+            call,
+            status,
+            refused_by,
+            ..
+        } if call == "c3" => Some((*status, refused_by.clone())),
+        _ => None,
+    });
+    assert!(called, "the refused call still emits tool_called");
+    assert_eq!(
+        refused,
+        Some((ToolStatus::Refused, Some("budget".to_string())))
+    );
+}
+
+#[test]
 fn tool_plugin_error_maps_to_tool_error_without_stopping_review() {
     let (outcomes, _) = run_tool_case(
         EchoTool {
@@ -1376,10 +1445,90 @@ fn tool_plugin_error_maps_to_tool_error_without_stopping_review() {
 }
 
 #[test]
+fn configured_max_turns_limits_the_pass_and_warns_on_the_penultimate_turn() {
+    struct CaptureProvider {
+        manifest: Manifest,
+        requests: Arc<Mutex<Vec<Request>>>,
+        responses: Mutex<VecDeque<Response>>,
+    }
+    impl Plugin for CaptureProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for CaptureProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            request: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.requests.lock().unwrap().push(request.clone());
+            let response = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted response");
+            Box::pin(async move { Ok(response) })
+        }
+    }
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let provider = CaptureProvider {
+        manifest: Manifest::new("capture-provider", API_VERSION, []),
+        requests: Arc::clone(&requests),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("step 1").with_tool_calls(vec![ToolCall::new("c1", "missing", "{}")]),
+            Response::new("step 2").with_tool_calls(vec![ToolCall::new("c2", "missing", "{}")]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+    };
+    let host = Host::load(vec![Registered::new(
+        Form::BuiltIn,
+        PluginSlot::Provider(Box::new(provider)),
+    )])
+    .unwrap()
+    .with_max_turns(3);
+    host.review(
+        "capture-provider",
+        &Request::new("Review this PR."),
+        Path::new("unused"),
+    )
+    .unwrap();
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    for request in seen.iter() {
+        assert_eq!(request.prompt, "Review this PR.");
+        assert!(
+            !request.prompt.contains("[review turn limit:"),
+            "{}",
+            request.prompt
+        );
+    }
+    assert!(seen[0].notice.is_none(), "{:?}", seen[0].notice);
+    assert!(
+        seen[1]
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("[review turn limit:")),
+        "{:?}",
+        seen[1].notice
+    );
+    assert!(
+        seen[2]
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("[review turn limit:")),
+        "{:?}",
+        seen[2].notice
+    );
+}
+
+#[test]
 fn unavailable_tool_errors_obey_kernel_output_bounds() {
     let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let huge_name = "q".repeat(20_000);
+    let huge_name = "q".repeat(60_000);
     let provider = TurnProvider {
         manifest: Manifest::new("turn-provider", API_VERSION, []),
         responses: Mutex::new(VecDeque::from([
@@ -1410,7 +1559,7 @@ fn unavailable_tool_errors_obey_kernel_output_bounds() {
     let outcomes = &seen_outcomes.lock().unwrap()[1];
     assert_eq!(outcomes.len(), 2);
 
-    // 20,000-byte unknown tool name is cut at DEFAULT_OUTPUT_BOUND and omits the untrusted name
+    // 60,000-byte unknown tool name is cut at DEFAULT_OUTPUT_BOUND and omits the untrusted name
     // from the truncation note.
     let unknown = &outcomes[0];
     assert_eq!(unknown.call, "c-unknown");

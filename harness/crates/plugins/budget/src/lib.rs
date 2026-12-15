@@ -1,4 +1,4 @@
-//! The `budget` Guard. Enforces the turn limit (default 16), the run-time budget
+//! The `budget` Guard. Enforces the turn limit (default 30), the run-time budget
 //! (`settings.budget.run-time`), and an optional token limit. Performs no I/O and declares no
 //! effects.
 
@@ -9,12 +9,12 @@ use plugin_api::{API_VERSION, Guard, Manifest, PlannedCall, Plugin, RunCounters,
 pub const ID: &str = "budget";
 
 /// Default maximum provider turns per model pass.
-pub const DEFAULT_MAX_TURNS: u32 = 16;
+pub const DEFAULT_MAX_TURNS: u32 = 30;
 
 /// The required `budget` Guard.
 pub struct BudgetGuard {
     manifest: Manifest,
-    max_turns: u32,
+    max_turns: Option<u32>,
     run_time_limit: Option<Duration>,
     token_limit: Option<u64>,
 }
@@ -23,14 +23,14 @@ impl BudgetGuard {
     pub fn new() -> Self {
         BudgetGuard {
             manifest: Manifest::new(ID, API_VERSION, []),
-            max_turns: DEFAULT_MAX_TURNS,
+            max_turns: None,
             run_time_limit: None,
             token_limit: None,
         }
     }
 
     pub fn with_max_turns(mut self, max_turns: u32) -> Self {
-        self.max_turns = max_turns;
+        self.max_turns = Some(max_turns);
         self
     }
 
@@ -45,7 +45,7 @@ impl BudgetGuard {
     }
 
     pub fn max_turns(&self) -> u32 {
-        self.max_turns
+        self.max_turns.unwrap_or(DEFAULT_MAX_TURNS)
     }
 }
 
@@ -72,20 +72,21 @@ impl Guard for BudgetGuard {
             ));
         }
 
+        let max_turns = self
+            .max_turns
+            .or(counters.max_turns)
+            .unwrap_or(DEFAULT_MAX_TURNS);
         match call {
-            PlannedCall::Turn { turn, .. }
-                if *turn > self.max_turns || counters.turns >= self.max_turns =>
-            {
+            PlannedCall::Turn { turn, .. } if *turn > max_turns || counters.turns >= max_turns => {
                 let attempted = (*turn).max(counters.turns.saturating_add(1));
                 return Verdict::refuse(format!(
-                    "turn budget exceeded: turn {attempted} exceeds the {} turn limit",
-                    self.max_turns
+                    "turn budget exceeded: turn {attempted} exceeds the {max_turns} turn limit"
                 ));
             }
-            PlannedCall::ToolCall { tool, .. } if counters.turns >= self.max_turns => {
+            PlannedCall::ToolCall { tool, .. } if counters.turns >= max_turns => {
                 return Verdict::refuse(format!(
-                    "turn budget exceeded: tool call `{tool}` blocked after {} of {} turns",
-                    counters.turns, self.max_turns
+                    "turn budget exceeded: tool call `{tool}` blocked after {} of {max_turns} turns",
+                    counters.turns
                 ));
             }
             _ => {}
@@ -142,12 +143,13 @@ mod tests {
     #[test]
     fn refuses_turn_past_turn_budget_and_names_the_limit() {
         let guard = BudgetGuard::new();
-        let c = counters(16, 100, 60_000);
-        let verdict = guard.gate(&PlannedCall::turn(17, None, false), &c);
+        assert_eq!(guard.max_turns(), DEFAULT_MAX_TURNS);
+        let c = counters(DEFAULT_MAX_TURNS, 100, 60_000);
+        let verdict = guard.gate(&PlannedCall::turn(DEFAULT_MAX_TURNS + 1, None, false), &c);
         match verdict {
             Verdict::Refuse { reason } => {
                 assert!(reason.contains("turn budget"), "{reason}");
-                assert!(reason.contains("16"), "{reason}");
+                assert!(reason.contains(&DEFAULT_MAX_TURNS.to_string()), "{reason}");
             }
             other => panic!("expected refusal, got {other:?}"),
         }
@@ -157,6 +159,36 @@ mod tests {
                 assert!(reason.contains("turn budget"), "{reason}");
                 assert!(reason.contains("read"), "{reason}");
             }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uses_the_configured_turn_limit_from_counters_or_its_builder() {
+        let guard = BudgetGuard::new();
+        let configured = counters(3, 100, 60_000).with_max_turns(Some(4));
+        assert_eq!(
+            guard.gate(&PlannedCall::turn(4, None, false), &configured),
+            Verdict::allow()
+        );
+        let refused = guard.gate(
+            &PlannedCall::turn(5, None, false),
+            &counters(4, 100, 60_000).with_max_turns(Some(4)),
+        );
+        match refused {
+            Verdict::Refuse { reason } => {
+                assert!(reason.contains("4 turn limit"), "{reason}");
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+
+        let explicit = BudgetGuard::new().with_max_turns(3);
+        let refused = explicit.gate(
+            &PlannedCall::turn(4, None, false),
+            &counters(3, 100, 60_000),
+        );
+        match refused {
+            Verdict::Refuse { reason } => assert!(reason.contains("3 turn limit"), "{reason}"),
             other => panic!("expected refusal, got {other:?}"),
         }
     }

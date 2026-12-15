@@ -102,6 +102,8 @@ pub struct Config {
     /// The declarative plugins to load, or `None` when no layer sets `plugins.load`.
     pub load: Option<Sourced<Vec<LoadEntry>>>,
     pub run_time: Sourced<Duration>,
+    /// The maximum number of provider turns in one model pass.
+    pub max_turns: Sourced<u32>,
     pub shell: ShellSettings,
     pub output_bounds: BTreeMap<PluginId, Sourced<u64>>,
     pub chains: BTreeMap<Tier, Sourced<Vec<ModelId>>>,
@@ -140,6 +142,7 @@ impl Config {
             filter_order: None,
             load: None,
             run_time: Sourced::default(Duration::from_secs(30 * 60)),
+            max_turns: Sourced::default(review_core::MAX_TURNS),
             shell: ShellSettings {
                 command_timeout: Sourced::default(DEFAULT_SHELL_COMMAND_TIMEOUT),
                 max_command_timeout: Sourced::default(DEFAULT_SHELL_MAX_COMMAND_TIMEOUT),
@@ -558,12 +561,29 @@ fn apply(
         output_bounds,
     }) = file.settings
     {
-        if let Some(BudgetFile { run_time }) = budget {
+        if let Some(BudgetFile {
+            run_time,
+            max_turns,
+        }) = budget
+        {
             set_limit(
                 &mut config.run_time,
                 run_time,
                 source,
                 "settings.budget.run-time",
+            )?;
+            if max_turns == Some(0) {
+                return Err(ConfigError::at(
+                    source,
+                    "settings.budget.max-turns",
+                    "the turn limit must be greater than 0",
+                ));
+            }
+            set_limit(
+                &mut config.max_turns,
+                max_turns,
+                source,
+                "settings.budget.max-turns",
             )?;
         }
         if let Some(ShellFile {

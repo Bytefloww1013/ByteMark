@@ -276,6 +276,37 @@ fn is_cacheable_block(block: &Map<String, Value>) -> bool {
     true
 }
 
+fn append_trailing_notice(messages: &mut Vec<AnthropicMessage>, notice: &str) {
+    let Some(index) = messages.iter().rposition(|message| message.role == "user") else {
+        messages.push(AnthropicMessage {
+            role: "user",
+            content: Value::String(notice.to_string()),
+        });
+        return;
+    };
+    if index == 0 {
+        // Keep the initial prompt message unchanged so its cached prefix stays valid.
+        messages.push(AnthropicMessage {
+            role: "user",
+            content: serde_json::json!([{ "type": "text", "text": notice }]),
+        });
+        return;
+    }
+    let block = serde_json::json!({ "type": "text", "text": notice });
+    let content = std::mem::replace(&mut messages[index].content, Value::Null);
+    messages[index].content = match content {
+        Value::Array(mut blocks) => {
+            blocks.push(block);
+            Value::Array(blocks)
+        }
+        Value::String(text) => serde_json::json!([
+            { "type": "text", "text": text },
+            block,
+        ]),
+        other => Value::Array(vec![other, block]),
+    };
+}
+
 fn attach_last_user_cache_control(messages: &mut [AnthropicMessage]) {
     let Some(last_user) = messages.iter_mut().rev().find(|m| m.role == "user") else {
         return;
@@ -333,6 +364,21 @@ fn parse_tool_schema(raw: &str) -> Value {
     }
 }
 
+fn thinking_blocks(raw_blocks: &[String]) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    for raw_block in raw_blocks {
+        if let Ok(obj @ Value::Object(_)) = serde_json::from_str::<Value>(raw_block)
+            && matches!(
+                obj.get("type").and_then(Value::as_str),
+                Some("thinking" | "redacted_thinking")
+            )
+        {
+            blocks.push(obj);
+        }
+    }
+    blocks
+}
+
 fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
     let (wire_model, effort) = split_model_and_effort(&row.model);
     let (thinking, output_config) = match effort.and_then(adaptive_effort) {
@@ -357,17 +403,7 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
     }];
 
     for turn in &req.history {
-        let mut assistant_blocks = Vec::new();
-        for raw_block in &turn.provider_blocks {
-            if let Ok(obj @ Value::Object(_)) = serde_json::from_str::<Value>(raw_block)
-                && matches!(
-                    obj.get("type").and_then(Value::as_str),
-                    Some("thinking" | "redacted_thinking")
-                )
-            {
-                assistant_blocks.push(obj);
-            }
-        }
+        let mut assistant_blocks = thinking_blocks(&turn.provider_blocks);
         if !turn.assistant_text.is_empty() {
             assistant_blocks.push(serde_json::json!({
                 "type": "text",
@@ -429,10 +465,22 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
 
     if let Some(repair) = &req.repair {
         if !repair.failed_answer.is_empty() {
-            messages.push(AnthropicMessage {
-                role: "assistant",
-                content: Value::String(repair.failed_answer.clone()),
-            });
+            let mut assistant_blocks = thinking_blocks(&repair.provider_blocks);
+            if assistant_blocks.is_empty() {
+                messages.push(AnthropicMessage {
+                    role: "assistant",
+                    content: Value::String(repair.failed_answer.clone()),
+                });
+            } else {
+                assistant_blocks.push(serde_json::json!({
+                    "type": "text",
+                    "text": repair.failed_answer,
+                }));
+                messages.push(AnthropicMessage {
+                    role: "assistant",
+                    content: Value::Array(assistant_blocks),
+                });
+            }
         }
         messages.push(AnthropicMessage {
             role: "user",
@@ -443,7 +491,12 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
         });
     }
 
+    // Mark the cache breakpoint before the notice, so the next turn can reuse this prefix.
     attach_last_user_cache_control(&mut messages);
+
+    if let Some(notice) = req.notice.as_deref().filter(|notice| !notice.is_empty()) {
+        append_trailing_notice(&mut messages, notice);
+    }
 
     let mut tools: Vec<AnthropicTool> = req
         .tools
@@ -820,6 +873,7 @@ fn bound_message(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plugin_api::RepairFeedback;
 
     #[test]
     fn manifest_declares_id_api_version_zero_effects_and_wire_format() {
@@ -1113,6 +1167,78 @@ mod tests {
         assert_eq!(
             body3["messages"][4]["content"][1]["cache_control"],
             serde_json::json!({ "type": "ephemeral" })
+        );
+    }
+
+    #[test]
+    fn repair_replays_thinking_and_redacted_thinking_blocks_before_the_failed_answer() {
+        let row = CatalogRow::new(
+            "anthropic/claude-sonnet-5-5#high",
+            WireFormat::AnthropicMessages,
+            "https://api.anthropic.com",
+        );
+        let req = Request::new("Review this PR.").with_repair(
+            RepairFeedback::new("## Summary\nMissing block.", "missing result block")
+                .with_provider_blocks(vec![
+                    r#"{"type":"thinking","thinking":"Check the lock order.","signature":"sig_exact","extra":"keep"}"#.to_string(),
+                    r#"{"type":"redacted_thinking","data":"opaque_payload"}"#.to_string(),
+                    "not-json".to_string(),
+                    r#"{"type":"reasoning","id":"rs_1"}"#.to_string(),
+                ]),
+        );
+        let body = serde_json::to_value(build_request_body(&row, &req)).unwrap();
+        assert_eq!(body["thinking"], serde_json::json!({ "type": "adaptive" }));
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({ "effort": "high" })
+        );
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "{body}");
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["role"], "assistant");
+        let blocks = messages[1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3, "{body}");
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["thinking"], "Check the lock order.");
+        assert_eq!(blocks[0]["signature"], "sig_exact");
+        assert_eq!(blocks[0]["extra"], "keep");
+        assert_eq!(blocks[1]["type"], "redacted_thinking");
+        assert_eq!(blocks[1]["data"], "opaque_payload");
+        assert_eq!(blocks[2]["type"], "text");
+        assert_eq!(blocks[2]["text"], "## Summary\nMissing block.");
+        assert_eq!(messages[2]["role"], "user");
+        assert!(
+            messages[2]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("missing result block")
+        );
+    }
+
+    #[test]
+    fn repair_with_no_failed_answer_never_sends_a_thinking_only_assistant_message() {
+        let row = CatalogRow::new(
+            "anthropic/claude-sonnet-5-5#high",
+            WireFormat::AnthropicMessages,
+            "https://api.anthropic.com",
+        );
+        let req = Request::new("Review this PR.").with_repair(
+            RepairFeedback::new("", "missing result block").with_provider_blocks(vec![
+                r#"{"type":"thinking","thinking":"Only thinking.","signature":"sig_1"}"#
+                    .to_string(),
+                r#"{"type":"redacted_thinking","data":"opaque"}"#.to_string(),
+            ]),
+        );
+        let body = serde_json::to_value(build_request_body(&row, &req)).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2, "{body}");
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["role"], "user");
+        assert!(
+            messages[1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("missing result block")
         );
     }
 

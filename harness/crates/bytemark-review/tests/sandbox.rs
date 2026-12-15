@@ -550,7 +550,7 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
                     {
                         "id": "c-bound",
                         "tool": "shell",
-                        "arguments": r#"{"command":"python3 -c 'print(\"x\" * 25000)'"}"#
+                        "arguments": r#"{"command":"python3 -c 'print(\"x\" * 60000)'"}"#
                     },
                     {
                         "id": "c-timeout",
@@ -739,7 +739,7 @@ fn ff_0003_10_sandbox_isolates_secrets_paths_checkout_and_network() {
     // small enough for the notice to fit in the event text.
     let r_bound = by_call("c-bound");
     assert_eq!(r_bound["status"], "ok", "{r_bound}");
-    assert_output_bound(r_bound, "shell", 16_384);
+    assert_output_bound(r_bound, "shell", 51_200);
 
     let small_yaml = format!("{operator_yaml}settings:\n  output-bounds:\n    shell: 2048\n");
     let small_script = json!({
@@ -912,14 +912,14 @@ fn output_bound_shows_in_event_counts_past_the_event_text_limit() {
     let root = fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
     init(&repo);
-    let big = "x".repeat(25_000);
+    let big = "x".repeat(60_000);
     let sha = commit(&repo, &[("big.txt", Some(big.as_str()))], "big");
     let script = json!({"turns": [
         {"tool_calls": [{"id": "c-read", "tool": "read", "arguments": r#"{"path":"big.txt"}"#}]},
         {"text": FINAL_ANSWER}
     ]});
     for (dir, operator, bound) in [
-        ("default", None, 16_384),
+        ("default", None, 51_200),
         (
             "small",
             Some("version: 1\nsettings:\n  output-bounds:\n    read: 2048\n"),

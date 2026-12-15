@@ -28,6 +28,7 @@ plugins:
 settings:
   budget:
     run-time: 30m
+    max-turns: 25
   output-bounds:
     grep: 16384
     read: 8192
@@ -52,5 +53,5 @@ providers:
 grants:
   env-allowlist: [RUST_LOG]
   output-bounds:
-    grep: 32768
+    grep: 65536
 repo-config-source: base

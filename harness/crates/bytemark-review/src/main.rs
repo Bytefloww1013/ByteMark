@@ -1854,7 +1854,8 @@ fn run(
         .with_output_bounds(effective_bounds)
         .with_filter_rules(filter_rules)
         .with_retry_limits(config.retry_limits())
-        .with_run_time(config.run_time.value.as_std());
+        .with_run_time(config.run_time.value.as_std())
+        .with_max_turns(config.max_turns.value);
     if let Some(deadline) = run_deadline {
         host = host.with_run_deadline(deadline);
     }

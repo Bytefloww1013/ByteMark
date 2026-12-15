@@ -519,6 +519,7 @@ pub struct Host {
     shell_denial: Option<ShellDenial>,
     retry_limits: RetryLimits,
     run_time_limit: Duration,
+    max_turns: u32,
     run_deadline: Option<Instant>,
     token_limit: Option<u64>,
     last_attempts: Mutex<Vec<AttemptRecord>>,
@@ -628,6 +629,7 @@ impl Host {
             shell_denial: None,
             retry_limits: RetryLimits::default(),
             run_time_limit: DEFAULT_RUN_TIME,
+            max_turns: review_core::MAX_TURNS,
             run_deadline: None,
             token_limit: None,
             last_attempts: Mutex::new(Vec::new()),
@@ -696,6 +698,13 @@ impl Host {
     /// Sets the wall-clock time budget (`settings.budget.run-time`) for subsequent runs.
     pub fn with_run_time(mut self, limit: Duration) -> Self {
         self.run_time_limit = limit;
+        self
+    }
+
+    /// Sets the maximum number of provider turns per model pass
+    /// (`settings.budget.max-turns`) for subsequent runs.
+    pub fn with_max_turns(mut self, max_turns: u32) -> Self {
+        self.max_turns = max_turns;
         self
     }
 
@@ -1403,6 +1412,7 @@ impl Host {
             run_start,
             deadline,
             run_time_limit: self.run_time_limit,
+            max_turns: self.max_turns,
             token_limit,
             turns_completed: 0,
             resends_in_run: 0,
@@ -1632,6 +1642,7 @@ impl Host {
                 run_start,
                 deadline,
                 run_time_limit: self.run_time_limit,
+                max_turns: self.max_turns,
                 token_limit,
                 turns_completed: 0,
                 resends_in_run: *resends_in_run,
@@ -2026,6 +2037,7 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) run_start: Instant,
     pub(crate) deadline: Option<Instant>,
     pub(crate) run_time_limit: Duration,
+    pub(crate) max_turns: u32,
     pub(crate) token_limit: Option<u64>,
     pub(crate) turns_completed: u32,
     pub(crate) resends_in_run: u32,
@@ -2131,6 +2143,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         let counters = RunCounters::new(self.turns_completed, elapsed, self.run_time_limit)
             .with_tokens(totals.input_tokens, totals.output_tokens)
             .with_token_limit(self.token_limit)
+            .with_max_turns(Some(self.max_turns))
             .with_resends(self.resends_in_run);
 
         if self.guards.is_empty() {
@@ -2145,13 +2158,13 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 ));
             }
             if let PlannedCall::Turn { turn, .. } = call
-                && *turn > review_core::MAX_TURNS
+                && *turn > self.max_turns
             {
                 return Err((
                     "budget".to_string(),
                     format!(
                         "turn budget exceeded: turn {turn} exceeds the {} turn limit",
-                        review_core::MAX_TURNS
+                        self.max_turns
                     ),
                 ));
             }
@@ -2313,6 +2326,26 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         );
     }
 
+    fn refuse_tool_call(&mut self, call: &ToolCall, reason: &str) -> ToolOutcome {
+        let active = self.bus.emit(|full| {
+            Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
+        });
+        let started = active.then(Instant::now);
+        let outcome = ToolOutcome::new(&call.id, ToolStatus::Refused, reason);
+        self.bus.emit(|full| {
+            Event::tool_result(
+                &call.id,
+                outcome.status,
+                elapsed_ms(started),
+                outcome.output.len() as u64,
+                0,
+                Some("budget".to_string()),
+                full.then(|| outcome.output.clone()),
+            )
+        });
+        outcome
+    }
+
     fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
         if let Some(reason) = &self.budget_exceeded {
             return ToolOutcome::new(&call.id, ToolStatus::Refused, reason.clone());
@@ -2433,6 +2466,10 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             None,
             Some(trusted_tool_name),
         )
+    }
+
+    fn max_turns(&self) -> Option<u32> {
+        Some(self.max_turns)
     }
 
     fn check_final(&mut self, text: &str) -> FinalCheck {
