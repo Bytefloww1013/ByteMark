@@ -522,11 +522,10 @@ pub async fn run(
                 .iter()
                 .map(|call| turns.call_tool(call))
                 .collect();
-            history.push(PriorTurn::new(
-                response.text,
-                response.tool_calls,
-                outcomes.clone(),
-            ));
+            history.push(
+                PriorTurn::new(response.text, response.tool_calls, outcomes.clone())
+                    .with_provider_blocks(response.provider_blocks),
+            );
             is_repair = false;
             next = request
                 .clone()
@@ -1690,5 +1689,96 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn forwards_provider_blocks_from_response_into_prior_turn_history() {
+        struct RecordingProvider {
+            manifest: Manifest,
+            answers: Mutex<VecDeque<Result<Response, SendError>>>,
+            requests: Mutex<Vec<Request>>,
+        }
+        impl Plugin for RecordingProvider {
+            fn manifest(&self) -> &Manifest {
+                &self.manifest
+            }
+        }
+        impl Provider for RecordingProvider {
+            fn send<'a>(
+                &'a self,
+                _ctx: &'a ProviderCtx,
+                req: &'a Request,
+            ) -> BoxFuture<'a, Result<Response, SendError>> {
+                self.requests.lock().unwrap().push(req.clone());
+                let next = self.answers.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { next })
+            }
+        }
+
+        struct SimpleTurns;
+        impl Turns for SimpleTurns {
+            fn remaining_budget(&self) -> Duration {
+                budget()
+            }
+            fn sleep(&mut self, _wait: Duration) {}
+            fn next_jitter(&mut self) -> f64 {
+                0.0
+            }
+            fn gate(&mut self, _call: &PlannedCall) -> Result<(), (String, String)> {
+                Ok(())
+            }
+            fn is_quota_code(&self, _failure: &SendError) -> bool {
+                false
+            }
+            fn request_sent(&mut self, _turn: u32, _attempt: u32, _request: &Request) {}
+            fn response_received(
+                &mut self,
+                _attempt: u32,
+                _moved_to_next: bool,
+                _result: &Result<Response, SendError>,
+            ) {
+            }
+            fn on_failure(&mut self, _attempt: u32, _error: &SendError, _decision: &Decision) {}
+            fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
+                ToolOutcome::new(&call.id, ToolStatus::Ok, "fn main() {}")
+            }
+            fn check_final(&mut self, _text: &str) -> FinalCheck {
+                FinalCheck::Accepted
+            }
+        }
+
+        let blocks = vec![
+            r#"{"type":"thinking","thinking":"Inspecting file","signature":"sig_abc"}"#.to_string(),
+            r#"{"type":"redacted_thinking","data":"opaque_xyz"}"#.to_string(),
+        ];
+        let provider = RecordingProvider {
+            manifest: Manifest::new("recording", API_VERSION, []),
+            answers: Mutex::new(VecDeque::from([
+                Ok(Response::new("Reading file.")
+                    .with_tool_calls(vec![ToolCall::new("c1", "read", r#"{"path":"lib.rs"}"#)])
+                    .with_provider_blocks(blocks.clone())),
+                Ok(Response::new("final answer")),
+            ])),
+            requests: Mutex::new(Vec::new()),
+        };
+        let mut turns = SimpleTurns;
+        let outcome = ready(run(
+            &provider,
+            &ProviderCtx::new(),
+            &Request::new("review"),
+            &RetryLimits::default(),
+            false,
+            0,
+            &mut turns,
+        ));
+        assert!(
+            matches!(outcome, PassOutcome::Accepted { ref text, .. } if text == "final answer"),
+            "{outcome:?}"
+        );
+        let sent = provider.requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].history.is_empty());
+        assert_eq!(sent[1].history.len(), 1);
+        assert_eq!(sent[1].history[0].provider_blocks, blocks);
     }
 }
