@@ -1,0 +1,812 @@
+"""Unit tests for `harness/scripts/release_harness.py`."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "harness" / "scripts" / "release_harness.py"
+CRATE_CARGO = ROOT / "harness" / "crates" / "bytemark-review" / "Cargo.toml"
+WORKSPACE_CARGO = ROOT / "harness" / "Cargo.toml"
+
+X64_SHA = "a" * 64
+ARM64_SHA = "b" * 64
+SCHEMA_SHA = "c" * 64
+
+
+def _load_release_module():
+    spec = importlib.util.spec_from_file_location("release_harness_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+RELEASE_MOD = _load_release_module()
+
+
+def run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class PluginManifestTests(unittest.TestCase):
+    def test_loads_real_bytemark_review_manifest(self) -> None:
+        manifest = RELEASE_MOD.load_plugin_manifest(CRATE_CARGO)
+        self.assertIn("telemetry-log", manifest.default_plugins)
+        self.assertIn("grep", manifest.default_plugins)
+        self.assertIn("read", manifest.default_plugins)
+        self.assertIn("shell", manifest.default_plugins)
+        for forbidden in RELEASE_MOD.FORBIDDEN_PLUGINS:
+            self.assertNotIn(forbidden, manifest.default_plugins)
+            self.assertNotIn(forbidden, manifest.feature_deps)
+
+    def test_rejects_manifest_with_test_provider_or_test_support_in_default(self) -> None:
+        bad_manifests = [
+            '[features]\ndefault = ["grep", "test-provider"]\ngrep = ["dep:plugin-grep"]\ntest-provider = ["dep:plugin-fake-provider"]\n',
+            '[features]\ndefault = ["grep"]\ngrep = ["dep:plugin-grep", "review-kernel/test-support"]\n',
+            '[features]\ndefault = ["grep"]\ngrep = ["dep:plugin-fake-provider"]\n',
+            '[features]\ndefault = []\n',
+            '[features]\ndefault = ["grep", "grep"]\ngrep = ["dep:plugin-grep"]\n',
+            '[features]\ngrep = ["dep:plugin-grep"]\n',
+        ]
+        for idx, body in enumerate(bad_manifests):
+            with self.subTest(case=idx), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "Cargo.toml"
+                path.write_text(body, encoding="utf-8")
+                with self.assertRaises(RELEASE_MOD.ToolError):
+                    RELEASE_MOD.load_plugin_manifest(path)
+
+    def test_list_plugins_cli(self) -> None:
+        proc = run_cli("--list-plugins", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertIn("telemetry-log", data["selectable_plugins"])
+        self.assertIn("grep", data["selectable_plugins"])
+        self.assertIn("test-provider", data["forbidden_plugins"])
+        self.assertNotIn("test-provider", data["selectable_plugins"])
+
+
+class PluginSelectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manifest = RELEASE_MOD.load_plugin_manifest(CRATE_CARGO)
+
+    def test_default_blank_and_explicit_full_set_use_default_mode(self) -> None:
+        for raw in (None, "", "   ", "default", ",".join(self.manifest.default_plugins)):
+            with self.subTest(raw=raw):
+                sel = RELEASE_MOD.resolve_plugins(self.manifest, raw_plugins=raw)
+                self.assertEqual(sel.mode, "default")
+                self.assertEqual(sel.workflow_input, "default")
+                self.assertFalse(sel.no_default_features)
+                self.assertEqual(sel.cargo_features, "")
+                self.assertEqual(sel.cargo_args, ())
+                self.assertEqual(sel.excluded, ())
+                self.assertEqual(sel.selected, self.manifest.default_plugins)
+
+    def test_exclude_telemetry_log_and_grep_preserves_canonical_order(self) -> None:
+        sel = RELEASE_MOD.resolve_plugins(
+            self.manifest,
+            exclude_plugins=["telemetry-log", "grep"],
+        )
+        self.assertEqual(sel.mode, "custom")
+        self.assertTrue(sel.no_default_features)
+        self.assertNotIn("telemetry-log", sel.selected)
+        self.assertNotIn("grep", sel.selected)
+        self.assertEqual(sel.excluded, ("grep", "telemetry-log"))
+        self.assertEqual(sel.cargo_args, ("--no-default-features", "--features", sel.cargo_features))
+
+    def test_explicit_subset_and_include_plugin_reorder_canonically(self) -> None:
+        sel = RELEASE_MOD.resolve_plugins(
+            self.manifest,
+            raw_plugins="shell, read",
+            include_plugins=["find"],
+        )
+        self.assertEqual(sel.mode, "custom")
+        self.assertEqual(sel.selected, ("read", "find", "shell"))
+        self.assertEqual(sel.workflow_input, "read,find,shell")
+        self.assertEqual(sel.cargo_args, ("--no-default-features", "--features", "read,find,shell"))
+
+    def test_none_selects_zero_optional_plugins(self) -> None:
+        sel = RELEASE_MOD.resolve_plugins(self.manifest, raw_plugins="none")
+        self.assertEqual(sel.mode, "none")
+        self.assertEqual(sel.selected, ())
+        self.assertEqual(sel.excluded, self.manifest.default_plugins)
+        self.assertTrue(sel.no_default_features)
+        self.assertEqual(sel.cargo_features, "")
+        self.assertEqual(sel.cargo_args, ("--no-default-features",))
+
+    def test_rejects_forbidden_unknown_duplicate_and_metachar_inputs(self) -> None:
+        bad_inputs = [
+            "test-provider",
+            "fake-provider",
+            "plugin-fake-provider",
+            "test-support",
+            "github-fixture",
+            "read,test-provider",
+            "unknown-plugin",
+            "read,read",
+            "read,,grep",
+            ",read",
+            "read,",
+            "default,grep",
+            "none,grep",
+            "grep;rm -rf /",
+            "$(id)",
+            "`id`",
+            "read\ngrep",
+            "--all-features",
+            "READ",
+        ]
+        for bad in bad_inputs:
+            with self.subTest(bad=bad):
+                with self.assertRaises(RELEASE_MOD.ReleaseError):
+                    RELEASE_MOD.resolve_plugins(self.manifest, raw_plugins=bad)
+
+    def test_rejects_conflicting_include_and_exclude(self) -> None:
+        with self.assertRaises(RELEASE_MOD.ReleaseError):
+            RELEASE_MOD.resolve_plugins(
+                self.manifest,
+                include_plugins=["grep"],
+                exclude_plugins=["grep"],
+            )
+
+    def test_resolve_plugins_cli_writes_github_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "gh_output.txt"
+            out_file.write_text("", encoding="utf-8")
+            proc = run_cli(
+                "--resolve-plugins",
+                "read,diff",
+                "--github-output",
+                str(out_file),
+                "--json",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["selected"], ["read", "diff"])
+            lines = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(lines["plugins_mode"], "custom")
+            self.assertEqual(lines["plugins_csv"], "read,diff")
+            self.assertEqual(lines["no_default_features"], "true")
+            self.assertEqual(lines["cargo_features"], "read,diff")
+
+
+class VersionAndDryRunTests(unittest.TestCase):
+    def test_bump_semver(self) -> None:
+        self.assertEqual(RELEASE_MOD.bump_semver("0.1.1", "patch"), "0.1.2")
+        self.assertEqual(RELEASE_MOD.bump_semver("0.1.1", "minor"), "0.2.0")
+        self.assertEqual(RELEASE_MOD.bump_semver("0.1.1", "major"), "1.0.0")
+
+    def test_dry_run_with_no_version_flags_uses_current_workspace_version(self) -> None:
+        proc = run_cli("--dry-run", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        plan = json.loads(proc.stdout)
+        self.assertEqual(plan["current_version"], plan["target_version"])
+        self.assertEqual(plan["tag"], f"harness-v{plan['target_version']}")
+        self.assertFalse(plan["version_bump_needed"])
+        self.assertEqual(plan["plugins"]["mode"], "default")
+        self.assertEqual(plan["plugins"]["workflow_input"], "default")
+
+    def test_dry_run_plan_with_bump_excluded_plugins_and_action_version(self) -> None:
+        proc = run_cli(
+            "--dry-run",
+            "--bump",
+            "minor",
+            "--exclude-plugin",
+            "telemetry-log",
+            "--exclude-plugin",
+            "grep",
+            "--action-version",
+            "2.1.0",
+            "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        plan = json.loads(proc.stdout)
+        self.assertTrue(plan["version_bump_needed"])
+        self.assertEqual(plan["plugins"]["mode"], "custom")
+        self.assertEqual(plan["plugins"]["excluded"], ["grep", "telemetry-log"])
+        self.assertEqual(plan["action_release"]["semver_tag"], "v2.1.0")
+        self.assertEqual(plan["action_release"]["major_tag"], "v2")
+        dispatch_step = next(s for s in plan["steps"] if s["stage"] == "dispatch")
+        self.assertIn(f"-f tag={plan['tag']}", dispatch_step["commands"][0])
+        self.assertIn(f"-f plugins={plan['plugins']['workflow_input']}", dispatch_step["commands"][0])
+
+    def test_rejects_bad_versions_and_conflicting_flags(self) -> None:
+        bad_invocations = [
+            ("--dry-run", "--version", "v0.2.0"),
+            ("--dry-run", "--version", "harness-v0.2.0"),
+            ("--dry-run", "--version", "0.2"),
+            ("--dry-run", "--version", "0.02.0"),
+            ("--dry-run", "--version", "0.2.0-rc1"),
+            ("--dry-run", "--version", "0.2.0", "--bump", "patch"),
+            ("--dry-run", "--action-version", "v2.1.0"),
+            ("--dry-run", "--tag-action"),
+            ("--dry-run", "--plugins", "test-provider"),
+            ("--dry-run", "--include-plugin", "test-provider"),
+            ("--dry-run", "--exclude-plugin", "does-not-exist"),
+        ]
+        for argv in bad_invocations:
+            with self.subTest(argv=argv):
+                proc = run_cli(*argv)
+                self.assertEqual(proc.returncode, 1, f"expected exit 1 for {argv}, got {proc.returncode}: {proc.stderr}")
+
+
+class ExecutionTests(unittest.TestCase):
+    def test_update_workspace_cargo_version_preserves_comments_and_other_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo_toml = Path(tmp) / "Cargo.toml"
+            cargo_toml.write_text(
+                '[workspace]\nmembers = ["crates/a"]\n\n'
+                '[workspace.package]\nversion = "0.1.1" # keep comment\nedition = "2024"\n\n'
+                '[workspace.dependencies]\nserde = { version = "1" }\n',
+                encoding="utf-8",
+            )
+            changed = RELEASE_MOD.update_workspace_cargo_version(cargo_toml, "0.2.0")
+            self.assertTrue(changed)
+            text = cargo_toml.read_text(encoding="utf-8")
+            self.assertIn('version = "0.2.0" # keep comment', text)
+            self.assertIn('serde = { version = "1" }', text)
+            self.assertFalse(RELEASE_MOD.update_workspace_cargo_version(cargo_toml, "0.2.0"))
+
+    def test_stage_pin_from_checksums_updates_pin_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            checksums = tmp_path / "SHA256SUMS"
+            checksums.write_text(
+                f"{X64_SHA}  bytemark-review-linux-x64\n"
+                f"{ARM64_SHA}  bytemark-review-linux-arm64\n"
+                f"{SCHEMA_SHA}  review.schema.json\n",
+                encoding="utf-8",
+            )
+            pin_out = tmp_path / "harness-pin.json"
+            proc = run_cli(
+                "--stage",
+                "pin",
+                "--version",
+                "0.2.0",
+                "--pin-from-checksums",
+                str(checksums),
+                "--pin-file",
+                str(pin_out),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            written = json.loads(pin_out.read_text(encoding="utf-8"))
+            self.assertEqual(written["version"], "0.2.0")
+            self.assertEqual(written["tag"], "harness-v0.2.0")
+            self.assertEqual(written["targets"]["linux-x64"]["sha256"], X64_SHA)
+            self.assertEqual(written["targets"]["linux-arm64"]["sha256"], ARM64_SHA)
+
+    def test_stage_dispatch_and_pin_invoke_gh_with_expected_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            gh_log = tmp_path / "gh_calls.jsonl"
+            state_file = tmp_path / "run_list_count.txt"
+            state_file.write_text("0", encoding="utf-8")
+
+            stub_gh = fake_bin / "gh"
+            stub_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"LOG = pathlib.Path({str(gh_log)!r})\n"
+                f"STATE = pathlib.Path({str(state_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with LOG.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['run', 'list']:\n"
+                "    count = int(STATE.read_text(encoding='utf-8'))\n"
+                "    STATE.write_text(str(count + 1), encoding='utf-8')\n"
+                "    if count == 0:\n"
+                "        print('[]')\n"
+                "    else:\n"
+                "        print(json.dumps([{'databaseId': 98765, 'url': 'https://example.test/runs/98765'}]))\n"
+                "    raise SystemExit(0)\n"
+                "if args[:2] == ['workflow', 'run'] or args[:2] == ['run', 'watch']:\n"
+                "    raise SystemExit(0)\n"
+                "if args[:2] == ['pr', 'list']:\n"
+                "    print(json.dumps([{'number': 42, 'url': 'https://example.test/pull/42', 'title': 'chore(harness): bump harness pin', 'headRefName': 'chore/bump-harness-pin-0.9.9'}]))\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            stub_gh.chmod(stub_gh.stat().st_mode | stat.S_IXUSR)
+
+            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            proc = run_cli(
+                "--stage",
+                "all",
+                "--skip-bump",
+                "--version",
+                "0.9.9",
+                "--plugins",
+                "read,diff",
+                "--wait",
+                "--poll-interval",
+                "1",
+                "--timeout",
+                "10",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            workflow_call = next(c for c in calls if c[:2] == ["workflow", "run"])
+            self.assertIn("harness-release.yml", workflow_call)
+            self.assertIn("tag=harness-v0.9.9", workflow_call)
+            self.assertIn("plugins=read,diff", workflow_call)
+            watch_call = next(c for c in calls if c[:2] == ["run", "watch"])
+            self.assertIn("98765", watch_call)
+            self.assertIn("--exit-status", watch_call)
+            pr_call = next(c for c in calls if c[:2] == ["pr", "list"])
+            self.assertIn("chore/bump-harness-pin-0.9.9", pr_call)
+            self.assertIn("https://example.test/pull/42", proc.stdout)
+
+    def test_stage_bump_local_only_updates_cargo_toml_and_runs_cargo_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            cargo_log = tmp_path / "cargo_calls.jsonl"
+
+            stub_cargo = fake_bin / "cargo"
+            stub_cargo.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"with pathlib.Path({str(cargo_log)!r}).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:2] == ['metadata']:\n"
+                "    print('{}')\n",
+                encoding="utf-8",
+            )
+            stub_cargo.chmod(stub_cargo.stat().st_mode | stat.S_IXUSR)
+
+            workspace_cargo = tmp_path / "harness" / "Cargo.toml"
+            workspace_cargo.parent.mkdir(parents=True)
+            workspace_cargo.write_text(
+                '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.1.1"\n',
+                encoding="utf-8",
+            )
+
+            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            proc = run_cli(
+                "--repo-root",
+                str(tmp_path),
+                "--cargo-toml",
+                str(workspace_cargo),
+                "--crate-manifest",
+                str(CRATE_CARGO),
+                "--stage",
+                "bump",
+                "--bump",
+                "patch",
+                "--local-only",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('version = "0.1.2"', workspace_cargo.read_text(encoding="utf-8"))
+            calls = [json.loads(line) for line in cargo_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(calls[0][:2], ["update", "--workspace"])
+            self.assertEqual(calls[1][:3], ["metadata", "--format-version", "1"])
+            self.assertIn("--locked", calls[1])
+
+    def test_stage_all_stops_after_bump_and_prints_dispatch_followup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            gh_log = tmp_path / "gh_calls.jsonl"
+            git_log = tmp_path / "git_calls.jsonl"
+
+            stub_cargo = fake_bin / "cargo"
+            stub_cargo.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "if sys.argv[1:2] == ['metadata']:\n"
+                "    print('{}')\n",
+                encoding="utf-8",
+            )
+            stub_cargo.chmod(stub_cargo.stat().st_mode | stat.S_IXUSR)
+
+            stub_git = fake_bin / "git"
+            stub_git.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"with pathlib.Path({str(git_log)!r}).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "raise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            stub_git.chmod(stub_git.stat().st_mode | stat.S_IXUSR)
+
+            stub_gh = fake_bin / "gh"
+            stub_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"with pathlib.Path({str(gh_log)!r}).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:3] == ['pr', 'create']:\n"
+                "    print('https://example.test/pull/101')\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            stub_gh.chmod(stub_gh.stat().st_mode | stat.S_IXUSR)
+
+            workspace_cargo = tmp_path / "harness" / "Cargo.toml"
+            workspace_cargo.parent.mkdir(parents=True)
+            workspace_cargo.write_text(
+                '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.1.1"\n',
+                encoding="utf-8",
+            )
+
+            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            # Compare dry-run plan PR create command with live execution (F5) and ensure
+            # --stage all stops before dispatch (F3).
+            dry = run_cli(
+                "--repo-root",
+                str(tmp_path),
+                "--cargo-toml",
+                str(workspace_cargo),
+                "--crate-manifest",
+                str(CRATE_CARGO),
+                "--stage",
+                "all",
+                "--bump",
+                "patch",
+                "--plugins",
+                "read,diff",
+                "--dry-run",
+                "--json",
+                env=env,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            plan = json.loads(dry.stdout)
+            bump_step = next(s for s in plan["steps"] if s["stage"] == "bump")
+
+            proc = run_cli(
+                "--repo-root",
+                str(tmp_path),
+                "--cargo-toml",
+                str(workspace_cargo),
+                "--crate-manifest",
+                str(CRATE_CARGO),
+                "--stage",
+                "all",
+                "--bump",
+                "patch",
+                "--plugins",
+                "read,diff",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("--stage dispatch --skip-bump --version 0.1.2 --plugins read,diff", proc.stdout)
+
+            gh_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(gh_calls), 1, gh_calls)
+            self.assertEqual(gh_calls[0][:2], ["pr", "create"])
+            # Exact dry-run vs live parity on gh pr create command (title, body, flags).
+            import shlex
+            self.assertEqual(bump_step["commands"][-1], shlex.join(["gh", *gh_calls[0]]))
+
+    def test_stage_all_without_wait_stops_after_dispatch_and_prints_pin_followup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            gh_log = tmp_path / "gh_calls.jsonl"
+
+            stub_gh = fake_bin / "gh"
+            stub_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"with pathlib.Path({str(gh_log)!r}).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:3] == ['workflow', 'run']:\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            stub_gh.chmod(stub_gh.stat().st_mode | stat.S_IXUSR)
+
+            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            proc = run_cli(
+                "--stage",
+                "all",
+                "--skip-bump",
+                "--version",
+                "0.9.9",
+                "--plugins",
+                "read,diff",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("--stage pin --version 0.9.9", proc.stdout)
+            gh_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(gh_calls), 1, gh_calls)
+            self.assertEqual(gh_calls[0][:2], ["workflow", "run"])
+
+    def _init_git_repo_with_origin(
+        self,
+        tmp_path: Path,
+        *,
+        version: str = "0.2.0",
+        pin_data: dict[str, object] | None = None,
+    ) -> tuple[Path, Path, Path, Path]:
+        origin = tmp_path / "origin.git"
+        repo = tmp_path / "repo"
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.test"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=repo, check=True, capture_output=True)
+
+        workspace_cargo = repo / "harness" / "Cargo.toml"
+        workspace_cargo.parent.mkdir(parents=True)
+        workspace_cargo.write_text(
+            f'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "{version}"\n',
+            encoding="utf-8",
+        )
+        pin_file = repo / "bytemark" / "harness-pin.json"
+        pin_file.parent.mkdir(parents=True)
+        if pin_data is None:
+            pin_data = {
+                "version": version,
+                "tag": f"harness-v{version}",
+                "targets": {
+                    "linux-x64": {"asset": "bytemark-review-linux-x64", "sha256": X64_SHA},
+                    "linux-arm64": {"asset": "bytemark-review-linux-arm64", "sha256": ARM64_SHA},
+                },
+            }
+        pin_file.write_text(json.dumps(pin_data, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
+        return repo, origin, workspace_cargo, pin_file
+
+    def _make_stub_gh(self, fake_bin: Path, gh_log: Path, *, open_pin_pr: bool = False) -> None:
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        stub_gh = fake_bin / "gh"
+        pr_payload = (
+            [{"number": 55, "url": "https://example.test/pull/55", "title": "chore(harness): bump harness pin", "headRefName": "chore/bump-harness-pin-0.2.0"}]
+            if open_pin_pr
+            else []
+        )
+        stub_gh.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            f"with pathlib.Path({str(gh_log)!r}).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:3] == ['pr', 'list']:\n"
+            f"    print(json.dumps({pr_payload!r}))\n"
+            "    raise SystemExit(0)\n"
+            "if sys.argv[1:3] == ['release', 'create']:\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        stub_gh.chmod(stub_gh.stat().st_mode | stat.S_IXUSR)
+
+    def test_tag_action_refuses_dirty_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _origin, workspace_cargo, pin_file = self._init_git_repo_with_origin(tmp_path)
+            (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+            fake_bin = tmp_path / "bin"
+            gh_log = tmp_path / "gh.jsonl"
+            self._make_stub_gh(fake_bin, gh_log)
+            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            proc = run_cli(
+                "--repo-root", str(repo),
+                "--cargo-toml", str(workspace_cargo),
+                "--crate-manifest", str(CRATE_CARGO),
+                "--pin-file", str(pin_file),
+                "--stage", "action",
+                "--version", "0.2.0",
+                "--action-version", "2.1.0",
+                "--tag-action",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("uncommitted changes", proc.stderr)
+            self.assertFalse(gh_log.exists())
+
+    def test_tag_action_refuses_existing_local_and_origin_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _origin, workspace_cargo, pin_file = self._init_git_repo_with_origin(tmp_path)
+            fake_bin = tmp_path / "bin"
+            gh_log = tmp_path / "gh.jsonl"
+            self._make_stub_gh(fake_bin, gh_log)
+            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            # Existing local tag
+            subprocess.run(["git", "tag", "-a", "v2.1.0", "-m", "existing"], cwd=repo, check=True)
+            proc = run_cli(
+                "--repo-root", str(repo),
+                "--cargo-toml", str(workspace_cargo),
+                "--crate-manifest", str(CRATE_CARGO),
+                "--pin-file", str(pin_file),
+                "--stage", "action",
+                "--version", "0.2.0",
+                "--action-version", "2.1.0",
+                "--tag-action",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("already exists locally", proc.stderr)
+
+            # Push tag to origin, delete locally -> refused by origin check
+            subprocess.run(["git", "push", "origin", "v2.1.0"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "tag", "-d", "v2.1.0"], cwd=repo, check=True, capture_output=True)
+            proc = run_cli(
+                "--repo-root", str(repo),
+                "--cargo-toml", str(workspace_cargo),
+                "--crate-manifest", str(CRATE_CARGO),
+                "--pin-file", str(pin_file),
+                "--stage", "action",
+                "--version", "0.2.0",
+                "--action-version", "2.1.0",
+                "--tag-action",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("already exists on origin", proc.stderr)
+            self.assertFalse(gh_log.exists())
+
+    def test_tag_action_refuses_stale_or_placeholder_pin(self) -> None:
+        cases = [
+            (
+                "stale version",
+                {
+                    "version": "0.1.9",
+                    "tag": "harness-v0.1.9",
+                    "targets": {
+                        "linux-x64": {"asset": "bytemark-review-linux-x64", "sha256": X64_SHA},
+                        "linux-arm64": {"asset": "bytemark-review-linux-arm64", "sha256": ARM64_SHA},
+                    },
+                },
+                "expected 'harness-v0.2.0'",
+            ),
+            (
+                "bootstrap placeholder empty sha256",
+                {
+                    "version": "0.1.0",
+                    "tag": "harness-v0.1.0",
+                    "targets": {
+                        "linux-x64": {"asset": "bytemark-review-linux-x64", "sha256": ""},
+                        "linux-arm64": {"asset": "bytemark-review-linux-arm64", "sha256": ""},
+                    },
+                },
+                "failed pin validation",
+            ),
+        ]
+        for label, pin_data, expected_err in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, _origin, workspace_cargo, pin_file = self._init_git_repo_with_origin(
+                    tmp_path,
+                    version="0.2.0",
+                    pin_data=pin_data,
+                )
+                fake_bin = tmp_path / "bin"
+                gh_log = tmp_path / "gh.jsonl"
+                self._make_stub_gh(fake_bin, gh_log)
+                env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+                proc = run_cli(
+                    "--repo-root", str(repo),
+                    "--cargo-toml", str(workspace_cargo),
+                    "--crate-manifest", str(CRATE_CARGO),
+                    "--pin-file", str(pin_file),
+                    "--stage", "action",
+                    "--version", "0.2.0",
+                    "--action-version", "2.1.0",
+                    "--tag-action",
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(expected_err, proc.stderr)
+                self.assertFalse(gh_log.exists())
+
+    def test_tag_action_refuses_when_pin_stage_only_found_open_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _origin, workspace_cargo, pin_file = self._init_git_repo_with_origin(tmp_path)
+            fake_bin = tmp_path / "bin"
+            gh_log = tmp_path / "gh.jsonl"
+            self._make_stub_gh(fake_bin, gh_log, open_pin_pr=True)
+            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            proc = run_cli(
+                "--repo-root", str(repo),
+                "--cargo-toml", str(workspace_cargo),
+                "--crate-manifest", str(CRATE_CARGO),
+                "--pin-file", str(pin_file),
+                "--stage", "pin",
+                "--version", "0.2.0",
+                "--action-version", "2.1.0",
+                "--tag-action",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("open/unmerged", proc.stderr)
+            self.assertIn("--stage action --version 0.2.0 --action-version 2.1.0 --tag-action", proc.stderr)
+            gh_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([c[:2] for c in gh_calls], [["pr", "list"]])
+            tags = subprocess.run(["git", "tag", "--list"], cwd=repo, capture_output=True, text=True, check=True).stdout
+            self.assertEqual(tags.strip(), "")
+
+    def test_tag_action_succeeds_when_clean_and_pin_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, origin, workspace_cargo, pin_file = self._init_git_repo_with_origin(tmp_path)
+            fake_bin = tmp_path / "bin"
+            gh_log = tmp_path / "gh.jsonl"
+            self._make_stub_gh(fake_bin, gh_log)
+            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            proc = run_cli(
+                "--repo-root", str(repo),
+                "--cargo-toml", str(workspace_cargo),
+                "--crate-manifest", str(CRATE_CARGO),
+                "--pin-file", str(pin_file),
+                "--stage", "action",
+                "--version", "0.2.0",
+                "--action-version", "2.1.0",
+                "--tag-action",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            origin_tags = subprocess.run(
+                ["git", "tag", "--list"],
+                cwd=origin,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            self.assertIn("v2.1.0", origin_tags)
+            self.assertIn("v2", origin_tags)
+            gh_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(gh_calls), 1)
+            self.assertEqual(gh_calls[0][:3], ["release", "create", "v2.1.0"])
+            self.assertIn("--latest=true", gh_calls[0])
+
+
+class HardeningPolishTests(unittest.TestCase):
+    def test_resolve_plugins_equals_rejects_dash_prefixed_with_exit_1(self) -> None:
+        proc = run_cli("--resolve-plugins=--all-features")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("invalid plugin name", proc.stderr)
+
+    def test_sibling_modules_registered_in_sys_modules(self) -> None:
+        self.assertIn("bytemark_check_release_tag", sys.modules)
+        self.assertIn("bytemark_update_harness_pin", sys.modules)
+
+    def test_workflow_hardening_guards(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "harness-release.yml").read_text(encoding="utf-8")
+        self.assertIn('--resolve-plugins="$RELEASE_PLUGINS"', workflow)
+        self.assertEqual(
+            workflow.count('elif [[ "$NO_DEFAULT_FEATURES" != "false" ]]; then'),
+            2,
+            "both build steps must fail closed on invalid NO_DEFAULT_FEATURES",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

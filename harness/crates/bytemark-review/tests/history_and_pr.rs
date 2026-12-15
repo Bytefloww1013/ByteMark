@@ -713,6 +713,7 @@ fn each_registered_tool_takes_the_shared_ceiling_and_rejects_one_more() {
     assert!(diff.contains("@@ -11,41 +11,41 @@"), "{diff}");
 }
 
+#[cfg(all(feature = "read", feature = "grep", feature = "jq"))]
 #[test]
 fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1025,6 +1026,7 @@ fn issue_83_secret_prefixes_cut_by_read_cap_are_redacted() {
     );
 }
 
+#[cfg(all(feature = "in-diff", feature = "jq"))]
 #[test]
 fn issue_83_in_diff_and_jq_preserve_contracts_when_tokens_match_paths_or_json() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1135,6 +1137,7 @@ fn issue_83_in_diff_and_jq_preserve_contracts_when_tokens_match_paths_or_json() 
     assert_eq!(control.by_call("c-jq-ok")["result"], "true");
 }
 
+#[cfg(all(feature = "read", feature = "grep", feature = "jq"))]
 #[test]
 fn issue_83_jq_synthesized_escapes_multiline_short_lines_and_json_key_collisions() {
     let tmp = tempfile::tempdir().unwrap();

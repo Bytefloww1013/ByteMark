@@ -148,10 +148,16 @@ fn transient_failure_then_success_logs_attempt_and_writes_review() {
         serde_json::from_str(&fs::read_to_string(run.out_dir.join("result.json")).unwrap())
             .unwrap();
     // The chain path records the shell state as the single-model path does. With no checkout
-    // the run has no sandbox.
+    // the run has no sandbox when `shell` is compiled in; when `shell` is compiled out, the
+    // operator denial reason applies.
+    let expected_reason = if cfg!(feature = "shell") {
+        "sandbox"
+    } else {
+        "operator"
+    };
     assert_eq!(
         result["shell"],
-        json!({"state": "denied", "reason": "sandbox"}),
+        json!({"state": "denied", "reason": expected_reason}),
         "{result}"
     );
     assert!(run.out_dir.join("review-body.md").is_file());
@@ -160,6 +166,7 @@ fn transient_failure_then_success_logs_attempt_and_writes_review() {
         stderr.contains("bytemark-review: warning: attempt failed: model=opencode/glm-5.3 attempt=1 class=transient status=503 provider_code=server_overloaded request_id=req-503"),
         "{stderr}"
     );
+    #[cfg(feature = "usage-log")]
     assert!(
         stderr.contains("bytemark-review: usage: request=1 input_tokens=50 duration_ms=")
             && stderr.contains(" error=transient"),

@@ -31,10 +31,11 @@ cargo clippy --manifest-path harness/Cargo.toml --workspace --all-features --all
 cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locked
 ```
 
-Opt-in integration suites used by CI:
+Opt-in integration suites and release automation:
 
 - `BYTEMARK_HARNESS_CARGO_TESTS=1 python3 -m unittest tests.test_harness_crate_graph tests.test_harness_engine.TestRealBinaryCompatibility -v`
 - `BYTEMARK_REQUIRE_SANDBOX=1` fails sandbox tests instead of skipping when `bwrap` cannot start (used for `tests.test_shell_sandbox` and harness `FF-0003-10` / `FF-0003-11` tests).
+- `python3 harness/scripts/release_harness.py --dry-run [--bump patch|minor|major | --version X.Y.Z] [--plugins <csv|default|none>] [--include-plugin <name>] [--exclude-plugin <name>]` plans or runs harness version bumps, `.github/workflows/harness-release.yml` dispatches, and pin-bump tracking; `--list-plugins` shows the selectable optional plugin features from `harness/crates/bytemark-review/Cargo.toml` (`default` includes all standard releasable plugins; `test-provider` and `test-support` stay strictly excluded from releases).
 
 ## Fitness-function gates
 

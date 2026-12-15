@@ -245,12 +245,14 @@ fn check_opt_in_default_off(kind: PluginKind, id: &str) {
         !loaded.contains(id),
         "opt-in `{id}` loaded by default: {loaded:?}"
     );
+    #[cfg(feature = "telemetry-log")]
     if kind == PluginKind::Observers && id == plugin_telemetry_log::ID {
         assert!(
             !case.out().join(plugin_telemetry_log::FILE_NAME).exists(),
             "default run wrote a telemetry file"
         );
     }
+    let _ = kind;
     assert!(case.wrote(plugin_json_file::RESULT_FILE));
     assert!(case.wrote(plugin_json_file::BODY_FILE));
     assert!(
@@ -278,6 +280,7 @@ fn check_opt_in_enabled(kind: PluginKind, id: &str) {
         loaded.contains(id),
         "enabled opt-in `{id}` did not load: {loaded:?}"
     );
+    #[cfg(feature = "telemetry-log")]
     if kind == PluginKind::Observers && id == plugin_telemetry_log::ID {
         let trace = case.out().join(plugin_telemetry_log::FILE_NAME);
         let text = fs::read_to_string(&trace).expect("telemetry trace file");
@@ -294,6 +297,7 @@ fn check_opt_in_enabled(kind: PluginKind, id: &str) {
             "{text}"
         );
     }
+    let _ = case;
 }
 
 struct OfflineProviderTransport {
@@ -665,7 +669,7 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
             .any(|(_, ids)| ids.contains(&other.as_str()));
         let expected = other != id
             && registered
-            && other != plugin_shell::ID
+            && other != "shell"
             && !is_opt_in_plugin(*other_kind, other.as_str());
         assert_eq!(
             loaded.contains(other),
@@ -678,6 +682,7 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
     for name in [plugin_json_file::RESULT_FILE, plugin_json_file::BODY_FILE] {
         assert_eq!(case.wrote(name), sink_left, "`{id}` off: {name}");
     }
+    #[cfg(feature = "in-diff")]
     if kind == PluginKind::Filters && id == plugin_in_diff::ID {
         // When `in-diff` is disabled and a valid rules file declares `filters`, the run still
         // succeeds and logs a named warning referencing the file, `filters` section, and `in-diff`.

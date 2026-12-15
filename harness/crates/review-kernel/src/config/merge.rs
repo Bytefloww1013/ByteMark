@@ -506,7 +506,8 @@ fn apply(
                 let Some(list) = list else {
                     continue;
                 };
-                check_ids(plugin_ids, kind, name, list, source)?;
+                let is_disable = name == "disable";
+                check_ids(plugin_ids, kind, name, list, source, is_disable)?;
                 if source.is_repo() && name == "enable" {
                     for (i, id) in list.iter().enumerate() {
                         if plugin_ids.is_opt_in(kind, id) {
@@ -527,12 +528,22 @@ fn apply(
                     into.retain(|_, from| !matches!(from, Source::ActionInputs(_)));
                 }
                 for id in list {
+                    if is_disable && plugin_ids.is_unavailable(kind, id) {
+                        continue;
+                    }
                     into.entry(id.clone()).or_insert_with(|| source.clone());
                 }
             }
         }
         if let Some(order) = plugins.filters.and_then(|f| f.order) {
-            check_ids(plugin_ids, PluginKind::Filters, "order", &order, source)?;
+            check_ids(
+                plugin_ids,
+                PluginKind::Filters,
+                "order",
+                &order,
+                source,
+                false,
+            )?;
             config.filter_order = Some(Sourced::new(order, source));
         }
         // An ordered list: a later list replaces it, even an empty one. A path resolves against
@@ -686,15 +697,20 @@ fn apply(
 }
 
 /// Refuses an id that `plugin_ids` does not list under `kind`, so a typo such as `shel` cannot
-/// leave the shell on in silence.
+/// leave the shell on in silence. When `allow_unavailable` is true (`plugins.<kind>.disable`),
+/// known optional plugins compiled out of this binary pass as a no-op.
 fn check_ids(
     plugin_ids: &PluginIds,
     kind: PluginKind,
     list: &str,
     ids: &[PluginId],
     source: &Source,
+    allow_unavailable: bool,
 ) -> Result<(), ConfigError> {
     for (i, id) in ids.iter().enumerate() {
+        if allow_unavailable && plugin_ids.is_unavailable(kind, id) {
+            continue;
+        }
         if let Some(refusal) = plugin_ids.refusal(kind, id) {
             return Err(ConfigError::at(
                 source,

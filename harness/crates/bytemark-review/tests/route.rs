@@ -914,6 +914,7 @@ fn route_skip_true_exits_zero_without_model_or_result() {
 
 /// Profile tool allowlist is enforced cleanly in `KernelTurns::call_tool`: allowed tools run, and
 /// tools outside the allowlist are refused cleanly without running.
+#[cfg(feature = "read")]
 #[test]
 fn profile_tool_allowlist_denies_disallowed_tools_cleanly() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1009,6 +1010,7 @@ fn profile_tool_allowlist_denies_disallowed_tools_cleanly() {
 /// Finding 2: explicit `read: false` in a reviewer's `tools:` map and `tools: []` in a companion
 /// prompt both refuse `read` by `profile`, while bundled `write: false, edit: false` still allows
 /// read-only harness tools.
+#[cfg(all(feature = "read", feature = "grep"))]
 #[test]
 fn explicit_tool_denylist_and_companion_prompt_tools_are_enforced() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1271,6 +1273,7 @@ fn fifo_in_route_or_bundle_fails_immediately_without_blocking() {
 
 /// Finding 5: profile tool refusals honor the tool's configured output bound in both the returned
 /// text and `bytes_cut` of the `tool_result` event.
+#[cfg(feature = "read")]
 #[test]
 fn profile_refusal_honors_configured_tool_output_bound() {
     let tmp = tempfile::tempdir().unwrap();

@@ -905,6 +905,7 @@ fn binary_handles_bwrap_presence_or_absence_cleanly() {
 
 /// FF-0003-10's output-bound check on the `read` tool, which needs no bwrap: the same kernel
 /// dispatch path bounds the result and the same bus cuts the event text.
+#[cfg(feature = "read")]
 #[test]
 fn output_bound_shows_in_event_counts_past_the_event_text_limit() {
     let tmp = tempfile::tempdir().unwrap();
