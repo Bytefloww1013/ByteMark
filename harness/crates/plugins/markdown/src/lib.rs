@@ -2087,6 +2087,64 @@ mod tests {
     }
 
     #[test]
+    fn route_skills_naming_docs_drift_review_activates_docs_refuter() {
+        let mut bundle = minimal_bundle_with_subagent();
+        {
+            let profile = bundle.profiles.get_mut("docs").unwrap();
+            profile.skills.clear();
+            profile.subagents.clear();
+        }
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+
+        let inactive = plugin
+            .pass(&RouteInput::new("docs", Door::TwoWayDoor, "light"))
+            .unwrap();
+        assert!(
+            !inactive
+                .skills
+                .iter()
+                .any(|skill| skill.name == DOCS_DRIFT_SKILL),
+            "docs-drift-review must come from route.skills: {:?}",
+            inactive.skills
+        );
+        assert!(
+            inactive.subagent_passes.is_empty(),
+            "without a route skill no docs-refuter pass attaches: {:?}",
+            inactive.subagent_passes
+        );
+
+        let routed = plugin
+            .pass(
+                &RouteInput::new("docs", Door::TwoWayDoor, "light")
+                    .with_skills(vec![DOCS_DRIFT_SKILL.to_string()]),
+            )
+            .unwrap();
+        assert!(
+            routed
+                .skills
+                .iter()
+                .any(|skill| skill.name == DOCS_DRIFT_SKILL),
+            "route.skills naming docs-drift-review must load it: {:?}",
+            routed.skills
+        );
+        assert_eq!(routed.subagent_passes.len(), 1);
+        let sub = &routed.subagent_passes[0];
+        assert_eq!(sub.reviewer.as_deref(), Some(DOCS_REFUTER_REVIEWER));
+        assert_eq!(
+            sub.subagent_strategy,
+            SubagentStrategy::RefuteCandidates(CandidateRule::new(
+                DOCS_DRIFT_CANDIDATE_EXTENSIONS.iter().copied(),
+                true
+            ))
+        );
+        assert!(
+            routed.prompt.contains("- Doc-drift candidates:"),
+            "docs-drift prompt guidance missing:\n{}",
+            routed.prompt
+        );
+    }
+
+    #[test]
     fn docs_drift_active_without_docs_refuter_reviewer_is_a_config_error() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
