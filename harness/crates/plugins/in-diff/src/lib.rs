@@ -1,20 +1,20 @@
 //! Built-in `in-diff` [`FindingFilter`] plugin.
 //!
 //! Applies declarative finding-filter drop rules first (in load order, first match wins), then
-//! checks remaining findings against the PR diff's changed lines supplied in [`FilterCtx`]:
+//! marks remaining findings that fall outside the PR diff's changed lines supplied in
+//! [`FilterCtx`]:
 //! - `Answer.result == None` passes through unchanged.
 //! - Declarative drop rules can drop `low` and `medium` findings only; `high` and `critical`
 //!   findings are never dropped by any declarative rule (and an explicit protected severity is a
 //!   config error).
-//! - For remaining findings when the PR diff is present and not truncated:
-//!   - `low` and `medium` findings outside the PR diff are dropped so `json-file` clearly reflects
-//!     the filter result.
-//!   - `high` and `critical` findings outside the PR diff are kept and marked with
-//!     [`OUTSIDE_DIFF_PREFIX`] on `summary`, preserving Merge Risk floor evidence without adding
-//!     unknown keys to the closed `schemas/review-result.schema.json`.
+//! - For remaining findings when the PR diff is present and not truncated, findings outside the
+//!   PR diff stay in the result and are marked with [`OUTSIDE_DIFF_PREFIX`] on `summary`, keeping
+//!   unknown keys out of the closed `schemas/review-result.schema.json`. Findings on changed lines
+//!   stay unchanged.
 //! - When no diff is available or the diff is truncated, changed-line membership is unknown and
 //!   unmatched findings stay unchanged.
-//! - Never modifies `merge_risk`, `max_severity`, `verdict`, `blast_radius`, or `risk_breakdown`.
+//! - Never modifies `merge_risk`, `max_severity`, `verdict`, `blast_radius`, or `risk_breakdown`;
+//!   the kernel reconciles summary claims when a filter drops findings.
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use plugin_api::{
@@ -25,8 +25,8 @@ use plugin_api::{
 /// Plugin id of the built-in `in-diff` filter.
 pub const ID: &str = "in-diff";
 
-/// Prefix added to `summary` when a protected (`high` or `critical`) finding falls outside the PR
-/// diff. Keeps `schemas/review-result.schema.json` closed and valid while marking the finding in
+/// Prefix added to `summary` when a finding falls outside the PR diff. Keeps
+/// `schemas/review-result.schema.json` closed and valid while marking downstream findings in
 /// `json-file` output.
 pub const OUTSIDE_DIFF_PREFIX: &str = "[outside-diff] ";
 
@@ -168,22 +168,14 @@ fn apply_filter(
         {
             continue;
         }
-        // No declarative rule matched; apply the default diff check when diff lines are known.
+        // No declarative rule matched; mark findings outside the diff when diff lines are known.
         if let Some(diff_lines) = diff
             && diff_lines.contains_finding(&finding) == Some(false)
+            && !finding.summary.starts_with(OUTSIDE_DIFF_PREFIX)
         {
-            if finding.severity.is_protected() {
-                if !finding.summary.starts_with(OUTSIDE_DIFF_PREFIX) {
-                    finding.summary = format!("{OUTSIDE_DIFF_PREFIX}{}", finding.summary);
-                }
-                kept.push(finding);
-            } else {
-                // Drop ordinary low/medium findings outside the diff.
-                continue;
-            }
-        } else {
-            kept.push(finding);
+            finding.summary = format!("{OUTSIDE_DIFF_PREFIX}{}", finding.summary);
         }
+        kept.push(finding);
     }
     *findings = kept;
     Ok(answer)
@@ -260,7 +252,7 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
-    fn outside_diff_drops_low_and_medium_and_marks_high_and_critical() {
+    fn outside_diff_keeps_low_and_medium_and_marks_every_finding() {
         let filter = InDiffFilter::new();
         let diff = DiffLines::parse_unified_diff(SAMPLE_DIFF, false);
         let ctx = FilterCtx::new().with_diff(diff);
@@ -278,10 +270,73 @@ diff --git a/src/lib.rs b/src/lib.rs
         let res = out.result.unwrap();
         assert_eq!(res.merge_risk, 2);
         let ids: Vec<&str> = res.findings().iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, vec!["F-in", "F-out-high", "F-out-crit"]);
+        assert_eq!(
+            ids,
+            vec!["F-in", "F-out-low", "F-out-med", "F-out-high", "F-out-crit"]
+        );
         assert_eq!(res.findings()[0].summary, "Summary.");
-        assert_eq!(res.findings()[1].summary, "[outside-diff] Summary.");
-        assert_eq!(res.findings()[2].summary, "[outside-diff] Summary.");
+        for out_of_diff in &res.findings()[1..] {
+            assert_eq!(out_of_diff.summary, "[outside-diff] Summary.");
+        }
+    }
+
+    #[test]
+    fn outside_diff_marking_is_not_duplicated() {
+        let filter = InDiffFilter::new();
+        let diff = DiffLines::parse_unified_diff(SAMPLE_DIFF, false);
+        let ctx = FilterCtx::new().with_diff(diff);
+        let mut marked = finding("F-marked", "src/other.rs", Some(5), Severity::Low);
+        marked.summary = "[outside-diff] Already marked.".to_string();
+        let out = block_on(filter.filter(&ctx, answer_with(1, vec![marked]))).unwrap();
+        let res = out.result.unwrap();
+        assert_eq!(res.findings().len(), 1);
+        assert_eq!(res.findings()[0].summary, "[outside-diff] Already marked.");
+    }
+
+    #[test]
+    fn unchanged_context_lines_and_deletion_only_hunks_stay_outside_the_diff() {
+        let filter = InDiffFilter::new();
+        let context_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,4 @@
+ line1
+-line2
++line2 changed
+ line3
+ line4
+";
+        let deleted_diff = "\
+diff --git a/src/deleted.rs b/src/deleted.rs
+--- a/src/deleted.rs
++++ /dev/null
+@@ -1,2 +0,0 @@
+-line1
+-line2
+";
+        let diff = DiffLines::parse_unified_diff(&format!("{context_diff}{deleted_diff}"), false);
+        let ctx = FilterCtx::new().with_diff(diff);
+        let answer = answer_with(
+            1,
+            vec![
+                finding("F-changed", "src/lib.rs", Some(2), Severity::Low),
+                finding("F-context", "src/lib.rs", Some(3), Severity::Medium),
+                finding("F-deleted", "src/deleted.rs", Some(1), Severity::Low),
+                finding("F-untouched", "src/untouched.rs", Some(1), Severity::Medium),
+            ],
+        );
+        let out = block_on(filter.filter(&ctx, answer)).unwrap();
+        let res = out.result.unwrap();
+        let ids: Vec<&str> = res.findings().iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["F-changed", "F-context", "F-deleted", "F-untouched"]
+        );
+        assert_eq!(res.findings()[0].summary, "Summary.");
+        for out_of_diff in &res.findings()[1..] {
+            assert_eq!(out_of_diff.summary, "[outside-diff] Summary.");
+        }
     }
 
     #[test]

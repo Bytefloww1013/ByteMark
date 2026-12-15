@@ -1,7 +1,7 @@
 //! End-to-end binary tests for #66 PR 2:
 //! - `66.D11`: `docs` route running primary `docs-reviewer` + subagent `docs-refuter` in sequence.
-//! - `66.D12`: `in-diff` dropping `low`/`medium` and marking `high`/`critical` outside-diff
-//!   findings in `json-file` output while keeping `schemas/review-result.schema.json` valid, plus
+//! - `66.D12`: `in-diff` keeping outside-diff findings and marking them with `[outside-diff] `
+//!   in `json-file` output while keeping `schemas/review-result.schema.json` valid, plus
 //!   truncated-diff unknown handling and `plugins.filters.order`.
 //! - `66.D13` & `decisions.md`: Shape A YAML rules reader (structural `checks` + finding
 //!   `filters`), prompt-injection defense (adversarial prose & delimiter breakouts never enter
@@ -233,11 +233,11 @@ Refuted D2; D1 is upheld.
     assert_eq!(finished[0]["findings_kept"], 1);
 }
 
-/// 66.D12: `in-diff` drops `low`/`medium` findings outside the PR diff and marks `high`/`critical`
-/// outside-diff findings with `[outside-diff] ` in `json-file` while keeping the closed shared
-/// result-block schema valid, keeps all findings on a truncated diff, and honors filter order.
+/// 66.D12: `in-diff` keeps findings outside the PR diff and marks each with `[outside-diff] ` in
+/// `json-file` while keeping the closed shared result-block schema valid, keeps all findings on a
+/// truncated diff, and honors filter order.
 #[test]
-fn d12_in_diff_drops_low_medium_marks_high_critical_and_handles_truncated_diff() {
+fn d12_in_diff_keeps_outside_findings_marks_them_and_handles_truncated_diff() {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let repo_dir = root.join("repo");
@@ -320,10 +320,16 @@ Mixed findings.
         serde_json::from_str(&fs::read_to_string(out_dir.join("result.json")).unwrap()).unwrap();
     let findings = result["findings"].as_array().unwrap();
     let ids: Vec<&str> = findings.iter().map(|f| f["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, vec!["F-in", "F-out-high", "F-out-crit"], "{result}");
+    assert_eq!(
+        ids,
+        vec!["F-in", "F-out-low", "F-out-med", "F-out-high", "F-out-crit"],
+        "{result}"
+    );
     assert_eq!(findings[0]["summary"], "On changed line.");
-    assert_eq!(findings[1]["summary"], "[outside-diff] Outside high.");
-    assert_eq!(findings[2]["summary"], "[outside-diff] Outside critical.");
+    assert_eq!(findings[1]["summary"], "[outside-diff] Outside low.");
+    assert_eq!(findings[2]["summary"], "[outside-diff] Outside medium.");
+    assert_eq!(findings[3]["summary"], "[outside-diff] Outside high.");
+    assert_eq!(findings[4]["summary"], "[outside-diff] Outside critical.");
 
     // Strip the sink's `schema_version` & `shell` envelope keys and verify the filtered block
     // still passes the closed shared result-block schema!
@@ -337,8 +343,8 @@ Mixed findings.
         .iter()
         .find(|e| e["event"] == "run_finished")
         .unwrap();
-    assert_eq!(finished["findings_dropped"]["in-diff"], 2, "{finished}");
-    assert_eq!(finished["findings_kept"], 3, "{finished}");
+    assert_eq!(finished["findings_dropped"]["in-diff"], 0, "{finished}");
+    assert_eq!(finished["findings_kept"], 5, "{finished}");
 
     // Truncated diff (> 1 MiB): changed lines are unknown, so all 5 findings stay untouched!
     let big_content: String = (0..20_000)
@@ -634,6 +640,8 @@ Four severities.
         .map(|f| f["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["F-high", "F-crit"], "{res_all}");
+    assert_eq!(res_all["max_severity"], "critical", "{res_all}");
+    assert_eq!(res_all["verdict"], "MERGE_WITH_NOTES", "{res_all}");
 
     // Case 2: understated `merge_risk: 1` + `max_severity: "low"` with one `low` and one `high`
     // finding -> pass `result.json` through the real Python Action normalizer and verify floor 4!
@@ -686,6 +694,8 @@ Understated score.
     assert_eq!(res_high["merge_risk"], 1);
     assert_eq!(res_high["findings"].as_array().unwrap().len(), 1);
     assert_eq!(res_high["findings"][0]["id"], "F-high");
+    assert_eq!(res_high["max_severity"], "high");
+    assert_eq!(res_high["verdict"], "MERGE_WITH_NOTES");
 
     // Feed `result.json` straight into `bytemark.run_opencode.validate_and_normalize_result`.
     let py = Command::new("python3")
@@ -711,6 +721,99 @@ Understated score.
     assert_eq!(normalized["merge_risk"], 4, "{normalized}");
     assert_eq!(normalized["verdict"], "FIX_BEFORE_MERGE", "{normalized}");
     assert_eq!(normalized["max_severity"], "high", "{normalized}");
+}
+
+/// A declarative drop rule removes both findings, so the kernel lowers `max_severity` and
+/// `risk_breakdown.finding_severity` and derives a `CLEAN` verdict for the remaining findings.
+#[test]
+fn declarative_drop_recomputes_summary_severity_factor_and_verdict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = root.join("repo");
+    git_fixture::init(&repo_dir);
+
+    let base = git_fixture::commit(
+        &repo_dir,
+        &[
+            (
+                "review.yaml",
+                Some("version: 1\nplugins:\n  load:\n    - rules: rules.yaml\n"),
+            ),
+            (
+                "rules.yaml",
+                Some("api: 1\nfilters:\n  - id: drop-low-medium\n    paths: [\"**\"]\n"),
+            ),
+            ("src/lib.rs", Some("fn a() {}\n")),
+        ],
+        "base",
+    );
+    let head = git_fixture::commit(
+        &repo_dir,
+        &[("src/lib.rs", Some("fn a() {}\nfn b() {}\nfn c() {}\n"))],
+        "head",
+    );
+
+    let answer_file = root.join("answer.md");
+    fs::write(
+        &answer_file,
+        r#"## Summary
+Two findings to drop.
+
+```opencode-review-result
+{
+  "merge_risk": 2,
+  "max_severity": "medium",
+  "verdict": "MERGE_WITH_CAUTION",
+  "risk_breakdown": {
+    "blast_radius": 1,
+    "finding_severity": 3,
+    "reversibility": 1,
+    "verification": 2,
+    "scope_alignment": 1
+  },
+  "findings": [
+    {"id": "F-low", "file": "src/lib.rs", "line": 2, "severity": "low", "title": "Low", "summary": "Low."},
+    {"id": "F-med", "file": "src/lib.rs", "line": 3, "severity": "medium", "title": "Med", "summary": "Med."}
+  ]
+}
+```
+"#,
+    )
+    .unwrap();
+
+    let out_dir = root.join("out");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--repo")
+        .arg(&repo_dir)
+        .args([
+            "--base",
+            &base,
+            "--head",
+            &head,
+            "--repo-config",
+            "review.yaml",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("result.json")).unwrap()).unwrap();
+    assert!(
+        result["findings"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
+    assert_eq!(result["merge_risk"], 2, "{result}");
+    assert_eq!(result["max_severity"], "none", "{result}");
+    assert_eq!(result["verdict"], "CLEAN", "{result}");
+    assert_eq!(result["risk_breakdown"]["finding_severity"], 1, "{result}");
+    assert_eq!(result["risk_breakdown"]["blast_radius"], 1, "{result}");
+    assert_eq!(result["risk_breakdown"]["verification"], 2, "{result}");
 }
 
 /// `decisions.md` #4: When `in-diff` is disabled:
@@ -839,7 +942,7 @@ One low finding.
 /// - Non-ASCII UTF-8 filenames (C-quoted by git, e.g. `café.md`) keep changed-line findings.
 /// - Mode-only changes (`100644 -> 100755`) keep file-level (no line number) findings.
 /// - New empty files keep file-level (no line number) findings.
-/// - Unchanged control files still drop low/medium and mark high/critical `[outside-diff] `.
+/// - Unchanged control files keep low and high findings and mark both `[outside-diff] `.
 #[test]
 fn in_diff_keeps_utf8_mode_only_and_empty_file_findings_and_filters_unchanged_control() {
     let tmp = tempfile::tempdir().unwrap();
@@ -914,23 +1017,41 @@ Fixture findings.
     let findings = result["findings"].as_array().unwrap();
     let ids: Vec<&str> = findings.iter().map(|f| f["id"].as_str().unwrap()).collect();
     #[cfg(unix)]
-    assert_eq!(ids, vec!["F-utf8", "F-mode", "F-empty", "F-ctrl-high"]);
-    #[cfg(not(unix))]
-    assert_eq!(ids, vec!["F-utf8", "F-empty", "F-ctrl-high"]);
-
-    let ctrl_high = findings.iter().find(|f| f["id"] == "F-ctrl-high").unwrap();
-    assert!(
-        ctrl_high["summary"]
-            .as_str()
-            .unwrap()
-            .starts_with("[outside-diff] "),
-        "{ctrl_high}"
+    assert_eq!(
+        ids,
+        vec!["F-utf8", "F-mode", "F-empty", "F-ctrl-low", "F-ctrl-high"]
     );
+    #[cfg(not(unix))]
+    assert_eq!(ids, vec!["F-utf8", "F-empty", "F-ctrl-low", "F-ctrl-high"]);
+
+    for id in ["F-ctrl-low", "F-ctrl-high"] {
+        let control = findings.iter().find(|f| f["id"] == id).unwrap();
+        assert!(
+            control["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("[outside-diff] "),
+            "{control}"
+        );
+    }
+    for id in ["F-utf8", "F-mode", "F-empty"] {
+        let in_diff = findings.iter().find(|f| f["id"] == id);
+        if let Some(in_diff) = in_diff {
+            assert!(
+                !in_diff["summary"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[outside-diff] "),
+                "{in_diff}"
+            );
+        }
+    }
 }
 
 /// Regression test for tricky Git filenames and invalid operator rules paths:
-/// - Renaming `old` to `new b/suffix` keeps findings on `new b/suffix` and drops unchanged `suffix` and `old`.
-/// - Adding `tail ` (trailing space) keeps line 1 on `tail ` and drops unchanged `tail`.
+/// - Renaming `old` to `new b/suffix` keeps the finding on `new b/suffix` and marks unchanged
+///   `suffix` and `old` outside-diff.
+/// - Adding `tail ` (trailing space) keeps line 1 on `tail ` and marks unchanged `tail` outside-diff.
 /// - Invalid operator rules paths (`plain/../rules.yaml` and `rules.yaml/`) exit 2 before dispatch.
 #[test]
 fn in_diff_handles_ambiguous_renames_trailing_spaces_and_rejects_non_dir_operator_paths() {
@@ -1017,7 +1138,27 @@ Tricky filename findings.
         tuples,
         vec![
             ("F-dest", "new b/suffix", None),
+            ("F-suffix", "suffix", None),
+            ("F-old", "old", None),
             ("F-tail-space", "tail ", Some(1)),
+            ("F-tail", "tail", Some(1)),
+        ],
+        "{result}"
+    );
+    let summaries: Vec<&str> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![
+            "Renamed destination.",
+            "[outside-diff] Unchanged suffix.",
+            "[outside-diff] Old rename source.",
+            "Trailing space line 1.",
+            "[outside-diff] Unchanged tail line 1.",
         ],
         "{result}"
     );

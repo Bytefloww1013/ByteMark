@@ -39,11 +39,11 @@ use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Catalog, CatalogRow, ConfigSource, ContextPack, ContextPackCtx, DiffLines,
     Effect, Event, EventError, FilterCtx, FilterRule, FindingFilter, Form, GitHubPrReader, Guard,
-    HttpTransport, Manifest, Observer, OutputRedactor, PlannedCall, PluginError, Point, Profile,
-    Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewPass,
-    ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError, ShellDenial,
-    ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx, ToolOutcome,
-    ToolOutput, ToolStatus, Verdict, WireFormat,
+    HttpTransport, Manifest, MaxSeverity, Observer, OutputRedactor, PlannedCall, PluginError,
+    Point, Profile, Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review,
+    ReviewPass, ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError, Severity,
+    ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx,
+    ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
@@ -1828,6 +1828,57 @@ fn finding_count(answer: &Answer) -> u64 {
     answer.result.as_ref().map_or(0, |r| r.findings().len()) as u64
 }
 
+fn severity_rank(severity: Severity) -> u8 {
+    match severity {
+        Severity::Low => 1,
+        Severity::Medium => 2,
+        Severity::High => 3,
+        Severity::Critical => 4,
+        _ => 0,
+    }
+}
+
+/// Recomputes `max_severity`, `risk_breakdown.finding_severity`, and `verdict` from the findings
+/// that remain after a filter drops any, so the summary claims never contradict `findings`.
+fn reconcile_summary_after_drop(answer: &mut Answer) {
+    let Some(result) = answer.result.as_mut() else {
+        return;
+    };
+    let max_severity = result
+        .findings()
+        .iter()
+        .map(|finding| severity_rank(finding.severity))
+        .max()
+        .unwrap_or(0);
+    let (max_severity, finding_factor) = match max_severity {
+        4 => (MaxSeverity::Critical, 5u64),
+        3 => (MaxSeverity::High, 4),
+        2 => (MaxSeverity::Medium, 3),
+        1 => (MaxSeverity::Low, 2),
+        _ => (MaxSeverity::None, 1),
+    };
+    result.max_severity = Some(max_severity);
+    if let Some(risk_breakdown) = result.risk_breakdown.as_mut() {
+        risk_breakdown.insert(
+            "finding_severity".to_string(),
+            serde_json::Value::from(finding_factor),
+        );
+    }
+    let has_findings = !result.findings().is_empty();
+    let verdict = if result.merge_risk >= 5 {
+        "BLOCK"
+    } else if result.merge_risk >= 4 {
+        "FIX_BEFORE_MERGE"
+    } else if result.merge_risk == 3 {
+        "MERGE_WITH_CAUTION"
+    } else if has_findings {
+        "MERGE_WITH_NOTES"
+    } else {
+        "CLEAN"
+    };
+    result.verdict = Some(verdict.to_string());
+}
+
 fn remaining_until(deadline: Option<Instant>, run_start: Instant, limit: Duration) -> Duration {
     match deadline {
         Some(deadline) => deadline.saturating_duration_since(Instant::now()),
@@ -2366,7 +2417,8 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.last_run_error = Some(RunError::BudgetSpent(msg.clone()));
                 return FinalCheck::Fatal(msg);
             }
-            let before = self.bus.active().then(|| finding_count(&answer));
+            let before = finding_count(&answer);
+            let bus_active = self.bus.active();
             let Some(filtered) =
                 block_on_until(loaded.filter.filter(&filter_ctx, answer), self.deadline)
             else {
@@ -2393,11 +2445,13 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                     };
                 }
             };
-            if self.run_all_filters
-                && let Some(before) = before
-            {
+            let after = finding_count(&answer);
+            if after < before {
+                reconcile_summary_after_drop(&mut answer);
+            }
+            if self.run_all_filters && bus_active {
                 *dropped_this_pass.entry(loaded.id.clone()).or_insert(0) +=
-                    before.saturating_sub(finding_count(&answer));
+                    before.saturating_sub(after);
             }
             // A filter may change the findings, so the contract holds again before the next
             // filter or any sink sees them. A contract violation planted by a filter is not
