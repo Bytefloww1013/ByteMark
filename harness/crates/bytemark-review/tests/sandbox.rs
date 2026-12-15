@@ -917,6 +917,107 @@ fn ff_0003_10_bundled_skills_mount_runs_quote_check_and_denies_writes() {
     );
 }
 
+/// A bundle under RUNNER_TEMP must not turn the shell off: the binary skips the bundled skills
+/// mount, prints one warning, and the review keeps the sandboxed shell.
+#[test]
+fn bundled_skills_dir_under_runner_temp_skips_mount_and_keeps_the_shell_on() {
+    if !bwrap_available() {
+        assert!(
+            !require_sandbox(),
+            "BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+        );
+        eprintln!(
+            "skipping bundled_skills_dir_under_runner_temp_skips_mount_and_keeps_the_shell_on: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    init(&repo);
+    let sha = commit(&repo, &[("README.md", Some("hello\n"))], "init");
+
+    let runner_temp = root.join("runner-temp");
+    let bundle_root = runner_temp.join("bundle");
+    copy_bundle(&bundle_root);
+    let route_file = root.join("route.json");
+    fs::write(
+        &route_file,
+        json!({
+            "skip": false,
+            "primary_workflow": "docs",
+            "door": "two-way-door",
+            "model_tier": "light",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let script = json!({
+        "turns": [
+            {"tool_calls": [
+                {"id": "c1", "tool": "shell", "arguments": r#"{"command":"echo bundled-skills-mount-skipped"}"#}
+            ]},
+            {"text": FINAL_ANSWER}
+        ]
+    });
+    let run_dir = root.join("run");
+    let run = run_binary_with_args(
+        &run_dir,
+        RepoRef {
+            dir: &repo,
+            base: &sha,
+            head: &sha,
+        },
+        &script,
+        None,
+        None,
+        &[("RUNNER_TEMP", runner_temp.to_string_lossy().into_owned())],
+        &[
+            "--bundle-dir".as_ref(),
+            bundle_root.as_os_str(),
+            "--route".as_ref(),
+            route_file.as_os_str(),
+        ],
+    );
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "review must complete:\n{stderr}");
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("out/result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["shell"], json!({"state": "on"}), "{result}");
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("bytemark-review: warning: "))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains("bundled skills directory")
+            && warnings[0].contains("RUNNER_TEMP")
+            && warnings[0].contains("bundled skills mount is skipped"),
+        "warning must name the skipped mount:\n{}",
+        warnings[0]
+    );
+    assert!(
+        !stderr.contains("the shell tool is off for this run"),
+        "the shell must stay on:\n{stderr}"
+    );
+    assert!(
+        run.loaded_plugins().iter().any(|e| e["plugin"] == "shell"),
+        "shell must load:\n{stderr}"
+    );
+    let outcomes = run.tool_results();
+    assert_eq!(outcomes[0]["status"], "ok", "{outcomes:?}");
+    assert!(
+        outcomes[0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("bundled-skills-mount-skipped"),
+        "{outcomes:?}"
+    );
+}
+
 #[test]
 fn repo_config_raising_shell_timeout_fails_binary_with_exit_2() {
     let tmp = tempfile::tempdir().unwrap();

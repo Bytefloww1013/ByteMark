@@ -173,6 +173,27 @@ fn docs_route_loads_references_strips_rationale_and_keeps_non_doc_findings() {
         !skill_text.contains("<this-skill-dir>"),
         "skill directory placeholder must resolve:\n{skill_text}"
     );
+    let bundle_scan_dir = repo_root()
+        .join("skills")
+        .join("docs-drift-review")
+        .join("scan-results")
+        .display()
+        .to_string();
+    assert!(
+        skill_text.contains("docs-drift-review/scan-results/docs-manifest.ndjson"),
+        "scan path must keep the relative form:\n{skill_text}"
+    );
+    assert!(
+        !skill_text.contains(&bundle_scan_dir),
+        "scan path must not resolve under the bundle:\n{skill_text}"
+    );
+    for req in &reqs {
+        let prompt = req["prompt"].as_str().unwrap();
+        assert!(
+            !prompt.contains(&bundle_scan_dir),
+            "prompt must not name a scan-results path under the bundle:\n{prompt}"
+        );
+    }
     let primary_prompt = reqs[0]["prompt"].as_str().unwrap();
     assert!(
         primary_prompt.contains("`path:line: quote` entries, doc entry first, then the code entry"),

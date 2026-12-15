@@ -1441,13 +1441,14 @@ fn resolve_skill_dir_placeholder(
     spec: &SkillSpec,
     skills_root: Option<&Path>,
 ) -> String {
-    match skills_root {
-        Some(root) => {
-            let dir = root.join(skill_directory(spec)).display().to_string();
-            text.replace("<this-skill-dir>", &dir)
-        }
-        None => text.to_string(),
-    }
+    let Some(root) = skills_root else {
+        return text.to_string();
+    };
+    let skill_dir = skill_directory(spec);
+    let dir = root.join(skill_dir).display().to_string();
+    let relative_scan = format!("{skill_dir}/scan-results/");
+    text.replace("<this-skill-dir>/scan-results/", &relative_scan)
+        .replace("<this-skill-dir>", &dir)
 }
 
 fn render_skill_text(spec: &SkillSpec, skills_root: Option<&Path>) -> String {
@@ -1905,7 +1906,7 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("skills/docs-drift-review/SKILL.md"),
-            "---\napi: 1\nname: docs-drift-review\n---\nRun `<this-skill-dir>/scripts/quote_check.py`.\n",
+            "---\napi: 1\nname: docs-drift-review\n---\nRun `<this-skill-dir>/scripts/quote_check.py`.\nRead `<this-skill-dir>/scan-results/docs-manifest.ndjson`.\n",
         )
         .unwrap();
         fs::write(
@@ -2020,6 +2021,51 @@ mod tests {
             "{}",
             sub.prompt
         );
+    }
+
+    #[test]
+    fn skill_dir_placeholder_keeps_scan_results_paths_relative() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        reference_bundle(&root);
+
+        let bundle = load_all_bundled(&root).unwrap();
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+        let pass = plugin
+            .pass(&RouteInput::new("bug", Door::TwoWayDoor, "default"))
+            .unwrap();
+        let skill = pass
+            .skills
+            .iter()
+            .find(|skill| skill.name == DOCS_DRIFT_SKILL)
+            .unwrap();
+        let bundle_skill_dir = root
+            .join("skills")
+            .join(DOCS_DRIFT_SKILL)
+            .display()
+            .to_string();
+        assert!(
+            skill
+                .text
+                .contains(&format!("{bundle_skill_dir}/scripts/quote_check.py")),
+            "script path must resolve to the mounted bundle:\n{}",
+            skill.text
+        );
+        assert!(
+            skill.text.contains(&format!(
+                "{DOCS_DRIFT_SKILL}/scan-results/docs-manifest.ndjson"
+            )),
+            "scan path must stay relative to the trusted skills root:\n{}",
+            skill.text
+        );
+        assert!(
+            !skill
+                .text
+                .contains(&format!("{bundle_skill_dir}/scan-results")),
+            "scan path must not resolve under the bundle:\n{}",
+            skill.text
+        );
+        assert!(!skill.text.contains("<this-skill-dir>"), "{}", skill.text);
     }
 
     #[test]

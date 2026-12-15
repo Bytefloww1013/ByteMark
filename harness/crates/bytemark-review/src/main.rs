@@ -41,6 +41,7 @@ use review_kernel::config::{
 use review_kernel::git::RepoPath;
 #[cfg(feature = "telemetry-log")]
 use review_kernel::path::{PathGuard, resolve_posix_path};
+use review_kernel::sandbox::{is_within, resolve_path};
 use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrConfig, GitHubRepo, Host, PluginSlot, Registered, Repo,
     RunError, SandboxConfig, Secrets, clean_text,
@@ -2044,6 +2045,29 @@ fn harness_private_paths(args: &Args, extra_operator_paths: &[PathBuf]) -> Vec<P
     paths
 }
 
+/// Returns the warning for a bundled skills directory that the kernel refuses to mount, or `None`
+/// when the directory can be mounted. A refused directory skips the mount and keeps the shell on.
+fn bundled_skills_mount_refusal(dir: &Path, private_paths: &[PathBuf]) -> Option<String> {
+    let resolved = resolve_path(dir);
+    if let Some(runner_temp) = std::env::var_os("RUNNER_TEMP").filter(|value| !value.is_empty())
+        && is_within(&resolved, &resolve_path(Path::new(&runner_temp)))
+    {
+        return Some(format!(
+            "bundled skills directory `{}` is inside RUNNER_TEMP. The bundled skills mount is skipped and the shell stays on.",
+            dir.display()
+        ));
+    }
+    for private in private_paths {
+        if is_within(&resolved, &resolve_path(private)) {
+            return Some(format!(
+                "bundled skills directory `{}` is inside a harness private path. The bundled skills mount is skipped and the shell stays on.",
+                dir.display()
+            ));
+        }
+    }
+    None
+}
+
 /// Runs one review with the operator layer already read and `secrets` already holding explicit
 /// and built-in catalog credentials. The run-time budget counts from `run_started`, the start of
 /// the CLI, so setup time is part of it for the shell sandbox and the review alike. Updates `secrets_slot` (and the panic hook when requested) as
@@ -2249,7 +2273,17 @@ fn run(
     } else {
         Vec::new()
     };
-    let bundled_skills_dir = bundle.skills_root().map(Path::to_path_buf);
+    let private_paths = harness_private_paths(args, &private_operator_paths);
+    let bundled_skills_dir = match bundle.skills_root().map(Path::to_path_buf) {
+        Some(dir) => match bundled_skills_mount_refusal(&dir, &private_paths) {
+            Some(warning) => {
+                say(log, secrets_slot, "bytemark-review: warning: ", &warning);
+                None
+            }
+            None => Some(dir),
+        },
+        None => None,
+    };
     let structural_rules = loaded_rules.rules.structural;
     let filter_rules = loaded_rules.rules.filter;
     let markdown_profile =
@@ -2288,7 +2322,7 @@ fn run(
                     config.shell.max_command_timeout.value.as_std(),
                 )
                 .with_output_bound(shell_bound)
-                .with_harness_private_paths(harness_private_paths(args, &private_operator_paths))
+                .with_harness_private_paths(private_paths)
                 .with_extra_env(granted_env);
         if let Some(scan) = &scan_context {
             sandbox_config =
