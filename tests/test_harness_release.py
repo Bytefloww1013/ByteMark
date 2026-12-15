@@ -81,6 +81,9 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         # Issue #50 chose a hand-written release workflow over release-plz defaults.
         self.assertFalse((ROOT / "release-plz.toml").exists())
         self.assertFalse((ROOT / "harness" / "release-plz.toml").exists())
+        self.assertIn("plugins", inputs)
+        self.assertFalse(inputs["plugins"].get("required", False))
+        self.assertEqual(inputs["plugins"].get("default"), "default")
 
     def test_job_dependency_order(self) -> None:
         jobs = self.workflow["jobs"]
@@ -113,6 +116,67 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertLess(idx_fetch, idx_tag)
         self.assertLess(idx_fetch, idx_all_tags)
+        self.assertIn("harness/scripts/release_harness.py", runs)
+        self.assertIn("--resolve-plugins", runs)
+        outputs = self.workflow["jobs"]["check-tag"]["outputs"]
+        for key in (
+            "plugins_mode",
+            "plugins_csv",
+            "plugins_summary",
+            "excluded_plugins",
+            "no_default_features",
+            "cargo_features",
+        ):
+            self.assertIn(key, outputs)
+
+    def test_check_tag_plugin_step_validates_allowlist_and_blocks_test_provider(self) -> None:
+        steps = self.workflow["jobs"]["check-tag"]["steps"]
+        plugin_step = next(s for s in steps if s.get("id") == "plugins")
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = Path(tmp) / "github_output.txt"
+            gh_out.write_text("", encoding="utf-8")
+            ok_proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", plugin_step["run"]],
+                cwd=ROOT,
+                env={
+                    **os.environ,
+                    "RELEASE_PLUGINS": "read,find,shell",
+                    "GITHUB_OUTPUT": str(gh_out),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            out_map = dict(
+                line.split("=", 1)
+                for line in gh_out.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(out_map["plugins_mode"], "custom")
+            self.assertEqual(out_map["no_default_features"], "true")
+            self.assertEqual(out_map["cargo_features"], "read,find,shell")
+            self.assertIn("telemetry-log", out_map["excluded_plugins"])
+            self.assertIn("grep", out_map["excluded_plugins"])
+
+            for bad in ("test-provider", "read,test-provider", "unknown-plugin", "read;id", "read,read"):
+                with self.subTest(bad=bad):
+                    bad_out = Path(tmp) / "bad_output.txt"
+                    bad_out.write_text("", encoding="utf-8")
+                    bad_proc = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", plugin_step["run"]],
+                        cwd=ROOT,
+                        env={
+                            **os.environ,
+                            "RELEASE_PLUGINS": bad,
+                            "GITHUB_OUTPUT": str(bad_out),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(bad_proc.returncode, 0, f"expected failure for {bad!r}")
+                    self.assertEqual(bad_out.read_text(encoding="utf-8"), "")
 
     def test_ci_verify_fetches_all_tags_before_ff_0002_3_check(self) -> None:
         ci = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
@@ -150,6 +214,17 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("plugin-fake-provider", runs)
         self.assertIn("test-support", runs)
         self.assertIn("statically linked", runs)
+
+        # Both the cargo tree guard and cargo build must forward resolved plugin feature flags.
+        tree_step = next(s for s in build["steps"] if "cargo tree" in s.get("run", ""))
+        build_step = next(s for s in build["steps"] if "cargo build" in s.get("run", ""))
+        for step_name, step in (("cargo tree", tree_step), ("cargo build", build_step)):
+            env = step.get("env", {})
+            self.assertEqual(env.get("NO_DEFAULT_FEATURES"), "${{ needs.check-tag.outputs.no_default_features }}", step_name)
+            self.assertEqual(env.get("CARGO_FEATURES"), "${{ needs.check-tag.outputs.cargo_features }}", step_name)
+            self.assertIn("--no-default-features", step["run"], step_name)
+            self.assertIn('--features "$CARGO_FEATURES"', step["run"], step_name)
+            self.assertIn('"${CARGO_FEATURE_ARGS[@]}"', step["run"], step_name)
 
     def test_publish_step_order_draft_upload_attest_publish_and_latest_check(self) -> None:
         self.assertNotIn("concurrency", self.workflow, "concurrency must scope only to publish, not workflow-wide")
@@ -213,6 +288,14 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertLess(idx_upload, idx_attest)
         self.assertLess(idx_attest, idx_publish)
         self.assertLess(idx_publish, idx_latest)
+
+        draft_step = steps[idx_draft]
+        self.assertEqual(
+            draft_step.get("env", {}).get("PLUGINS_SUMMARY"),
+            "${{ needs.check-tag.outputs.plugins_summary }}",
+        )
+        self.assertIn("Compiled plugins:", draft_step["run"])
+        self.assertIn("$PLUGINS_SUMMARY", draft_step["run"])
 
         attest_step = steps[idx_attest]
         attest_uses = str(attest_step.get("uses", ""))
@@ -449,6 +532,8 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("harness/scripts/update_harness_pin.py", runs)
         self.assertIn("bytemark/harness-pin.json", runs)
         self.assertIn("gh pr create", runs)
+        self.assertIn("## Compiled Plugins", runs)
+        self.assertIn("$PLUGINS_SUMMARY", runs)
         self.assertIn("While `opencode` is the default, this pin bump ships as a patch Action release", runs)
 
 

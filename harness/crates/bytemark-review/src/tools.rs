@@ -21,6 +21,17 @@ pub struct BuiltInTool {
     build: fn() -> Box<dyn Tool>,
 }
 
+#[cfg(any(
+    feature = "read",
+    feature = "grep",
+    feature = "find",
+    feature = "jq",
+    feature = "diff",
+    feature = "git-log",
+    feature = "git-blame",
+    feature = "github-pr",
+    feature = "shell",
+))]
 const fn entry(
     id: &'static str,
     effects: &'static [Effect],
@@ -29,37 +40,47 @@ const fn entry(
     BuiltInTool { id, effects, build }
 }
 
-/// Single descriptor table for every built-in tool: one line per tool.
+/// Single descriptor table for every built-in tool compiled into this binary: one entry per tool.
 pub const BUILT_IN_TOOLS: &[BuiltInTool] = &[
+    #[cfg(feature = "read")]
     entry(plugin_read::ID, plugin_read::EFFECTS, || {
         Box::new(plugin_read::ReadTool::new())
     }),
+    #[cfg(feature = "grep")]
     entry(plugin_grep::ID, plugin_grep::EFFECTS, || {
         Box::new(plugin_grep::GrepTool::new())
     }),
+    #[cfg(feature = "find")]
     entry(plugin_find::ID, plugin_find::EFFECTS, || {
         Box::new(plugin_find::FindTool::new())
     }),
+    #[cfg(feature = "jq")]
     entry(plugin_jq::ID, plugin_jq::EFFECTS, || {
         Box::new(plugin_jq::JqTool::new())
     }),
+    #[cfg(feature = "diff")]
     entry(plugin_diff::ID, plugin_diff::EFFECTS, || {
         Box::new(plugin_diff::DiffTool::new())
     }),
+    #[cfg(feature = "git-log")]
     entry(plugin_git_log::ID, plugin_git_log::EFFECTS, || {
         Box::new(plugin_git_log::GitLogTool::new())
     }),
+    #[cfg(feature = "git-blame")]
     entry(plugin_git_blame::ID, plugin_git_blame::EFFECTS, || {
         Box::new(plugin_git_blame::GitBlameTool::new())
     }),
+    #[cfg(feature = "github-pr")]
     entry(plugin_github_pr::ID, plugin_github_pr::EFFECTS, || {
         Box::new(plugin_github_pr::GitHubPrTool::new())
     }),
+    #[cfg(feature = "shell")]
     entry(plugin_shell::ID, plugin_shell::EFFECTS, || {
         Box::new(plugin_shell::ShellTool::new())
     }),
 ];
 
+#[cfg(feature = "shell")]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let a = a.as_bytes();
     let b = b.as_bytes();
@@ -89,7 +110,17 @@ const fn assert_no_forbidden_effects(table: &[BuiltInTool]) {
                     );
                 }
                 Effect::SandboxedExec => {
-                    if !const_str_eq(table[i].id, plugin_shell::ID) {
+                    let allowed = {
+                        #[cfg(feature = "shell")]
+                        {
+                            const_str_eq(table[i].id, plugin_shell::ID)
+                        }
+                        #[cfg(not(feature = "shell"))]
+                        {
+                            false
+                        }
+                    };
+                    if !allowed {
                         panic!(
                             "FF-0003-1: only the built-in `shell` tool may declare `sandboxed-exec`"
                         );
@@ -161,6 +192,7 @@ fn ff_0003_1_built_in_tools_declare_no_write_exec_or_net() {
     }
 
     // (a) Every registered built-in tool's live manifest matches its table row.
+    #[cfg(feature = "grep")]
     assert!(
         plugin_grep::EFFECTS.is_empty(),
         "FF-0003-1: `grep`'s kernel-owned search handle must not declare an effect"
@@ -184,10 +216,16 @@ fn ff_0003_1_built_in_tools_declare_no_write_exec_or_net() {
                 manifest.id
             );
             if effect == Effect::SandboxedExec {
+                #[cfg(feature = "shell")]
                 assert_eq!(
                     manifest.id,
                     plugin_shell::ID,
                     "only `shell` may declare `sandboxed-exec`"
+                );
+                #[cfg(not(feature = "shell"))]
+                panic!(
+                    "only `shell` may declare `sandboxed-exec`, found `{}`",
+                    manifest.id
                 );
             }
         }
@@ -197,7 +235,9 @@ fn ff_0003_1_built_in_tools_declare_no_write_exec_or_net() {
     let dummy: Arc<dyn SandboxExec> = Arc::new(DummySandbox);
     assert!(Host::load_with_sandbox(registered, Some(Arc::clone(&dummy))).is_ok());
 
-    // Without a sandbox handle, `shell` itself is refused at load.
+    // Without a sandbox handle, `shell` itself is refused at load when compiled in;
+    // when `shell` is compiled out, every remaining built-in tool loads without a sandbox.
+    #[cfg(feature = "shell")]
     assert_eq!(
         Host::load(built_in_tools()).err(),
         Some(LoadError::ForbiddenEffect {
@@ -205,6 +245,8 @@ fn ff_0003_1_built_in_tools_declare_no_write_exec_or_net() {
             effect: Effect::SandboxedExec,
         })
     );
+    #[cfg(not(feature = "shell"))]
+    assert!(Host::load(built_in_tools()).is_ok());
 
     // (c) A fixture built-in tool declaring Effect::Write, Exec, Net, or SandboxedExec (for a
     // non-shell id) fails Host::load_with_sandbox with LoadError::ForbiddenEffect.

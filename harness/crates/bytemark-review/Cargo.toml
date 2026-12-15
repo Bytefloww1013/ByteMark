@@ -8,6 +8,38 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+# Standard releasable plugin set. Plain `cargo build` and `cargo test` keep every standard
+# plugin enabled; custom release builds opt in with `--no-default-features --features ...`.
+# `harness/scripts/release_harness.py` and `.github/workflows/harness-release.yml` read this
+# `default` list as the single source of truth for selectable releasable plugins.
+default = [
+    "read",
+    "grep",
+    "find",
+    "jq",
+    "diff",
+    "git-log",
+    "git-blame",
+    "github-pr",
+    "shell",
+    "pr-context",
+    "in-diff",
+    "usage-log",
+    "telemetry-log",
+]
+read = ["dep:plugin-read"]
+grep = ["dep:plugin-grep"]
+find = ["dep:plugin-find"]
+jq = ["dep:plugin-jq"]
+diff = ["dep:plugin-diff"]
+git-log = ["dep:plugin-git-log"]
+git-blame = ["dep:plugin-git-blame"]
+github-pr = ["dep:plugin-github-pr"]
+shell = ["dep:plugin-shell"]
+pr-context = ["dep:plugin-pr-context"]
+in-diff = ["dep:plugin-in-diff"]
+usage-log = ["dep:plugin-usage-log"]
+telemetry-log = ["dep:plugin-telemetry-log"]
 # Links the scripted fake provider. Tests turn it on; a release build leaves it off.
 test-provider = ["dep:plugin-fake-provider", "review-kernel/github-fixture"]
 
@@ -23,20 +55,20 @@ plugin-opencode-go.workspace = true
 plugin-custom.workspace = true
 plugin-schema.workspace = true
 plugin-json-file.workspace = true
-plugin-usage-log.workspace = true
-plugin-telemetry-log.workspace = true
-plugin-read.workspace = true
-plugin-grep.workspace = true
-plugin-find.workspace = true
-plugin-jq.workspace = true
-plugin-diff.workspace = true
-plugin-git-log.workspace = true
-plugin-git-blame.workspace = true
-plugin-github-pr.workspace = true
-plugin-pr-context.workspace = true
-plugin-shell.workspace = true
 plugin-markdown.workspace = true
-plugin-in-diff.workspace = true
+plugin-usage-log = { workspace = true, optional = true }
+plugin-telemetry-log = { workspace = true, optional = true }
+plugin-read = { workspace = true, optional = true }
+plugin-grep = { workspace = true, optional = true }
+plugin-find = { workspace = true, optional = true }
+plugin-jq = { workspace = true, optional = true }
+plugin-diff = { workspace = true, optional = true }
+plugin-git-log = { workspace = true, optional = true }
+plugin-git-blame = { workspace = true, optional = true }
+plugin-github-pr = { workspace = true, optional = true }
+plugin-pr-context = { workspace = true, optional = true }
+plugin-shell = { workspace = true, optional = true }
+plugin-in-diff = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
@@ -62,7 +94,7 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "telemetry"
-required-features = ["test-provider"]
+required-features = ["test-provider", "telemetry-log"]
 
 [[test]]
 name = "repo"
@@ -70,15 +102,15 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "tools"
-required-features = ["test-provider"]
+required-features = ["test-provider", "read", "grep", "find", "jq"]
 
 [[test]]
 name = "history_and_pr"
-required-features = ["test-provider"]
+required-features = ["test-provider", "diff", "git-log", "git-blame", "github-pr", "pr-context"]
 
 [[test]]
 name = "sandbox"
-required-features = ["test-provider"]
+required-features = ["test-provider", "shell"]
 
 [[test]]
 name = "chains"
@@ -90,4 +122,4 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "pr2_indiff_subagents_rules"
-required-features = ["test-provider"]
+required-features = ["test-provider", "in-diff"]

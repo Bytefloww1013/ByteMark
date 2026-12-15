@@ -38,6 +38,7 @@ use review_kernel::config::{
     PullRequest, RepoConfigSource, RepoLayer, Sources, escape,
 };
 use review_kernel::git::RepoPath;
+#[cfg(feature = "telemetry-log")]
 use review_kernel::path::{PathGuard, resolve_posix_path};
 use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrConfig, GitHubRepo, Host, PluginSlot, Registered, Repo,
@@ -70,6 +71,16 @@ fn usage() -> String {
     } else {
         ""
     };
+    let telemetry_option = if cfg!(feature = "telemetry-log") {
+        "  --telemetry-log <file>\n\
+         \x20                       Opt in to the run telemetry observer and write its JSON Lines trace\n\
+         \x20                       to <file>. With `plugins.observers.enable: [telemetry-log]` in the\n\
+         \x20                       operator config the default path is <dir>/telemetry.jsonl. Repo\n\
+         \x20                       config cannot enable it and may disable it. The path must resolve\n\
+         \x20                       outside the reviewed repository and must not already exist.\n"
+    } else {
+        ""
+    };
     format!(
         "Usage: bytemark-review --out-dir <dir> [--provider <id>] [--tier <tier>]\n\
          \x20                      [--route <file>] [--bundle-dir <path>]\n\
@@ -99,12 +110,7 @@ fn usage() -> String {
          \x20 --attempt-summary <file>\n\
          \x20                       Append a redacted Markdown table of model attempts to <file>.\n\
          \x20                       When omitted, appends to GITHUB_STEP_SUMMARY if set.\n\
-         \x20 --telemetry-log <file>\n\
-         \x20                       Opt in to the run telemetry observer and write its JSON Lines trace\n\
-         \x20                       to <file>. With `plugins.observers.enable: [telemetry-log]` in the\n\
-         \x20                       operator config the default path is <dir>/telemetry.jsonl. Repo\n\
-         \x20                       config cannot enable it and may disable it. The path must resolve\n\
-         \x20                       outside the reviewed repository and must not already exist.\n\
+         {telemetry_option}\
          \x20 --repo <dir>          The repository under review. Git reads it and runs none of its code.\n\
          \x20 --base <rev>          The base commit. Repo config loads from it.\n\
          \x20 --head <rev>          The PR head commit.\n\
@@ -181,7 +187,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut bundle_dir = None;
     let mut check_bundle = false;
     let mut attempt_summary = None;
-    let mut telemetry_log = None;
+    #[cfg_attr(not(feature = "telemetry-log"), allow(unused_mut))]
+    let mut telemetry_log: Option<OsString> = None;
     let mut operator_config = None;
     let mut action_inputs = None;
     let mut repo_config = None;
@@ -220,7 +227,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "--route" => &mut route,
             "--bundle-dir" => &mut bundle_dir,
             "--attempt-summary" => &mut attempt_summary,
+            #[cfg(feature = "telemetry-log")]
             "--telemetry-log" => &mut telemetry_log,
+            #[cfg(not(feature = "telemetry-log"))]
+            "--telemetry-log" => {
+                return Err(
+                    "`--telemetry-log` is not available in this build (compiled without the `telemetry-log` plugin)"
+                        .to_string(),
+                );
+            }
             "--operator-config" => &mut operator_config,
             "--action-inputs" => &mut action_inputs,
             "--repo-config" => &mut repo_config,
@@ -457,6 +472,7 @@ fn setup(args: &Args, secrets: &Secrets, custom_rows: Vec<CatalogRow>) -> Result
                 plugin_openai_responses::OpenAiResponsesProvider::new(),
             )),
         ),
+        #[cfg(feature = "pr-context")]
         Registered::new(
             Form::BuiltIn,
             PluginSlot::ContextPack(Box::new(plugin_pr_context::PrContextPack::new())),
@@ -481,6 +497,7 @@ fn setup(args: &Args, secrets: &Secrets, custom_rows: Vec<CatalogRow>) -> Result
             Form::BuiltIn,
             PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
         ),
+        #[cfg(feature = "in-diff")]
         Registered::new(
             Form::BuiltIn,
             PluginSlot::FindingFilter(Box::new(plugin_in_diff::InDiffFilter::new())),
@@ -494,8 +511,9 @@ fn setup(args: &Args, secrets: &Secrets, custom_rows: Vec<CatalogRow>) -> Result
         registry,
         request: Request::default(),
     };
-    // Registered in every mode, so config can always name it. `run` drops it when a test asks
-    // for no observer.
+    // Registered in every mode when compiled in, so config can always name it. `run` drops it
+    // when a test asks for no observer.
+    #[cfg(feature = "usage-log")]
     setup.registry.push(Registered::new(
         Form::BuiltIn,
         PluginSlot::Observer(Box::new(plugin_usage_log::UsageLog::new(Box::new(
@@ -710,6 +728,7 @@ fn add_test_plugins(_args: &Args, _secrets: &Secrets, _setup: &mut Setup) -> Res
 
 /// Resolves a telemetry path in POSIX component order, refusing any intermediate or final path
 /// inside the reviewed checkout and failing closed if the checkout cannot be canonicalized.
+#[cfg(feature = "telemetry-log")]
 fn resolve_telemetry_path(
     path: &Path,
     subject: &str,
@@ -734,6 +753,7 @@ fn is_opt_in_plugin(kind: PluginKind, id: &str) -> bool {
 /// Creates the opt-in telemetry trace file, refusing paths inside the reviewed repository, review
 /// output files, existing paths and symlinks. The observer plugin itself also creates with
 /// `create_new`, so it cannot overwrite or follow an existing path.
+#[cfg(feature = "telemetry-log")]
 fn open_telemetry_log(
     args: &Args,
     path: &Path,
@@ -781,6 +801,7 @@ fn open_telemetry_log(
 
 /// Builds the opt-in telemetry observer when config or `--telemetry-log` enables it and config
 /// does not disable it. Setup errors are warnings, and the review goes on without the observer.
+#[cfg(feature = "telemetry-log")]
 fn telemetry_observer_entry(
     args: &Args,
     config: &Config,
@@ -821,6 +842,16 @@ fn telemetry_observer_entry(
     }
 }
 
+#[cfg(not(feature = "telemetry-log"))]
+fn telemetry_observer_entry(
+    _args: &Args,
+    _config: &Config,
+    _secrets: &Secrets,
+    _log: &mut dyn Write,
+) -> Option<Registered> {
+    None
+}
+
 /// The v1 plugins that this binary does not build yet, from the spec's "Every v1 plugin" table.
 /// Config may name them, and they do nothing. When one joins the registry, remove it here.
 const RESERVED: &[(PluginKind, &[&str])] = &[];
@@ -833,7 +864,10 @@ const REQUIRED: &[(PluginKind, &str)] = &[
 
 /// Built-in plugins that are registered in the catalog yet off until explicitly enabled (or
 /// required). The telemetry observer is the first: normal reviews pay no formatting or disk cost.
-const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[(PluginKind::Observers, plugin_telemetry_log::ID)];
+const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[
+    #[cfg(feature = "telemetry-log")]
+    (PluginKind::Observers, plugin_telemetry_log::ID),
+];
 
 /// The plugin ids that config may name: each registered plugin with a `plugins` block, the
 /// reserved v1 ids, and the built-in opt-in plugins. The defaults, the id checks, `active` and
@@ -1648,7 +1682,17 @@ fn run(
         }
     }
     private_operator_paths.extend(loaded_rules.operator_paths);
-    if !config.is_active(PluginKind::Filters, plugin_in_diff::ID) {
+    let in_diff_active = {
+        #[cfg(feature = "in-diff")]
+        {
+            config.is_active(PluginKind::Filters, plugin_in_diff::ID)
+        }
+        #[cfg(not(feature = "in-diff"))]
+        {
+            false
+        }
+    };
+    if !in_diff_active {
         for file in loaded_rules.rules.filter_rule_files() {
             say(
                 log,
@@ -1732,8 +1776,12 @@ fn run(
     // One deadline for the whole run: the shell sandbox and the review both stop at it.
     let run_deadline = run_started.checked_add(config.run_time.value.as_std());
     let sandbox_config = args.repo.as_ref().map(|repo_args| {
+        #[cfg(feature = "shell")]
+        let shell_id = plugin_shell::ID;
+        #[cfg(not(feature = "shell"))]
+        let shell_id = "shell";
         let shell_bound = effective_bounds
-            .get(plugin_shell::ID)
+            .get(shell_id)
             .copied()
             .unwrap_or(config::DEFAULT_OUTPUT_BOUND);
         let sandbox_config = SandboxConfig::new(&repo_args.dir, credential_envs.iter().cloned())
@@ -2034,7 +2082,7 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(all(test, feature = "test-provider"))]
+#[cfg(all(test, feature = "test-provider", feature = "pr-context"))]
 mod pr_context_prompt_tests {
     use std::sync::Mutex;
 
@@ -2776,6 +2824,7 @@ mod provider_dispatch_tests {
         }
     }
 
+    #[cfg(feature = "read")]
     #[test]
     fn anthropic_cached_input_tokens_trip_budget_guard_before_next_turn() {
         let registry = vec![
@@ -2835,6 +2884,7 @@ mod provider_dispatch_tests {
         assert_eq!(recorded.lock().unwrap().len(), 1);
     }
 
+    #[cfg(all(feature = "read", feature = "grep"))]
     #[test]
     fn real_setup_passes_enabled_tool_schemas_and_omits_disabled_tools() {
         let dir = tempfile::tempdir().unwrap();
@@ -2917,6 +2967,108 @@ mod provider_dispatch_tests {
         assert!(
             !tools.iter().any(|t| t["function"]["name"] == "grep"),
             "disabled `grep` tool must be absent from live provider request"
+        );
+    }
+}
+
+#[cfg(test)]
+mod feature_selection_tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_log_cli_and_opt_in_registry_match_feature_flag() {
+        let help = usage();
+        let argv = [
+            OsString::from("--out-dir"),
+            OsString::from("out"),
+            OsString::from("--provider"),
+            OsString::from("openai-chat"),
+            OsString::from("--telemetry-log"),
+            OsString::from("trace.jsonl"),
+        ];
+        if cfg!(feature = "telemetry-log") {
+            assert!(help.contains("--telemetry-log"), "{help}");
+            assert!(
+                OPT_IN_PLUGINS
+                    .iter()
+                    .any(|(k, id)| *k == PluginKind::Observers && *id == "telemetry-log")
+            );
+            let parsed = parse_args(argv).expect("--telemetry-log must parse when enabled");
+            assert!(matches!(parsed, Parsed::Run(args) if args.telemetry_log.is_some()));
+        } else {
+            assert!(!help.contains("--telemetry-log"), "{help}");
+            assert!(
+                !OPT_IN_PLUGINS
+                    .iter()
+                    .any(|(k, id)| *k == PluginKind::Observers && *id == "telemetry-log")
+            );
+            let err = parse_args(argv)
+                .err()
+                .expect("--telemetry-log must fail when compiled without telemetry-log");
+            assert!(err.contains("telemetry-log"), "{err}");
+        }
+    }
+
+    #[test]
+    fn built_in_registry_matches_compiled_optional_plugin_features() {
+        let args = Args {
+            out_dir: PathBuf::from("out"),
+            provider: Some("openai-chat".to_string()),
+            tier: None,
+            route: None,
+            bundle_dir: None,
+            attempt_summary: None,
+            telemetry_log: None,
+            config: Sources::default(),
+            repo: None,
+            github: None,
+            #[cfg(feature = "test-provider")]
+            fake: FakeArgs {
+                answer: None,
+                script: None,
+                events: None,
+                requests: None,
+                observers: None,
+                github_fixture: None,
+            },
+        };
+        let setup_out = setup(&args, &Secrets::default(), vec![]).expect("setup succeeds");
+        let has = |kind: PluginKind, id: &str| {
+            setup_out
+                .registry
+                .iter()
+                .any(|e| e.config_kind() == Some(kind) && e.id() == Some(id))
+        };
+        assert_eq!(has(PluginKind::Tools, "read"), cfg!(feature = "read"));
+        assert_eq!(has(PluginKind::Tools, "grep"), cfg!(feature = "grep"));
+        assert_eq!(has(PluginKind::Tools, "find"), cfg!(feature = "find"));
+        assert_eq!(has(PluginKind::Tools, "jq"), cfg!(feature = "jq"));
+        assert_eq!(has(PluginKind::Tools, "diff"), cfg!(feature = "diff"));
+        assert_eq!(has(PluginKind::Tools, "git-log"), cfg!(feature = "git-log"));
+        assert_eq!(
+            has(PluginKind::Tools, "git-blame"),
+            cfg!(feature = "git-blame")
+        );
+        assert_eq!(
+            has(PluginKind::Tools, "github-pr"),
+            cfg!(feature = "github-pr")
+        );
+        assert_eq!(has(PluginKind::Tools, "shell"), cfg!(feature = "shell"));
+        assert_eq!(
+            has(PluginKind::ContextPacks, "pr-context"),
+            cfg!(feature = "pr-context")
+        );
+        assert_eq!(
+            has(PluginKind::Filters, "in-diff"),
+            cfg!(feature = "in-diff")
+        );
+        assert_eq!(
+            has(PluginKind::Observers, "usage-log"),
+            cfg!(feature = "usage-log")
+        );
+        assert_eq!(
+            tools::BUILT_IN_TOOLS.iter().any(|tool| tool.id == "grep"),
+            cfg!(feature = "grep")
         );
     }
 }
