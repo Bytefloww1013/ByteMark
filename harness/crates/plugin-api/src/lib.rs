@@ -262,8 +262,7 @@ impl Severity {
         }
     }
 
-    /// Whether this severity is protected from declarative drop rules and ordinary outside-diff
-    /// dropping so Merge Risk severity floors are never weakened.
+    /// Whether this severity is protected from declarative drop rules.
     pub fn is_protected(self) -> bool {
         matches!(self, Severity::High | Severity::Critical)
     }

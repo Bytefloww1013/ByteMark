@@ -33,6 +33,8 @@ SHARED_FILES = (
     # Harness CI provisions bwrap via bytemark.sandbox.provision (FF-0003-10, #64).
     b"bytemark/sandbox.py",
     b"schemas/review-result.schema.json",
+    # The kernel verdict parity test reads this shared table (#128).
+    b"tests/fixtures/verdict-parity.json",
 )
 
 

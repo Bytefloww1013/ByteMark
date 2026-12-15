@@ -238,6 +238,49 @@ JSONL
             self.assertEqual(comments[0]["line"], 12)
             self.assertEqual(comments[0]["side"], "RIGHT")
 
+    def test_04b_inline_comments_skip_marked_outside_diff_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            diff_file = tmp / "sample.diff"
+            diff_file.write_text(
+                "diff --git a/src/auth.ts b/src/auth.ts\n"
+                "--- a/src/auth.ts\n"
+                "+++ b/src/auth.ts\n"
+                "@@ -10,0 +11,3 @@\n"
+                "+export function verifyToken() {\n"
+                "+  return true\n"
+                "+}\n",
+                encoding="utf-8",
+            )
+            result_file = tmp / "result.json"
+            result = {
+                "findings": [
+                    {
+                        "id": "F1",
+                        "severity": "high",
+                        "file": "src/auth.ts",
+                        "line": 12,
+                        "title": "Always returns true",
+                        "summary": "Verify signature.",
+                    },
+                    {
+                        "id": "F2",
+                        "severity": "low",
+                        "file": "src/auth.ts",
+                        "line": 99,
+                        "title": "Outside diff",
+                        "summary": "[outside-diff] Should stay in result.json only.",
+                    },
+                ]
+            }
+            result_file.write_text(json.dumps(result), encoding="utf-8")
+            comments = post_review.build_inline_comments(
+                result_file, "main", str(tmp), env={"OA_DIFF_FILE": str(diff_file)}
+            )
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0]["line"], 12)
+            self.assertEqual(json.loads(result_file.read_text(encoding="utf-8")), result)
+
     def test_05_critical_finding_forces_merge_risk_5(self) -> None:
         crit = {
             "merge_risk": 2,

@@ -175,6 +175,7 @@ class SelectorTests(unittest.TestCase):
                 "bytemark/common.py",
                 "bytemark/sandbox.py",
                 "schemas/review-result.schema.json",
+                "tests/fixtures/verdict-parity.json",
             )
         ):
             with self.subTest(path=path):
