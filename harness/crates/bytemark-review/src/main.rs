@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use plugin_api::{
     Catalog, CatalogRow, Door, EVENT_TEXT_LIMIT_BYTES, Form, LinkedIssue, PluginError,
-    PriorReviewState, Profile, Request, ReviewPass, RouteInput,
+    PriorFinding, PriorReviewState, Profile, Request, ReviewPass, RouteInput,
     STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, SandboxExec, Skill, Source,
     render_structural_rules_block,
 };
@@ -45,6 +45,7 @@ use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrConfig, GitHubRepo, Host, PluginSlot, Registered, Repo,
     RunError, SandboxConfig, Secrets, clean_text,
 };
+use serde_json::Value;
 
 const EXIT_REVIEW_FAILED: u8 = 1;
 const EXIT_INVALID_INPUT: u8 = 2;
@@ -1156,34 +1157,328 @@ fn read_repo(
 /// Maximum size of a `--route <file>` JSON input (1 MiB).
 const MAX_ROUTE_FILE_BYTES: u64 = 1024 * 1024;
 
-#[derive(serde::Deserialize)]
-struct RawRoute {
-    #[serde(default)]
-    skip: bool,
-    #[serde(default)]
-    primary_workflow: Option<String>,
-    #[serde(default)]
-    door: Option<String>,
-    #[serde(default)]
-    model_tier: Option<String>,
-    #[serde(default)]
-    skills: Option<Vec<String>>,
-    #[serde(default)]
-    matched_workflows: Option<Vec<String>>,
-    #[serde(default)]
-    prompt_focus: Option<String>,
-    #[serde(default)]
-    linked_issues: Option<Vec<LinkedIssue>>,
-    #[serde(default)]
-    review_mode: Option<String>,
-    #[serde(default)]
-    prior_state: Option<PriorReviewState>,
+/// Maximum route warnings printed for one run.
+const MAX_ROUTE_WARNINGS: usize = 8;
+
+#[derive(Default)]
+struct RouteWarnings {
+    messages: Vec<String>,
+    suppressed: usize,
+}
+
+impl RouteWarnings {
+    fn push(&mut self, message: impl Into<String>) {
+        if self.messages.len() < MAX_ROUTE_WARNINGS {
+            self.messages.push(message.into());
+        } else {
+            self.suppressed += 1;
+        }
+    }
+
+    fn into_messages(self) -> Vec<String> {
+        let mut messages = self.messages;
+        if self.suppressed > 0 {
+            messages.push(format!(
+                "{} more route warnings were suppressed",
+                self.suppressed
+            ));
+        }
+        messages
+    }
+}
+
+fn route_scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn lenient_route_text(
+    value: Option<&Value>,
+    path: &str,
+    warnings: &mut RouteWarnings,
+) -> Option<String> {
+    match value {
+        None => None,
+        Some(Value::Null) => {
+            warnings.push(format!("route field `{path}` is null; using the default"));
+            None
+        }
+        Some(value) => match route_scalar_text(value) {
+            Some(text) => Some(text),
+            None => {
+                warnings.push(format!(
+                    "route field `{path}` has an unexpected type; using the default"
+                ));
+                None
+            }
+        },
+    }
+}
+
+fn lenient_optional_route_text(
+    value: Option<&Value>,
+    path: &str,
+    warnings: &mut RouteWarnings,
+) -> Option<String> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(value) => match route_scalar_text(value) {
+            Some(text) => Some(text),
+            None => {
+                warnings.push(format!(
+                    "route field `{path}` has an unexpected type; using the default"
+                ));
+                None
+            }
+        },
+    }
+}
+
+fn lenient_route_string_list(
+    value: Option<&Value>,
+    path: &str,
+    warnings: &mut RouteWarnings,
+) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let items = match value {
+        Value::Null => return Vec::new(),
+        Value::Array(items) => items,
+        _ => {
+            warnings.push(format!("route field `{path}` is not an array; ignoring it"));
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Value::Number(number) => out.push(number.to_string()),
+            _ => warnings.push(format!(
+                "route field `{path}[{index}]` is not a string; dropped"
+            )),
+        }
+    }
+    out
+}
+
+fn lenient_route_u64(
+    value: Option<&Value>,
+    path: &str,
+    warnings: &mut RouteWarnings,
+) -> Option<u64> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(number) => Some(number),
+            None => {
+                warnings.push(format!(
+                    "route field `{path}` is not a non-negative integer; using none"
+                ));
+                None
+            }
+        },
+        Some(Value::String(text)) => match text.trim().parse::<u64>() {
+            Ok(number) => Some(number),
+            Err(_) => {
+                warnings.push(format!(
+                    "route field `{path}` is not a non-negative integer; using none"
+                ));
+                None
+            }
+        },
+        Some(_) => {
+            warnings.push(format!(
+                "route field `{path}` has an unexpected type; using none"
+            ));
+            None
+        }
+    }
+}
+
+fn lenient_route_line(value: Option<&Value>, path: &str, warnings: &mut RouteWarnings) -> i64 {
+    let line = match value {
+        None => Some(0),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|n| i64::try_from(n).ok())),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        Some(_) => None,
+    };
+    match line {
+        Some(line) => {
+            if line < 0 {
+                warnings.push(format!(
+                    "route field `{path}` is negative; keeping it as review context"
+                ));
+            }
+            line
+        }
+        None => {
+            warnings.push(format!("route field `{path}` is not an integer; using 0"));
+            0
+        }
+    }
+}
+
+fn lenient_route_labels(
+    value: Option<&Value>,
+    path: &str,
+    warnings: &mut RouteWarnings,
+) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let items = match value {
+        Value::Null => {
+            warnings.push(format!("route field `{path}` is null; using none"));
+            return Vec::new();
+        }
+        Value::Array(items) => items,
+        _ => {
+            warnings.push(format!("route field `{path}` is not an array; ignoring it"));
+            return Vec::new();
+        }
+    };
+    let mut labels = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            Value::String(text) => {
+                if !text.trim().is_empty() {
+                    labels.push(text.clone());
+                }
+            }
+            Value::Number(number) => labels.push(number.to_string()),
+            _ => warnings.push(format!(
+                "route field `{path}[{index}]` is not a string; dropped"
+            )),
+        }
+    }
+    labels
+}
+
+fn parse_linked_issues(value: Option<&Value>, warnings: &mut RouteWarnings) -> Vec<LinkedIssue> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let items = match value {
+        Value::Null => return Vec::new(),
+        Value::Array(items) => items,
+        _ => {
+            warnings.push("route field `linked_issues` is not an array; ignoring it".to_string());
+            return Vec::new();
+        }
+    };
+    let mut issues = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let path = format!("linked_issues[{index}]");
+        let Some(object) = item.as_object() else {
+            warnings.push(format!("route field `{path}` is not an object; dropped"));
+            continue;
+        };
+        let number = lenient_route_u64(object.get("number"), &format!("{path}.number"), warnings);
+        let title = lenient_route_text(object.get("title"), &format!("{path}.title"), warnings)
+            .unwrap_or_default();
+        let body = lenient_route_text(object.get("body"), &format!("{path}.body"), warnings)
+            .unwrap_or_default();
+        let labels =
+            lenient_route_labels(object.get("labels"), &format!("{path}.labels"), warnings);
+        issues.push(LinkedIssue::new(number, title, body, labels));
+    }
+    issues
+}
+
+fn parse_prior_findings(value: Option<&Value>, warnings: &mut RouteWarnings) -> Vec<PriorFinding> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let items = match value {
+        Value::Null => {
+            warnings
+                .push("route field `prior_state.open_findings` is null; using none".to_string());
+            return Vec::new();
+        }
+        Value::Array(items) => items,
+        _ => {
+            warnings.push(
+                "route field `prior_state.open_findings` is not an array; using none".to_string(),
+            );
+            return Vec::new();
+        }
+    };
+    let mut findings = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let path = format!("prior_state.open_findings[{index}]");
+        let Some(object) = item.as_object() else {
+            warnings.push(format!("route field `{path}` is not an object; dropped"));
+            continue;
+        };
+        let id = lenient_route_text(object.get("id"), &format!("{path}.id"), warnings)
+            .unwrap_or_default();
+        let severity = lenient_route_text(
+            object.get("severity"),
+            &format!("{path}.severity"),
+            warnings,
+        )
+        .unwrap_or_default();
+        let file = lenient_route_text(object.get("file"), &format!("{path}.file"), warnings)
+            .unwrap_or_default();
+        let line = lenient_route_line(object.get("line"), &format!("{path}.line"), warnings);
+        let title = lenient_route_text(object.get("title"), &format!("{path}.title"), warnings)
+            .unwrap_or_default();
+        findings.push(PriorFinding::new(id, severity, file, line, title));
+    }
+    findings
+}
+
+fn parse_prior_state(
+    value: Option<&Value>,
+    warnings: &mut RouteWarnings,
+) -> Option<PriorReviewState> {
+    let value = value?;
+    if value.is_null() {
+        return None;
+    }
+    let Some(object) = value.as_object() else {
+        warnings.push("route field `prior_state` is not an object; ignoring it".to_string());
+        return None;
+    };
+    let reviewed_sha = lenient_route_text(
+        object.get("reviewed_sha"),
+        "prior_state.reviewed_sha",
+        warnings,
+    )
+    .unwrap_or_default();
+    let merge_risk =
+        lenient_optional_route_text(object.get("merge_risk"), "prior_state.merge_risk", warnings);
+    let max_severity = lenient_optional_route_text(
+        object.get("max_severity"),
+        "prior_state.max_severity",
+        warnings,
+    );
+    let open_findings = parse_prior_findings(object.get("open_findings"), warnings);
+    Some(PriorReviewState::new(
+        reviewed_sha,
+        merge_risk,
+        max_severity,
+        open_findings,
+    ))
 }
 
 /// Reads the Action's route JSON file (`bytemark/route.py`). It carries the profile selection,
 /// requested skills, matched-profile focus, linked closing issues, and re-review state; all other
-/// fields are ignored.
-fn read_route_file(path: &Path) -> Result<RouteInput, String> {
+/// fields are ignored. Advisory fields are read leniently: malformed entries are dropped or
+/// sanitized with a warning instead of rejecting the route.
+fn read_route_file(path: &Path) -> Result<(RouteInput, Vec<String>), String> {
     use std::io::Read;
 
     let pre_meta = fs::symlink_metadata(path)
@@ -1244,14 +1539,32 @@ fn read_route_file(path: &Path) -> Result<RouteInput, String> {
     }
     let text = String::from_utf8(buf)
         .map_err(|_| format!("route file {} is not valid UTF-8", path.display()))?;
-    let raw: RawRoute = serde_json::from_str(&text)
+    let value: Value = serde_json::from_str(&text)
         .map_err(|e| format!("route file {} is not valid JSON: {e}", path.display()))?;
-    if raw.skip {
-        return Ok(RouteInput::new("", Door::Unspecified, "").with_skip(true));
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "route file {} is not a JSON object",
+            path.display()
+        ));
+    };
+    let mut warnings = RouteWarnings::default();
+    let skip = match object.get("skip") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(skip)) => *skip,
+        Some(_) => {
+            warnings.push("route field `skip` is not a boolean; treating it as false");
+            false
+        }
+    };
+    if skip {
+        return Ok((
+            RouteInput::new("", Door::Unspecified, "").with_skip(true),
+            warnings.into_messages(),
+        ));
     }
-    let primary_workflow = raw
-        .primary_workflow
-        .as_deref()
+    let primary_workflow = object
+        .get("primary_workflow")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
@@ -1261,51 +1574,57 @@ fn read_route_file(path: &Path) -> Result<RouteInput, String> {
             )
         })?
         .to_string();
-    let door = match raw.door.as_deref().map(str::trim) {
-        None | Some("") => Door::Unspecified,
-        Some(value) => Door::parse(value).ok_or_else(|| {
-            format!(
-                "route file {} has unknown `door` value `{value}` (expected one-way-door, two-way-door or unspecified)",
+    let door = match object.get("door") {
+        None | Some(Value::Null) => Door::Unspecified,
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            if value.is_empty() {
+                Door::Unspecified
+            } else {
+                Door::parse(value).ok_or_else(|| {
+                    format!(
+                        "route file {} has unknown `door` value `{value}` (expected one-way-door, two-way-door or unspecified)",
+                        path.display()
+                    )
+                })?
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "route file {} has invalid `door` value (expected one-way-door, two-way-door or unspecified)",
                 path.display()
-            )
-        })?,
+            ));
+        }
     };
-    let model_tier = raw
-        .model_tier
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
+    let model_tier = lenient_route_text(object.get("model_tier"), "model_tier", &mut warnings)
+        .unwrap_or_default()
+        .trim()
         .to_string();
-    let skills = raw
-        .skills
-        .unwrap_or_default()
-        .into_iter()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-    let matched_workflows = raw
-        .matched_workflows
-        .unwrap_or_default()
-        .into_iter()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-    let prompt_focus = raw.prompt_focus.unwrap_or_default();
-    let linked_issues = raw.linked_issues.unwrap_or_default();
-    let review_mode = raw
-        .review_mode
-        .as_deref()
-        .map(str::trim)
+    let skills = lenient_route_string_list(object.get("skills"), "skills", &mut warnings);
+    let matched_workflows = lenient_route_string_list(
+        object.get("matched_workflows"),
+        "matched_workflows",
+        &mut warnings,
+    );
+    let prompt_focus =
+        lenient_route_text(object.get("prompt_focus"), "prompt_focus", &mut warnings)
+            .unwrap_or_default();
+    let linked_issues = parse_linked_issues(object.get("linked_issues"), &mut warnings);
+    let review_mode = lenient_route_text(object.get("review_mode"), "review_mode", &mut warnings)
+        .map(|mode| mode.trim().to_string())
         .filter(|mode| !mode.is_empty())
-        .unwrap_or("initial")
-        .to_string();
-    Ok(RouteInput::new(primary_workflow, door, model_tier)
-        .with_skills(skills)
-        .with_matched_workflows(matched_workflows)
-        .with_prompt_focus(prompt_focus)
-        .with_linked_issues(linked_issues)
-        .with_review_mode(review_mode)
-        .with_prior_state(raw.prior_state))
+        .unwrap_or_else(|| "initial".to_string());
+    let prior_state = parse_prior_state(object.get("prior_state"), &mut warnings);
+    Ok((
+        RouteInput::new(primary_workflow, door, model_tier)
+            .with_skills(skills)
+            .with_matched_workflows(matched_workflows)
+            .with_prompt_focus(prompt_focus)
+            .with_linked_issues(linked_issues)
+            .with_review_mode(review_mode)
+            .with_prior_state(prior_state),
+        warnings.into_messages(),
+    ))
 }
 
 /// Loads the trusted Action bundle for a review run. When `--bundle-dir` (or any external
@@ -1706,12 +2025,17 @@ fn run(
         .map_err(|e| invalid(format!("invalid config: {e}")))?;
     // Read `--route` early so `skip: true` exits cleanly without touching `--out-dir`, resolving
     // chains, or calling any provider.
-    let route = args
-        .route
-        .as_deref()
-        .map(read_route_file)
-        .transpose()
-        .map_err(|e| invalid(format!("invalid input: {e}")))?;
+    let (route, route_warnings) = match args.route.as_deref() {
+        Some(path) => {
+            let (route, warnings) =
+                read_route_file(path).map_err(|e| invalid(format!("invalid input: {e}")))?;
+            (Some(route), warnings)
+        }
+        None => (None, Vec::new()),
+    };
+    for warning in &route_warnings {
+        say(log, secrets_slot, "bytemark-review: warning: ", warning);
+    }
     if route.as_ref().is_some_and(|r| r.skip) {
         return Ok(Wrote::Skipped);
     }

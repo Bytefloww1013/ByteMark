@@ -582,8 +582,7 @@ impl fmt::Display for Door {
 
 /// One linked closing issue from the Action route JSON, framed as untrusted data in the prompt.
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkedIssue {
     pub number: Option<u64>,
     pub title: String,
@@ -609,13 +608,12 @@ impl LinkedIssue {
 
 /// One open finding recorded in the prior review state.
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PriorFinding {
     pub id: String,
     pub severity: String,
     pub file: String,
-    pub line: u64,
+    pub line: i64,
     pub title: String,
 }
 
@@ -624,7 +622,7 @@ impl PriorFinding {
         id: impl Into<String>,
         severity: impl Into<String>,
         file: impl Into<String>,
-        line: u64,
+        line: i64,
         title: impl Into<String>,
     ) -> Self {
         PriorFinding {
@@ -639,27 +637,28 @@ impl PriorFinding {
 
 /// The persisted summary of the last trusted review on a pull request.
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PriorReviewState {
     pub reviewed_sha: String,
-    #[serde(deserialize_with = "deserialize_optional_string_or_number")]
     pub merge_risk: Option<String>,
     pub max_severity: Option<String>,
     pub open_findings: Vec<PriorFinding>,
 }
 
-fn deserialize_optional_string_or_number<'de, D>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.map(|value| match value {
-        serde_json::Value::String(text) => text,
-        other => other.to_string(),
-    }))
+impl PriorReviewState {
+    pub fn new(
+        reviewed_sha: impl Into<String>,
+        merge_risk: Option<String>,
+        max_severity: Option<String>,
+        open_findings: Vec<PriorFinding>,
+    ) -> Self {
+        PriorReviewState {
+            reviewed_sha: reviewed_sha.into(),
+            merge_risk,
+            max_severity,
+            open_findings,
+        }
+    }
 }
 
 /// The route fields that the harness consumes from the Action's route JSON file.
@@ -1791,6 +1790,27 @@ impl LoadedRules {
         }
         out
     }
+}
+
+/// Renders untrusted data as a compact JSON value inside a Markdown fenced block. Newlines and
+/// control characters are JSON-escaped, and backticks, `</`, heading markers, and Unicode line
+/// separators are escaped too, so a value cannot close the fence or start a prompt section,
+/// heading, or label line of its own.
+pub fn render_untrusted_data(value: &serde_json::Value) -> String {
+    let encoded = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+    let safe = encoded
+        .replace('`', "\\u0060")
+        .replace("</", "<\\/")
+        .replace('#', "\\u0023")
+        .replace('\u{0085}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    format!("```json\n{safe}\n```")
+}
+
+/// Renders untrusted multi-line text as a JSON string inside [`render_untrusted_data`].
+pub fn render_untrusted_text(text: &str) -> String {
+    render_untrusted_data(&serde_json::Value::String(text.to_string()))
 }
 
 /// Renders `rules` into the framed untrusted-data Markdown block delivered in the user prompt

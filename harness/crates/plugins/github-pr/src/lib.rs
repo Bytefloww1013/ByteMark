@@ -414,25 +414,107 @@ mod tests {
             advertised,
             vec!["summary", "issue-comments", "review-comments", "checks"]
         );
-        for (section, expected) in [
-            ("summary", "Pull request #63:"),
-            ("issue-comments", "## Issue comments"),
-            ("review-comments", "## Review comments"),
-            ("checks", "## Check runs on commit"),
-            ("all", "## Pull request #63:"),
-            ("pr", "Pull request #63:"),
-            ("body", "Pull request #63:"),
-            ("comments", "## Issue comments"),
-            ("issue_comments", "## Issue comments"),
-            ("review_comments", "## Review comments"),
-            ("check_runs", "## Check runs on commit"),
-        ] {
+        let all_headings = [
+            "## Pull request #63:",
+            "## Issue comments",
+            "## Review comments",
+            "## Check runs on commit",
+        ];
+        let cases: [(&str, &str, &[&str], &str); 11] = [
+            (
+                "summary",
+                all_headings[0],
+                &all_headings[1..],
+                "Adds diff, history, and PR context tools.",
+            ),
+            (
+                "pr",
+                all_headings[0],
+                &all_headings[1..],
+                "Adds diff, history, and PR context tools.",
+            ),
+            (
+                "body",
+                all_headings[0],
+                &all_headings[1..],
+                "Adds diff, history, and PR context tools.",
+            ),
+            (
+                "issue-comments",
+                all_headings[1],
+                &[all_headings[0], all_headings[2], all_headings[3]],
+                "Please confirm symlink handling.",
+            ),
+            (
+                "comments",
+                all_headings[1],
+                &[all_headings[0], all_headings[2], all_headings[3]],
+                "Please confirm symlink handling.",
+            ),
+            (
+                "issue_comments",
+                all_headings[1],
+                &[all_headings[0], all_headings[2], all_headings[3]],
+                "Please confirm symlink handling.",
+            ),
+            (
+                "review-comments",
+                all_headings[2],
+                &[all_headings[0], all_headings[1], all_headings[3]],
+                "src/git.rs:42",
+            ),
+            (
+                "review_comments",
+                all_headings[2],
+                &[all_headings[0], all_headings[1], all_headings[3]],
+                "src/git.rs:42",
+            ),
+            (
+                "checks",
+                all_headings[3],
+                &[all_headings[0], all_headings[1], all_headings[2]],
+                "harness (status=completed, conclusion=success)",
+            ),
+            (
+                "check_runs",
+                all_headings[3],
+                &[all_headings[0], all_headings[1], all_headings[2]],
+                "harness (status=completed, conclusion=success)",
+            ),
+            (
+                "all",
+                all_headings[0],
+                &[],
+                "Please confirm symlink handling.",
+            ),
+        ];
+        for (section, expected, absent, unique) in cases {
             let out = run(&ctx, &format!(r#"{{"section":"{section}"}}"#));
             assert_eq!(out.status, ToolStatus::Ok, "{section}: {}", out.text);
             assert!(
                 out.text.contains(expected),
                 "{section} should contain `{expected}`: {}",
                 out.text
+            );
+            assert!(
+                out.text.contains(unique),
+                "{section} should contain its unique content `{unique}`: {}",
+                out.text
+            );
+            for heading in absent {
+                assert!(
+                    !out.text.contains(heading),
+                    "{section} must not include `{heading}`: {}",
+                    out.text
+                );
+            }
+        }
+        let all = run(&ctx, r#"{"section":"all"}"#);
+        for heading in all_headings {
+            assert!(
+                all.text.contains(heading),
+                "all should contain `{heading}`: {}",
+                all.text
             );
         }
     }

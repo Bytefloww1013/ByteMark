@@ -627,7 +627,7 @@ impl Profile for MarkdownProfile {
         }
 
         let merged_focus = if !route.prompt_focus.trim().is_empty() {
-            route.prompt_focus.clone()
+            prompt::WorkflowFocus::Route(route.prompt_focus.clone())
         } else {
             let mut parts: Vec<String> = Vec::new();
             for name in &route.matched_workflows {
@@ -638,11 +638,12 @@ impl Profile for MarkdownProfile {
                     }
                 }
             }
-            if parts.is_empty() {
+            let focus = if parts.is_empty() {
                 profile.focus.clone()
             } else {
                 parts.join("\n")
-            }
+            };
+            prompt::WorkflowFocus::Bundle(focus)
         };
         let prompt_text = prompt::build_review_prompt(
             profile,
