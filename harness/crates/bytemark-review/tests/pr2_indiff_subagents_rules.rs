@@ -345,6 +345,11 @@ Mixed findings.
         .unwrap();
     assert_eq!(finished["findings_dropped"]["in-diff"], 0, "{finished}");
     assert_eq!(finished["findings_kept"], 5, "{finished}");
+    assert!(
+        !events.iter().any(|e| e["event"] == "finding_dropped"),
+        "{events:?}"
+    );
+    assert!(!stderr.contains("findings dropped:"), "{stderr}");
 
     // Truncated diff (> 1 MiB): changed lines are unknown, so all 5 findings stay untouched!
     let big_content: String = (0..20_000)
@@ -547,6 +552,21 @@ Two notes.
         .find(|e| e["event"] == "run_finished")
         .unwrap();
     assert_eq!(finished["findings_dropped"]["in-diff"], 1, "{finished}");
+    let dropped: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"] == "finding_dropped")
+        .collect();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0]["filter"], "in-diff");
+    assert_eq!(dropped[0]["finding"], "F-vendor");
+    assert_eq!(dropped[0]["file"], "vendor/gen.rs");
+    assert_eq!(dropped[0]["line"], 2);
+    assert_eq!(dropped[0]["severity"], "low");
+    assert_eq!(dropped[0]["title"], "Gen");
+    assert!(
+        stderr.contains("bytemark-review: findings dropped: in-diff=1"),
+        "{stderr}"
+    );
 }
 
 /// `decisions.md` #3 & High #2: A wildcard filter rule (`paths: ["**"]`, omitted `severities`)

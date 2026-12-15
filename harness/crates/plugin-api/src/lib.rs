@@ -198,8 +198,9 @@ impl FailureDetail {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SendError {
     pub error: PluginError,
-    pub usage: Option<Usage>,
-    pub detail: Option<Box<FailureDetail>>,
+    // Boxed so the error stays small for every provider function that returns `Result<_, SendError>`.
+    usage: Option<Box<Usage>>,
+    detail: Option<Box<FailureDetail>>,
 }
 
 impl SendError {
@@ -212,13 +213,17 @@ impl SendError {
     }
 
     pub fn with_usage(mut self, usage: Usage) -> Self {
-        self.usage = Some(usage);
+        self.usage = Some(Box::new(usage));
         self
     }
 
     pub fn with_detail(mut self, detail: FailureDetail) -> Self {
         self.detail = Some(Box::new(detail));
         self
+    }
+
+    pub fn usage(&self) -> Option<&Usage> {
+        self.usage.as_deref()
     }
 
     pub fn detail(&self) -> Option<&FailureDetail> {
@@ -795,6 +800,8 @@ pub struct Usage {
     pub cost: Option<f64>,
     /// Cached input tokens reported by the provider, when available.
     pub cached_input_tokens: Option<u64>,
+    /// Input tokens the provider wrote to its prompt cache, when available.
+    pub cache_creation_input_tokens: Option<u64>,
     /// Reasoning tokens reported by the provider, when available.
     pub reasoning_tokens: Option<u64>,
 }
@@ -806,12 +813,18 @@ impl Usage {
             output_tokens,
             cost,
             cached_input_tokens: None,
+            cache_creation_input_tokens: None,
             reasoning_tokens: None,
         }
     }
 
     pub fn with_cached_input_tokens(mut self, tokens: Option<u64>) -> Self {
         self.cached_input_tokens = tokens;
+        self
+    }
+
+    pub fn with_cache_creation_input_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.cache_creation_input_tokens = tokens;
         self
     }
 

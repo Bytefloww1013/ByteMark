@@ -177,7 +177,7 @@ impl EventError {
     pub fn from_send_error(failure: &SendError, attempt: Option<u32>) -> Self {
         let mut error = EventError::from(&failure.error);
         error.attempt = attempt;
-        if let Some(detail) = &failure.detail {
+        if let Some(detail) = failure.detail() {
             error.status = detail.status;
             error.provider_code = detail.provider_code.clone();
             error.request_id = detail.request_id.clone();
@@ -220,7 +220,7 @@ impl From<&PluginError> for EventError {
     }
 }
 
-/// The nine events, `run_started` to `run_finished`. The `event` key holds the name.
+/// The run events, `run_started` to `run_finished`. The `event` key holds the name.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -288,6 +288,15 @@ pub enum Event {
         input_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u64>,
+        /// Cached input tokens reported by the provider, when available.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cached_input_tokens: Option<u64>,
+        /// Input tokens the provider wrote to its prompt cache, when available.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_creation_input_tokens: Option<u64>,
+        /// Reasoning tokens reported by the provider, when available.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_tokens: Option<u64>,
         /// In US dollars.
         #[serde(skip_serializing_if = "Option::is_none")]
         cost: Option<f64>,
@@ -340,6 +349,20 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         evidence: Option<Vec<String>>,
     },
+    /// A finding was removed by a finding filter. The kernel emits this when the pass is accepted,
+    /// before any `finding_produced` event, so a dropped finding stays attributable.
+    #[non_exhaustive]
+    FindingDropped {
+        filter: String,
+        finding: String,
+        file: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<u64>,
+        severity: Severity,
+        /// Only at [`Level::Full`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     /// The run ends.
     #[non_exhaustive]
     RunFinished {
@@ -351,6 +374,12 @@ pub enum Event {
         input_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cached_input_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_creation_input_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cost: Option<f64>,
         findings_kept: u64,
@@ -446,6 +475,9 @@ impl Event {
             moved_to: None,
             input_tokens: usage.and_then(|u| u.input_tokens),
             output_tokens: usage.and_then(|u| u.output_tokens),
+            cached_input_tokens: usage.and_then(|u| u.cached_input_tokens),
+            cache_creation_input_tokens: usage.and_then(|u| u.cache_creation_input_tokens),
+            reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
             cost: usage.and_then(|u| u.cost),
             duration_ms,
             error,
@@ -468,6 +500,9 @@ impl Event {
             moved_to,
             input_tokens: usage.and_then(|u| u.input_tokens),
             output_tokens: usage.and_then(|u| u.output_tokens),
+            cached_input_tokens: usage.and_then(|u| u.cached_input_tokens),
+            cache_creation_input_tokens: usage.and_then(|u| u.cache_creation_input_tokens),
+            reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
             cost: usage.and_then(|u| u.cost),
             duration_ms,
             error,
@@ -541,6 +576,22 @@ impl Event {
         }
     }
 
+    /// A `finding_dropped` event. With `full`, it carries the finding title.
+    pub fn finding_dropped(
+        filter: impl Into<String>,
+        finding: &crate::Finding,
+        full: bool,
+    ) -> Self {
+        Event::FindingDropped {
+            filter: filter.into(),
+            finding: finding.id.clone(),
+            file: finding.file.clone(),
+            line: finding.line,
+            severity: finding.severity,
+            title: full.then(|| finding.title.clone()),
+        }
+    }
+
     pub fn run_finished(
         status: RunStatus,
         error: Option<String>,
@@ -553,6 +604,9 @@ impl Event {
             error,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
             cost: usage.cost,
             findings_kept,
             findings_dropped,
@@ -572,6 +626,7 @@ impl Event {
             Event::ToolCalled { .. } => "tool_called",
             Event::ToolResult { .. } => "tool_result",
             Event::FindingProduced { .. } => "finding_produced",
+            Event::FindingDropped { .. } => "finding_dropped",
             Event::RunFinished { .. } => "run_finished",
         }
     }
@@ -639,6 +694,9 @@ impl Event {
                 moved_to,
                 input_tokens: _,
                 output_tokens: _,
+                cached_input_tokens: _,
+                cache_creation_input_tokens: _,
+                reasoning_tokens: _,
                 cost: _,
                 duration_ms: _,
                 error,
@@ -702,11 +760,27 @@ impl Event {
                     f(&format!("evidence.{i}"), item);
                 }
             }
+            Event::FindingDropped {
+                filter,
+                finding,
+                file,
+                line: _,
+                severity: _,
+                title,
+            } => {
+                f("filter", filter);
+                f("finding", finding);
+                f("file", file);
+                opt("title", title, f);
+            }
             Event::RunFinished {
                 status: _,
                 error,
                 input_tokens: _,
                 output_tokens: _,
+                cached_input_tokens: _,
+                cache_creation_input_tokens: _,
+                reasoning_tokens: _,
                 cost: _,
                 findings_kept: _,
                 findings_dropped,
@@ -741,6 +815,7 @@ impl Event {
                 *summary = None;
                 *evidence = None;
             }
+            Event::FindingDropped { title, .. } => *title = None,
             _ => {}
         }
         event
@@ -806,6 +881,7 @@ mod tests {
             Event::tool_called(p(), p(), Some(p())),
             tool_result,
             Event::finding_produced(&finding, true),
+            Event::finding_dropped(p(), &finding, true),
             Event::run_finished(
                 RunStatus::Failed,
                 Some(p()),
@@ -817,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn the_nine_events_have_their_names() {
+    fn the_ten_events_have_their_names() {
         let names: Vec<&str> = every_event().iter().map(Event::name).collect();
         assert_eq!(
             names,
@@ -830,6 +906,7 @@ mod tests {
                 "tool_called",
                 "tool_result",
                 "finding_produced",
+                "finding_dropped",
                 "run_finished"
             ]
         );
@@ -875,6 +952,56 @@ mod tests {
         assert!(full.get("body").is_none());
         let summary = serde_json::to_value(Event::finding_produced(&finding, false)).unwrap();
         assert!(summary.get("summary").is_none());
+    }
+
+    #[test]
+    fn cached_and_reasoning_tokens_stay_absent_when_unreported() {
+        let usage = Usage::new(Some(10), Some(2), None);
+        let response =
+            serde_json::to_value(Event::response_received(1, Some(&usage), 5, None)).unwrap();
+        for key in [
+            "cached_input_tokens",
+            "cache_creation_input_tokens",
+            "reasoning_tokens",
+        ] {
+            assert!(response.get(key).is_none(), "{key} in {response}");
+        }
+        let usage = usage
+            .with_cached_input_tokens(Some(400))
+            .with_cache_creation_input_tokens(Some(80))
+            .with_reasoning_tokens(Some(12));
+        let response =
+            serde_json::to_value(Event::response_received(1, Some(&usage), 5, None)).unwrap();
+        assert_eq!(response["cached_input_tokens"], 400);
+        assert_eq!(response["cache_creation_input_tokens"], 80);
+        assert_eq!(response["reasoning_tokens"], 12);
+        let finished = serde_json::to_value(Event::run_finished(
+            RunStatus::Ok,
+            None,
+            &usage,
+            0,
+            BTreeMap::new(),
+        ))
+        .unwrap();
+        assert_eq!(finished["cached_input_tokens"], 400);
+        assert_eq!(finished["cache_creation_input_tokens"], 80);
+        assert_eq!(finished["reasoning_tokens"], 12);
+    }
+
+    #[test]
+    fn finding_dropped_carries_identity_and_title_only_at_full() {
+        let finding = Finding::new("F1", "a.rs", Severity::Low, "T", "S.");
+        let full = serde_json::to_value(Event::finding_dropped("in-diff", &finding, true)).unwrap();
+        assert_eq!(full["event"], "finding_dropped");
+        assert_eq!(full["filter"], "in-diff");
+        assert_eq!(full["finding"], "F1");
+        assert_eq!(full["file"], "a.rs");
+        assert_eq!(full["severity"], "low");
+        assert_eq!(full["title"], "T");
+        let summary =
+            serde_json::to_value(Event::finding_dropped("in-diff", &finding, false)).unwrap();
+        assert_eq!(summary["filter"], "in-diff");
+        assert!(summary.get("title").is_none(), "{summary}");
     }
 
     #[test]

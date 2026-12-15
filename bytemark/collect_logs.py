@@ -25,12 +25,17 @@ LOG_FILENAME_PATTERNS: tuple[str, ...] = (
     "attempt-summary.md",
     "harness.err",
 )
+OUTPUT_LOG_FILENAMES: tuple[str, ...] = (
+    "review-body.md",
+    "telemetry.jsonl",
+)
 GITHUB_TOKEN_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+)")
 ARTIFACT_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 MIN_SECRET_VALUE_LEN = 8
 MAX_LOG_FILE_BYTES = 20 * 1024 * 1024
 MAX_ARTIFACT_NAME_LEN = 120
 MAX_JOB_SEGMENT_LEN = 40
+TELEMETRY_TRUNCATION_MARKER = '{"bytemark_log_truncated": true}\n'
 
 
 def is_allowed_log_filename(name: str) -> bool:
@@ -134,13 +139,16 @@ def redact_text(text: str, env: Mapping[str, str] | None = None) -> str:
     return GITHUB_TOKEN_RE.sub("***", redacted)
 
 
-def _read_regular_file(path: Path) -> str:
-    """Read a log file without following symlinks, refusing non-regular or hard-linked files, up to MAX_LOG_FILE_BYTES."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+def _read_regular_fd(fd: int, label: str, *, keep_tail_jsonl: bool = False) -> str:
+    """Read a bounded regular-file descriptor, refusing non-regular or hard-linked files."""
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise OSError(f"not a single-link regular file: {path.name}")
+            raise OSError(f"not a single-link regular file: {label}")
+        keep_tail = keep_tail_jsonl and info.st_size > MAX_LOG_FILE_BYTES
+        if keep_tail:
+            # Start one byte early so the first byte tells whether the tail begins on a line.
+            os.lseek(fd, info.st_size - MAX_LOG_FILE_BYTES - 1, os.SEEK_SET)
         chunks: list[bytes] = []
         remaining = MAX_LOG_FILE_BYTES + 1
         while remaining > 0:
@@ -152,10 +160,42 @@ def _read_regular_file(path: Path) -> str:
         data = b"".join(chunks)
     finally:
         os.close(fd)
+    if keep_tail:
+        if data.startswith(b"\n"):
+            data = data[1:]
+        else:
+            newline = data.find(b"\n")
+            data = data[newline + 1 :] if newline != -1 else b""
+        return TELEMETRY_TRUNCATION_MARKER + data.decode("utf-8", errors="replace")
     text = data[:MAX_LOG_FILE_BYTES].decode("utf-8", errors="replace")
     if len(data) > MAX_LOG_FILE_BYTES:
         text += "\n[bytemark: log truncated]\n"
     return text
+
+
+def _read_regular_file(path: Path) -> str:
+    """Read a log file without following symlinks, refusing non-regular or hard-linked files, up to MAX_LOG_FILE_BYTES."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    return _read_regular_fd(fd, path.name)
+
+
+def _read_output_log_file(out_dir: Path, name: str) -> str:
+    """Read `name` inside `out_dir` without following symlinks or hard links."""
+    dir_fd = os.open(
+        out_dir,
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            raise OSError(f"not a directory: {out_dir.name}")
+        fd = os.open(
+            name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=dir_fd,
+        )
+        return _read_regular_fd(fd, name, keep_tail_jsonl=name == "telemetry.jsonl")
+    finally:
+        os.close(dir_fd)
 
 
 def collect_logs(
@@ -173,7 +213,7 @@ def collect_logs(
     if not run_output_dir or src_root.is_symlink() or not src_root.is_dir():
         return "", []
 
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, str, bool]] = []
     try:
         entries = sorted(src_root.iterdir(), key=lambda p: p.name)
     except OSError as exc:
@@ -185,7 +225,29 @@ def collect_logs(
             continue
         if entry.is_symlink() or not entry.is_file():
             continue
-        candidates.append(entry)
+        candidates.append((entry, entry.name, False))
+
+    nested_out = src_root / "out"
+    try:
+        out_info = os.lstat(nested_out)
+    except FileNotFoundError:  # quiet-ok: the output directory is optional
+        out_info = None
+    except OSError as exc:
+        common.warn(f"Could not inspect run output directory '{nested_out}': {exc}")
+        out_info = None
+    if out_info is not None and stat.S_ISDIR(out_info.st_mode):
+        for name in OUTPUT_LOG_FILENAMES:
+            candidate = nested_out / name
+            try:
+                info = os.lstat(candidate)
+            except FileNotFoundError:  # quiet-ok: the opt-in trace is optional
+                continue
+            except OSError as exc:
+                common.warn(f"Could not inspect log file 'out/{name}': {exc}")
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue
+            candidates.append((candidate, name, True))
 
     if not candidates:
         return "", []
@@ -193,15 +255,19 @@ def collect_logs(
     os.makedirs(str(dest_parent), exist_ok=True)
     out_dir = Path(tempfile.mkdtemp(prefix="bytemark-logs-", dir=str(dest_parent)))
     copied: list[str] = []
-    for src_file in candidates:
+    for src_file, dest_name, nested in candidates:
         try:
-            raw_text = _read_regular_file(src_file)
+            raw_text = (
+                _read_output_log_file(nested_out, dest_name)
+                if nested
+                else _read_regular_file(src_file)
+            )
             redacted_text = redact_text(raw_text, env=source_env)
-            with open(out_dir / src_file.name, "w", encoding="utf-8", errors="replace") as fh:
+            with open(out_dir / dest_name, "w", encoding="utf-8", errors="replace") as fh:
                 fh.write(redacted_text)
-            copied.append(src_file.name)
+            copied.append(dest_name)
         except OSError as exc:
-            common.warn(f"Could not copy log file '{src_file.name}': {exc}")
+            common.warn(f"Could not copy log file '{dest_name}': {exc}")
 
     if not copied:
         return "", []

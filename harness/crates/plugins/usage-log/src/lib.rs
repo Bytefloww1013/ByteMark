@@ -43,6 +43,9 @@ pub fn line(event: &RunEvent) -> Option<String> {
         request,
         input_tokens,
         output_tokens,
+        cached_input_tokens,
+        cache_creation_input_tokens,
+        reasoning_tokens,
         cost,
         duration_ms,
         error,
@@ -57,6 +60,15 @@ pub fn line(event: &RunEvent) -> Option<String> {
     }
     if let Some(tokens) = output_tokens {
         let _ = write!(line, " output_tokens={tokens}");
+    }
+    if let Some(tokens) = cached_input_tokens {
+        let _ = write!(line, " cached_input_tokens={tokens}");
+    }
+    if let Some(tokens) = cache_creation_input_tokens {
+        let _ = write!(line, " cache_creation_input_tokens={tokens}");
+    }
+    if let Some(tokens) = reasoning_tokens {
+        let _ = write!(line, " reasoning_tokens={tokens}");
     }
     if let Some(cost) = cost {
         let _ = write!(line, " cost_usd={cost}");
@@ -130,6 +142,31 @@ mod tests {
             text,
             "bytemark-review: usage: request=1 input_tokens=1200 output_tokens=80 cost_usd=0.0042 duration_ms=12\n\
              bytemark-review: usage: request=2 duration_ms=3 error=transient\n"
+        );
+    }
+
+    #[test]
+    fn writes_cached_cache_creation_and_reasoning_tokens_and_omits_unreported_ones() {
+        let out = Shared::default();
+        let log = UsageLog::new(Box::new(out.clone()));
+        let usage = Usage::new(Some(1200), Some(80), None)
+            .with_cached_input_tokens(Some(900))
+            .with_cache_creation_input_tokens(Some(150))
+            .with_reasoning_tokens(Some(12));
+        log.on_event(&event(Event::response_received(1, Some(&usage), 5, None)))
+            .unwrap();
+        log.on_event(&event(Event::response_received(
+            2,
+            Some(&Usage::new(Some(10), None, None)),
+            2,
+            None,
+        )))
+        .unwrap();
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            text,
+            "bytemark-review: usage: request=1 input_tokens=1200 output_tokens=80 cached_input_tokens=900 cache_creation_input_tokens=150 reasoning_tokens=12 duration_ms=5\n\
+             bytemark-review: usage: request=2 input_tokens=10 duration_ms=2\n"
         );
     }
 

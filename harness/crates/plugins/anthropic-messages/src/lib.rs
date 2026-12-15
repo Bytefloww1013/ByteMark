@@ -350,7 +350,10 @@ fn build_request_body(row: &CatalogRow, req: &Request) -> AnthropicRequest {
 
     let mut messages = vec![AnthropicMessage {
         role: "user",
-        content: Value::String(req.prompt.clone()),
+        content: serde_json::json!([{
+            "type": "text",
+            "text": req.prompt.clone(),
+        }]),
     }];
 
     for turn in &req.history {
@@ -503,6 +506,7 @@ fn to_usage(raw: &RawUsage) -> Usage {
     };
     Usage::new(total_input, raw.output_tokens, None)
         .with_cached_input_tokens(raw.cache_read_input_tokens)
+        .with_cache_creation_input_tokens(raw.cache_creation_input_tokens)
 }
 
 #[derive(Deserialize)]
@@ -1091,7 +1095,10 @@ mod tests {
         let body3 = serde_json::to_value(build_request_body(&row, &req3)).unwrap();
         assert_eq!(count_cache_control(&body3), 3, "{body3}");
         // Initial user prompt and earlier tool_result turn must NOT have cache_control.
-        assert_eq!(body3["messages"][0]["content"], "Review PR");
+        assert_eq!(
+            body3["messages"][0]["content"],
+            serde_json::json!([{ "type": "text", "text": "Review PR" }])
+        );
         assert!(
             body3["messages"][2]["content"][0]
                 .get("cache_control")
@@ -1120,7 +1127,10 @@ mod tests {
             let req = Request::new(prompt).with_system_prompt("System instructions");
             let body = serde_json::to_value(build_request_body(&row, &req)).unwrap();
             assert_eq!(count_cache_control(&body), 1, "{body}");
-            assert_eq!(body["messages"][0]["content"], prompt);
+            assert_eq!(
+                body["messages"][0]["content"],
+                serde_json::json!([{ "type": "text", "text": prompt }])
+            );
         }
     }
 }

@@ -1290,7 +1290,7 @@ mod tests {
             ) {
                 let usage = match result {
                     Ok(r) => r.usage.as_ref(),
-                    Err(e) => e.usage.as_ref(),
+                    Err(e) => e.usage(),
                 };
                 if let Some(u) = usage {
                     self.tokens_used += u.input_tokens.unwrap_or(0) + u.output_tokens.unwrap_or(0);
@@ -1377,7 +1377,7 @@ mod tests {
                     Ok(r) => (None, r.usage.as_ref().and_then(|u| u.input_tokens)),
                     Err(e) => (
                         Some(e.error.class().to_string()),
-                        e.usage.as_ref().and_then(|u| u.input_tokens),
+                        e.usage().and_then(|u| u.input_tokens),
                     ),
                 };
                 self.responses

@@ -229,6 +229,12 @@ struct ScriptUsage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cost: Option<f64>,
+    #[serde(default)]
+    cached_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -251,9 +257,12 @@ struct ScriptError {
 fn build_turns(raw: Vec<ScriptTurn>) -> Result<VecDeque<ScriptedAnswer>, String> {
     let mut turns = VecDeque::with_capacity(raw.len());
     for turn in raw {
-        let usage = turn
-            .usage
-            .map(|u| Usage::new(u.input_tokens, u.output_tokens, u.cost));
+        let usage = turn.usage.map(|u| {
+            Usage::new(u.input_tokens, u.output_tokens, u.cost)
+                .with_cached_input_tokens(u.cached_input_tokens)
+                .with_cache_creation_input_tokens(u.cache_creation_input_tokens)
+                .with_reasoning_tokens(u.reasoning_tokens)
+        });
         let outcome = match turn.error {
             Some(error) => {
                 let mut failure = SendError::new(plugin_error(&error.class, error.message)?);

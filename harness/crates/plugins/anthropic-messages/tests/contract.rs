@@ -122,6 +122,7 @@ fn success_parses_text_usage_effort_and_sends_x_api_key_auth() {
     assert_eq!(usage.input_tokens, Some(1840));
     assert_eq!(usage.output_tokens, Some(85));
     assert_eq!(usage.cached_input_tokens, Some(600));
+    assert_eq!(usage.cache_creation_input_tokens, Some(0));
 
     let sent = transport.take_requests();
     assert_eq!(sent.len(), 1);
@@ -207,6 +208,9 @@ fn parses_tool_use_and_serializes_multi_turn_history_and_repair_feedback() {
     assert_eq!(turn1.tool_calls[0].tool, "read");
     let args: Value = serde_json::from_str(&turn1.tool_calls[0].arguments).unwrap();
     assert_eq!(args["path"], "src/lib.rs");
+    let turn1_usage = turn1.usage.expect("usage present");
+    assert_eq!(turn1_usage.cached_input_tokens, None);
+    assert_eq!(turn1_usage.cache_creation_input_tokens, None);
 
     // Multi-turn + repair request shape check
     let outcome = ToolOutcome::new(&turn1.tool_calls[0].id, ToolStatus::Ok, "fn main() {}");
@@ -238,6 +242,9 @@ fn parses_tool_use_and_serializes_multi_turn_history_and_repair_feedback() {
     // user prompt, assistant tool_use, user tool_result (NOT duplicated!), assistant failed answer, user repair
     assert_eq!(msgs.len(), 5, "{body2}");
     assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[0]["content"][0]["type"], "text");
+    assert_eq!(msgs[0]["content"][0]["text"], "Inspect src/lib.rs");
+    assert!(msgs[0]["content"].is_array(), "{body2}");
     assert_eq!(msgs[1]["role"], "assistant");
     assert_eq!(msgs[1]["content"][1]["type"], "tool_use");
     assert_eq!(msgs[2]["role"], "user");
@@ -456,13 +463,11 @@ fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_counts_ca
         .with_transport(transport);
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
-    let usage = err
-        .usage
-        .as_ref()
-        .expect("usage preserved on truncated response");
+    let usage = err.usage().expect("usage preserved on truncated response");
     assert_eq!(usage.input_tokens, Some(590));
     assert_eq!(usage.output_tokens, Some(3));
     assert_eq!(usage.cached_input_tokens, Some(500));
+    assert_eq!(usage.cache_creation_input_tokens, Some(80));
     let detail = err.detail().expect("detail");
     assert_eq!(detail.should_retry, Some(false));
     assert_eq!(detail.retry_after, Some(Duration::from_secs(8)));
@@ -481,7 +486,7 @@ fn discards_incomplete_tool_calls_preserves_http_200_retry_headers_and_counts_ca
         .with_transport(transport);
     let err = block_now(provider.send(&ctx, &Request::new("hi"))).unwrap_err();
     assert!(matches!(err.error, PluginError::Transient(_)), "{err:?}");
-    assert_eq!(err.usage.as_ref().and_then(|u| u.input_tokens), Some(590));
+    assert_eq!(err.usage().and_then(|u| u.input_tokens), Some(590));
 
     // 3. Inline HTTP 200 error preserves x-should-retry: false and retry-after > 60s
     let transport = MockTransport::new(

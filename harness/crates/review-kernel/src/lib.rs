@@ -38,11 +38,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Catalog, CatalogRow, ConfigSource, ContextPack, ContextPackCtx, DiffLines,
-    Effect, Event, EventError, FilterCtx, FilterRule, FindingFilter, Form, GitHubPrReader, Guard,
-    HttpTransport, Manifest, MaxSeverity, Observer, OutputRedactor, PlannedCall, PluginError,
-    Point, Profile, Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review,
-    ReviewPass, ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError, Severity,
-    ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx,
+    Effect, Event, EventError, FilterCtx, FilterRule, Finding, FindingFilter, Form, GitHubPrReader,
+    Guard, HttpTransport, Manifest, MaxSeverity, Observer, OutputRedactor, PlannedCall,
+    PluginError, Point, Profile, Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response,
+    Review, ReviewPass, ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError,
+    Severity, ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx,
     ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
@@ -1062,6 +1062,7 @@ impl Host {
         tally: Tally,
         outcome: &Result<ReviewResult, RunError>,
     ) {
+        let drop_summary = filter_drop_summary(&tally.dropped);
         bus.emit(|_| {
             let (status, error, kept) = match outcome {
                 Ok(result) => (RunStatus::Ok, None, result.findings().len() as u64),
@@ -1075,6 +1076,9 @@ impl Host {
             };
             Event::run_finished(status, error, &tally.usage.usage(), kept, tally.dropped)
         });
+        if let Some(summary) = drop_summary {
+            crate::bus::log_info(&self.secrets, &summary);
+        }
     }
 
     fn emit_skills(bus: &mut Bus<'_>, request: &Request) {
@@ -1828,6 +1832,19 @@ fn finding_count(answer: &Answer) -> u64 {
     answer.result.as_ref().map_or(0, |r| r.findings().len()) as u64
 }
 
+fn filter_drop_summary(dropped: &BTreeMap<String, u64>) -> Option<String> {
+    let counts: Vec<String> = dropped
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(filter, count)| format!("{filter}={count}"))
+        .collect();
+    if counts.is_empty() {
+        None
+    } else {
+        Some(format!("findings dropped: {}", counts.join(", ")))
+    }
+}
+
 /// The finding ids and severity ranks used to detect a filter changing the finding set without
 /// changing how many findings remain.
 fn finding_signature(answer: &Answer) -> Vec<(String, u8)> {
@@ -2152,7 +2169,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
     }
 
     fn is_quota_code(&self, failure: &SendError) -> bool {
-        let Some(detail) = failure.detail.as_ref() else {
+        let Some(detail) = failure.detail() else {
             return false;
         };
         if detail.known_quota {
@@ -2195,7 +2212,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.turns_completed = self.turns_completed.saturating_add(1);
                 response.usage.as_ref()
             }
-            Err(failure) => failure.usage.as_ref(),
+            Err(failure) => failure.usage(),
         };
         if let Some(usage) = usage {
             self.usage.add(usage);
@@ -2208,11 +2225,9 @@ impl review_core::Turns for KernelTurns<'_, '_> {
         let (outcome, http_status, detail) = match result {
             Ok(_) => ("ok".to_string(), None, None),
             Err(failure) => {
-                let status = failure.detail.as_ref().and_then(|d| d.status);
-                let code = failure
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.provider_code.as_deref());
+                let detail = failure.detail();
+                let status = detail.and_then(|d| d.status);
+                let code = detail.and_then(|d| d.provider_code.as_deref());
                 let msg = failure.error.message();
                 let detail = match code {
                     Some(code) if !msg.is_empty() => format!("{code}: {msg}"),
@@ -2232,6 +2247,9 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             detail,
             input_tokens: usage.and_then(|u| u.input_tokens),
             output_tokens: usage.and_then(|u| u.output_tokens),
+            cached_input_tokens: usage.and_then(|u| u.cached_input_tokens),
+            cache_creation_input_tokens: usage.and_then(|u| u.cache_creation_input_tokens),
+            reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
             duration_ms: attempt_duration_ms,
         });
         self.bus.emit(|_| {
@@ -2266,7 +2284,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             format!("attempt={attempt}"),
             format!("class={}", error.error.class()),
         ];
-        if let Some(detail) = &error.detail {
+        if let Some(detail) = error.detail() {
             if let Some(status) = detail.status {
                 parts.push(format!("status={status}"));
             }
@@ -2434,6 +2452,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             filter_ctx = filter_ctx.with_diff(diff.clone());
         }
         let mut dropped_this_pass: BTreeMap<String, u64> = BTreeMap::new();
+        let mut dropped_events: Vec<(String, Finding)> = Vec::new();
         for loaded in self.filters {
             if !self.run_all_filters && loaded.id != "schema" {
                 continue;
@@ -2446,9 +2465,18 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.last_run_error = Some(RunError::BudgetSpent(msg.clone()));
                 return FinalCheck::Fatal(msg);
             }
-            let before = finding_count(&answer);
-            let before_findings = finding_signature(&answer);
-            let bus_active = self.bus.active();
+            let before_count = self.run_all_filters.then(|| finding_count(&answer));
+            let before_signature = finding_signature(&answer);
+            let observe = self.run_all_filters && self.bus.active();
+            let before_findings: Vec<Finding> = if observe {
+                answer
+                    .result
+                    .as_ref()
+                    .map(|result| result.findings().to_vec())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let Some(filtered) =
                 block_on_until(loaded.filter.filter(&filter_ctx, answer), self.deadline)
             else {
@@ -2459,7 +2487,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.last_run_error = Some(RunError::BudgetSpent(msg.clone()));
                 return FinalCheck::Fatal(msg);
             };
-            answer = match filtered {
+            let filtered = match filtered {
                 Ok(answer) => answer,
                 Err(error) => {
                     let is_bad_result = matches!(error, PluginError::BadResult(_));
@@ -2475,13 +2503,39 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                     };
                 }
             };
-            let after = finding_count(&answer);
-            if finding_signature(&answer) != before_findings {
+            answer = filtered;
+            if finding_signature(&answer) != before_signature {
                 reconcile_summary(&mut answer);
             }
-            if self.run_all_filters && bus_active {
-                *dropped_this_pass.entry(loaded.id.clone()).or_insert(0) +=
-                    before.saturating_sub(after);
+            let dropped_findings: Vec<Finding> = if observe {
+                let kept: HashSet<&str> = answer
+                    .result
+                    .as_ref()
+                    .map(|result| {
+                        result
+                            .findings()
+                            .iter()
+                            .map(|finding| finding.id.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                before_findings
+                    .into_iter()
+                    .filter(|finding| !kept.contains(finding.id.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(before) = before_count {
+                let dropped = if observe {
+                    dropped_findings.len() as u64
+                } else {
+                    before.saturating_sub(finding_count(&answer))
+                };
+                *dropped_this_pass.entry(loaded.id.clone()).or_insert(0) += dropped;
+                for finding in dropped_findings {
+                    dropped_events.push((loaded.id.clone(), finding));
+                }
             }
             // A filter may change the findings, so the contract holds again before the next
             // filter or any sink sees them. A contract violation planted by a filter is not
@@ -2530,6 +2584,10 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             return FinalCheck::Fatal(msg);
         }
 
+        for (filter, finding) in &dropped_events {
+            self.bus
+                .emit(|full| Event::finding_dropped(filter, finding, full));
+        }
         for (id, count) in dropped_this_pass {
             *self.dropped.entry(id).or_insert(0) += count;
         }
@@ -2753,5 +2811,22 @@ mod tests {
         assert!(is_review_heading("## Findings (2)"));
         assert!(!is_review_heading("## Summaryx"));
         assert!(!is_review_heading("### Summary"));
+    }
+
+    #[test]
+    fn filter_drop_summary_lists_only_filters_with_drops() {
+        let dropped = BTreeMap::from([
+            ("schema".to_string(), 0),
+            ("in-diff".to_string(), 2),
+            ("rules".to_string(), 1),
+        ]);
+        assert_eq!(
+            filter_drop_summary(&dropped).as_deref(),
+            Some("findings dropped: in-diff=2, rules=1")
+        );
+        assert_eq!(
+            filter_drop_summary(&BTreeMap::from([("schema".to_string(), 0)])),
+            None
+        );
     }
 }
