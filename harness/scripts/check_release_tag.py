@@ -209,28 +209,13 @@ def parse_releases_json(raw: str) -> list[Any]:
     return releases
 
 
-def check_not_latest(
-    releases: Any,
-    *,
-    tag: str | None = None,
-    expected_latest: str | None = None,
-) -> list[str]:
+def _inspect_releases(releases: Any) -> tuple[list[str], set[str], list[str]]:
     if not isinstance(releases, list):
         raise CheckInputError("release list JSON must be an array")
 
     violations: list[str] = []
-    seen_target = False
     latest_tags: list[str] = []
-
-    if tag is not None and not is_harness_tag(tag):
-        violations.append(
-            f"FF-0002-4: checked tag {tag!r} is not a valid harness tag (`harness-vX.Y.Z`)"
-        )
-
-    if expected_latest is not None and not ACTION_SEMVER_TAG_RE.fullmatch(expected_latest):
-        violations.append(
-            f"FF-0002-4: expected Latest tag {expected_latest!r} does not match stable Action shape `vX.Y.Z`"
-        )
+    seen_tags: set[str] = set()
 
     for idx, entry in enumerate(releases):
         if not isinstance(entry, dict):
@@ -241,12 +226,14 @@ def check_not_latest(
             raise CheckInputError(
                 f"release list entry {idx} must have string `tagName` and boolean `isLatest`"
             )
-        is_draft = entry.get("isDraft")
-        if is_draft is not None and not isinstance(is_draft, bool):
+        if "isDraft" in entry and not isinstance(entry["isDraft"], bool):
             raise CheckInputError(f"release list entry {idx} `isDraft` must be a boolean")
-        is_prerelease = entry.get("isPrerelease")
-        if is_prerelease is not None and not isinstance(is_prerelease, bool):
+        is_draft = entry.get("isDraft")
+        if "isPrerelease" in entry and not isinstance(entry["isPrerelease"], bool):
             raise CheckInputError(f"release list entry {idx} `isPrerelease` must be a boolean")
+        is_prerelease = entry.get("isPrerelease")
+
+        seen_tags.add(tag_name)
 
         if is_latest:
             latest_tags.append(tag_name)
@@ -267,10 +254,46 @@ def check_not_latest(
                     f"FF-0002-4: Latest release {tag_name!r} is a prerelease (isPrerelease=true)"
                 )
 
-        if tag is not None and tag_name == tag:
-            seen_target = True
+    if len(latest_tags) > 1:
+        violations.append(
+            f"FF-0002-4: multiple releases have isLatest=true: {latest_tags!r}"
+        )
 
-    if tag is not None and not seen_target:
+    return latest_tags, seen_tags, violations
+
+
+def resolve_latest_tag(releases: Any) -> tuple[str | None, list[str]]:
+    latest_tags, _seen_tags, violations = _inspect_releases(releases)
+    if not latest_tags:
+        violations.append("FF-0002-4: no release is marked Latest (isLatest=true)")
+    if violations:
+        return None, violations
+    return latest_tags[0], []
+
+
+def check_not_latest(
+    releases: Any,
+    *,
+    tag: str | None = None,
+    expected_latest: str | None = None,
+) -> list[str]:
+    latest_tags, seen_tags, entry_violations = _inspect_releases(releases)
+
+    violations: list[str] = []
+
+    if tag is not None and not is_harness_tag(tag):
+        violations.append(
+            f"FF-0002-4: checked tag {tag!r} is not a valid harness tag (`harness-vX.Y.Z`)"
+        )
+
+    if expected_latest is not None and not ACTION_SEMVER_TAG_RE.fullmatch(expected_latest):
+        violations.append(
+            f"FF-0002-4: expected Latest tag {expected_latest!r} does not match stable Action shape `vX.Y.Z`"
+        )
+
+    violations.extend(entry_violations)
+
+    if tag is not None and tag not in seen_tags:
         violations.append(
             f"FF-0002-4: published harness release {tag!r} was not found in release list"
         )
@@ -316,17 +339,40 @@ def main(argv: list[str] | None = None) -> int:
         help="FF-0002-4: path to `gh release list --json` or `gh api graphql --paginate` output, or `-` for stdin",
     )
     parser.add_argument(
+        "--print-latest",
+        metavar="JSON_FILE_OR_STDIN",
+        help="FF-0002-4: read release JSON (or `-` for stdin), verify exactly one valid stable Action Latest release, and print its tagName",
+    )
+    parser.add_argument(
         "--expected-latest",
         help="FF-0002-4: optional expected stable Action tag (`vX.Y.Z`) that must uniquely hold Latest",
     )
     args = parser.parse_args(argv)
 
-    if bool(args.mode) == bool(args.check_not_latest):
-        parser.error("specify exactly one of --mode or --check-not-latest")
+    selected_modes = sum(
+        1 for value in (args.mode, args.check_not_latest, args.print_latest) if value is not None
+    )
+    if selected_modes != 1:
+        parser.error("specify exactly one of --mode, --check-not-latest, or --print-latest")
     if args.expected_latest is not None and args.check_not_latest is None:
         parser.error("--expected-latest requires --check-not-latest")
+    if args.print_latest is not None and (
+        args.tag is not None or args.cargo_toml is not None or args.tags_file is not None
+    ):
+        parser.error("--print-latest does not accept --tag, --cargo-toml, or --tags-file")
 
     try:
+        if args.print_latest is not None:
+            raw = _read_text_source(args.print_latest)
+            releases = parse_releases_json(raw)
+            latest_tag, violations = resolve_latest_tag(releases)
+            if violations or latest_tag is None:
+                for line in violations:
+                    print(line, file=sys.stderr)
+                return 1
+            print(latest_tag)
+            return 0
+
         if args.check_not_latest is not None:
             raw = _read_text_source(args.check_not_latest)
             releases = parse_releases_json(raw)

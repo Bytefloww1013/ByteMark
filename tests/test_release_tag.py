@@ -406,10 +406,136 @@ class LatestMarkTests(unittest.TestCase):
         for bad_entry in (
             {"tagName": "v2.1.0", "isLatest": True, "isDraft": "false"},
             {"tagName": "v2.1.0", "isLatest": True, "isPrerelease": 0},
+            {"tagName": "v2.1.0", "isLatest": True, "isDraft": None},
+            {"tagName": "v2.1.0", "isLatest": True, "isPrerelease": None},
         ):
             with self.subTest(bad_entry=bad_entry):
                 proc = run_cli("--check-not-latest", "-", stdin_text=json.dumps([bad_entry]))
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                proc_print = run_cli("--print-latest", "-", stdin_text=json.dumps([bad_entry]))
+                self.assertEqual(proc_print.returncode, 2, proc_print.stdout + proc_print.stderr)
+
+    def test_duplicate_latest_fails_even_without_expected_latest(self) -> None:
+        payload = json.dumps(
+            [
+                {"tagName": "v2.0.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                {"tagName": "v2.1.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                {"tagName": "harness-v0.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+            ]
+        )
+        proc = run_cli("--check-not-latest", "-", "--tag", "harness-v0.1.0", stdin_text=payload)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("multiple releases have isLatest=true", proc.stderr)
+
+    def test_print_latest_happy_path_array_and_paginated_graphql(self) -> None:
+        array_payload = json.dumps(
+            [
+                {"tagName": "v2.0.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+                {"tagName": "v2.1.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                {"tagName": "harness-v0.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+            ]
+        )
+        proc = run_cli("--print-latest", "-", stdin_text=array_payload)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "v2.1.0")
+
+        page1 = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "releases": {
+                            "nodes": [
+                                {"tagName": "harness-v0.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False}
+                            ],
+                            "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                        }
+                    }
+                }
+            }
+        )
+        page2 = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "releases": {
+                            "nodes": [
+                                {"tagName": "v2.1.1", "isLatest": True, "isDraft": False, "isPrerelease": False}
+                            ],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        }
+                    }
+                }
+            }
+        )
+        proc_gql = run_cli("--print-latest", "-", stdin_text=page1 + "\n" + page2)
+        self.assertEqual(proc_gql.returncode, 0, proc_gql.stderr)
+        self.assertEqual(proc_gql.stdout.strip(), "v2.1.1")
+
+    def test_print_latest_fails_closed_on_missing_duplicate_or_invalid_latest(self) -> None:
+        cases = (
+            (
+                "missing-latest",
+                [
+                    {"tagName": "v2.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+                    {"tagName": "harness-v0.1.0", "isLatest": False, "isDraft": False, "isPrerelease": False},
+                ],
+                "no release is marked Latest",
+            ),
+            (
+                "empty-releases",
+                [],
+                "no release is marked Latest",
+            ),
+            (
+                "duplicate-latest",
+                [
+                    {"tagName": "v2.0.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                    {"tagName": "v2.1.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                ],
+                "multiple releases have isLatest=true",
+            ),
+            (
+                "draft-latest",
+                [
+                    {"tagName": "v2.1.0", "isLatest": True, "isDraft": True, "isPrerelease": False},
+                ],
+                "isDraft=true",
+            ),
+            (
+                "prerelease-latest",
+                [
+                    {"tagName": "v2.1.0", "isLatest": True, "isDraft": False, "isPrerelease": True},
+                ],
+                "isPrerelease=true",
+            ),
+            (
+                "harness-latest",
+                [
+                    {"tagName": "harness-v0.1.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                ],
+                "harness release 'harness-v0.1.0' has isLatest=true",
+            ),
+            (
+                "moving-major-latest",
+                [
+                    {"tagName": "v2", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                ],
+                "does not match stable Action tag shape",
+            ),
+            (
+                "two-part-latest",
+                [
+                    {"tagName": "v2.0", "isLatest": True, "isDraft": False, "isPrerelease": False},
+                ],
+                "does not match stable Action tag shape",
+            ),
+        )
+        for label, releases, expected_err in cases:
+            with self.subTest(label=label):
+                proc = run_cli("--print-latest", "-", stdin_text=json.dumps(releases))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn(expected_err, proc.stderr)
 
 
 if __name__ == "__main__":
