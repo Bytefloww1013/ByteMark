@@ -8,6 +8,7 @@ The loader half of FF-0002-6 runs in `harness/crates/bytemark-review/tests/route
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import shutil
@@ -346,17 +347,117 @@ class WorkflowValueTests(unittest.TestCase):
     def test_real_workflow_passes(self) -> None:
         self.assertEqual(workflow_problems(self.workflow), [])
 
-    def test_probe_rg_job_probes_both_runner_images_outside_and_inside_bwrap(self) -> None:
+    def test_probe_rg_job_runs_the_rust_sandbox_probe_on_both_runner_images(self) -> None:
         job = self.workflow["jobs"].get("probe-rg")
         self.assertIsNotNone(job)
         self.assertEqual(job["strategy"]["matrix"]["os"], ["ubuntu-latest", "ubuntu-24.04"])
         self.assertEqual(job["runs-on"], "${{ matrix.os }}")
-        scripts = "\n".join(step.get("run", "") for step in job["steps"])
-        self.assertIn("command -v rg", scripts)
-        self.assertIn("outside bwrap", scripts)
-        self.assertIn("inside bwrap", scripts)
-        self.assertIn("sandbox.build_sandbox", scripts)
-        self.assertIn("bwrap provisioned", scripts)
+        runs = [str(step.get("run", "")) for step in job["steps"]]
+        self.assertTrue(
+            any("cargo build" in run and "test-provider" in run for run in runs), runs
+        )
+        self.assertTrue(
+            any(
+                ".github/scripts/probe_rg.py" in run and "harness/target/debug/bytemark-review" in run
+                for run in runs
+            ),
+            runs,
+        )
+
+    def test_probe_rg_script_uses_the_harness_binary_and_fails_when_rg_is_missing_inside(self) -> None:
+        script = ROOT / ".github" / "scripts" / "probe_rg.py"
+        self.assertTrue(script.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            stub_bin = tmp / "stub-bin"
+            stub_bin.mkdir()
+            rg_stub = stub_bin / "rg"
+            rg_stub.write_text(
+                f"#!{sys.executable}\nprint('ripgrep 15.0.0-stub')\n", encoding="utf-8"
+            )
+            rg_stub.chmod(0o755)
+            fake_binary = stub_bin / "bytemark-review"
+            fake_binary.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "log = os.environ.get('PROBE_STUB_LOG')\n"
+                "if log:\n"
+                "    pathlib.Path(log).write_text(json.dumps(args), encoding='utf-8')\n"
+                "events = pathlib.Path(args[args.index('--fake-events') + 1])\n"
+                "out = pathlib.Path(args[args.index('--out-dir') + 1])\n"
+                "out.mkdir(parents=True, exist_ok=True)\n"
+                "payload = {\n"
+                "    'event': 'tool_result',\n"
+                "    'call': 'probe-rg',\n"
+                "    'status': os.environ.get('PROBE_STUB_STATUS', 'ok'),\n"
+                "    'result': os.environ.get('PROBE_STUB_INSIDE', '/usr/bin/rg\\nripgrep 15.0.0-stub'),\n"
+                "}\n"
+                "events.write_text(json.dumps(payload) + '\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fake_binary.chmod(0o755)
+            git_dir = shutil.which("git")
+            git_path = str(Path(git_dir).parent) if git_dir else "/usr/bin"
+            summary = tmp / "summary.md"
+            log = tmp / "args.json"
+            env = {
+                "PATH": f"{stub_bin}{os.pathsep}{git_path}{os.pathsep}/usr/bin:/bin",
+                "RUNNER_ENVIRONMENT": "self-hosted",
+                "RUNNER_TOOL_CACHE": str(stub_bin),
+                "PROBE_OS": "ubuntu-latest",
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "PROBE_STUB_LOG": str(log),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+
+            ok = subprocess.run(
+                [sys.executable, str(script), str(fake_binary)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+            self.assertIn("outside bwrap: command -v rg ->", ok.stdout)
+            self.assertIn("inside bwrap: command -v rg -> /usr/bin/rg", ok.stdout)
+            self.assertIn("inside bwrap: command -v rg -> /usr/bin/rg", summary.read_text(encoding="utf-8"))
+            self.assertIn("--provider", json.loads(log.read_text(encoding="utf-8")))
+
+            summary.unlink()
+            missing = subprocess.run(
+                [sys.executable, str(script), str(fake_binary)],
+                cwd=tmp,
+                env={**env, "PROBE_STUB_INSIDE": "command -v rg -> not found"},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("::error::", missing.stderr)
+            self.assertIn("not visible inside the harness shell sandbox", missing.stderr)
+            self.assertIn("not visible inside the harness shell sandbox", summary.read_text(encoding="utf-8"))
+
+            summary.unlink()
+            unavailable = subprocess.run(
+                [sys.executable, str(script), str(fake_binary)],
+                cwd=tmp,
+                env={
+                    **env,
+                    "PROBE_STUB_STATUS": "error",
+                    "PROBE_STUB_INSIDE": "the shell sandbox is not available for this review",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            self.assertNotEqual(unavailable.returncode, 0)
+            self.assertIn("::error::", unavailable.stderr)
+            self.assertIn("shell tool failed inside the sandbox", unavailable.stderr)
 
     def test_verify_runs_the_layout_check_without_a_path_filter(self) -> None:
         verify = self.workflow["jobs"]["verify"]

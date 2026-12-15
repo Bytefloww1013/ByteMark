@@ -6,7 +6,7 @@ branding:
 
 inputs:
   engine:
-    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode". Under "harness", the Action installs ripgrep (`rg`) with apt-get when it is missing. Runners without apt-get must provide `rg` on PATH.
+    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode". Under "harness", the Action installs ripgrep (`rg`) with apt-get when it is missing or outside directories the shell sandbox mounts. It fails the step if `rg` is still unavailable. Runners without apt-get or passwordless sudo must provide `rg` on PATH under /usr or /bin (or the runner tool cache).
     required: false
     default: "opencode"
   opencode-version:
@@ -325,24 +325,10 @@ runs:
       id: ensure-rg
       if: steps.route.outputs.skip != 'true' && inputs.engine == 'harness'
       shell: bash -euo pipefail {0}
-      run: |
-        if ! command -v rg >/dev/null 2>&1; then
-          if command -v apt-get >/dev/null 2>&1; then
-            if [ "$(id -u)" -eq 0 ]; then
-              apt-get update -q
-              apt-get install -y -q --no-install-recommends ripgrep
-            elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-              sudo -n apt-get update -q
-              sudo -n apt-get install -y -q --no-install-recommends ripgrep
-            fi
-          fi
-        fi
-        if ! command -v rg >/dev/null 2>&1; then
-          echo "::error::ripgrep (rg) is required for engine: harness and could not be installed automatically. Install ripgrep on the runner or use a GitHub-hosted Ubuntu runner." >&2
-          exit 1
-        fi
-        command -v rg
-        rg --version
+      timeout-minutes: 10
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" ensure-rg
 
     - name: Resolve OpenCode version
       id: version

@@ -57,30 +57,7 @@ REVIEWED_ACTION_STEPS: tuple[dict[str, str], ...] = (
     {"id": "app-token", "name": "Mint GitHub App token (optional)", "kind": "uses", "uses": "actions/create-github-app-token@v3"},
     {"id": "route", "name": "Route PR workflow, door, and re-review mode", "kind": "dispatch", "cmd": "route"},
     {"id": "engine-warnings", "name": "Check engine-specific inputs", "kind": "dispatch", "cmd": "harness-warnings"},
-    {
-        "id": "ensure-rg",
-        "name": "Ensure ripgrep (rg) is installed for the harness grep tool",
-        "kind": "run",
-        "run": (
-            "if ! command -v rg >/dev/null 2>&1; then\n"
-            "  if command -v apt-get >/dev/null 2>&1; then\n"
-            "    if [ \"$(id -u)\" -eq 0 ]; then\n"
-            "      apt-get update -q\n"
-            "      apt-get install -y -q --no-install-recommends ripgrep\n"
-            "    elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then\n"
-            "      sudo -n apt-get update -q\n"
-            "      sudo -n apt-get install -y -q --no-install-recommends ripgrep\n"
-            "    fi\n"
-            "  fi\n"
-            "fi\n"
-            "if ! command -v rg >/dev/null 2>&1; then\n"
-            "  echo \"::error::ripgrep (rg) is required for engine: harness and could not be installed automatically. Install ripgrep on the runner or use a GitHub-hosted Ubuntu runner.\" >&2\n"
-            "  exit 1\n"
-            "fi\n"
-            "command -v rg\n"
-            "rg --version\n"
-        ),
-    },
+    {"id": "ensure-rg", "name": "Ensure ripgrep (rg) is installed for the harness grep tool", "kind": "dispatch", "cmd": "ensure-rg"},
     {"id": "version", "name": "Resolve OpenCode version", "kind": "dispatch", "cmd": "version"},
     {"id": "cache", "name": "Cache OpenCode installation", "kind": "uses", "uses": "actions/cache@v6"},
     {"id": "install", "name": "Install OpenCode CLI", "kind": "dispatch", "cmd": "install"},
@@ -610,6 +587,8 @@ def _check_step_exec_allowlist(
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "harness-warnings"):
                 continue
         elif step_id == "ensure-rg":
+            if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "ensure-rg"):
+                continue
             if ev.path == str(stub_bin / "rg") and ev.argv[1:] == ("--version",):
                 continue
         elif step_id == "prepare":
@@ -720,6 +699,7 @@ def _run_traced_harness_action(
         "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
         "HOME": str(runner_temp / "runner-home"),
         "RUNNER_TEMP": str(runner_temp),
+        "RUNNER_TOOL_CACHE": str(stub_bin),
         "GITHUB_EVENT_PATH": str(event_file),
         "GITHUB_REPOSITORY": str((event_data.get("repository") or {}).get("full_name") or "o/r"),
         "GITHUB_STEP_SUMMARY": str(summary_file),

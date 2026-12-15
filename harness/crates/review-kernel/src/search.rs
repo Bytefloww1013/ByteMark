@@ -5,11 +5,12 @@
 //!
 //! - resolves `rg` once from an absolute `PATH` directory outside the repository, mirroring the
 //!   git service, so a repository cannot plant or redirect the binary;
-//! - materializes a fresh private snapshot of the pinned PR head tree through the hardened
+//! - materializes a private snapshot of the pinned PR head tree through the hardened
 //!   [`RepoFiles`] handle (regular files only; symbolic links, submodules, binary files and
-//!   oversized blobs are skipped), scoped to the request's `path` prefix and read in one timed
-//!   batch, never reading the work tree; the snapshot has no total file or byte cap, so an
-//!   unfiltered search reaches every regular file admitted by the listing;
+//!   oversized blobs are skipped), scoped to the request's `path` prefix, never reading the work
+//!   tree. It reads the selected files in bounded chunks, keeps the files already written when a
+//!   time or byte limit stops the build, and bounds snapshots at 512 MiB each and 512 MiB across
+//!   the cached scopes (at most four). Empty and failed snapshots are not cached;
 //! - runs `rg` with fixed read-only flags (`--no-config`, `--no-follow`, `--no-pre`,
 //!   `--no-search-zip`, no raw flags, always `--` before pattern and path), a clean environment
 //!   with no secrets, and a bounded timeout;
@@ -41,11 +42,17 @@ const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-const MAX_SNAPSHOT_SCOPES: usize = 8;
+const SNAPSHOT_CHUNK_FILES: usize = 256;
+const SNAPSHOT_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CACHED_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SNAPSHOT_SCOPES: usize = 4;
 
 /// A materialized snapshot of the pinned PR head tree, scoped to one requested path prefix.
 struct Snapshot {
     root: TempDir,
+    stored_files: usize,
+    stored_bytes: u64,
     files_scanned: usize,
     failed_files: usize,
     first_failure: Option<String>,
@@ -67,7 +74,7 @@ struct Captured {
     signal_terminated: bool,
 }
 
-type SnapshotCache = BTreeMap<Option<String>, Result<Arc<Snapshot>, String>>;
+type SnapshotCache = BTreeMap<Option<String>, Arc<Snapshot>>;
 
 /// Kernel-owned hardened ripgrep search service over the pinned PR head tree.
 ///
@@ -78,6 +85,9 @@ pub struct HeadSearch {
     secrets: Secrets,
     program: Result<ResolvedProgram, String>,
     timeout: Duration,
+    max_snapshot_bytes: u64,
+    max_cached_bytes: u64,
+    max_scopes: usize,
     snapshots: Mutex<SnapshotCache>,
 }
 
@@ -98,6 +108,9 @@ impl HeadSearch {
             secrets,
             program,
             timeout: DEFAULT_TIMEOUT,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
+            max_cached_bytes: MAX_CACHED_SNAPSHOT_BYTES,
+            max_scopes: MAX_SNAPSHOT_SCOPES,
             snapshots: Mutex::new(BTreeMap::new()),
         }
     }
@@ -121,28 +134,59 @@ impl HeadSearch {
         self
     }
 
+    /// Overrides the snapshot byte budgets and scope limit for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_snapshot_limits(
+        mut self,
+        max_snapshot_bytes: u64,
+        max_cached_bytes: u64,
+        max_scopes: usize,
+    ) -> Self {
+        self.max_snapshot_bytes = max_snapshot_bytes;
+        self.max_cached_bytes = max_cached_bytes;
+        self.max_scopes = max_scopes;
+        self
+    }
+
     fn snapshot(&self, prefix: Option<&RepoPath>) -> Result<Arc<Snapshot>, SearchError> {
         let key = prefix.map(|path| path.as_str().to_string());
         let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
-        if !guard.contains_key(&key) {
-            if guard.len() >= MAX_SNAPSHOT_SCOPES {
-                let evict = guard
-                    .keys()
-                    .find(|existing| existing.as_deref() != key.as_deref())
-                    .cloned();
-                if let Some(evict) = evict {
-                    guard.remove(&evict);
+        if let Some(snapshot) = guard.get(&key) {
+            return Ok(Arc::clone(snapshot));
+        }
+        let built = build_snapshot(
+            self.files.as_ref(),
+            prefix,
+            &self.secrets,
+            self.timeout,
+            self.max_snapshot_bytes,
+        )
+        .map(Arc::new)
+        .map_err(|reason| SearchError::Failed(self.secrets.redact(&reason).into_owned()))?;
+        if built.stored_files > 0
+            && self.max_scopes > 0
+            && built.stored_bytes <= self.max_cached_bytes
+        {
+            while guard.len() >= self.max_scopes {
+                let Some(evict) = guard.keys().next().cloned() else {
+                    break;
+                };
+                guard.remove(&evict);
+            }
+            let mut cached_bytes: u64 = guard.values().map(|s| s.stored_bytes).sum();
+            while !guard.is_empty()
+                && cached_bytes.saturating_add(built.stored_bytes) > self.max_cached_bytes
+            {
+                let Some(evict) = guard.keys().next().cloned() else {
+                    break;
+                };
+                if let Some(removed) = guard.remove(&evict) {
+                    cached_bytes = cached_bytes.saturating_sub(removed.stored_bytes);
                 }
             }
-            let built = build_snapshot(self.files.as_ref(), prefix, &self.secrets, self.timeout)
-                .map(Arc::new)
-                .map_err(|reason| self.secrets.redact(&reason).into_owned());
-            guard.insert(key.clone(), built);
+            guard.insert(key, Arc::clone(&built));
         }
-        match guard.get(&key).expect("snapshot was just initialized") {
-            Ok(snapshot) => Ok(Arc::clone(snapshot)),
-            Err(reason) => Err(SearchError::Failed(reason.clone())),
-        }
+        Ok(built)
     }
 }
 
@@ -155,6 +199,12 @@ impl TextSearch for HeadSearch {
         };
         let snapshot_started = Instant::now();
         let snapshot = self.snapshot(request.path.as_ref())?;
+        if snapshot.stored_files == 0 {
+            return finish_result(
+                snapshot.as_ref(),
+                SearchResult::new(Vec::new()).with_timeout(self.timeout),
+            );
+        }
         let rg_timeout = self.timeout.saturating_sub(snapshot_started.elapsed());
 
         let mut target = None;
@@ -349,8 +399,9 @@ fn validate_request(request: &SearchRequest) -> Result<(), SearchError> {
 
 fn finish_result(snapshot: &Snapshot, result: SearchResult) -> Result<SearchResult, SearchError> {
     if result.matches.is_empty()
+        && snapshot.scan_capped.is_none()
+        && snapshot.files_scanned == 0
         && snapshot.failed_files > 0
-        && snapshot.failed_files == snapshot.files_scanned
     {
         let detail = snapshot
             .first_failure
@@ -373,99 +424,247 @@ fn finish_result(snapshot: &Snapshot, result: SearchResult) -> Result<SearchResu
         .with_listing_truncated(snapshot.listing_truncated))
 }
 
+fn snapshot_budget(timeout: Duration) -> Duration {
+    timeout.saturating_sub(timeout / 4)
+}
+
+fn format_byte_limit(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB && (bytes & (MIB - 1)) == 0 {
+        format!("{} MiB snapshot limit", bytes / MIB)
+    } else {
+        format!("{bytes}-byte snapshot limit")
+    }
+}
+
+fn is_timeout_error(err: &RepoReadError) -> bool {
+    matches!(err, RepoReadError::Git(reason) if reason.contains("timed out"))
+}
+
+struct SnapshotBuilder<'a> {
+    files: &'a dyn RepoFiles,
+    secrets: &'a Secrets,
+    root: &'a std::path::Path,
+    deadline: Instant,
+    max_bytes: u64,
+    stored_files: usize,
+    stored_bytes: u64,
+    files_scanned: usize,
+    failed_files: usize,
+    first_failure: Option<String>,
+    scan_capped: Option<String>,
+}
+
+impl SnapshotBuilder<'_> {
+    fn timed_out(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    fn mark_time_limit(&mut self) {
+        if self.scan_capped.is_none() {
+            self.scan_capped = Some("time limit".to_string());
+        }
+    }
+
+    fn mark_byte_limit(&mut self) {
+        if self.scan_capped.is_none() {
+            self.scan_capped = Some(format_byte_limit(self.max_bytes));
+        }
+    }
+
+    fn record_failure(&mut self, path: &str, reason: &str) {
+        self.failed_files += 1;
+        if self.first_failure.is_none() {
+            let formatted = format!("`{path}`: {reason}");
+            self.first_failure = Some(self.secrets.redact(&formatted).into_owned());
+        }
+    }
+
+    fn process_chunk(&mut self, chunk: &[RepoPath]) -> Result<bool, String> {
+        if chunk.is_empty() {
+            return Ok(true);
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.mark_time_limit();
+            return Ok(false);
+        }
+        match self
+            .files
+            .read_files_batch(chunk, MAX_FILE_BYTES, remaining)
+        {
+            Ok(results) => {
+                for (index, path) in chunk.iter().enumerate() {
+                    if self.scan_capped.is_some() {
+                        return Ok(false);
+                    }
+                    if self.timed_out() {
+                        self.mark_time_limit();
+                        return Ok(false);
+                    }
+                    match results.get(index) {
+                        Some(Ok(Some(bytes))) => {
+                            if bytes.len() as u64 > MAX_FILE_BYTES {
+                                continue;
+                            }
+                            let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
+                            if bytes[..sniff_len].contains(&0) {
+                                self.files_scanned += 1;
+                                continue;
+                            }
+                            if self.stored_bytes.saturating_add(bytes.len() as u64) > self.max_bytes
+                            {
+                                self.mark_byte_limit();
+                                return Ok(false);
+                            }
+                            self.files_scanned += 1;
+                            write_snapshot_file(self.root, path.as_str(), bytes)?;
+                            self.stored_files += 1;
+                            self.stored_bytes =
+                                self.stored_bytes.saturating_add(bytes.len() as u64);
+                        }
+                        Some(Ok(None)) => {
+                            self.record_failure(path.as_str(), "missing from the PR head tree")
+                        }
+                        Some(Err(RepoReadError::TooLarge { .. })) => {}
+                        Some(Err(err)) => self.record_failure(path.as_str(), &err.to_string()),
+                        None => self.record_failure(path.as_str(), "read result is missing"),
+                    }
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                if self.timed_out() || is_timeout_error(&err) {
+                    self.mark_time_limit();
+                    Ok(false)
+                } else {
+                    let reason = err.to_string();
+                    for path in chunk {
+                        self.record_failure(path.as_str(), &reason);
+                    }
+                    Ok(true)
+                }
+            }
+        }
+    }
+}
+
 fn build_snapshot(
     files: &dyn RepoFiles,
     prefix: Option<&RepoPath>,
     secrets: &Secrets,
     timeout: Duration,
+    max_snapshot_bytes: u64,
 ) -> Result<Snapshot, String> {
     let started = Instant::now();
-    let listing = files
-        .list_tree_with_timeout(prefix, timeout)
-        .map_err(|err| format!("cannot list the PR head tree: {err}"))?;
+    let snapshot_budget = snapshot_budget(timeout);
+    let deadline = started + snapshot_budget;
+    let listing = match files.list_tree_with_timeout(prefix, snapshot_budget) {
+        Ok(listing) => listing,
+        Err(err) => {
+            if Instant::now() >= deadline {
+                let root = tempfile::tempdir()
+                    .map_err(|err| format!("cannot create the private search snapshot: {err}"))?;
+                return Ok(Snapshot {
+                    root,
+                    stored_files: 0,
+                    stored_bytes: 0,
+                    files_scanned: 0,
+                    failed_files: 0,
+                    first_failure: None,
+                    scan_capped: Some("time limit".to_string()),
+                    listing_truncated: false,
+                });
+            }
+            return Err(format!("cannot list the PR head tree: {err}"));
+        }
+    };
     let root = tempfile::tempdir()
         .map_err(|err| format!("cannot create the private search snapshot: {err}"))?;
-    let mut files_scanned = 0usize;
-    let mut failed_files = 0usize;
-    let mut first_failure: Option<String> = None;
-    let mut scan_capped: Option<String> = None;
-    let mut selected: Vec<RepoPath> = Vec::new();
+    let mut builder = SnapshotBuilder {
+        files,
+        secrets,
+        root: root.path(),
+        deadline,
+        max_bytes: max_snapshot_bytes,
+        stored_files: 0,
+        stored_bytes: 0,
+        files_scanned: 0,
+        failed_files: 0,
+        first_failure: None,
+        scan_capped: None,
+    };
+    let mut pending: Vec<RepoPath> = Vec::new();
+    let mut pending_bytes: u64 = 0;
+    let mut stopped = false;
 
     for entry in &listing.entries {
         if entry.kind != RepoEntryKind::File || entry.size > MAX_FILE_BYTES {
             continue;
         }
-        if started.elapsed() >= timeout {
-            scan_capped = Some("time limit".to_string());
+        if builder.timed_out() {
+            builder.mark_time_limit();
+            stopped = true;
             break;
         }
-        files_scanned += 1;
+        let needs_flush = !pending.is_empty()
+            && (pending.len() >= SNAPSHOT_CHUNK_FILES
+                || pending_bytes.saturating_add(entry.size) > SNAPSHOT_CHUNK_BYTES
+                || builder
+                    .stored_bytes
+                    .saturating_add(pending_bytes)
+                    .saturating_add(entry.size)
+                    > builder.max_bytes);
+        if needs_flush {
+            if !builder.process_chunk(&pending)? {
+                stopped = true;
+                break;
+            }
+            pending.clear();
+            pending_bytes = 0;
+            if builder.timed_out() {
+                builder.mark_time_limit();
+                stopped = true;
+                break;
+            }
+        }
+        if builder.scan_capped.is_some() {
+            stopped = true;
+            break;
+        }
+        if builder
+            .stored_bytes
+            .saturating_add(pending_bytes)
+            .saturating_add(entry.size)
+            > builder.max_bytes
+        {
+            builder.mark_byte_limit();
+            stopped = true;
+            break;
+        }
         match RepoPath::new(&entry.path) {
-            Ok(path) => selected.push(path),
-            Err(reason) => {
-                failed_files += 1;
-                if first_failure.is_none() {
-                    let formatted = format!("`{}`: {reason}", entry.path);
-                    first_failure = Some(secrets.redact(&formatted).into_owned());
-                }
+            Ok(path) => {
+                pending.push(path);
+                pending_bytes = pending_bytes.saturating_add(entry.size);
             }
+            Err(reason) => builder.record_failure(&entry.path, &reason),
         }
     }
-
-    if !selected.is_empty() {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            scan_capped = Some("time limit".to_string());
-        } else {
-            match files.read_files_batch(&selected, MAX_FILE_BYTES, remaining) {
-                Ok(results) => {
-                    let mut record_failure = |path: &str, reason: &str| {
-                        failed_files += 1;
-                        if first_failure.is_none() {
-                            let formatted = format!("`{path}`: {reason}");
-                            first_failure = Some(secrets.redact(&formatted).into_owned());
-                        }
-                    };
-                    for (index, path) in selected.iter().enumerate() {
-                        match results.get(index) {
-                            Some(Ok(Some(bytes))) => {
-                                if bytes.len() as u64 > MAX_FILE_BYTES {
-                                    continue;
-                                }
-                                let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
-                                if bytes[..sniff_len].contains(&0) {
-                                    continue;
-                                }
-                                write_snapshot_file(root.path(), path.as_str(), bytes)?;
-                            }
-                            Some(Ok(None)) => {
-                                record_failure(path.as_str(), "missing from the PR head tree")
-                            }
-                            Some(Err(RepoReadError::TooLarge { .. })) => {}
-                            Some(Err(err)) => record_failure(path.as_str(), &err.to_string()),
-                            None => record_failure(path.as_str(), "read result is missing"),
-                        }
-                    }
-                }
-                Err(err) => {
-                    if started.elapsed() >= timeout {
-                        scan_capped = Some("time limit".to_string());
-                    } else {
-                        for path in &selected {
-                            failed_files += 1;
-                            if first_failure.is_none() {
-                                let formatted = format!("`{}`: {err}", path.as_str());
-                                first_failure = Some(secrets.redact(&formatted).into_owned());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if !stopped && !pending.is_empty() && builder.scan_capped.is_none() {
+        let _ = builder.process_chunk(&pending)?;
     }
 
+    let stored_files = builder.stored_files;
+    let stored_bytes = builder.stored_bytes;
+    let files_scanned = builder.files_scanned;
+    let failed_files = builder.failed_files;
+    let first_failure = builder.first_failure.take();
+    let scan_capped = builder.scan_capped.take();
+    drop(builder);
     Ok(Snapshot {
         root,
+        stored_files,
+        stored_bytes,
         files_scanned,
         failed_files,
         first_failure,

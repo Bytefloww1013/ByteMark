@@ -21,7 +21,7 @@ python3 -m compileall -q bytemark scripts skills tests .github/scripts harness/s
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -t .
 ```
 
-The harness `grep` tool invokes the `rg` (ripgrep) binary through the kernel's hardened search runner, so `rg` must be on `PATH` outside the repository. Under `engine: harness`, the Action installs `ripgrep` with `apt-get` when `rg` is missing and fails the step with an error if `rg` is still unavailable. Runners without `apt-get` must install `rg` before the review. When the harness binary runs directly without `rg`, the `grep` tool returns a structured error and the review continues.
+The harness `grep` tool invokes the `rg` (ripgrep) binary through the kernel's hardened search runner, so `rg` must be on `PATH` outside the repository. Under `engine: harness`, the Action runs its shared apt provisioning helper when `rg` is missing or sits outside the directories the shell sandbox mounts. It fails the step if `rg` is still unavailable. Runners without `apt-get` or passwordless sudo must install `rg` under `/usr` or `/bin` (or the runner tool cache) before the review. When the harness binary runs directly without `rg`, the `grep` tool returns a structured error and the review continues.
 
 Run the Rust harness checks when changing `harness/` or any shared path listed in `.github/scripts/harness_select.py`:
 

@@ -537,6 +537,114 @@ class TestProvisioning(unittest.TestCase):
             self.assertEqual(calls, [["sudo", "-n", "apparmor_parser", "-r", str(profile)]])
 
 
+class TestProvisioningRipgrep(unittest.TestCase):
+    def _exec(self, path: Path, body: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_rg_outside_sandbox_mounts_triggers_apt_install(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            outside = tmp / "home-bin"
+            rg_outside = self._exec(outside / "rg", "#!/bin/sh\necho old rg\n")
+            toolcache = tmp / "toolcache"
+            toolcache.mkdir()
+            bin_dir = tmp / "bin"
+            apt = self._exec(bin_dir / "apt-get", "#!/bin/sh\nexit 0\n")
+            sudo = self._exec(bin_dir / "sudo", "#!/bin/sh\nexit 0\n")
+            env = {
+                "PATH": f"{outside}:{bin_dir}:{toolcache}",
+                "RUNNER_TOOL_CACHE": str(toolcache),
+            }
+            calls: list[tuple[list[str], dict[str, Any]]] = []
+
+            def run(cmd, **kwargs):
+                calls.append((list(cmd), kwargs))
+                if cmd[-1] == "true":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if "install" in cmd:
+                    self._exec(toolcache / "rg", "#!/bin/sh\necho installed rg\n")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            self.assertIsNone(sandbox.visible_rg_path(env))
+            found = sandbox.ensure_ripgrep(env, run=run, euid=1000)
+            self.assertEqual(found, str(toolcache / "rg"))
+            self.assertEqual(calls[0][0], [str(sudo), "-n", "true"])
+            self.assertEqual(calls[1][0][:4], [str(sudo), "-n", str(apt), "install"])
+            self.assertIn("ripgrep", calls[1][0])
+            self.assertEqual(calls[1][1]["env"]["DEBIAN_FRONTEND"], "noninteractive")
+            self.assertIn("timeout", calls[1][1])
+            self.assertTrue(os.access(rg_outside, os.X_OK))
+
+    def test_root_apt_install_uses_apt_get_without_sudo_and_a_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            apt = self._exec(bin_dir / "apt-get", "#!/bin/sh\nexit 0\n")
+            toolcache = tmp / "toolcache"
+            toolcache.mkdir()
+            env = {"PATH": f"{bin_dir}:{toolcache}", "RUNNER_TOOL_CACHE": str(toolcache)}
+            calls: list[tuple[list[str], dict[str, Any]]] = []
+
+            def run(cmd, **kwargs):
+                calls.append((list(cmd), kwargs))
+                if "install" in cmd:
+                    self._exec(toolcache / "rg", "#!/bin/sh\necho installed rg\n")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            found = sandbox.ensure_ripgrep(env, run=run, euid=0)
+            self.assertEqual(found, str(toolcache / "rg"))
+            self.assertEqual(calls[0][0], [str(apt), "install", "-y", "-q", "--no-install-recommends", "ripgrep"])
+            self.assertEqual(calls[0][1]["env"]["DEBIAN_FRONTEND"], "noninteractive")
+            self.assertIn("timeout", calls[0][1])
+
+    def test_failed_apt_update_still_emits_clear_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            self._exec(bin_dir / "apt-get", "#!/bin/sh\nexit 1\n")
+            self._exec(bin_dir / "sudo", "#!/bin/sh\nexit 0\n")
+            toolcache = tmp / "toolcache"
+            toolcache.mkdir()
+            env = {"PATH": str(bin_dir), "RUNNER_TOOL_CACHE": str(toolcache)}
+            calls: list[list[str]] = []
+
+            def run(cmd, **kwargs):
+                calls.append(list(cmd))
+                if cmd[-1] == "true":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if "update" in cmd or "install" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc = sandbox.main_ensure_rg(env, run=run, euid=1000)
+            self.assertEqual(rc, 1)
+            self.assertIn("::error::ripgrep (rg)", stderr.getvalue())
+            self.assertTrue(any("update" in call for call in calls))
+            self.assertTrue(any("install" in call for call in calls))
+
+    def test_rg_in_mounted_directory_needs_no_install(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            toolcache = tmp / "toolcache"
+            rg = self._exec(toolcache / "rg", "#!/bin/sh\necho rg\n")
+            env = {"PATH": str(toolcache), "RUNNER_TOOL_CACHE": str(toolcache)}
+            calls: list[list[str]] = []
+
+            def run(cmd, **kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            self.assertEqual(sandbox.ensure_ripgrep(env, run=run, euid=1000), str(rg))
+            self.assertEqual(calls, [])
+
+
 class TestWorkspaceCopy(unittest.TestCase):
     def _copy(self, ws: Path, dest: Path) -> None:
         env = {"PATH": os.environ.get("PATH", ""), "HOME": str(dest.parent)}

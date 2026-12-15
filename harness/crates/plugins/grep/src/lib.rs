@@ -162,7 +162,7 @@ fn format_result(result: SearchResult, max_matches: usize, max_output_bytes: usi
             result.files_scanned
         ));
     }
-    if result.timed_out {
+    if result.timed_out && result.scan_capped.as_deref() != Some("time limit") {
         notes.push(format!(
             "search stopped at the time limit after {} files",
             result.files_scanned
@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_failing_and_missing_file_reads_and_scan_cap_notes() {
+    fn reports_failing_and_missing_file_reads_and_time_limit_notes() {
         // 1. All-candidate snapshot failure returns an error instead of silent "no matches".
         let only_failing = run(
             &mock_ctx(FakeSearch::err(SearchError::Failed(
@@ -459,20 +459,23 @@ mod tests {
         );
         assert!(partial.text.contains("src/missing.rs"), "{}", partial.text);
 
-        // 3. A scan cap note reports the searched file count.
+        // 3. A time limit note reports the searched file count once.
         let capped_fail = run(
             &mock_ctx(FakeSearch::ok(
                 SearchResult::new(vec![])
                     .with_files_scanned(700)
-                    .with_scan_capped(Some("time limit".to_string())),
+                    .with_scan_capped(Some("time limit".to_string()))
+                    .with_timed_out(true),
             )),
             r#"{"pattern":"alpha"}"#,
         );
         assert_eq!(capped_fail.status, ToolStatus::Ok, "{}", capped_fail.text);
-        assert!(
+        assert_eq!(
             capped_fail
                 .text
-                .contains("search stopped at the time limit after 700 files"),
+                .matches("search stopped at the time limit after 700 files")
+                .count(),
+            1,
             "{}",
             capped_fail.text
         );
