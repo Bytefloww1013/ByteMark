@@ -98,12 +98,28 @@ def prepare_home_via_main(
     action_path: str,
     route_file: str,
     isolated_home: str,
-    **kwargs: object,
+    *,
+    extra_skills_dir: str = "",
+    extra_agents_dir: str = "",
+    custom_config_file: str = "",
+    allow_bash_commands: bool = True,
+    allow_web_tools: bool = False,
+    repo_root: str = "",
 ) -> str:
     """Run the production prepare entry point for config tests and return the opencode.json path."""
     from bytemark import prepare_config
 
-    env = prepare_main_env(action_path, route_file, isolated_home, **kwargs)  # type: ignore[arg-type]
+    env = prepare_main_env(
+        action_path,
+        route_file,
+        isolated_home,
+        extra_skills_dir=extra_skills_dir,
+        extra_agents_dir=extra_agents_dir,
+        custom_config_file=custom_config_file,
+        allow_bash_commands=allow_bash_commands,
+        allow_web_tools=allow_web_tools,
+        repo_root=repo_root,
+    )
     err = io.StringIO()
     with redirect_stderr(err):
         rc = prepare_config.main(env)

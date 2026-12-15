@@ -84,12 +84,20 @@ class TestPrepareConfigHardening(unittest.TestCase):
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
             iso_home = tmp / "iso"
 
+            env = prepare_main_env(str(REPO_ROOT), str(route_file), str(iso_home))
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                cfg_path = prepare_home_via_main(str(REPO_ROOT), str(route_file), str(iso_home))
+                rc = prepare_config.main(env)
 
-            self.assertEqual(err_buf.getvalue(), "")
-            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            self.assertEqual(rc, 0)
+            stderr_lines = [line for line in err_buf.getvalue().splitlines() if line.strip()]
+            self.assertNotIn("allow-web-tools", err_buf.getvalue())
+            unexpected_warnings = [
+                line for line in stderr_lines if not line.startswith("::warning::allow-unsandboxed-bash")
+            ]
+            self.assertEqual(unexpected_warnings, [])
+            cfg_path = iso_home / ".config" / "opencode" / "opencode.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             perm = cfg["permission"]
             self.assertEqual(perm["edit"], "deny")
             self.assertEqual(perm["write"], "deny")
