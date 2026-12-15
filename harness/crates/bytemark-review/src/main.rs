@@ -29,8 +29,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use plugin_api::{
-    Catalog, CatalogRow, Door, EVENT_TEXT_LIMIT_BYTES, Form, PluginError, Profile, Request,
-    ReviewPass, RouteInput, STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, SandboxExec, Skill, Source,
+    Catalog, CatalogRow, Door, EVENT_TEXT_LIMIT_BYTES, Form, LinkedIssue, PluginError,
+    PriorReviewState, Profile, Request, ReviewPass, RouteInput,
+    STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, SandboxExec, Skill, Source,
     render_structural_rules_block,
 };
 use review_kernel::config::{
@@ -99,7 +100,9 @@ fn usage() -> String {
          \x20 --tier <tier>         The model chain tier under `models.chains` (defaults to `default`\n\
          \x20                       when configured).\n\
          \x20 --route <file>        The JSON route file written by `bytemark/route.py`. Reads\n\
-         \x20                       `primary_workflow`, `door`, `model_tier` and `skip`.\n\
+         \x20                       `primary_workflow`, `door`, `model_tier`, `skip`, `skills`,\n\
+         \x20                       `matched_workflows`, `prompt_focus`, `linked_issues`,\n\
+         \x20                       `review_mode` and `prior_state`.\n\
          \x20 --bundle-dir <path>   Action bundle root holding `workflows/`, `agents/` and `skills/`.\n\
          \x20 --check-bundle        Validate every bundled profile, reviewer and skill under\n\
          \x20                       `--bundle-dir` and exit.\n\
@@ -1163,10 +1166,23 @@ struct RawRoute {
     door: Option<String>,
     #[serde(default)]
     model_tier: Option<String>,
+    #[serde(default)]
+    skills: Option<Vec<String>>,
+    #[serde(default)]
+    matched_workflows: Option<Vec<String>>,
+    #[serde(default)]
+    prompt_focus: Option<String>,
+    #[serde(default)]
+    linked_issues: Option<Vec<LinkedIssue>>,
+    #[serde(default)]
+    review_mode: Option<String>,
+    #[serde(default)]
+    prior_state: Option<PriorReviewState>,
 }
 
-/// Reads the Action's route JSON file (`bytemark/route.py`). Only `primary_workflow`, `door`,
-/// `model_tier`, and `skip` are read; all other fields are ignored (M1/M2).
+/// Reads the Action's route JSON file (`bytemark/route.py`). It carries the profile selection,
+/// requested skills, matched-profile focus, linked closing issues, and re-review state; all other
+/// fields are ignored.
 fn read_route_file(path: &Path) -> Result<RouteInput, String> {
     use std::io::Read;
 
@@ -1260,7 +1276,36 @@ fn read_route_file(path: &Path) -> Result<RouteInput, String> {
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    Ok(RouteInput::new(primary_workflow, door, model_tier))
+    let skills = raw
+        .skills
+        .unwrap_or_default()
+        .into_iter()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let matched_workflows = raw
+        .matched_workflows
+        .unwrap_or_default()
+        .into_iter()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let prompt_focus = raw.prompt_focus.unwrap_or_default();
+    let linked_issues = raw.linked_issues.unwrap_or_default();
+    let review_mode = raw
+        .review_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or("initial")
+        .to_string();
+    Ok(RouteInput::new(primary_workflow, door, model_tier)
+        .with_skills(skills)
+        .with_matched_workflows(matched_workflows)
+        .with_prompt_focus(prompt_focus)
+        .with_linked_issues(linked_issues)
+        .with_review_mode(review_mode)
+        .with_prior_state(raw.prior_state))
 }
 
 /// Loads the trusted Action bundle for a review run. When `--bundle-dir` (or any external

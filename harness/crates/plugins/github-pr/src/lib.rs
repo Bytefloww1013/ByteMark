@@ -75,12 +75,12 @@ enum Section {
 fn parse_section(raw: Option<&str>) -> Result<Section, String> {
     match raw.unwrap_or("all") {
         "all" => Ok(Section::All),
-        "pr" | "body" => Ok(Section::PullRequest),
-        "comments" | "issue_comments" => Ok(Section::IssueComments),
-        "review_comments" => Ok(Section::ReviewComments),
+        "summary" | "pr" | "body" => Ok(Section::PullRequest),
+        "issue-comments" | "comments" | "issue_comments" => Ok(Section::IssueComments),
+        "review-comments" | "review_comments" => Ok(Section::ReviewComments),
         "checks" | "check_runs" => Ok(Section::CheckRuns),
         other => Err(format!(
-            "unknown `section` `{other}`; expected one of: all, pr, body, comments, issue_comments, review_comments, checks, check_runs"
+            "unknown `section` `{other}`; expected one of: all, summary, pr, body, issue-comments, comments, issue_comments, review-comments, review_comments, checks, check_runs"
         )),
     }
 }
@@ -395,6 +395,46 @@ mod tests {
             "{}",
             out.text
         );
+    }
+
+    #[test]
+    fn accepts_every_advertised_section_and_existing_aliases() {
+        let ctx = ToolCtx::new(16_384).with_github_pr(Arc::new(FixtureReader {
+            truncated_comments: false,
+        }));
+        let definition: serde_json::Value =
+            serde_json::from_str(&GitHubPrTool::new().definition().parameters).unwrap();
+        let advertised: Vec<&str> = definition["properties"]["section"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            advertised,
+            vec!["summary", "issue-comments", "review-comments", "checks"]
+        );
+        for (section, expected) in [
+            ("summary", "Pull request #63:"),
+            ("issue-comments", "## Issue comments"),
+            ("review-comments", "## Review comments"),
+            ("checks", "## Check runs on commit"),
+            ("all", "## Pull request #63:"),
+            ("pr", "Pull request #63:"),
+            ("body", "Pull request #63:"),
+            ("comments", "## Issue comments"),
+            ("issue_comments", "## Issue comments"),
+            ("review_comments", "## Review comments"),
+            ("check_runs", "## Check runs on commit"),
+        ] {
+            let out = run(&ctx, &format!(r#"{{"section":"{section}"}}"#));
+            assert_eq!(out.status, ToolStatus::Ok, "{section}: {}", out.text);
+            assert!(
+                out.text.contains(expected),
+                "{section} should contain `{expected}`: {}",
+                out.text
+            );
+        }
     }
 
     #[test]

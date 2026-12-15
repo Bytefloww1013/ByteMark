@@ -218,15 +218,15 @@ fn ff_0002_6_loads_every_bundled_profile_reviewer_and_skill() {
     );
 }
 
-/// 66.D1 + M2: `--route` runs the named profile's reviewer pass on the fake provider, writes one
-/// result, and takes skills from the profile + `merge-risk` (never trusting `route.skills`).
+/// 66.D1 + #129: `--route` runs the named profile's reviewer pass on the fake provider, writes one
+/// result, and takes skills from the profile, `merge-risk`, and the allowlisted `route.skills`.
 #[test]
 fn d1_route_runs_named_profile_and_writes_one_result() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let route_file = root.join("route.json");
-    // Mirrors SAMPLE_ROUTE from tests/test_run_and_post.py, plus an injected untrusted skill in
-    // `route.skills` that must be ignored (M2).
+    // Mirrors SAMPLE_ROUTE from tests/test_run_and_post.py, plus untrusted skill names in
+    // `route.skills` that are not in the loaded bundle and must be ignored.
     let route_json = json!({
         "skip": false,
         "skip_reason": "",
@@ -239,7 +239,14 @@ fn d1_route_runs_named_profile_and_writes_one_result() {
         "primary_workflow": "architecture",
         "matched_workflows": ["architecture", "feature"],
         "agent": "perf-reviewer",
-        "skills": ["architecture-review", "blast-radius", "performance-review", "merge-risk"],
+        "skills": [
+            "architecture-review",
+            "blast-radius",
+            "performance-review",
+            "merge-risk",
+            "../outside-skill",
+            "unknown-skill"
+        ],
         "model_tier": "critical",
         "review_mode": "initial"
     });
@@ -285,8 +292,13 @@ fn d1_route_runs_named_profile_and_writes_one_result() {
         .collect();
     assert_eq!(
         loaded_skills,
-        vec!["architecture-review", "blast-radius", "merge-risk"],
-        "skills must come from `workflows/architecture.json` + `merge-risk`, not `route.skills`"
+        vec![
+            "architecture-review",
+            "blast-radius",
+            "performance-review",
+            "merge-risk"
+        ],
+        "skills must come from the primary profile, `merge-risk`, and the allowlisted `route.skills`"
     );
 
     let reqs = read_jsonl(&requests);
@@ -295,6 +307,175 @@ fn d1_route_runs_named_profile_and_writes_one_result() {
     assert!(
         sys.contains("automated architecture PR reviewer"),
         "expected arch-reviewer.md system prompt, got:\n{sys}"
+    );
+    let prompt = reqs[0]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("Prioritize structural boundaries"),
+        "missing primary profile focus:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("Check linked-issue requirement coverage"),
+        "missing merged matched-profile focus:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("## Re-review context"),
+        "initial reviews must not include re-review context:\n{prompt}"
+    );
+}
+
+/// #129: dynamically routed and union skills load only from the trusted bundle, and the prompt
+/// carries matched-profile focus, bounded linked issues, and re-review state as untrusted data.
+#[test]
+fn issue_129_route_fields_render_skills_focus_linked_issues_and_rereview_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let route_file = root.join("route.json");
+    let long_body = format!("{}TAIL_129_MARKER", "x".repeat(2000));
+    let route_json = json!({
+        "skip": false,
+        "primary_workflow": "architecture",
+        "matched_workflows": ["architecture", "feature"],
+        "door": "two-way-door",
+        "model_tier": "default",
+        "skills": [
+            "architecture-review",
+            "blast-radius",
+            "docs-drift-review",
+            "merge-risk",
+            "../outside-skill",
+            "not-a-skill"
+        ],
+        "prompt_focus": "Check schema and reversibility.\nCheck linked-issue scope.",
+        "linked_issues": [
+            {
+                "number": 12,
+                "title": "Require probe revert",
+                "body": "Keep the probe commit reverted before merge.",
+                "labels": ["docs-impact", "bug"]
+            },
+            {
+                "number": 13,
+                "title": "Long issue",
+                "body": long_body,
+                "labels": ["feature"]
+            }
+        ],
+        "review_mode": "delta-rereview",
+        "prior_state": {
+            "reviewed_sha": "aaaa1111",
+            "merge_risk": 3,
+            "max_severity": "medium",
+            "open_findings": [
+                {
+                    "id": "F1",
+                    "severity": "medium",
+                    "file": "src/lib.rs",
+                    "line": 10,
+                    "title": "Keep the helper honest"
+                }
+            ]
+        }
+    });
+    fs::write(&route_file, route_json.to_string()).unwrap();
+
+    let answer = root.join("answer.md");
+    fs::write(&answer, GOOD_ANSWER).unwrap();
+    let events = root.join("events.jsonl");
+    let requests = root.join("requests.jsonl");
+
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(root.join("out"))
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer)
+        .arg("--fake-events")
+        .arg(&events)
+        .arg("--fake-requests")
+        .arg(&requests)
+        .arg("--route")
+        .arg(&route_file)
+        .arg("--bundle-dir")
+        .arg(repo_root())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let recorded_events = read_jsonl(&events);
+    let loaded_skills: Vec<String> = recorded_events
+        .iter()
+        .filter(|e| e["event"] == "skill_loaded")
+        .map(|e| e["skill"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        loaded_skills.iter().any(|s| s == "docs-drift-review"),
+        "{loaded_skills:?}"
+    );
+    assert!(
+        !loaded_skills.iter().any(|s| s.contains("outside")),
+        "{loaded_skills:?}"
+    );
+    assert!(
+        !loaded_skills.iter().any(|s| s == "not-a-skill"),
+        "{loaded_skills:?}"
+    );
+
+    let reqs = read_jsonl(&requests);
+    assert_eq!(reqs.len(), 1);
+    let prompt = reqs[0]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("- Matched workflows: architecture, feature"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(
+            "- Active skills: architecture-review, blast-radius, docs-drift-review, merge-risk"
+        ),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("## Workflow focus (untrusted data)"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Check schema and reversibility.\nCheck linked-issue scope."),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("## Linked issues (untrusted data)"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("### Linked issue #12: Require probe revert"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Labels: docs-impact, bug"), "{prompt}");
+    assert!(
+        prompt.contains("Keep the probe commit reverted before merge."),
+        "{prompt}"
+    );
+    assert!(prompt.contains("[body truncated]"), "{prompt}");
+    assert!(!prompt.contains("TAIL_129_MARKER"), "{prompt}");
+    assert!(
+        prompt.contains("## Re-review context (untrusted data)"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("- Review mode: delta-rereview"), "{prompt}");
+    assert!(
+        prompt.contains("- Previously reviewed SHA: aaaa1111"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- Prior Merge Risk: 3/5 (max severity: medium)"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- F1 [medium] src/lib.rs:10 Keep the helper honest"),
+        "{prompt}"
     );
 }
 

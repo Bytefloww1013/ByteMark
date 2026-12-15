@@ -580,10 +580,92 @@ impl fmt::Display for Door {
     }
 }
 
+/// One linked closing issue from the Action route JSON, framed as untrusted data in the prompt.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkedIssue {
+    pub number: Option<u64>,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+}
+
+impl LinkedIssue {
+    pub fn new(
+        number: Option<u64>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        labels: Vec<String>,
+    ) -> Self {
+        LinkedIssue {
+            number,
+            title: title.into(),
+            body: body.into(),
+            labels,
+        }
+    }
+}
+
+/// One open finding recorded in the prior review state.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PriorFinding {
+    pub id: String,
+    pub severity: String,
+    pub file: String,
+    pub line: u64,
+    pub title: String,
+}
+
+impl PriorFinding {
+    pub fn new(
+        id: impl Into<String>,
+        severity: impl Into<String>,
+        file: impl Into<String>,
+        line: u64,
+        title: impl Into<String>,
+    ) -> Self {
+        PriorFinding {
+            id: id.into(),
+            severity: severity.into(),
+            file: file.into(),
+            line,
+            title: title.into(),
+        }
+    }
+}
+
+/// The persisted summary of the last trusted review on a pull request.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PriorReviewState {
+    pub reviewed_sha: String,
+    #[serde(deserialize_with = "deserialize_optional_string_or_number")]
+    pub merge_risk: Option<String>,
+    pub max_severity: Option<String>,
+    pub open_findings: Vec<PriorFinding>,
+}
+
+fn deserialize_optional_string_or_number<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.map(|value| match value {
+        serde_json::Value::String(text) => text,
+        other => other.to_string(),
+    }))
+}
+
 /// The route fields that the harness consumes from the Action's route JSON file.
 ///
-/// Unrelated fields from `bytemark/route.py` are ignored, and skills come from the profile
-/// named by `primary_workflow` plus `merge-risk`, never from PR-head route overrides.
+/// Unrelated fields from `bytemark/route.py` are ignored. Requested skills are honored only when
+/// their names resolve in the trusted review-profile bundle.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteInput {
@@ -591,6 +673,12 @@ pub struct RouteInput {
     pub door: Door,
     pub model_tier: String,
     pub skip: bool,
+    pub skills: Vec<String>,
+    pub matched_workflows: Vec<String>,
+    pub prompt_focus: String,
+    pub linked_issues: Vec<LinkedIssue>,
+    pub review_mode: String,
+    pub prior_state: Option<PriorReviewState>,
 }
 
 impl RouteInput {
@@ -604,11 +692,47 @@ impl RouteInput {
             door,
             model_tier: model_tier.into(),
             skip: false,
+            skills: Vec::new(),
+            matched_workflows: Vec::new(),
+            prompt_focus: String::new(),
+            linked_issues: Vec::new(),
+            review_mode: "initial".to_string(),
+            prior_state: None,
         }
     }
 
     pub fn with_skip(mut self, skip: bool) -> Self {
         self.skip = skip;
+        self
+    }
+
+    pub fn with_skills(mut self, skills: Vec<String>) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    pub fn with_matched_workflows(mut self, matched_workflows: Vec<String>) -> Self {
+        self.matched_workflows = matched_workflows;
+        self
+    }
+
+    pub fn with_prompt_focus(mut self, prompt_focus: impl Into<String>) -> Self {
+        self.prompt_focus = prompt_focus.into();
+        self
+    }
+
+    pub fn with_linked_issues(mut self, linked_issues: Vec<LinkedIssue>) -> Self {
+        self.linked_issues = linked_issues;
+        self
+    }
+
+    pub fn with_review_mode(mut self, review_mode: impl Into<String>) -> Self {
+        self.review_mode = review_mode.into();
+        self
+    }
+
+    pub fn with_prior_state(mut self, prior_state: impl Into<Option<PriorReviewState>>) -> Self {
+        self.prior_state = prior_state.into();
         self
     }
 }
