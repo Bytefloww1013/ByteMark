@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_failing_and_missing_file_reads_and_counts_them_against_file_cap() {
+    fn reports_failing_and_missing_file_reads_and_scan_cap_notes() {
         // 1. All-candidate snapshot failure returns an error instead of silent "no matches".
         let only_failing = run(
             &mock_ctx(FakeSearch::err(SearchError::Failed(
@@ -463,8 +463,8 @@ mod tests {
         let capped_fail = run(
             &mock_ctx(FakeSearch::ok(
                 SearchResult::new(vec![])
-                    .with_files_scanned(500)
-                    .with_scan_capped(Some("file scan cap".to_string())),
+                    .with_files_scanned(700)
+                    .with_scan_capped(Some("time limit".to_string())),
             )),
             r#"{"pattern":"alpha"}"#,
         );
@@ -472,7 +472,7 @@ mod tests {
         assert!(
             capped_fail
                 .text
-                .contains("search stopped at the file scan cap after 500 files"),
+                .contains("search stopped at the time limit after 700 files"),
             "{}",
             capped_fail.text
         );

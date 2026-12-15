@@ -8,7 +8,8 @@
 //! - materializes a fresh private snapshot of the pinned PR head tree through the hardened
 //!   [`RepoFiles`] handle (regular files only; symbolic links, submodules, binary files and
 //!   oversized blobs are skipped), scoped to the request's `path` prefix and read in one timed
-//!   batch, never reading the work tree;
+//!   batch, never reading the work tree; the snapshot has no total file or byte cap, so an
+//!   unfiltered search reaches every regular file admitted by the listing;
 //! - runs `rg` with fixed read-only flags (`--no-config`, `--no-follow`, `--no-pre`,
 //!   `--no-search-zip`, no raw flags, always `--` before pattern and path), a clean environment
 //!   with no secrets, and a bounded timeout;
@@ -39,8 +40,6 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
-const MAX_FILES_SCANNED: usize = 500;
-const MAX_BYTES_SCANNED: u64 = 16 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_SNAPSHOT_SCOPES: usize = 8;
 
@@ -390,27 +389,17 @@ fn build_snapshot(
     let mut failed_files = 0usize;
     let mut first_failure: Option<String> = None;
     let mut scan_capped: Option<String> = None;
-    let mut estimated_bytes = 0u64;
     let mut selected: Vec<RepoPath> = Vec::new();
 
     for entry in &listing.entries {
         if entry.kind != RepoEntryKind::File || entry.size > MAX_FILE_BYTES {
             continue;
         }
-        if files_scanned >= MAX_FILES_SCANNED {
-            scan_capped = Some("file scan cap".to_string());
-            break;
-        }
-        if estimated_bytes >= MAX_BYTES_SCANNED {
-            scan_capped = Some("byte scan cap".to_string());
-            break;
-        }
         if started.elapsed() >= timeout {
             scan_capped = Some("time limit".to_string());
             break;
         }
         files_scanned += 1;
-        estimated_bytes = estimated_bytes.saturating_add(entry.size);
         match RepoPath::new(&entry.path) {
             Ok(path) => selected.push(path),
             Err(reason) => {

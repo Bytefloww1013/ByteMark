@@ -4,7 +4,7 @@ description: ADR-0003 deciding the harness kernel-plus-plugins architecture and 
 
 # A small kernel owns the safety rules, and every review feature is a plugin behind one of nine traits
 
-- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount).
+- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount). Amended again on 2026-12-15: see [Amendment 2026-12-15: Action-provisioned `rg` and complete snapshots](#amendment-2026-12-15-action-provisioned-rg-and-complete-snapshots).
 - Decides: [Accept the kernel-plus-plugins shape?](https://github.com/Bytefloww1013/ByteMark/issues/20), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Decision type: Type 1
 - Deciders: the ByteMark maintainer delegated this decision to the 2026-12-12 review run, which took it following the [recommendation on #20](https://github.com/Bytefloww1013/ByteMark/issues/20#issuecomment-7637957369); agent-drafted: yes
@@ -248,6 +248,16 @@ The mount source sits under `RUNNER_TEMP`, a protected category under `FF-0003-1
 ### What changes
 
 This amendment adds the `ScanFiles` handle to `plugin-api`, the `ScanStore` service and scan metadata parsing to `review-kernel`, the built-in `scan-read` tool, the scan context wiring in the host and prompt, and the read-only skills-root mount in the sandbox. It changes the `FF-0003-1` row to mention the scan handle check, adds connascence row 15, and updates `docs/harness-v1-spec.md` and `README.md`. The earlier invariants, the shell and grep amendments, and `FF-0003-2` to `FF-0003-12` stay unchanged.
+
+## Amendment 2026-12-15: Action-provisioned `rg` and complete snapshots
+
+On 2026-12-15, [#133](https://github.com/Bytefloww1013/ByteMark/issues/133) fixed `grep` availability on GitHub-hosted Ubuntu runners and removed the snapshot limits of 500 files and 16 MiB. It changes no safety default, operator grant, effect or fitness function.
+
+- **Runner provisioning.** Under `engine: harness`, the Action runs a step that installs `ripgrep` with `apt-get` when `rg` is missing and fails the step with an error if `rg` is still not on `PATH`. When the runner has no `rg`, `apt-get` installs `/usr/bin/rg` on a GitHub-hosted Ubuntu runner. `HeadSearch` resolves it from an absolute `PATH` directory outside the repository, and the `bwrap` shell sandbox mounts `/usr` read-only with `/usr/bin` on its `PATH`. Runners without `apt-get` must provide `rg` on `PATH`.
+- **CI probe.** A `probe-rg` job in `.github/workflows/ci.yml` runs on `ubuntu-latest` and `ubuntu-24.04`. It records `command -v rg` outside and inside the `bwrap` sandbox in its step log and job summary, so the runner image, `PATH` and mount behavior stay visible.
+- **Complete snapshots.** `HeadSearch` no longer stops building a snapshot at 500 files or 16 MiB. An unfiltered search reaches every regular text file in the tree listing that fits the per-file 1 MiB cap, the listing cap and the 10-second timeout. `files_scanned` counts every candidate file, and the result still reports the listing cap and timeout limit. Secret redaction, symlink and repo-planted binary protection, and the `FF-0003-1`, `FF-0003-2`, `FF-0003-3`, `FF-0003-10` and `FF-0003-11` checks stay unchanged.
+
+When the harness binary runs without `rg` on `PATH` (for example outside the Action), `grep` still returns the structured `SearchError::Unavailable` error and the review continues.
 
 ## Implementation status
 

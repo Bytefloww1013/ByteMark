@@ -383,6 +383,10 @@ def _make_stub_bin(
         "raise SystemExit(1)\n"
     )
     _write_exec(bin_dir / "gh", gh_body)
+    _write_exec(
+        bin_dir / "rg",
+        f"#!{sys.executable}\nimport sys\nprint('ripgrep 15.0.0-stub')\n",
+    )
 
     return {"reviews": reviews_log, "statuses": statuses_log}
 
@@ -955,6 +959,60 @@ class TestActionWiring(unittest.TestCase):
         self.assertEqual(env.get("ISOLATED_HOME"), "${{ steps.prepare.outputs.isolated-home }}")
         self.assertEqual(env.get("SCAN_STATUSES"), "${{ steps.scans.outputs.statuses }}")
         self.assertEqual(env.get("SCAN_PHASE"), "${{ steps.scans.outputs.phase }}")
+
+    def test_ensure_rg_step_installs_when_missing_and_fails_clearly_when_unavailable(self) -> None:
+        steps = self.action_doc["runs"]["steps"]
+        step = next(s for s in steps if s.get("id") == "ensure-rg")
+        self.assertEqual(step["if"], "steps.route.outputs.skip != 'true' && inputs.engine == 'harness'")
+        script = step["run"]
+        self.assertIn("apt-get install", script)
+        self.assertIn("ripgrep", script)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            install_bin = tmp / "install-bin"
+            install_bin.mkdir()
+            _write_exec(install_bin / "id", "#!/bin/sh\necho 1000\n")
+            _write_exec(install_bin / "apt-get", "#!/bin/sh\nexit 1\n")
+            sudo_body = (
+                "#!/bin/sh\n"
+                'if [ "$1" = "-n" ]; then shift; fi\n'
+                'if [ "$1" = "true" ]; then exit 0; fi\n'
+                'if [ "$1" = "apt-get" ] && [ "$2" = "update" ]; then exit 0; fi\n'
+                'if [ "$1" = "apt-get" ] && [ "$2" = "install" ]; then\n'
+                f"  printf '#!/bin/sh\\necho ripgrep 15.0.0-stub\\n' > '{install_bin}/rg'\n"
+                f"  /bin/chmod +x '{install_bin}/rg'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            _write_exec(install_bin / "sudo", sudo_body)
+            installed = subprocess.run(
+                ["/bin/bash", "-euo", "pipefail", "-c", script],
+                cwd=tmp,
+                env={"PATH": str(install_bin)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertIn("ripgrep 15.0.0-stub", installed.stdout)
+
+            missing_bin = tmp / "missing-bin"
+            missing_bin.mkdir()
+            _write_exec(missing_bin / "id", "#!/bin/sh\necho 1000\n")
+            missing = subprocess.run(
+                ["/bin/bash", "-euo", "pipefail", "-c", script],
+                cwd=tmp,
+                env={"PATH": str(missing_bin)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("::error::ripgrep (rg)", missing.stderr)
 
     def test_high_risk_gate_skips_finalize_and_keeps_failure_status(self) -> None:
         """Gemini F11: merge_risk >= fail-on-risk fails post, skips finalize, and records pending then failure."""

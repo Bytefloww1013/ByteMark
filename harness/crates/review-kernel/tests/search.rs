@@ -409,7 +409,7 @@ fn search_stdout_cap_kill_suppresses_trailing_secret_prefix() {
 }
 
 #[test]
-fn search_snapshot_caps_whole_repo_but_scopes_path_past_file_cap() {
+fn unfiltered_search_finds_matches_past_five_hundred_files() {
     let dir = tempfile::tempdir().unwrap();
     let repo_dir = dir.path().join("repo");
     init(&repo_dir);
@@ -431,11 +431,12 @@ fn search_snapshot_caps_whole_repo_but_scopes_path_past_file_cap() {
     let (_pinned, search) = search_repo(&repo_dir, &base, &head, Secrets::default());
 
     let whole = search.search(&SearchRequest::new("needle")).unwrap();
-    assert!(whole.matches.is_empty(), "{:?}", whole.matches);
-    assert_eq!(whole.files_scanned, 500);
-    assert_eq!(whole.scan_capped.as_deref(), Some("file scan cap"));
+    assert_eq!(whole.matches.len(), 1, "{:?}", whole.matches);
+    assert_eq!(whole.matches[0].path, "z/target.txt");
+    assert_eq!(whole.files_scanned, 507);
+    assert_eq!(whole.scan_capped, None);
 
-    // The requested path scope gets its own 500-file cap and finds the target past file #500.
+    // The requested path scope still finds the target.
     let scoped = search
         .search(&SearchRequest::new("needle").with_path(path("z")))
         .unwrap();
@@ -447,7 +448,7 @@ fn search_snapshot_caps_whole_repo_but_scopes_path_past_file_cap() {
 }
 
 #[test]
-fn search_snapshot_enforces_byte_and_per_file_size_caps_and_skips_binary_files() {
+fn search_scans_more_than_sixteen_mebibytes_and_skips_oversized_and_binary_files() {
     let dir = tempfile::tempdir().unwrap();
     let repo_dir = dir.path().join("repo");
     init(&repo_dir);
@@ -470,7 +471,8 @@ fn search_snapshot_enforces_byte_and_per_file_size_caps_and_skips_binary_files()
     assert_eq!(out.files_scanned, 3);
     assert_eq!(out.scan_capped, None);
 
-    // A second repository crosses the 16 MiB byte cap with 16 one-MiB files.
+    // A second repository holds more than 16 MiB of regular files; the needle past that
+    // boundary must still be found.
     let byte_dir = tempfile::tempdir().unwrap();
     let byte_repo = byte_dir.path().join("repo");
     init(&byte_repo);
@@ -479,13 +481,15 @@ fn search_snapshot_enforces_byte_and_per_file_size_caps_and_skips_binary_files()
     for index in 0..17 {
         fs::write(byte_repo.join(format!("f{index:02}.txt")), &megabyte).unwrap();
     }
+    fs::write(byte_repo.join("z.txt"), "needle past sixteen mebibytes\n").unwrap();
     let base = git(&byte_repo, &["rev-parse", "HEAD"]);
     let head = commit(&byte_repo, &[], "many bytes");
     let (_pinned, search) = search_repo(&byte_repo, &base, &head, Secrets::default());
     let out = search.search(&SearchRequest::new("needle")).unwrap();
-    assert!(out.matches.is_empty());
-    assert_eq!(out.files_scanned, 16);
-    assert_eq!(out.scan_capped.as_deref(), Some("byte scan cap"));
+    assert_eq!(out.matches.len(), 1, "{:?}", out.matches);
+    assert_eq!(out.matches[0].path, "z.txt");
+    assert_eq!(out.files_scanned, 19);
+    assert_eq!(out.scan_capped, None);
 }
 
 #[test]

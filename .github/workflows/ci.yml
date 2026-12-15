@@ -70,6 +70,93 @@ jobs:
       - name: Run repository verification (scripts/verify.sh)
         run: bash scripts/verify.sh --python-only
 
+  probe-rg:
+    # Issue #133: record whether rg is in the runner image, on PATH, or inside the bwrap sandbox.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Probe rg outside and inside the bwrap sandbox
+        env:
+          PROBE_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$RUNNER_TEMP/rg-probe.txt"
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          from bytemark import sandbox
+
+          print(f"runner: {os.environ.get('PROBE_OS', 'unknown')}")
+          print(f"path: {os.environ.get('PATH', '')}")
+          found = shutil.which("rg")
+          print(f"outside bwrap: command -v rg -> {found or 'not found'}")
+          if found:
+              version = subprocess.run([found, "--version"], capture_output=True, text=True, check=False)
+              first = version.stdout.splitlines()[0] if version.stdout else version.stderr.strip()
+              print(f"outside bwrap: rg --version -> {first}")
+          else:
+              for candidate in ("/usr/bin/rg", "/usr/local/bin/rg", "/bin/rg"):
+                  print(f"outside bwrap: {candidate} exists={os.path.exists(candidate)}")
+
+          env = dict(os.environ)
+          provisioned = sandbox.provision(env)
+          print(f"bwrap provisioned: {provisioned}")
+          if not os.access(sandbox.BWRAP, os.X_OK):
+              print("inside bwrap: not probed (bubblewrap is not installed)")
+              raise SystemExit(0)
+
+          workspace = os.getcwd()
+          with tempfile.TemporaryDirectory(prefix="bytemark-rg-probe-") as td:
+              root = Path(td)
+              isolated_home = str(root / "home")
+              skills = str(root / "skills")
+              os.makedirs(skills)
+              try:
+                  paths = sandbox.build_sandbox(
+                      action_path=workspace,
+                      isolated_home=isolated_home,
+                      skills_dir=skills,
+                      workspace=workspace,
+                      env=env,
+                  )
+              except Exception as exc:
+                  print(f"inside bwrap: sandbox setup failed: {exc}")
+                  raise SystemExit(0)
+              probe_env = {
+                  "PATH": env.get("PATH", "/usr/bin:/bin"),
+                  "HOME": str(root / "probe-home"),
+                  "TERM": "dumb",
+              }
+              os.makedirs(probe_env["HOME"])
+              command = (
+                  "command -v rg || echo 'command -v rg -> not found'; "
+                  "if command -v rg >/dev/null 2>&1; then rg --version | head -n 1; fi"
+              )
+              result = subprocess.run(
+                  [paths.wrapper, "-c", command],
+                  cwd=workspace,
+                  env=probe_env,
+                  capture_output=True,
+                  text=True,
+                  timeout=60,
+                  check=False,
+              )
+              print(f"inside bwrap: exit {result.returncode}")
+              print(result.stdout.strip())
+              if result.stderr.strip():
+                  print(f"inside bwrap: stderr {result.stderr.strip()}")
+          PY
+          cat "$RUNNER_TEMP/rg-probe.txt" >> "$GITHUB_STEP_SUMMARY"
+
   live-opencode:
     # Runs the hardening and shell sandbox tests against the real OpenCode binary at the action's default pin.
     # Two runner images, so a change in either one's user-namespace or AppArmor rules shows up here first.

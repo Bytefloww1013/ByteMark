@@ -346,6 +346,18 @@ class WorkflowValueTests(unittest.TestCase):
     def test_real_workflow_passes(self) -> None:
         self.assertEqual(workflow_problems(self.workflow), [])
 
+    def test_probe_rg_job_probes_both_runner_images_outside_and_inside_bwrap(self) -> None:
+        job = self.workflow["jobs"].get("probe-rg")
+        self.assertIsNotNone(job)
+        self.assertEqual(job["strategy"]["matrix"]["os"], ["ubuntu-latest", "ubuntu-24.04"])
+        self.assertEqual(job["runs-on"], "${{ matrix.os }}")
+        scripts = "\n".join(step.get("run", "") for step in job["steps"])
+        self.assertIn("command -v rg", scripts)
+        self.assertIn("outside bwrap", scripts)
+        self.assertIn("inside bwrap", scripts)
+        self.assertIn("sandbox.build_sandbox", scripts)
+        self.assertIn("bwrap provisioned", scripts)
+
     def test_verify_runs_the_layout_check_without_a_path_filter(self) -> None:
         verify = self.workflow["jobs"]["verify"]
         runs = [s.get("run", "") for s in verify["steps"]]
