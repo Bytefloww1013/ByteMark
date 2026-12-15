@@ -55,6 +55,9 @@ impl Total<f64> {
 pub(crate) struct UsageTotals {
     input_tokens: Total<u64>,
     output_tokens: Total<u64>,
+    cached_input_tokens: Total<u64>,
+    cache_creation_input_tokens: Total<u64>,
+    reasoning_tokens: Total<u64>,
     cost: Total<f64>,
 }
 
@@ -62,6 +65,11 @@ impl UsageTotals {
     pub(crate) fn add(&mut self, usage: &Usage) {
         self.input_tokens = self.input_tokens.add(usage.input_tokens);
         self.output_tokens = self.output_tokens.add(usage.output_tokens);
+        self.cached_input_tokens = self.cached_input_tokens.add(usage.cached_input_tokens);
+        self.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .add(usage.cache_creation_input_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.add(usage.reasoning_tokens);
         self.cost = self.cost.add(usage.cost);
     }
 
@@ -72,6 +80,9 @@ impl UsageTotals {
             self.output_tokens.get(),
             self.cost.get(),
         )
+        .with_cached_input_tokens(self.cached_input_tokens.get())
+        .with_cache_creation_input_tokens(self.cache_creation_input_tokens.get())
+        .with_reasoning_tokens(self.reasoning_tokens.get())
     }
 }
 
@@ -83,6 +94,9 @@ pub(crate) fn attempt_usage(usage: &Usage) -> Usage {
         usage.output_tokens,
         usage.cost.filter(|cost| cost.is_finite()),
     )
+    .with_cached_input_tokens(usage.cached_input_tokens)
+    .with_cache_creation_input_tokens(usage.cache_creation_input_tokens)
+    .with_reasoning_tokens(usage.reasoning_tokens)
 }
 
 #[cfg(test)]
@@ -138,5 +152,52 @@ mod tests {
             attempt_usage(&Usage::new(Some(1), None, Some(f64::NAN))),
             Usage::new(Some(1), None, None)
         );
+    }
+
+    #[test]
+    fn cached_and_reasoning_totals_sum_and_stay_unreported_when_no_attempt_reports_them() {
+        let usage = totals(&[
+            Usage::new(Some(10), Some(2), None)
+                .with_cached_input_tokens(Some(100))
+                .with_cache_creation_input_tokens(Some(20))
+                .with_reasoning_tokens(Some(5)),
+            Usage::new(Some(5), None, None).with_cached_input_tokens(Some(50)),
+        ]);
+        assert_eq!(usage.cached_input_tokens, Some(150));
+        assert_eq!(usage.cache_creation_input_tokens, Some(20));
+        assert_eq!(usage.reasoning_tokens, Some(5));
+
+        let none = totals(&[Usage::new(Some(1), None, None)]);
+        assert_eq!(none.cached_input_tokens, None);
+        assert_eq!(none.cache_creation_input_tokens, None);
+        assert_eq!(none.reasoning_tokens, None);
+
+        let attempt = attempt_usage(
+            &Usage::new(Some(1), Some(2), None)
+                .with_cached_input_tokens(Some(3))
+                .with_cache_creation_input_tokens(Some(4))
+                .with_reasoning_tokens(Some(5)),
+        );
+        assert_eq!(attempt.cached_input_tokens, Some(3));
+        assert_eq!(attempt.cache_creation_input_tokens, Some(4));
+        assert_eq!(attempt.reasoning_tokens, Some(5));
+    }
+
+    #[test]
+    fn an_overflow_in_a_cached_or_reasoning_total_stays_unavailable() {
+        let usage = totals(&[
+            Usage::new(None, None, None)
+                .with_cached_input_tokens(Some(u64::MAX))
+                .with_cache_creation_input_tokens(Some(u64::MAX))
+                .with_reasoning_tokens(Some(u64::MAX)),
+            Usage::new(None, None, None)
+                .with_cached_input_tokens(Some(1))
+                .with_cache_creation_input_tokens(Some(1))
+                .with_reasoning_tokens(Some(1)),
+            Usage::new(None, None, None).with_cached_input_tokens(Some(2)),
+        ]);
+        assert_eq!(usage.cached_input_tokens, None);
+        assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.reasoning_tokens, None);
     }
 }

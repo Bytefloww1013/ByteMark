@@ -349,6 +349,127 @@ fn opt_in_config_writes_a_complete_redacted_chronological_trace() {
 }
 
 #[test]
+fn dropped_findings_and_cached_tokens_are_attributed_in_the_trace() {
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let base = git_fixture::commit(
+        &repo,
+        &[
+            (
+                "review.yaml",
+                Some("version: 1\nplugins:\n  load:\n    - rules: rules.yaml\n"),
+            ),
+            (
+                "rules.yaml",
+                Some(
+                    "api: 1\nfilters:\n  - id: drop-low\n    paths: [\"src/**\"]\n    severities: [low]\n",
+                ),
+            ),
+            ("src/lib.rs", Some("fn keep() {}\n")),
+        ],
+        "base",
+    );
+    let head = git_fixture::commit(
+        &repo,
+        &[("src/lib.rs", Some("fn keep() {}\nfn changed() {}\n"))],
+        "head",
+    );
+    let block = json!({
+        "merge_risk": 2,
+        "findings": [{
+            "id": "F1",
+            "file": "src/lib.rs",
+            "line": 1,
+            "severity": "low",
+            "title": "Dropped low finding",
+            "summary": "Outside the diff."
+        }]
+    });
+    let answer = format!("## Summary\nOne finding.\n\n```opencode-review-result\n{block}\n```\n");
+    let script = json!({
+        "turns": [{
+            "text": answer,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cost": 0.1,
+                "cached_input_tokens": 60,
+                "cache_creation_input_tokens": 25,
+                "reasoning_tokens": 4
+            }
+        }]
+    });
+    let out_dir = dir.join("out");
+    let operator = dir.join("operator.yaml");
+    fs::write(&operator, ENABLE).unwrap();
+    let script_path = dir.join("script.json");
+    fs::write(&script_path, script.to_string()).unwrap();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--fake-script"])
+        .arg(&script_path)
+        .arg("--operator-config")
+        .arg(&operator)
+        .arg("--repo-config")
+        .arg("review.yaml")
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--base")
+        .arg(&base)
+        .arg("--head")
+        .arg(&head)
+        .output()
+        .unwrap();
+    let run = Run {
+        dir,
+        out_dir,
+        output,
+    };
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let trace_path = telemetry_path(&run);
+    let trace = run.trace(&trace_path);
+    let names: Vec<&str> = trace.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    assert!(names.contains(&"finding_dropped"), "{names:?}");
+    assert!(!names.contains(&"finding_produced"), "{names:?}");
+    let dropped = trace
+        .iter()
+        .find(|e| e["event"] == "finding_dropped")
+        .unwrap();
+    assert_eq!(dropped["filter"], "in-diff");
+    assert_eq!(dropped["finding"], "F1");
+    assert_eq!(dropped["file"], "src/lib.rs");
+    assert_eq!(dropped["line"], 1);
+    assert_eq!(dropped["severity"], "low");
+    assert_eq!(dropped["title"], "Dropped low finding");
+    let response = trace
+        .iter()
+        .find(|e| e["event"] == "response_received")
+        .unwrap();
+    assert_eq!(response["cached_input_tokens"], 60);
+    assert_eq!(response["cache_creation_input_tokens"], 25);
+    assert_eq!(response["reasoning_tokens"], 4);
+    let finished = trace.last().unwrap();
+    assert_eq!(finished["event"], "run_finished");
+    assert_eq!(finished["status"], "ok");
+    assert_eq!(finished["findings_kept"], 0);
+    assert_eq!(finished["findings_dropped"]["in-diff"], 1);
+    assert_eq!(finished["cached_input_tokens"], 60);
+    assert_eq!(finished["cache_creation_input_tokens"], 25);
+    assert_eq!(finished["reasoning_tokens"], 4);
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains("bytemark-review: findings dropped: in-diff=1"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("cached_input_tokens=60 cache_creation_input_tokens=25 reasoning_tokens=4"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn provider_errors_are_redacted_in_the_telemetry_trace() {
     let script = json!({
         "turns": [

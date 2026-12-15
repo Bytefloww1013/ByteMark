@@ -20,6 +20,9 @@ pub struct AttemptRecord {
     pub detail: Option<String>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
     pub duration_ms: u64,
 }
 
@@ -75,6 +78,15 @@ fn format_tokens_duration(row: &AttemptRecord) -> String {
         (None, Some(o)) => parts.push(format!("{o} out")),
         (None, None) => {}
     }
+    if let Some(tokens) = row.cached_input_tokens {
+        parts.push(format!("cached_input_tokens={tokens}"));
+    }
+    if let Some(tokens) = row.cache_creation_input_tokens {
+        parts.push(format!("cache_creation_input_tokens={tokens}"));
+    }
+    if let Some(tokens) = row.reasoning_tokens {
+        parts.push(format!("reasoning_tokens={tokens}"));
+    }
     parts.push(format!("{}ms", row.duration_ms));
     parts.join(", ")
 }
@@ -104,6 +116,9 @@ mod tests {
                 detail: Some(format!("unauthorized | {secret}\nline2")),
                 input_tokens: Some(40),
                 output_tokens: None,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_tokens: None,
                 duration_ms: 12,
             },
             AttemptRecord {
@@ -116,6 +131,9 @@ mod tests {
                 detail: None,
                 input_tokens: Some(100),
                 output_tokens: Some(25),
+                cached_input_tokens: Some(600),
+                cache_creation_input_tokens: Some(80),
+                reasoning_tokens: Some(5),
                 duration_ms: 34,
             },
         ];
@@ -132,9 +150,14 @@ mod tests {
             "{table}"
         );
         assert!(
-            table
-                .contains("| 1 | `opencode-go/glm-5.3` | 1 | ok | - | - | 100 in / 25 out, 34ms |"),
+            table.contains(
+                "| 1 | `opencode-go/glm-5.3` | 1 | ok | - | - | 100 in / 25 out, cached_input_tokens=600, cache_creation_input_tokens=80, reasoning_tokens=5, 34ms |"
+            ),
             "{table}"
+        );
+        assert!(
+            table.contains("40 in, 12ms |"),
+            "unreported cached counts stay off the row: {table}"
         );
     }
 

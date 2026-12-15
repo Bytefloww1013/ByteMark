@@ -38,11 +38,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Catalog, CatalogRow, ConfigSource, ContextPack, ContextPackCtx, DiffLines,
-    Effect, Event, EventError, FilterCtx, FilterRule, FindingFilter, Form, GitHubPrReader, Guard,
-    HttpTransport, Manifest, MaxSeverity, Observer, OutputRedactor, PlannedCall, PluginError,
-    Point, Profile, Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review,
-    ReviewPass, ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError, Severity,
-    ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx,
+    Effect, Event, EventError, FilterCtx, FilterRule, Finding, FindingFilter, Form, GitHubPrReader,
+    Guard, HttpTransport, Manifest, MaxSeverity, Observer, OutputRedactor, PlannedCall,
+    PluginError, Point, Profile, Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response,
+    Review, ReviewPass, ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, SendError,
+    Severity, ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx,
     ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
@@ -1062,6 +1062,7 @@ impl Host {
         tally: Tally,
         outcome: &Result<ReviewResult, RunError>,
     ) {
+        let drop_summary = filter_drop_summary(&tally.dropped);
         bus.emit(|_| {
             let (status, error, kept) = match outcome {
                 Ok(result) => (RunStatus::Ok, None, result.findings().len() as u64),
@@ -1075,6 +1076,9 @@ impl Host {
             };
             Event::run_finished(status, error, &tally.usage.usage(), kept, tally.dropped)
         });
+        if let Some(summary) = drop_summary {
+            crate::bus::log_info(&self.secrets, &summary);
+        }
     }
 
     fn emit_skills(bus: &mut Bus<'_>, request: &Request) {
@@ -1824,8 +1828,17 @@ struct Tally {
     attempts: Vec<AttemptRecord>,
 }
 
-fn finding_count(answer: &Answer) -> u64 {
-    answer.result.as_ref().map_or(0, |r| r.findings().len()) as u64
+fn filter_drop_summary(dropped: &BTreeMap<String, u64>) -> Option<String> {
+    let counts: Vec<String> = dropped
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(filter, count)| format!("{filter}={count}"))
+        .collect();
+    if counts.is_empty() {
+        None
+    } else {
+        Some(format!("findings dropped: {}", counts.join(", ")))
+    }
 }
 
 /// The finding ids and severity ranks used to detect a filter changing the finding set without
@@ -2195,7 +2208,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.turns_completed = self.turns_completed.saturating_add(1);
                 response.usage.as_ref()
             }
-            Err(failure) => failure.usage.as_ref(),
+            Err(failure) => failure.usage.as_deref(),
         };
         if let Some(usage) = usage {
             self.usage.add(usage);
@@ -2232,6 +2245,9 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             detail,
             input_tokens: usage.and_then(|u| u.input_tokens),
             output_tokens: usage.and_then(|u| u.output_tokens),
+            cached_input_tokens: usage.and_then(|u| u.cached_input_tokens),
+            cache_creation_input_tokens: usage.and_then(|u| u.cache_creation_input_tokens),
+            reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
             duration_ms: attempt_duration_ms,
         });
         self.bus.emit(|_| {
@@ -2446,9 +2462,16 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.last_run_error = Some(RunError::BudgetSpent(msg.clone()));
                 return FinalCheck::Fatal(msg);
             }
-            let before = finding_count(&answer);
-            let before_findings = finding_signature(&answer);
-            let bus_active = self.bus.active();
+            let before_signature = finding_signature(&answer);
+            let before_findings: Vec<Finding> = if self.run_all_filters {
+                answer
+                    .result
+                    .as_ref()
+                    .map(|result| result.findings().to_vec())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let Some(filtered) =
                 block_on_until(loaded.filter.filter(&filter_ctx, answer), self.deadline)
             else {
@@ -2459,7 +2482,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 self.last_run_error = Some(RunError::BudgetSpent(msg.clone()));
                 return FinalCheck::Fatal(msg);
             };
-            answer = match filtered {
+            let filtered = match filtered {
                 Ok(answer) => answer,
                 Err(error) => {
                     let is_bad_result = matches!(error, PluginError::BadResult(_));
@@ -2475,13 +2498,36 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                     };
                 }
             };
-            let after = finding_count(&answer);
-            if finding_signature(&answer) != before_findings {
+            answer = filtered;
+            if finding_signature(&answer) != before_signature {
                 reconcile_summary(&mut answer);
             }
-            if self.run_all_filters && bus_active {
+            let dropped_findings: Vec<Finding> = if self.run_all_filters {
+                let kept: HashSet<&str> = answer
+                    .result
+                    .as_ref()
+                    .map(|result| {
+                        result
+                            .findings()
+                            .iter()
+                            .map(|finding| finding.id.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                before_findings
+                    .into_iter()
+                    .filter(|finding| !kept.contains(finding.id.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if self.run_all_filters {
                 *dropped_this_pass.entry(loaded.id.clone()).or_insert(0) +=
-                    before.saturating_sub(after);
+                    dropped_findings.len() as u64;
+            }
+            for finding in &dropped_findings {
+                self.bus
+                    .emit(|full| Event::finding_dropped(&loaded.id, finding, full));
             }
             // A filter may change the findings, so the contract holds again before the next
             // filter or any sink sees them. A contract violation planted by a filter is not
@@ -2753,5 +2799,22 @@ mod tests {
         assert!(is_review_heading("## Findings (2)"));
         assert!(!is_review_heading("## Summaryx"));
         assert!(!is_review_heading("### Summary"));
+    }
+
+    #[test]
+    fn filter_drop_summary_lists_only_filters_with_drops() {
+        let dropped = BTreeMap::from([
+            ("schema".to_string(), 0),
+            ("in-diff".to_string(), 2),
+            ("rules".to_string(), 1),
+        ]);
+        assert_eq!(
+            filter_drop_summary(&dropped).as_deref(),
+            Some("findings dropped: in-diff=2, rules=1")
+        );
+        assert_eq!(
+            filter_drop_summary(&BTreeMap::from([("schema".to_string(), 0)])),
+            None
+        );
     }
 }

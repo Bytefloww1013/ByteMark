@@ -10,7 +10,7 @@ use plugin_api::{
     Manifest, Observer, Plugin, PluginError, Provider, ProviderCtx, Request, Response, Review,
     RunEvent, SendError, Sink, SinkCtx, Skill, Source, ToolCall, Usage,
 };
-use review_kernel::{Host, PluginSlot, REDACTED, Registered, RunError, Secrets};
+use review_kernel::{AttemptRecord, Host, PluginSlot, REDACTED, Registered, RunError, Secrets};
 
 const KEY: &str = "dummy-key-for-tests-58";
 
@@ -143,6 +143,8 @@ fn turns(summary: &str) -> Vec<Result<Response, SendError>> {
 struct Run {
     result: Result<plugin_api::ReviewResult, review_kernel::RunError>,
     reviews: Vec<Review>,
+    attempts: Vec<AttemptRecord>,
+    attempt_summary: Option<String>,
 }
 
 fn run(turns: Vec<Result<Response, SendError>>, observers: Vec<Registered>) -> Run {
@@ -174,8 +176,15 @@ fn run(turns: Vec<Result<Response, SendError>>, observers: Vec<Registered>) -> R
         format!("skill text {KEY}"),
     )]);
     let result = host.review("scripted", &request, Path::new("unused"));
+    let attempts = host.last_attempts();
+    let attempt_summary = host.attempt_summary_markdown();
     let reviews = reviews.lock().unwrap().clone();
-    Run { result, reviews }
+    Run {
+        result,
+        reviews,
+        attempts,
+        attempt_summary,
+    }
 }
 
 fn names(seen: &Seen) -> Vec<String> {
@@ -236,6 +245,55 @@ fn a_run_publishes_the_nine_events_in_seq_order() {
     assert_eq!(finished["output_tokens"], 10);
     assert_eq!(finished["cost"], 0.75);
     assert_eq!(finished["findings_kept"], 1);
+}
+
+#[test]
+fn cached_cache_creation_and_reasoning_tokens_flow_to_events_totals_and_attempt_summary() {
+    let (registered, seen) = observer("full", Level::Full, Mode::Record);
+    let turns = vec![
+        Ok(Response::new("")
+            .with_tool_calls(vec![ToolCall::new("c1", "read", "{}")])
+            .with_usage(
+                Usage::new(Some(100), Some(10), Some(0.5))
+                    .with_cached_input_tokens(Some(60))
+                    .with_cache_creation_input_tokens(Some(25))
+                    .with_reasoning_tokens(Some(3)),
+            )),
+        Ok(Response::new(answer("Short.")).with_usage(
+            Usage::new(Some(200), None, Some(0.25)).with_cached_input_tokens(Some(150)),
+        )),
+    ];
+    let run = run(turns, vec![registered]);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let events = json(&seen);
+    let responses: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["event"] == "response_received")
+        .collect();
+    assert_eq!(responses[0]["cached_input_tokens"], 60);
+    assert_eq!(responses[0]["cache_creation_input_tokens"], 25);
+    assert_eq!(responses[0]["reasoning_tokens"], 3);
+    assert_eq!(responses[1]["cached_input_tokens"], 150);
+    assert!(responses[1].get("cache_creation_input_tokens").is_none());
+    assert!(responses[1].get("reasoning_tokens").is_none());
+    let finished = events.last().unwrap();
+    assert_eq!(finished["cached_input_tokens"], 210);
+    assert_eq!(finished["cache_creation_input_tokens"], 25);
+    assert_eq!(finished["reasoning_tokens"], 3);
+    assert_eq!(run.attempts.len(), 2);
+    assert_eq!(run.attempts[0].cached_input_tokens, Some(60));
+    assert_eq!(run.attempts[0].cache_creation_input_tokens, Some(25));
+    assert_eq!(run.attempts[0].reasoning_tokens, Some(3));
+    assert_eq!(run.attempts[1].cached_input_tokens, Some(150));
+    assert_eq!(run.attempts[1].cache_creation_input_tokens, None);
+    assert_eq!(run.attempts[1].reasoning_tokens, None);
+    let summary = run.attempt_summary.expect("attempt summary");
+    assert!(
+        summary
+            .contains("cached_input_tokens=60, cache_creation_input_tokens=25, reasoning_tokens=3"),
+        "{summary}"
+    );
+    assert!(summary.contains("cached_input_tokens=150"), "{summary}");
 }
 
 #[test]
@@ -617,6 +675,59 @@ fn a_run_reads_each_plugin_manifest_once_across_all_slots_and_failures() {
         assert_eq!(f_reads.load(Ordering::SeqCst), 1);
         assert_eq!(s_reads.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn a_filter_drop_emits_an_attributed_event_and_runs_finish_dropped() {
+    let (full, full_seen) = observer("full", Level::Full, Mode::Record);
+    let (summary, summary_seen) = observer("terse", Level::Summary, Mode::Record);
+    let (mut provider, _) = Counting::new("counting-provider");
+    provider.answer = answer("Short.");
+    let (mut filter, _) = Counting::new("counting-filter");
+    filter.drop_findings = true;
+    let host = Host::load(vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(Form::BuiltIn, PluginSlot::FindingFilter(Box::new(filter))),
+        full,
+        summary,
+    ])
+    .unwrap()
+    .with_secrets(Secrets::new([KEY.to_string()]));
+    host.review(
+        "counting-provider",
+        &Request::new("review"),
+        Path::new("unused"),
+    )
+    .unwrap();
+
+    let events = json(&full_seen);
+    let dropped = events
+        .iter()
+        .find(|e| e["event"] == "finding_dropped")
+        .expect("finding_dropped event");
+    assert_eq!(dropped["filter"], "counting-filter");
+    assert_eq!(dropped["finding"], "F1");
+    assert_eq!(dropped["file"], "src/lib.rs");
+    assert_eq!(dropped["line"], 3);
+    assert_eq!(dropped["severity"], "low");
+    assert_eq!(dropped["title"], "Title [REDACTED]");
+    assert!(
+        !events.iter().any(|e| e["event"] == "finding_produced"),
+        "{events:?}"
+    );
+    let finished = events.last().unwrap();
+    assert_eq!(finished["event"], "run_finished");
+    assert_eq!(finished["findings_dropped"]["counting-filter"], 1);
+    assert_eq!(finished["findings_kept"], 0);
+
+    let summary_json = json(&summary_seen);
+    let summary_dropped = summary_json
+        .iter()
+        .find(|e| e["event"] == "finding_dropped")
+        .expect("summary finding_dropped event");
+    assert_eq!(summary_dropped["filter"], "counting-filter");
+    assert!(summary_dropped.get("title").is_none());
+    assert_eq!(names(&full_seen), names(&summary_seen));
 }
 
 #[test]

@@ -158,23 +158,36 @@ fn log_failure(secrets: &Secrets, id: &str, failure: &str) {
     );
 }
 
-/// Writes one warning to `out`, with secrets removed, control characters escaped, and the text
+/// Writes one log line to `out`, with secrets removed, control characters escaped, and the text
 /// bounded. A log that cannot be written is ignored, so it never changes the run.
 ///
 /// Secrets come out of the raw text first, so a cut never splits one. Escaping can then spell a
 /// held value (a newline becomes the two characters `\n`) and can double the length, so the
 /// escaped text is redacted and bounded again before it is written.
-pub fn log_warning_to(out: &mut dyn Write, secrets: &Secrets, message: &str) {
+fn log_line_to(out: &mut dyn Write, secrets: &Secrets, prefix: &str, message: &str) {
     let raw = secrets.redact(message);
     let escaped = crate::config::escape(&raw);
     let (message, _) = clean_text(secrets, &escaped, EVENT_TEXT_LIMIT_BYTES);
-    let _ = writeln!(out, "bytemark-review: warning: {message}");
+    let _ = writeln!(out, "{prefix}{message}");
+}
+
+/// Writes one warning to `out`, with secrets removed, control characters escaped, and the text
+/// bounded.
+pub fn log_warning_to(out: &mut dyn Write, secrets: &Secrets, message: &str) {
+    log_line_to(out, secrets, "bytemark-review: warning: ", message);
 }
 
 /// Writes one warning to the run log, with secrets removed, control characters escaped, and the
 /// text bounded. A log that cannot be written is ignored, so it never changes the run.
 pub fn log_warning(secrets: &Secrets, message: &str) {
     log_warning_to(&mut io::stderr(), secrets, message);
+}
+
+/// Writes one informational line to the run log, with secrets removed, control characters
+/// escaped, and the text bounded. A log that cannot be written is ignored, so it never changes
+/// the run.
+pub fn log_info(secrets: &Secrets, message: &str) {
+    log_line_to(&mut io::stderr(), secrets, "bytemark-review: ", message);
 }
 
 /// The text of a panic payload, when it holds one.

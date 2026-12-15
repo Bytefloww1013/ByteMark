@@ -53,11 +53,14 @@ struct Opts<'a> {
     key: bool,
     /// The planted key's value, in place of `KEY`.
     key_text: Option<&'a str>,
+    /// Write the attempt summary table to the scratch directory.
+    summary: bool,
 }
 
 struct Run {
     out_dir: PathBuf,
     events_file: PathBuf,
+    summary_file: PathBuf,
     output: Output,
 }
 
@@ -101,6 +104,10 @@ impl Run {
             .map(str::to_string)
             .collect()
     }
+
+    fn summary(&self) -> String {
+        fs::read_to_string(&self.summary_file).unwrap_or_default()
+    }
 }
 
 fn review(input: &Input, opts: Opts) -> Run {
@@ -127,6 +134,10 @@ fn review(input: &Input, opts: Opts) -> Run {
     if opts.events {
         cmd.arg("--fake-events").arg(&events_file);
     }
+    let summary_file = dir.join("summary.md");
+    if opts.summary {
+        cmd.arg("--attempt-summary").arg(&summary_file);
+    }
     if let Some(mode) = opts.observers {
         cmd.args(["--fake-observers", mode]);
     }
@@ -140,6 +151,7 @@ fn review(input: &Input, opts: Opts) -> Run {
     Run {
         out_dir,
         events_file,
+        summary_file,
         output: cmd.output().unwrap(),
     }
 }
@@ -454,6 +466,95 @@ fn usage_log_writes_one_line_per_attempt() {
     );
     assert!(!lines[0].contains("output_tokens"), "{lines:?}");
     assert!(lines[1].ends_with(" error=transient"), "{lines:?}");
+}
+
+#[cfg(feature = "usage-log")]
+#[test]
+fn cached_and_reasoning_tokens_flow_to_usage_log_events_and_attempt_summary() {
+    let input = Input::Script(
+        json!({
+            "turns": [{
+                "text": plain_answer(),
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cost": 0.1,
+                    "cached_input_tokens": 60,
+                    "cache_creation_input_tokens": 25,
+                    "reasoning_tokens": 4
+                }
+            }]
+        })
+        .to_string(),
+    );
+    let run = review(
+        &input,
+        Opts {
+            events: true,
+            summary: true,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    let lines = run.usage_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "bytemark-review: usage: request=1 input_tokens=100 output_tokens=20 cached_input_tokens=60 cache_creation_input_tokens=25 reasoning_tokens=4 cost_usd=0.1 duration_ms="
+        ),
+        "{lines:?}"
+    );
+    let events = run.events();
+    let response = events
+        .iter()
+        .find(|e| e["event"] == "response_received")
+        .unwrap();
+    assert_eq!(response["cached_input_tokens"], 60);
+    assert_eq!(response["cache_creation_input_tokens"], 25);
+    assert_eq!(response["reasoning_tokens"], 4);
+    let finished = events.last().unwrap();
+    assert_eq!(finished["cached_input_tokens"], 60);
+    assert_eq!(finished["cache_creation_input_tokens"], 25);
+    assert_eq!(finished["reasoning_tokens"], 4);
+    let summary = run.summary();
+    assert!(
+        summary.contains(
+            "100 in / 20 out, cached_input_tokens=60, cache_creation_input_tokens=25, reasoning_tokens=4,"
+        ),
+        "{summary}"
+    );
+
+    let uncached = review(
+        &script(&plain_answer()),
+        Opts {
+            events: true,
+            summary: true,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(uncached.code(), Some(0), "stderr: {}", uncached.stderr());
+    let events = uncached.events();
+    let response = events
+        .iter()
+        .find(|e| e["event"] == "response_received")
+        .unwrap();
+    for key in [
+        "cached_input_tokens",
+        "cache_creation_input_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(response.get(key).is_none(), "{key} in {response}");
+        assert!(
+            events.last().unwrap().get(key).is_none(),
+            "{key} in run_finished"
+        );
+        assert!(
+            !uncached.usage_lines()[0].contains(key),
+            "{:?}",
+            uncached.usage_lines()
+        );
+        assert!(!uncached.summary().contains(key), "{}", uncached.summary());
+    }
 }
 
 #[test]
@@ -774,6 +875,7 @@ fn an_observer_hitting_the_file_size_limit_cannot_stop_the_review() {
         let run = Run {
             out_dir: dir.join("out"),
             events_file: limited_file.clone(),
+            summary_file: dir.join("summary.md"),
             output: cmd.output().unwrap(),
         };
         assert_eq!(run.code(), Some(0), "recorder={recorder}: {:?}", run.output);

@@ -44,13 +44,16 @@ Each line is one `RunEvent` from the harness event schema, serialized as a JSON 
 | `plugin_loaded` | Each loaded plugin's `point`, `plugin`, `api`, `effects`, `form`, `source`, and optional `sha` |
 | `skill_loaded` | Profile, skill name, source, optional `sha`, and byte size |
 | `request_sent` | Request number, provider, optional model and wire format, turn |
-| `response_received` | Request number, optional model/attempt/moved-to, token counts, cost, duration, and any error class/message |
+| `response_received` | Request number, optional model/attempt/moved-to, token counts (`input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens`), cost, duration, and any error class/message. Token counts the provider does not report are absent. |
 | `tool_called` | Call id, tool name, and bounded `arguments` |
-| `tool_result` | Call id, status, guard `refused_by`, duration, whole-result bytes, cut bytes, and bounded `result` |
-| `finding_produced` | Finding id, file, line range, severity, confidence, title, and bounded summary and evidence |
-| `run_finished` | Status, optional error, token and cost totals, findings kept/dropped, and text-cut totals |
+| `tool_result` | Call id, status, guard `refused_by`, duration, whole-result `bytes`, cut bytes (`bytes_cut`), and bounded `result` |
+| `finding_produced` | Finding id, file, line range, severity, confidence, title, and bounded summary and evidence. The kernel emits this for each finding that survives every filter. |
+| `finding_dropped` | Filter id, finding id, file, line, severity, and bounded title. The kernel emits this for each finding a filter removes. |
+| `run_finished` | Status, optional error, token totals (`input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens`), cost total, findings kept/dropped by filter, and text-cut totals. Totals the run did not report are absent. |
 
 The kernel event bus removes every secret value it holds and bounds each text field to 4 KiB at a UTF-8 boundary **before** handing the event to the observer. The observer serializes the event unchanged, so held credentials never enter the trace file; each match becomes `[REDACTED]`. The trace has the same redaction and text bounds as the event bus and any `full` observer.
+
+When any finding filter removes findings, the kernel writes one summary line to stderr (`harness.err` under the Action), for example `bytemark-review: findings dropped: in-diff=2`. The `usage-log` observer writes the same token counts on its per-request lines and omits counts the provider does not report. `attempt-summary.md` shows `cached_input_tokens`, `cache_creation_input_tokens`, and `reasoning_tokens` when the provider reports them.
 
 ## Size and privacy trade-offs
 
@@ -67,4 +70,6 @@ Run the same pull requests with the observer on, or with different models or pro
 - Check `text_cut` and the `run_finished` cut totals to see whether the 4 KiB bound cut useful evidence.
 - Compare `skill_loaded` and `finding_produced` across runs.
 
-Under `engine: harness`, set `operator-config-file` to an operator `review.yaml` that enables `telemetry-log` (repo config cannot opt in). The trace is written to the harness output directory's `out/telemetry.jsonl` inside the run output directory. Keep the file private or upload it only through a trusted workflow step.
+Under `engine: harness`, set `operator-config-file` to an operator `review.yaml` that enables `telemetry-log` (repo config cannot opt in). The trace is written to the harness output directory's `out/telemetry.jsonl` inside the run output directory.
+
+With `upload-logs: "true"`, `collect-logs` includes `out/review-body.md` and, when it exists, `out/telemetry.jsonl` in the redacted log artifact. It reads each as a bounded regular file and refuses symlinks and hard links. The trace is sensitive diagnostic data: keep it private, and enable `telemetry-log` only for runs whose trace you need. With `telemetry-log` off, the harness creates no `out/telemetry.jsonl`.
