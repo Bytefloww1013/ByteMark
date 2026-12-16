@@ -901,10 +901,10 @@ mod tests {
             .as_array()
             .expect("fixture cases are an array");
         assert!(!cases.is_empty());
-        for case in cases {
+        for (index, case) in cases.iter().enumerate() {
             let id = fixture_field(
                 &fixture_path,
-                "<missing id>",
+                &format!("at index {index} (no id)"),
                 case,
                 "id",
                 serde_json::Value::as_str,
