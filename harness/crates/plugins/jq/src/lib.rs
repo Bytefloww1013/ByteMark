@@ -37,6 +37,10 @@ const MAX_COLLECT_BYTES_CAP: usize = 1024 * 1024;
 const KERNEL_OVERFLOW_MARGIN: usize = 4096;
 const BUDGET_HALT_CODE: i32 = 99;
 const TICK_NAME: &str = "__bytemark_tick";
+/// Stack size for the worker thread that runs a jq evaluation. Source instrumentation adds parser
+/// and evaluator recursion around each filter term; the largest accepted 4095-byte filters need up
+/// to 96 MiB on the debug profile, so keep headroom above that measured need.
+const JQ_WORKER_STACK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Native functions removed from `jaq-std` so a filter cannot read process environment variables,
 /// write unredacted text to stderr/logs, or request process exit.
@@ -201,6 +205,11 @@ thread_local! {
     static TICKS: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_EVAL_STEPS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
 struct BudgetGuard;
 
 impl BudgetGuard {
@@ -217,6 +226,10 @@ impl BudgetGuard {
 
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(budget) = BUDGET.get() {
+            LAST_EVAL_STEPS.set(Some(budget.steps));
+        }
         BUDGET.set(None);
     }
 }
@@ -1023,18 +1036,31 @@ impl BoundedValExt for BoundedVal {
     }
 }
 
-fn bounded_json_funs<D: DataT>() -> impl Iterator<Item = Fun<D>>
+type JqFun<'a, D> = (&'a str, Box<[jaq_core::Bind]>, Native<D>);
+
+fn shorten_fun<'a, D: DataT>(fun: Fun<D>) -> JqFun<'a, D> {
+    let (name, args, native) = fun;
+    (name, args, native)
+}
+
+fn bounded_json_funs<'a, D: DataT>(tick_name: &'a str) -> impl Iterator<Item = JqFun<'a, D>>
 where
-    for<'a> D::V<'a>: BoundedValExt,
+    for<'v> D::V<'v>: BoundedValExt,
 {
-    bounded_json_funs_raw::<D>()
+    let mut funs: Vec<JqFun<'a, D>> = bounded_json_funs_raw::<D>()
         .into_vec()
         .into_iter()
         .map(native_run)
-        .chain(std::iter::once(tick_fun::<D>()))
+        .map(shorten_fun)
+        .collect();
+    funs.push(tick_fun(TICK_NAME));
+    if tick_name != TICK_NAME {
+        funs.push(tick_fun(tick_name));
+    }
+    funs.into_iter()
 }
 
-fn tick_fun<D: DataT>() -> Fun<D> {
+fn tick_fun<'a, D: DataT>(name: &'a str) -> JqFun<'a, D> {
     let run: jaq_core::RunPtr<D> = |cv| {
         if check_tick().is_err() {
             box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
@@ -1057,7 +1083,7 @@ fn tick_fun<D: DataT>() -> Fun<D> {
                 f(cv.1)
             }
         });
-    (TICK_NAME, v(0), native)
+    (name, v(0), native)
 }
 
 fn bounded_json_funs_raw<D: DataT>() -> Box<[jaq_core::native::Filter<jaq_core::RunPtr<D>>]>
@@ -1156,13 +1182,6 @@ fn check_no_recursive_user_defs(term: &Term<&str>) -> Result<(), String> {
     let mut forbidden = HashSet::new();
     if term_has_recursive_def(term, &mut forbidden) {
         return Err("recursive jq definitions are not allowed".to_string());
-    }
-    Ok(())
-}
-
-fn check_reserved_tick_name(term: &Term<&str>) -> Result<(), String> {
-    if term_uses_reserved_tick(term) {
-        return Err(format!("`{TICK_NAME}` is a reserved filter name"));
     }
     Ok(())
 }
@@ -1267,71 +1286,6 @@ fn find_dependency_end(
     None
 }
 
-fn term_uses_reserved_tick(term: &Term<&str>) -> bool {
-    match term {
-        Term::Id | Term::Recurse | Term::Num(_) | Term::Var(_) | Term::Break(_) => false,
-        Term::Str(_, parts) => parts.iter().any(|part| match part {
-            jaq_core::load::lex::StrPart::Term(t) => term_uses_reserved_tick(t),
-            _ => false,
-        }),
-        Term::Arr(inner) => inner.as_deref().is_some_and(|t| term_uses_reserved_tick(t)),
-        Term::Obj(entries) => entries.iter().any(|(k, v)| {
-            term_uses_reserved_tick(k) || v.as_ref().is_some_and(|t| term_uses_reserved_tick(t))
-        }),
-        Term::Neg(t) | Term::Label(_, t) => term_uses_reserved_tick(t),
-        Term::BinOp(l, op, r) => {
-            term_uses_reserved_tick(l)
-                || match op {
-                    BinaryOp::Pipe(Some(pat)) => pattern_uses_reserved_tick(pat),
-                    _ => false,
-                }
-                || term_uses_reserved_tick(r)
-        }
-        Term::Fold(_, xs, pat, args) => {
-            term_uses_reserved_tick(xs)
-                || pattern_uses_reserved_tick(pat)
-                || args.iter().any(term_uses_reserved_tick)
-        }
-        Term::TryCatch(t, c) => {
-            term_uses_reserved_tick(t) || c.as_deref().is_some_and(|c| term_uses_reserved_tick(c))
-        }
-        Term::IfThenElse(branches, els) => {
-            branches
-                .iter()
-                .any(|(c, t)| term_uses_reserved_tick(c) || term_uses_reserved_tick(t))
-                || els.as_deref().is_some_and(|e| term_uses_reserved_tick(e))
-        }
-        Term::Call(name, args) => *name == TICK_NAME || args.iter().any(term_uses_reserved_tick),
-        Term::Path(base, path) => {
-            term_uses_reserved_tick(base)
-                || path.0.iter().any(|(part, _)| match part {
-                    path::Part::Index(t) => term_uses_reserved_tick(t),
-                    path::Part::Range(s, e) => {
-                        s.as_ref().is_some_and(|t| term_uses_reserved_tick(t))
-                            || e.as_ref().is_some_and(|t| term_uses_reserved_tick(t))
-                    }
-                })
-        }
-        Term::Def(defs, body) => {
-            defs.iter().any(|def| {
-                def.name == TICK_NAME
-                    || def.args.contains(&TICK_NAME)
-                    || term_uses_reserved_tick(&def.body)
-            }) || term_uses_reserved_tick(body)
-        }
-    }
-}
-
-fn pattern_uses_reserved_tick(pat: &Pattern<&str>) -> bool {
-    match pat {
-        Pattern::Var(_) => false,
-        Pattern::Arr(items) => items.iter().any(pattern_uses_reserved_tick),
-        Pattern::Obj(entries) => entries
-            .iter()
-            .any(|(k, p)| term_uses_reserved_tick(k) || pattern_uses_reserved_tick(p)),
-    }
-}
-
 fn term_has_recursive_def<'a>(
     term: &Term<&'a str>,
     forbidden: &mut HashSet<(&'a str, usize)>,
@@ -1431,30 +1385,42 @@ fn pattern_has_recursive_def<'a>(
     }
 }
 
-fn instrument_filter_source(filter_src: &str) -> Result<String, String> {
+fn choose_tick_name(filter_src: &str) -> String {
+    let mut name = TICK_NAME.to_string();
+    let mut suffix = 0u32;
+    while filter_src.contains(&name) {
+        suffix += 1;
+        name = format!("{TICK_NAME}{suffix}");
+    }
+    name
+}
+
+fn instrument_filter_source(filter_src: &str, tick_name: &str) -> Result<String, String> {
     let parsed = parse_filter_source(filter_src)?;
     let mut out = String::with_capacity(filter_src.len() * 2);
     out.push_str(parsed.prefix);
-    write_wrapped_term(&mut out, &parsed.term);
+    write_wrapped_term(&mut out, &parsed.term, tick_name);
     Ok(out)
 }
 
-fn write_wrapped_term(out: &mut String, term: &Term<&str>) {
-    out.push_str("(__bytemark_tick | (");
-    write_term(out, term);
+fn write_wrapped_term(out: &mut String, term: &Term<&str>, tick_name: &str) {
+    out.push('(');
+    out.push_str(tick_name);
+    out.push_str(" | (");
+    write_term(out, term, tick_name);
     out.push_str("))");
 }
 
-fn write_term(out: &mut String, term: &Term<&str>) {
+fn write_term(out: &mut String, term: &Term<&str>, tick_name: &str) {
     match term {
         Term::Id => out.push('.'),
         Term::Recurse => out.push_str(".."),
         Term::Num(n) => out.push_str(n),
-        Term::Str(fmt, parts) => write_str_literal(out, fmt.as_deref(), parts),
+        Term::Str(fmt, parts) => write_str_literal(out, fmt.as_deref(), parts, tick_name),
         Term::Arr(None) => out.push_str("[]"),
         Term::Arr(Some(t)) => {
             out.push('[');
-            write_wrapped_term(out, t);
+            write_wrapped_term(out, t, tick_name);
             out.push(']');
         }
         Term::Obj(entries) => {
@@ -1463,20 +1429,20 @@ fn write_term(out: &mut String, term: &Term<&str>) {
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                write_obj_entry(out, key, value.as_ref());
+                write_obj_entry(out, key, value.as_ref(), tick_name);
             }
             out.push('}');
         }
         Term::Neg(t) => {
             out.push('-');
-            write_wrapped_term(out, t);
+            write_wrapped_term(out, t, tick_name);
         }
-        Term::BinOp(l, op, r) => write_binop(out, l, op, r),
+        Term::BinOp(l, op, r) => write_binop(out, l, op, r, tick_name),
         Term::Label(name, t) => {
             out.push_str("label ");
             out.push_str(name);
             out.push_str(" | ");
-            write_wrapped_term(out, t);
+            write_wrapped_term(out, t, tick_name);
         }
         Term::Break(name) => {
             out.push_str("break ");
@@ -1485,38 +1451,38 @@ fn write_term(out: &mut String, term: &Term<&str>) {
         Term::Fold(name, xs, pat, args) => {
             out.push_str(name);
             out.push(' ');
-            write_wrapped_term(out, xs);
+            write_wrapped_term(out, xs, tick_name);
             out.push_str(" as ");
-            write_pattern(out, pat);
+            write_pattern(out, pat, tick_name);
             if !args.is_empty() {
                 out.push_str(" (");
                 for (idx, arg) in args.iter().enumerate() {
                     if idx > 0 {
                         out.push_str("; ");
                     }
-                    write_wrapped_term(out, arg);
+                    write_wrapped_term(out, arg, tick_name);
                 }
                 out.push(')');
             }
         }
         Term::TryCatch(t, catch) => {
             out.push_str("try ");
-            write_wrapped_term(out, t);
+            write_wrapped_term(out, t, tick_name);
             if let Some(catch) = catch {
                 out.push_str(" catch ");
-                write_wrapped_term(out, catch);
+                write_wrapped_term(out, catch, tick_name);
             }
         }
         Term::IfThenElse(branches, els) => {
             for (idx, (cond, then)) in branches.iter().enumerate() {
                 out.push_str(if idx == 0 { "if " } else { " elif " });
-                write_wrapped_term(out, cond);
+                write_wrapped_term(out, cond, tick_name);
                 out.push_str(" then ");
-                write_wrapped_term(out, then);
+                write_wrapped_term(out, then, tick_name);
             }
             if let Some(els) = els {
                 out.push_str(" else ");
-                write_wrapped_term(out, els);
+                write_wrapped_term(out, els, tick_name);
             }
             out.push_str(" end");
         }
@@ -1535,10 +1501,10 @@ fn write_term(out: &mut String, term: &Term<&str>) {
                     out.push(')');
                 }
                 out.push_str(": ");
-                write_wrapped_term(out, &def.body);
+                write_wrapped_term(out, &def.body, tick_name);
                 out.push_str("; ");
             }
-            write_wrapped_term(out, body);
+            write_wrapped_term(out, body, tick_name);
         }
         Term::Call(name, args) => {
             out.push_str(name);
@@ -1548,20 +1514,20 @@ fn write_term(out: &mut String, term: &Term<&str>) {
                     if idx > 0 {
                         out.push_str("; ");
                     }
-                    write_wrapped_term(out, arg);
+                    write_wrapped_term(out, arg, tick_name);
                 }
                 out.push(')');
             }
         }
         Term::Var(v) => out.push_str(v),
         Term::Path(base, path) => {
-            write_wrapped_term(out, base);
-            write_path(out, path);
+            write_wrapped_term(out, base, tick_name);
+            write_path(out, path, tick_name);
         }
     }
 }
 
-fn write_pipe_chain(out: &mut String, l: &Term<&str>, r: &Term<&str>) {
+fn write_pipe_chain(out: &mut String, l: &Term<&str>, r: &Term<&str>, tick_name: &str) {
     let mut pending = vec![r, l];
     let mut stages = Vec::new();
     while let Some(term) = pending.pop() {
@@ -1577,96 +1543,107 @@ fn write_pipe_chain(out: &mut String, l: &Term<&str>, r: &Term<&str>) {
         if idx > 0 {
             out.push_str(" | ");
         }
-        write_wrapped_term(out, stage);
+        write_wrapped_term(out, stage, tick_name);
     }
 }
 
-fn write_binop(out: &mut String, l: &Term<&str>, op: &BinaryOp<&str>, r: &Term<&str>) {
+fn write_binop(
+    out: &mut String,
+    l: &Term<&str>,
+    op: &BinaryOp<&str>,
+    r: &Term<&str>,
+    tick_name: &str,
+) {
     match op {
-        BinaryOp::Pipe(None) => write_pipe_chain(out, l, r),
+        BinaryOp::Pipe(None) => write_pipe_chain(out, l, r, tick_name),
         BinaryOp::Pipe(Some(pat)) => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             out.push_str(" as ");
-            write_pattern(out, pat);
+            write_pattern(out, pat, tick_name);
             out.push_str(" | ");
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::Comma => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             out.push_str(", ");
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::Alt => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             out.push_str(" // ");
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::Or => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             out.push_str(" or ");
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::And => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             out.push_str(" and ");
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::Math(m) => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             let _ = write!(out, " {} ", m.as_str());
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::Cmp(c) => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             let _ = write!(out, " {} ", c.as_str());
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::Assign => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             out.push_str(" = ");
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::Update => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             out.push_str(" |= ");
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::UpdateMath(m) => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             let _ = write!(out, " {}= ", m.as_str());
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
         BinaryOp::UpdateAlt => {
-            write_wrapped_term(out, l);
+            write_wrapped_term(out, l, tick_name);
             out.push_str(" //= ");
-            write_wrapped_term(out, r);
+            write_wrapped_term(out, r, tick_name);
         }
     }
 }
 
-fn write_obj_entry(out: &mut String, key: &Term<&str>, value: Option<&Term<&str>>) {
+fn write_obj_entry(
+    out: &mut String,
+    key: &Term<&str>,
+    value: Option<&Term<&str>>,
+    tick_name: &str,
+) {
     match (key, value) {
         (Term::Var(name), None) => out.push_str(name),
-        (Term::Str(fmt, parts), None) => write_str_literal(out, fmt.as_deref(), parts),
+        (Term::Str(fmt, parts), None) => write_str_literal(out, fmt.as_deref(), parts, tick_name),
         (Term::Var(name), Some(value)) => {
             out.push_str(name);
             out.push_str(": ");
-            write_wrapped_term(out, value);
+            write_wrapped_term(out, value, tick_name);
         }
         (Term::Str(fmt, parts), Some(value)) => {
-            write_str_literal(out, fmt.as_deref(), parts);
+            write_str_literal(out, fmt.as_deref(), parts, tick_name);
             out.push_str(": ");
-            write_wrapped_term(out, value);
+            write_wrapped_term(out, value, tick_name);
         }
         (key, Some(value)) => {
             out.push('(');
-            write_wrapped_term(out, key);
+            write_wrapped_term(out, key, tick_name);
             out.push_str("): ");
-            write_wrapped_term(out, value);
+            write_wrapped_term(out, value, tick_name);
         }
         (key, None) => {
             out.push('(');
-            write_wrapped_term(out, key);
+            write_wrapped_term(out, key, tick_name);
             out.push(')');
         }
     }
@@ -1676,6 +1653,7 @@ fn write_str_literal(
     out: &mut String,
     fmt: Option<&str>,
     parts: &[jaq_core::load::lex::StrPart<&str, Term<&str>>],
+    tick_name: &str,
 ) {
     if let Some(fmt) = fmt {
         out.push_str(fmt);
@@ -1700,7 +1678,7 @@ fn write_str_literal(
             },
             jaq_core::load::lex::StrPart::Term(t) => {
                 out.push_str("\\(");
-                write_wrapped_term(out, t);
+                write_wrapped_term(out, t, tick_name);
                 out.push(')');
             }
         }
@@ -1708,7 +1686,7 @@ fn write_str_literal(
     out.push('"');
 }
 
-fn write_pattern(out: &mut String, pat: &Pattern<&str>) {
+fn write_pattern(out: &mut String, pat: &Pattern<&str>, tick_name: &str) {
     match pat {
         Pattern::Var(v) => out.push_str(v),
         Pattern::Arr(items) => {
@@ -1717,7 +1695,7 @@ fn write_pattern(out: &mut String, pat: &Pattern<&str>) {
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                write_pattern(out, item);
+                write_pattern(out, item, tick_name);
             }
             out.push(']');
         }
@@ -1728,32 +1706,32 @@ fn write_pattern(out: &mut String, pat: &Pattern<&str>) {
                     out.push_str(", ");
                 }
                 out.push('(');
-                write_wrapped_term(out, key);
+                write_wrapped_term(out, key, tick_name);
                 out.push_str("): ");
-                write_pattern(out, pat);
+                write_pattern(out, pat, tick_name);
             }
             out.push('}');
         }
     }
 }
 
-fn write_path(out: &mut String, path: &path::Path<Term<&str>>) {
+fn write_path(out: &mut String, path: &path::Path<Term<&str>>, tick_name: &str) {
     for (part, opt) in &path.0 {
         match part {
             path::Part::Index(i) => {
                 out.push('[');
-                write_wrapped_term(out, i);
+                write_wrapped_term(out, i, tick_name);
                 out.push(']');
             }
             path::Part::Range(None, None) => out.push_str("[]"),
             path::Part::Range(a, b) => {
                 out.push('[');
                 if let Some(a) = a {
-                    write_wrapped_term(out, a);
+                    write_wrapped_term(out, a, tick_name);
                 }
                 out.push(':');
                 if let Some(b) = b {
-                    write_wrapped_term(out, b);
+                    write_wrapped_term(out, b, tick_name);
                 }
                 out.push(']');
             }
@@ -1769,6 +1747,22 @@ fn guarded_core_defs() -> Vec<Def<&'static str>> {
         .expect("bundled guarded jq definitions must parse")
 }
 
+fn run_on_eval_worker<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("jq-eval".to_string())
+            .stack_size(JQ_WORKER_STACK_BYTES)
+            .spawn_scoped(scope, work);
+        match handle {
+            Ok(handle) => match handle.join() {
+                Ok(result) => Ok(result),
+                Err(_) => Err("jq evaluation worker panicked".to_string()),
+            },
+            Err(err) => Err(format!("could not start jq evaluation worker: {err}")),
+        }
+    })
+}
+
 fn eval_jq(
     bytes: &[u8],
     filter_src: &str,
@@ -1776,12 +1770,83 @@ fn eval_jq(
     output_bound: u64,
     redactor: Option<&dyn OutputRedactor>,
 ) -> Result<String, String> {
-    let parsed = parse_filter_source(filter_src)?;
-    check_no_recursive_user_defs(&parsed.term)?;
-    check_reserved_tick_name(&parsed.term)?;
-    eval_jq_unchecked(bytes, filter_src, max_outputs, output_bound, redactor)
+    eval_jq_with_time_limit(
+        bytes,
+        filter_src,
+        max_outputs,
+        output_bound,
+        redactor,
+        MAX_EVAL_TIME,
+    )
 }
 
+fn eval_jq_with_time_limit(
+    bytes: &[u8],
+    filter_src: &str,
+    max_outputs: usize,
+    output_bound: u64,
+    redactor: Option<&dyn OutputRedactor>,
+    max_eval_time: Duration,
+) -> Result<String, String> {
+    run_on_eval_worker(move || {
+        eval_jq_on_current_thread(
+            bytes,
+            filter_src,
+            max_outputs,
+            output_bound,
+            redactor,
+            max_eval_time,
+        )
+    })?
+}
+
+fn eval_jq_on_current_thread(
+    bytes: &[u8],
+    filter_src: &str,
+    max_outputs: usize,
+    output_bound: u64,
+    redactor: Option<&dyn OutputRedactor>,
+    max_eval_time: Duration,
+) -> Result<String, String> {
+    let parsed = parse_filter_source(filter_src)?;
+    check_no_recursive_user_defs(&parsed.term)?;
+    eval_jq_unchecked_with_time_limit(
+        bytes,
+        filter_src,
+        max_outputs,
+        output_bound,
+        redactor,
+        max_eval_time,
+    )
+}
+
+#[cfg(test)]
+fn eval_jq_with_time_limit_and_steps(
+    bytes: &[u8],
+    filter_src: &str,
+    max_outputs: usize,
+    output_bound: u64,
+    redactor: Option<&dyn OutputRedactor>,
+    max_eval_time: Duration,
+) -> (Result<String, String>, Option<u64>) {
+    let worker = run_on_eval_worker(move || {
+        let result = eval_jq_on_current_thread(
+            bytes,
+            filter_src,
+            max_outputs,
+            output_bound,
+            redactor,
+            max_eval_time,
+        );
+        (result, LAST_EVAL_STEPS.with(Cell::get))
+    });
+    match worker {
+        Ok(result) => result,
+        Err(err) => (Err(err), None),
+    }
+}
+
+#[cfg(test)]
 fn eval_jq_unchecked(
     bytes: &[u8],
     filter_src: &str,
@@ -1789,9 +1854,28 @@ fn eval_jq_unchecked(
     output_bound: u64,
     redactor: Option<&dyn OutputRedactor>,
 ) -> Result<String, String> {
+    eval_jq_unchecked_with_time_limit(
+        bytes,
+        filter_src,
+        max_outputs,
+        output_bound,
+        redactor,
+        MAX_EVAL_TIME,
+    )
+}
+
+fn eval_jq_unchecked_with_time_limit(
+    bytes: &[u8],
+    filter_src: &str,
+    max_outputs: usize,
+    output_bound: u64,
+    redactor: Option<&dyn OutputRedactor>,
+    max_eval_time: Duration,
+) -> Result<String, String> {
     let input =
         read::parse_single(bytes).map_err(|err| format!("file is not valid JSON: {err}"))?;
-    let instrumented = instrument_filter_source(filter_src)?;
+    let tick_name = choose_tick_name(filter_src);
+    let instrumented = instrument_filter_source(filter_src, &tick_name)?;
 
     let mut replacements: std::collections::HashMap<(&'static str, usize), Def<&'static str>> =
         guarded_core_defs()
@@ -1806,12 +1890,15 @@ fn eval_jq_unchecked(
         })
         .chain(jaq_std::defs().filter(|def| !BLOCKED_STD_DEFS.contains(&def.name)))
         .chain(jaq_json::defs());
-    let funs = jaq_core::funs::<data::JustLut<BoundedVal>>()
-        .chain(
-            jaq_std::funs::<data::JustLut<BoundedVal>>()
-                .filter(|(name, _, _)| !BLOCKED_STD_FUNS.contains(name)),
-        )
-        .chain(bounded_json_funs());
+    let mut funs: Vec<JqFun<'_, data::JustLut<BoundedVal>>> =
+        jaq_core::funs::<data::JustLut<BoundedVal>>()
+            .chain(
+                jaq_std::funs::<data::JustLut<BoundedVal>>()
+                    .filter(|(name, _, _)| !BLOCKED_STD_FUNS.contains(name)),
+            )
+            .map(shorten_fun)
+            .collect();
+    funs.extend(bounded_json_funs(&tick_name));
 
     let loader = Loader::new(defs);
     let arena = Arena::default();
@@ -1843,7 +1930,7 @@ fn eval_jq_unchecked(
     let lookahead = redactor.map_or(0, OutputRedactor::lookahead_bytes);
     let writer_cap = collect_cap.saturating_add(lookahead);
 
-    let _guard = BudgetGuard::install(Instant::now() + MAX_EVAL_TIME);
+    let _guard = BudgetGuard::install(Instant::now() + max_eval_time);
     let ctx = Ctx::<data::JustLut<BoundedVal>>::new(&filter.lut, Vars::new([]));
     let pp = write::Pp::default();
     let mut writer = BoundedWriter::new(writer_cap);
@@ -2281,17 +2368,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reserved_tick_name() {
+    fn preserves_user_defined_tick_names() {
         let ctx = mock_ctx();
-        for filter in [
-            "__bytemark_tick",
-            "def __bytemark_tick: .; __bytemark_tick",
-            "def f(__bytemark_tick): __bytemark_tick; f(.)",
-            "module {}; __bytemark_tick",
-            r#". as {(def __bytemark_tick: empty; "a"):$x} | $x"#,
-            r#"module {}; . as {(def __bytemark_tick: empty; "a"):$x} | $x"#,
-            r#"import "foo" as $x; __bytemark_tick"#,
-            r#"module {}; import "foo" as $x; __bytemark_tick"#,
+        for (filter, expected) in [
+            ("def __bytemark_tick: 3; __bytemark_tick", "3"),
+            ("def f(__bytemark_tick): 4; f(.)", "4"),
+            (
+                "def __bytemark_tick: 3; def __bytemark_tick1: 5; __bytemark_tick, __bytemark_tick1",
+                "3\n5",
+            ),
         ] {
             let args = serde_json::json!({
                 "path": "workflows/default.json",
@@ -2299,12 +2384,30 @@ mod tests {
             })
             .to_string();
             let out = run(&ctx, &args);
-            assert_eq!(out.status, ToolStatus::Error, "{filter}: {}", out.text);
-            assert_eq!(
-                out.text, "`__bytemark_tick` is a reserved filter name",
-                "{filter}"
-            );
+            assert_eq!(out.status, ToolStatus::Ok, "{filter}: {}", out.text);
+            assert_eq!(out.text, expected, "{filter}");
         }
+        let keyed = eval_jq(
+            br#"{"a":2}"#,
+            r#". as {(def __bytemark_tick: empty; "a"):$x} | $x"#,
+            2,
+            16_384,
+            None,
+        )
+        .expect("computed key with user-defined tick name");
+        assert_eq!(keyed, "2");
+        let module_keyed = eval_jq(
+            br#"{"a":2}"#,
+            r#"module {}; . as {(def __bytemark_tick: empty; "a"):$x} | $x"#,
+            2,
+            16_384,
+            None,
+        )
+        .expect("computed key with module header and user-defined tick name");
+        assert_eq!(module_keyed, "2");
+        let bare =
+            eval_jq(br#"{"a":2}"#, "__bytemark_tick", 2, 16_384, None).expect("bare tick call");
+        assert_eq!(bare, r#"{"a":2}"#);
     }
 
     #[test]
@@ -2433,7 +2536,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("jq-long-pipe".to_string())
-            .stack_size(32 * 1024 * 1024)
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let ctx = mock_ctx();
                 let expected = run(&ctx, r#"{"path":"workflows/default.json","filter":"."}"#);
@@ -2476,6 +2579,114 @@ mod tests {
         }
     }
 
+    const STACK_SHAPE_CHILD_ENV: &str = "BYTEMARK_JQ_STACK_SHAPE_FILTER";
+    const STACK_SHAPE_EXPECTED_ENV: &str = "BYTEMARK_JQ_STACK_SHAPE_EXPECTED";
+
+    #[test]
+    fn stack_shape_child() {
+        let Ok(filter) = std::env::var(STACK_SHAPE_CHILD_ENV) else {
+            return;
+        };
+        let expected = std::env::var(STACK_SHAPE_EXPECTED_ENV).ok();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("jq-8mib-caller".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let ctx = mock_ctx();
+                let args = serde_json::json!({
+                    "path": "workflows/default.json",
+                    "filter": filter,
+                })
+                .to_string();
+                let out = run(&ctx, &args);
+                let _ = tx.send(out);
+            })
+            .expect("spawn 8 MiB stack shape caller");
+        let out = rx
+            .recv_timeout(MAX_EVAL_TIME * 10)
+            .expect("stack shape worker returned");
+        match expected {
+            Some(expected) => {
+                assert_eq!(out.status, ToolStatus::Ok, "{}", out.text);
+                assert_eq!(out.text, expected);
+            }
+            None => assert!(
+                matches!(out.status, ToolStatus::Ok | ToolStatus::Error),
+                "unexpected status {:?}: {}",
+                out.status,
+                out.text
+            ),
+        }
+    }
+
+    fn run_stack_shape_child(exe: &std::path::Path, filter: &str, expected: Option<&str>) {
+        let mut command = std::process::Command::new(exe);
+        command
+            .arg("--exact")
+            .arg("tests::stack_shape_child")
+            .arg("--nocapture")
+            .env(STACK_SHAPE_CHILD_ENV, filter);
+        match expected {
+            Some(expected) => {
+                command.env(STACK_SHAPE_EXPECTED_ENV, expected);
+            }
+            None => {
+                command.env_remove(STACK_SHAPE_EXPECTED_ENV);
+            }
+        }
+        let output = command.output().expect("spawn stack shape test child");
+        assert!(
+            output.status.success(),
+            "stack shape child failed for filter length {} ({}): stdout={} stderr={}",
+            filter.len(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn preserves_base_depth_on_8_mib_caller_stack() {
+        let exe = std::env::current_exe().expect("test executable path");
+        let base = run(
+            &mock_ctx(),
+            r#"{"path":"workflows/default.json","filter":".","max_outputs":2}"#,
+        );
+        assert_eq!(base.status, ToolStatus::Ok, "{}", base.text);
+        let base_json = base.text;
+
+        let array_filter = format!("{}.{}", "[".repeat(679), "]".repeat(679));
+        let array_expected = format!("{}{base_json}{}", "[".repeat(679), "]".repeat(679));
+        run_stack_shape_child(&exe, &array_filter, Some(&array_expected));
+
+        let comma_filter = vec!["."; 1057].join(",");
+        let comma_expected = format!(
+            "{}\n[max_outputs limit of {DEFAULT_MAX_OUTPUTS} reached]",
+            vec![base_json.as_str(); DEFAULT_MAX_OUTPUTS].join("\n")
+        );
+        run_stack_shape_child(&exe, &comma_filter, Some(&comma_expected));
+
+        let add_filter = vec!["1"; 1034].join("+");
+        run_stack_shape_child(&exe, &add_filter, Some("1034"));
+
+        let pipe_filter = vec!["."; 1014].join("|");
+        run_stack_shape_child(&exe, &pipe_filter, Some(&base_json));
+
+        for (name, filter) in [
+            ("add2048", vec!["1"; 2048].join("+")),
+            ("comma2048", vec!["."; 2048].join(",")),
+            (
+                "array2047",
+                format!("{}.{}", "[".repeat(2047), "]".repeat(2047)),
+            ),
+            ("pipe2048", vec!["."; 2048].join("|")),
+        ] {
+            assert_eq!(filter.len(), 4095, "{name}");
+            run_stack_shape_child(&exe, &filter, None);
+        }
+    }
+
     #[test]
     fn preserves_base_step_budget_on_large_inputs() {
         let _guard = TIMED_EVAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2483,15 +2694,31 @@ mod tests {
         let mut data = format!("[{rows}]");
         data.push_str(&" ".repeat(MAX_BLOB_BYTES as usize - data.len()));
         assert_eq!(data.len(), MAX_BLOB_BYTES as usize);
-        for filter in [
-            "map(.x) | length",
-            "reduce .[] as $r (0; . + $r.x)",
-            "map(select(.x == 1)) | length",
+        // A generous test-only deadline keeps this measuring the step budget under CPU load.
+        let max_eval_time = Duration::from_secs(60);
+        for (filter, expected_steps) in [
+            ("map(.x) | length", 180_003),
+            ("reduce .[] as $r (0; . + $r.x)", 180_002),
+            ("map(select(.x == 1)) | length", 180_003),
         ] {
-            let out = eval_jq(data.as_bytes(), filter, 2, 16_384, None)
-                .unwrap_or_else(|err| panic!("{filter}: {err}"));
+            let (result, steps) = eval_jq_with_time_limit_and_steps(
+                data.as_bytes(),
+                filter,
+                2,
+                16_384,
+                None,
+                max_eval_time,
+            );
+            let out = result.unwrap_or_else(|err| panic!("{filter}: {err}"));
             assert_eq!(out, "60000", "{filter}");
+            assert_eq!(steps, Some(expected_steps), "{filter}");
         }
+    }
+
+    #[test]
+    fn maps_eval_worker_panic_to_error() {
+        let result: Result<(), String> = run_on_eval_worker(|| panic!("simulated jq worker panic"));
+        assert_eq!(result, Err("jq evaluation worker panicked".to_string()));
     }
 
     #[test]
