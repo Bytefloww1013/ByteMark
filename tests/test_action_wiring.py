@@ -796,7 +796,11 @@ class TestActionWiring(unittest.TestCase):
                 "import json, pathlib, sys\n"
                 "args = sys.argv[1:]\n"
                 "if '--help' in args or '-h' in args:\n"
-                "    print('Usage: bytemark-review --out-dir <dir> --skills-root <dir> --scan-metadata <file>')\n"
+                "    print('Usage: bytemark-review --out-dir <dir>')\n"
+                "    print('\\nOptions:')\n"
+                "    print('  --out-dir <dir>  Where to write the result and the review body.')\n"
+                "    print('  --skills-root <dir>  Trusted read-only skills root directory.')\n"
+                "    print('  --scan-metadata <file>  JSON scan status metadata.')\n"
                 "    raise SystemExit(0)\n"
                 "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
                 "out_dir.mkdir(parents=True, exist_ok=True)\n"
@@ -960,6 +964,196 @@ class TestActionWiring(unittest.TestCase):
         self.assertEqual(env.get("ISOLATED_HOME"), "${{ steps.prepare.outputs.isolated-home }}")
         self.assertEqual(env.get("SCAN_STATUSES"), "${{ steps.scans.outputs.statuses }}")
         self.assertEqual(env.get("SCAN_PHASE"), "${{ steps.scans.outputs.phase }}")
+
+    def test_harness_run_scan_flag_probe_states(self) -> None:
+        """Issue #143: the Action covers supported, unsupported and probe-failed scan probes."""
+        case_defs = {
+            "supported": (
+                "0.3.0",
+                "harness-v0.3.0",
+                [
+                    "Usage: bytemark-review --out-dir <dir> --skills-root <dir> --scan-metadata <file>",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>       Where to write the result and the review body.",
+                    "  --skills-root <dir>   Trusted read-only skills root directory.",
+                    "  --scan-metadata <file>  JSON scan status metadata.",
+                ],
+                0,
+            ),
+            "unsupported": (
+                "0.2.1",
+                "harness-v0.2.1",
+                [
+                    "Usage: bytemark-review --out-dir <dir>",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>       Where to write the result and the review body.",
+                ],
+                0,
+            ),
+            "probe-failed": (
+                "0.2.2",
+                "harness-v0.2.2",
+                ["probe failed"],
+                1,
+            ),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            base_sha, head_sha = _create_sample_repo(repo)
+            stub_bin = tmp / "bin"
+            _make_stub_bin(stub_bin, tmp / "state", opencode_fail=False)
+            action_copy = tmp / "action-copy"
+            for sub in ("bytemark", "scripts", "workflows", "agents", "skills", "schemas", "opencode-plugins"):
+                shutil.copytree(REPO_ROOT / sub, action_copy / sub)
+
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            responses: dict[str, bytes] = {}
+            launch_logs: dict[str, Path] = {}
+            for case, (version, tag, help_lines, help_exit_code) in case_defs.items():
+                launch_log = tmp / f"launches-{case}.jsonl"
+                launch_logs[case] = launch_log
+                help_text = "\n".join(help_lines)
+                stub_harness_bytes = (
+                    f"#!{sys.executable}\n"
+                    "import json, pathlib, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if '--help' in args or '-h' in args:\n"
+                    f"    if {help_exit_code} != 0:\n"
+                    "        sys.stderr.write('probe failed\\n')\n"
+                    f"        raise SystemExit({help_exit_code})\n"
+                    f"    print({help_text!r})\n"
+                    "    raise SystemExit(0)\n"
+                    f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps(sys.argv) + '\\n')\n"
+                    "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
+                    "out_dir.mkdir(parents=True, exist_ok=True)\n"
+                    "summary = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
+                    "summary.write_text('| Attempt | Model |\\n| --- | --- |\\n| 1 | stub |\\n', encoding='utf-8')\n"
+                    "result = {\n"
+                    "    'schema_version': 1,\n"
+                    "    'shell': {'state': 'on'},\n"
+                    "    'merge_risk': 2,\n"
+                    "    'max_severity': 'low',\n"
+                    "    'verdict': 'MERGE_WITH_NOTES',\n"
+                    "    'blast_radius': {'reach': 'local', 'safety_fact': 'Verified.', 'proof_step': 4, 'proven': True},\n"
+                    "    'risk_breakdown': {'blast_radius': 1, 'finding_severity': 1, 'reversibility': 1, 'verification': 1, 'scope_alignment': 1},\n"
+                    "    'findings': [{'id': 'F1', 'severity': 'low', 'confidence': 'high', 'file': 'src/app.ts', 'line': 1, 'title': 'Note', 'summary': 'Check return value.'}],\n"
+                    "    'resolved_findings': [],\n"
+                    "    'cleared': ['App'],\n"
+                    "    'not_checked': [],\n"
+                    "}\n"
+                    "(out_dir / 'result.json').write_text(json.dumps(result), encoding='utf-8')\n"
+                    "(out_dir / 'review-body.md').write_text('## Summary\\nHarness review.\\n', encoding='utf-8')\n"
+                ).encode("utf-8")
+                responses[f"/{tag}/{asset_name}"] = stub_harness_bytes
+                (tmp / f"pin-{case}.json").write_text(
+                    json.dumps(
+                        {
+                            "version": version,
+                            "tag": tag,
+                            "targets": {
+                                target_key: {
+                                    "asset": asset_name,
+                                    "sha256": hashlib.sha256(stub_harness_bytes).hexdigest(),
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    payload = responses.get(self.path)
+                    if payload is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    pass
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                event = {
+                    "action": "opened",
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {
+                        "number": 15,
+                        "title": "feat: scan flag probe",
+                        "draft": False,
+                        "author_association": "OWNER",
+                        "additions": 1,
+                        "deletions": 1,
+                        "changed_files": 1,
+                        "user": {"type": "User"},
+                        "labels": [{"name": "feature"}, {"name": "two-way-door"}],
+                        "base": {"ref": "main", "sha": base_sha},
+                        "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                    },
+                }
+                results: dict[str, dict[str, Any]] = {}
+                launches: dict[str, list[list[str]]] = {}
+                for case in case_defs:
+                    shutil.copy2(tmp / f"pin-{case}.json", action_copy / "bytemark" / "harness-pin.json")
+                    runner_temp = tmp / f"runner-temp-{case}"
+                    runner_temp.mkdir()
+                    results[case] = _run_composite_action(
+                        self.action_doc,
+                        repo=repo,
+                        event_data=event,
+                        runner_temp=runner_temp,
+                        stub_bin=stub_bin,
+                        input_overrides={"engine": "harness"},
+                        extra_env={
+                            harness.TEST_RELEASE_BASE_URL_ENV: (
+                                f"http://127.0.0.1:{server.server_address[1]}"
+                            ),
+                        },
+                        action_path=action_copy,
+                    )
+                    launches[case] = [
+                        json.loads(line)
+                        for line in launch_logs[case].read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            for case, res in results.items():
+                self.assertEqual(res["job_status"], "success", msg=f"{case}: {res['step_logs']}")
+                self.assertEqual(len(launches[case]), 1, msg=case)
+                self.assertIn("harness-run", res["executed"], msg=case)
+
+            supported_run = results["supported"]["step_logs"]["harness-run"]
+            self.assertIn("--skills-root", launches["supported"][0])
+            self.assertIn("--scan-metadata", launches["supported"][0])
+            self.assertNotIn("::notice::", supported_run["stdout"])
+            self.assertNotIn("Capability probe", supported_run["stderr"])
+
+            unsupported_run = results["unsupported"]["step_logs"]["harness-run"]
+            self.assertNotIn("--skills-root", launches["unsupported"][0])
+            self.assertNotIn("--scan-metadata", launches["unsupported"][0])
+            self.assertIn("::notice::", unsupported_run["stdout"])
+            self.assertIn("does not accept", unsupported_run["stdout"])
+            self.assertNotIn("Capability probe", unsupported_run["stderr"])
+
+            failed_run = results["probe-failed"]["step_logs"]["harness-run"]
+            self.assertNotIn("--skills-root", launches["probe-failed"][0])
+            self.assertNotIn("--scan-metadata", launches["probe-failed"][0])
+            self.assertNotIn("::notice::", failed_run["stdout"])
+            self.assertIn("::warning::", failed_run["stderr"])
+            self.assertIn("Capability probe", failed_run["stderr"])
+            self.assertIn("failed", failed_run["stderr"])
 
     def test_composite_steps_use_only_documented_keys(self) -> None:
         documented = {
@@ -1243,7 +1437,11 @@ class TestActionWiring(unittest.TestCase):
                 "import json, pathlib, sys\n"
                 "args = sys.argv[1:]\n"
                 "if '--help' in args or '-h' in args:\n"
-                "    print('Usage: bytemark-review --out-dir <dir> --skills-root <dir> --scan-metadata <file>')\n"
+                "    print('Usage: bytemark-review --out-dir <dir>')\n"
+                "    print('\\nOptions:')\n"
+                "    print('  --out-dir <dir>  Where to write the result and the review body.')\n"
+                "    print('  --skills-root <dir>  Trusted read-only skills root directory.')\n"
+                "    print('  --scan-metadata <file>  JSON scan status metadata.')\n"
                 "    raise SystemExit(0)\n"
                 f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
                 "    fh.write(json.dumps(sys.argv) + '\\n')\n"

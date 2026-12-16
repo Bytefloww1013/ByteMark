@@ -3691,6 +3691,26 @@ mod feature_selection_tests {
     use super::*;
 
     #[test]
+    fn scan_flag_options_are_listed_in_help() {
+        // The ByteMark Action gate reads these option lines in `bytemark/harness.py`
+        // (`_help_lists_option`, `SKILLS_ROOT_FLAG`, `SCAN_METADATA_FLAG`). Change both together.
+        let help = usage();
+        let lists_option = |flag: &str| {
+            help.lines().any(|line| {
+                line.strip_prefix("  ")
+                    .and_then(|rest| rest.strip_prefix(flag))
+                    .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t']))
+            })
+        };
+        for flag in ["--skills-root", "--scan-metadata"] {
+            assert!(
+                lists_option(flag),
+                "usage() options list must have a line for {flag} (see bytemark/harness.py):\n{help}"
+            );
+        }
+    }
+
+    #[test]
     fn telemetry_log_cli_and_opt_in_registry_match_feature_flag() {
         let help = usage();
         let argv = [

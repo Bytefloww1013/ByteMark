@@ -446,9 +446,22 @@ def _make_stub_harness_binary(
     extra_stdout = "".join(f"sys.stdout.write({line!r} + '\\n')\n" for line in (stdout_lines or []))
     extra_stderr = "".join(f"sys.stderr.write({line!r} + '\\n')\n" for line in (stderr_lines or []))
     comment = "# Harmless mention of cargo in comment only.\n" if harmless_cargo_comment else ""
-    usage = "Usage: bytemark-review --out-dir <dir> --route <file> --bundle-dir <path>"
+    usage_lines = [
+        "Usage: bytemark-review --out-dir <dir> --route <file> --bundle-dir <path>",
+        "",
+        "Options:",
+        "  --out-dir <dir>       Where to write the result and the review body.",
+        "  --route <file>        The JSON route file.",
+        "  --bundle-dir <path>   Action bundle root.",
+    ]
     if supports_scan_flags:
-        usage += " --skills-root <dir> --scan-metadata <file>"
+        usage_lines += [
+            "  --skills-root <dir>",
+            "                        Trusted read-only skills root directory outside the reviewed checkout.",
+            "  --scan-metadata <file>",
+            "                        JSON scan status metadata staged by the ByteMark Action.",
+        ]
+    usage = "\n".join(usage_lines)
     reject_snippet = (
         "known = {'--route','--bundle-dir','--tier','--operator-config','--action-inputs',"
         "'--out-dir','--attempt-summary','--repo','--base','--head','--pr-author','--pr-from',"
@@ -3617,25 +3630,96 @@ class TestScanForwarding(unittest.TestCase):
             self.assertIn("0.3.0", stderr.getvalue())
             self.assertFalse(list(run_dir.rglob("scan-metadata.json")))
 
-    def test_probe_scan_flags_reports_supported_unsupported_and_timeout(self) -> None:
+    def test_probe_scan_flags_reports_each_probe_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             supported = tmp / "supported"
-            supported.write_text("#!/bin/sh\necho '--skills-root --scan-metadata'\n", encoding="utf-8")
+            supported.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                "printf '  --out-dir <dir>  Where to write the result and the review body.\\n'\n"
+                "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                "printf '  --scan-metadata <file>  JSON scan status metadata.\\n'\n",
+                encoding="utf-8",
+            )
             supported.chmod(0o755)
             unsupported = tmp / "unsupported"
-            unsupported.write_text("#!/bin/sh\necho '--out-dir'\n", encoding="utf-8")
+            unsupported.write_text(
+                "#!/bin/sh\nprintf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n  --out-dir <dir>\\n'\n",
+                encoding="utf-8",
+            )
             unsupported.chmod(0o755)
+            mentioned_only = tmp / "mentioned-only"
+            mentioned_only.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir> [--skills-root <dir> --scan-metadata <file>]\\n'\n"
+                "printf '\\nOptions:\\n  --out-dir <dir>  Output directory.\\n'\n"
+                "printf '\\nRequires `--scan-metadata` and `--skills-root`.\\n'\n"
+                "printf 'Example: bytemark-review --skills-root ./skills --scan-metadata meta.json\\n'\n",
+                encoding="utf-8",
+            )
+            mentioned_only.chmod(0o755)
+            wrapped_synopsis = tmp / "wrapped-synopsis"
+            wrapped_synopsis.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir>\\n'\n"
+                "printf '                      --skills-root <dir>\\n'\n"
+                "printf '                      --scan-metadata <file>\\n'\n"
+                "printf '\\nOptions:\\n  --out-dir <dir>  Output directory.\\n'\n",
+                encoding="utf-8",
+            )
+            wrapped_synopsis.chmod(0o755)
+            suffixed_flags = tmp / "suffixed-flags"
+            suffixed_flags.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                "printf '  --skills-root-dir <dir>  Skills root directory.\\n'\n"
+                "printf '  --scan-metadata-file <file>  Scan metadata file.\\n'\n",
+                encoding="utf-8",
+            )
+            suffixed_flags.chmod(0o755)
+            misindented: dict[str, Path] = {}
+            for shape, flag_line in {
+                "column-0": "--skills-root <dir>",
+                "one-space": " --skills-root <dir>",
+                "tab": "\t--skills-root <dir>",
+            }.items():
+                path = tmp / f"misindented-{shape}"
+                path.write_text(
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    f"printf -- '{flag_line}\\n'\n"
+                    "printf '  --scan-metadata <file>  JSON scan status metadata.\\n'\n",
+                    encoding="utf-8",
+                )
+                path.chmod(0o755)
+                misindented[shape] = path
             failing = tmp / "failing"
             failing.write_text("#!/bin/sh\necho 'probe failed' >&2\nexit 1\n", encoding="utf-8")
             failing.chmod(0o755)
+            not_executable = tmp / "not-executable"
+            not_executable.write_text("#!/bin/sh\necho 'unused'\n", encoding="utf-8")
 
             self.assertEqual(harness._probe_scan_flags(supported), ("supported", ""))
             self.assertEqual(harness._probe_scan_flags(unsupported), ("unsupported", ""))
+            self.assertEqual(harness._probe_scan_flags(mentioned_only), ("unsupported", ""))
+            self.assertEqual(harness._probe_scan_flags(wrapped_synopsis), ("unsupported", ""))
+            self.assertEqual(harness._probe_scan_flags(suffixed_flags), ("unsupported", ""))
+            for shape, path in misindented.items():
+                with self.subTest(shape=shape):
+                    self.assertEqual(harness._probe_scan_flags(path), ("unsupported", ""))
             self.assertEqual(
                 harness._probe_scan_flags(failing),
                 ("probe-failed", "--help exited with status 1"),
             )
+            state, detail = harness._probe_scan_flags(not_executable)
+            self.assertEqual(state, "probe-failed")
+            self.assertIn("--help could not run", detail)
+            state, detail = harness._probe_scan_flags(tmp / "missing")
+            self.assertEqual(state, "probe-failed")
+            self.assertIn("could not inspect binary", detail)
             timed_out = tmp / "timed-out"
             shutil.copy2(supported, timed_out)
             with mock.patch.object(
@@ -3840,7 +3924,11 @@ class TestRealBinaryCompatibility(unittest.TestCase):
             scan_metadata.write_text(
                 '{"version":1,"phase":"done","statuses":[]}', encoding="utf-8"
             )
-            self.assertTrue(harness._binary_supports_scan_flags(default_bin))
+            self.assertTrue(
+                harness._binary_supports_scan_flags(default_bin),
+                "bytemark-review --help no longer lists --skills-root and --scan-metadata as option "
+                "lines. See the help-pin comment above SKILLS_ROOT_FLAG in bytemark/harness.py",
+            )
 
             base_route: dict[str, Any] = {
                 "skip": False,
