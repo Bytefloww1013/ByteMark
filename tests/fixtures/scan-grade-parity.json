@@ -197,6 +197,32 @@
       "expected_prompt_line": "- blast-radius/blast-scan: partial. Raw output exceeded 64 MiB cap. Kept 150 of 2,000 records. Read skills/blast-radius/scan-results/blast-scan.ndjson"
     },
     {
+      "id": "partial-exit-code-kept",
+      "skill": "architecture-review",
+      "scan": "erosion-scan",
+      "outcome": "failed",
+      "exit_code": 1,
+      "seconds": 2,
+      "reason": "",
+      "records": {"emitted": 3, "kept": 3, "shortened": 0, "over_budget": 0, "oversize": 0, "invalid": 0},
+      "expected_grade": "partial",
+      "expected_detail": "partial. Exit code 1. Kept 3 of 3 records.",
+      "expected_prompt_line": "- architecture-review/erosion-scan: partial. Exit code 1. Kept 3 of 3 records. Read skills/architecture-review/scan-results/erosion-scan.ndjson"
+    },
+    {
+      "id": "failed-overflow",
+      "skill": "blast-radius",
+      "scan": "blast-scan",
+      "outcome": "overflow",
+      "exit_code": 153,
+      "seconds": 6,
+      "reason": "",
+      "records": {"emitted": 0, "kept": 0, "shortened": 0, "over_budget": 0, "oversize": 0, "invalid": 0},
+      "expected_grade": "failed",
+      "expected_detail": "failed. Raw output exceeded 64 MiB cap.",
+      "expected_prompt_line": "- blast-radius/blast-scan: failed. Raw output exceeded 64 MiB cap. Read skills/blast-radius/scan-results/blast-scan.ndjson"
+    },
+    {
       "id": "failed-timeout",
       "skill": "architecture-review",
       "scan": "erosion-scan",
