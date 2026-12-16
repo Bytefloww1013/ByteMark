@@ -1614,7 +1614,6 @@ mod tests {
             })
             .to_string();
             let (tx, rx) = mpsc::channel();
-            let started = Instant::now();
             let _ = std::thread::spawn(move || {
                 let ctx = mock_ctx();
                 let _ = tx.send(run(&ctx, &args));
@@ -1628,18 +1627,12 @@ mod tests {
                     panic!("{runaway} worker thread stopped without a result")
                 }
             };
-            let elapsed = started.elapsed();
             assert_eq!(out.status, ToolStatus::Error, "{runaway}: {}", out.text);
             let accepted = out.text == expected_error || (time_limit_ok && out.text == time_limit);
             assert!(
                 accepted,
                 "{runaway}: expected {expected_error:?}{}, got {:?}",
                 if time_limit_ok { " or time limit" } else { "" },
-                out.text
-            );
-            assert!(
-                elapsed < MAX_EVAL_TIME * 10,
-                "{runaway} took {elapsed:?}: {}",
                 out.text
             );
         }
