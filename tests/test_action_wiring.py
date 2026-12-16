@@ -789,7 +789,7 @@ class TestActionWiring(unittest.TestCase):
             for sub in ("bytemark", "scripts", "workflows", "agents", "skills", "schemas", "opencode-plugins"):
                 shutil.copytree(REPO_ROOT / sub, action_copy / sub)
 
-            stub_bytes = stub_harness_bytes(SUPPORTED_HELP)
+            stub_bytes = stub_harness_bytes(help_text=SUPPORTED_HELP)
             stub_sha = hashlib.sha256(stub_bytes).hexdigest()
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
@@ -971,7 +971,7 @@ class TestActionWiring(unittest.TestCase):
                 launch_logs[case] = launch_log
                 help_text = "\n".join(help_lines)
                 stub_bytes = stub_harness_bytes(
-                    help_text,
+                    help_text=help_text,
                     help_exit_code=help_exit_code,
                     launch_log=launch_log,
                 )
@@ -1343,7 +1343,7 @@ class TestActionWiring(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = stub_harness_bytes(SUPPORTED_HELP, launch_log=launch_log)
+            stub_bytes = stub_harness_bytes(help_text=SUPPORTED_HELP, launch_log=launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {

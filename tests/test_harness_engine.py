@@ -30,7 +30,7 @@ from tests.harness_stubs import (
     FIXTURE_DIR,
     SUPPORTED_HELP,
     make_recording_release_server,
-    make_stub_harness_binary,
+    stub_harness_bytes,
     write_exec,
     write_stub_harness,
 )
@@ -767,7 +767,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = make_stub_harness_binary(launch_log, harmless_cargo_comment=True)
+            stub_bytes = stub_harness_bytes(launch_log=launch_log, harmless_cargo_comment=True)
             stub_sha = hashlib.sha256(stub_bytes).hexdigest()
 
             (action_copy / "bytemark" / "harness-pin.json").write_text(
@@ -876,7 +876,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                 runner_temp = tmp / "runner-temp"
                 runner_temp.mkdir()
 
-                stub_bytes = make_stub_harness_binary(launch_log)
+                stub_bytes = stub_harness_bytes(launch_log=launch_log)
                 good_sha = hashlib.sha256(stub_bytes).hexdigest()
 
                 if case == "sha256_mismatch":
@@ -1023,7 +1023,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = make_stub_harness_binary(launch_log)
+            stub_bytes = stub_harness_bytes(launch_log=launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -1107,7 +1107,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = make_stub_harness_binary(launch_log)
+            stub_bytes = stub_harness_bytes(launch_log=launch_log)
 
             # Plant an unrelated executable with the EXACT pinned basename under RUNNER_TEMP.
             decoy_dir = runner_temp / "decoy"
@@ -1988,8 +1988,8 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
             secret_token = "sk-ant-secret-value-12345678"
-            stub_bytes = make_stub_harness_binary(
-                launch_log,
+            stub_bytes = stub_harness_bytes(
+                launch_log=launch_log,
                 exit_code=1,
                 stdout_lines=[f"child stdout leaked {secret_token}"],
                 stderr_lines=[
@@ -2243,7 +2243,7 @@ class TestOperatorConfigFile(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = make_stub_harness_binary(launch_log)
+            stub_bytes = stub_harness_bytes(launch_log=launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -2420,7 +2420,7 @@ class TestOperatorConfigFile(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = make_stub_harness_binary(launch_log)
+            stub_bytes = stub_harness_bytes(launch_log=launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -2738,7 +2738,7 @@ class TestOperatorConfigFile(unittest.TestCase):
             _copy_action_tree(action_copy)
             launch_log = tmp / "launches.jsonl"
             stub_bin_path = tmp / "stub-bytemark-review"
-            stub_bin_path.write_bytes(make_stub_harness_binary(launch_log))
+            stub_bin_path.write_bytes(stub_harness_bytes(launch_log=launch_log))
             stub_bin_path.chmod(0o755)
 
             route_file = tmp / "route.json"
@@ -3300,7 +3300,7 @@ class TestScanForwarding(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = make_stub_harness_binary(launch_log)
+            stub_bytes = stub_harness_bytes(launch_log=launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -3387,8 +3387,8 @@ class TestScanForwarding(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.2.1"
-            stub_bytes = make_stub_harness_binary(
-                launch_log, supports_scan_flags=False, reject_unknown_args=True
+            stub_bytes = stub_harness_bytes(
+                launch_log=launch_log, supports_scan_flags=False, reject_unknown_args=True
             )
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
@@ -3458,8 +3458,8 @@ class TestScanForwarding(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.3.0"
-            stub_bytes = make_stub_harness_binary(
-                launch_log, help_exit_code=1, reject_unknown_args=True
+            stub_bytes = stub_harness_bytes(
+                launch_log=launch_log, help_exit_code=1, reject_unknown_args=True
             )
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
