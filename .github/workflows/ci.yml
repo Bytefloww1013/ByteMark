@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   verify:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -102,6 +103,7 @@ jobs:
   live-opencode:
     # Runs the hardening and shell sandbox tests against the real OpenCode binary at the action's default pin.
     # Two runner images, so a change in either one's user-namespace or AppArmor rules shows up here first.
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

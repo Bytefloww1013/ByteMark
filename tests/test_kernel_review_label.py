@@ -392,6 +392,11 @@ class KernelReviewLabelGateTests(unittest.TestCase):
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
 class KernelReviewWorkflowTests(unittest.TestCase):
+    def test_kernel_review_label_job_sets_a_timeout_limit(self) -> None:
+        wf = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        job = wf["jobs"]["kernel-review-label"]
+        self.assertEqual(job.get("timeout-minutes"), 10)
+
     def test_workflow_uses_pull_request_target_trusted_base_and_separation_from_ci(self) -> None:
         wf = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         triggers = wf.get(True, wf.get("on"))
