@@ -73,6 +73,11 @@ impl Config {
             &self.max_turns.source,
         );
         line(
+            "settings.budget.max-tool-output-bytes-per-pass",
+            self.max_tool_output_bytes_per_pass.value.to_string(),
+            &self.max_tool_output_bytes_per_pass.source,
+        );
+        line(
             "settings.shell.command-timeout",
             self.shell.command_timeout.value.to_string(),
             &self.shell.command_timeout.source,

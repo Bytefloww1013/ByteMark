@@ -1635,8 +1635,23 @@ fn accumulated_tool_output_budget_refuses_further_calls_and_emits_events() {
         .unwrap();
     let seen = seen_outcomes.lock().unwrap();
     assert_eq!(seen[1][0].status, ToolStatus::Ok);
-    assert_eq!(seen[1][0].output.len(), 200_000);
+    assert!(seen[1][0].output.starts_with(&"a".repeat(200_000)));
+    assert_eq!(
+        seen[1][0]
+            .output
+            .matches("[review tool-output budget:")
+            .count(),
+        1
+    );
+    assert!(
+        seen[1][0]
+            .output
+            .contains("this pass has used 200000 of 262144 bytes"),
+        "{}",
+        seen[1][0].output
+    );
     assert_eq!(seen[2][0].status, ToolStatus::Ok);
+    assert!(!seen[2][0].output.contains("[review tool-output budget:"));
     assert_eq!(seen[3][0].status, ToolStatus::Refused);
     assert!(
         seen[3][0].output.contains("tool output budget exceeded"),
@@ -1678,6 +1693,119 @@ fn tool_plugin_error_maps_to_tool_error_without_stopping_review() {
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].status, ToolStatus::Error);
     assert!(outcomes[0].output.contains("tool exploded"));
+}
+
+#[test]
+fn configured_tool_output_budget_warns_once_before_refusal_and_reaches_guard_counters() {
+    use plugin_api::{Guard, PlannedCall, RunCounters, Verdict};
+
+    struct CaptureBudgetGuard {
+        manifest: Manifest,
+        seen_limits: Arc<Mutex<Vec<Option<u64>>>>,
+    }
+    impl Plugin for CaptureBudgetGuard {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Guard for CaptureBudgetGuard {
+        fn gate(&self, _call: &PlannedCall, counters: &RunCounters) -> Verdict {
+            self.seen_limits
+                .lock()
+                .unwrap()
+                .push(counters.max_tool_output_bytes_per_pass);
+            Verdict::allow()
+        }
+    }
+
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let seen_limits = Arc::new(Mutex::new(Vec::new()));
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![ToolCall::new("c1", "echo", "{}")]),
+            Response::new("").with_tool_calls(vec![ToolCall::new("c2", "echo", "{}")]),
+            Response::new("").with_tool_calls(vec![ToolCall::new("c3", "echo", "{}")]),
+            Response::new("").with_tool_calls(vec![ToolCall::new("c4", "echo", "{}")]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::clone(&seen_outcomes),
+    };
+    let registry = vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(EchoTool {
+                manifest: Manifest::new("echo", API_VERSION, []),
+                payload: "a".repeat(200),
+                ask_max_bytes: None,
+                fail_with_plugin_error: false,
+                seen_bound: Arc::new(Mutex::new(None)),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Guard(Box::new(CaptureBudgetGuard {
+                manifest: Manifest::new("capture-guard", API_VERSION, []),
+                seen_limits: Arc::clone(&seen_limits),
+            })),
+        ),
+    ];
+    let host = Host::load(registry)
+        .unwrap()
+        .with_max_tool_output_bytes_per_pass(500)
+        .with_output_bounds(BTreeMap::from([("echo".into(), 200)]));
+    host.review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+
+    let seen = seen_outcomes.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        5,
+        "five requests: four tool turns and the final turn"
+    );
+    assert_eq!(seen[1][0].status, ToolStatus::Ok);
+    assert_eq!(seen[1][0].output, "a".repeat(200));
+    assert_eq!(seen[2][0].status, ToolStatus::Ok);
+    assert!(
+        seen[2][0]
+            .output
+            .contains("[review tool-output budget: this pass has used 400 of 500 bytes"),
+        "{}",
+        seen[2][0].output
+    );
+    assert_eq!(
+        seen[2][0]
+            .output
+            .matches("[review tool-output budget:")
+            .count(),
+        1
+    );
+    assert_eq!(seen[3][0].status, ToolStatus::Ok);
+    assert!(seen[3][0].output.starts_with(&"a".repeat(200)));
+    assert!(!seen[3][0].output.contains("[review tool-output budget:"));
+    let refused = &seen[4][0];
+    assert_eq!(refused.status, ToolStatus::Refused);
+    assert!(
+        refused.output.contains("tool output budget exceeded"),
+        "{}",
+        refused.output
+    );
+    let warnings: usize = seen
+        .iter()
+        .map(|turn| {
+            turn.iter()
+                .filter(|outcome| outcome.output.contains("[review tool-output budget:"))
+                .count()
+        })
+        .sum();
+    assert_eq!(warnings, 1, "the warning must appear once per pass");
+    let seen_limits = seen_limits.lock().unwrap();
+    assert!(!seen_limits.is_empty());
+    assert!(
+        seen_limits.iter().all(|limit| *limit == Some(500)),
+        "{seen_limits:?}"
+    );
 }
 
 #[test]

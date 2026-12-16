@@ -203,6 +203,10 @@ fn no_files_give_the_built_in_defaults() {
     assert_eq!(config.run_time.value, Duration::from_secs(1800));
     assert_eq!(config.max_turns.value, 30);
     assert!(config.max_turns.value >= 25);
+    assert_eq!(config.max_tool_output_bytes_per_pass.value, 262_144);
+    assert!(config.render().contains(
+        &"settings.budget.max-tool-output-bytes-per-pass: 262144  # built-in defaults".to_string()
+    ));
 }
 
 #[test]
@@ -343,6 +347,10 @@ fn a_repo_cannot_raise_a_limit() {
             "settings.budget.max-turns",
         ),
         (
+            "settings:\n  budget:\n    max-tool-output-bytes-per-pass: 262145\n",
+            "settings.budget.max-tool-output-bytes-per-pass",
+        ),
+        (
             "settings:\n  shell:\n    command-timeout: 121s\n",
             "settings.shell.command-timeout",
         ),
@@ -435,6 +443,127 @@ fn max_turns_defaults_to_30_and_is_tighten_only_with_a_positive_limit() {
         let e = bad.0.err();
         assert_names(&e, "settings.budget.max-turns", bad.1, bad.2);
         assert!(e.message.contains("greater than 0"), "{e}");
+    }
+}
+
+#[test]
+fn max_tool_output_bytes_per_pass_defaults_to_256_kib_and_is_tighten_only_with_a_positive_limit() {
+    let defaults = Layers::default().ok();
+    assert_eq!(defaults.max_tool_output_bytes_per_pass.value, 262_144);
+    let rendered = defaults.render().join("\n");
+    assert!(
+        rendered.contains(
+            "settings.budget.max-tool-output-bytes-per-pass: 262144  # built-in defaults"
+        ),
+        "{rendered}"
+    );
+
+    let raised = Layers {
+        operator: Some(
+            "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: 524288\n",
+        ),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(raised.max_tool_output_bytes_per_pass.value, 524_288);
+    assert_eq!(raised.max_tool_output_bytes_per_pass.source.layer(), FILE);
+    let rendered = raised.render().join("\n");
+    assert!(
+        rendered.contains("settings.budget.max-tool-output-bytes-per-pass: 524288"),
+        "{rendered}"
+    );
+
+    let lowered = Layers {
+        operator: Some(
+            "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: 524288\n",
+        ),
+        repo: Some(
+            "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: 131072\n",
+        ),
+        ..Default::default()
+    }
+    .ok();
+    assert_eq!(lowered.max_tool_output_bytes_per_pass.value, 131_072);
+    assert_eq!(lowered.max_tool_output_bytes_per_pass.source.layer(), REPO);
+    let rendered = lowered.render().join("\n");
+    assert!(
+        rendered.contains(
+            "settings.budget.max-tool-output-bytes-per-pass: 131072  # repo.yaml (repo layer)"
+        ),
+        "{rendered}"
+    );
+
+    for bad in [
+        (
+            Layers {
+                operator: Some(
+                    "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: 0\n",
+                ),
+                ..Default::default()
+            },
+            "operator.yaml",
+            FILE,
+        ),
+        (
+            Layers {
+                operator: Some(
+                    "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: 131072\n",
+                ),
+                repo: Some(
+                    "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: 0\n",
+                ),
+                ..Default::default()
+            },
+            "repo.yaml",
+            REPO,
+        ),
+    ] {
+        let e = bad.0.err();
+        assert_names(
+            &e,
+            "settings.budget.max-tool-output-bytes-per-pass",
+            bad.1,
+            bad.2,
+        );
+        assert!(e.message.contains("greater than 0"), "{e}");
+    }
+
+    for bad in [
+        (
+            Layers {
+                operator: Some(
+                    "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: -1\n",
+                ),
+                ..Default::default()
+            },
+            "operator.yaml",
+            FILE,
+        ),
+        (
+            Layers {
+                operator: Some(
+                    "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: 131072\n",
+                ),
+                repo: Some(
+                    "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: -1\n",
+                ),
+                ..Default::default()
+            },
+            "repo.yaml",
+            REPO,
+        ),
+    ] {
+        let e = bad.0.err();
+        assert_names(
+            &e,
+            "settings.budget.max-tool-output-bytes-per-pass",
+            bad.1,
+            bad.2,
+        );
+        assert!(
+            e.message.contains("invalid value") || e.message.contains("u64"),
+            "{e}"
+        );
     }
 }
 

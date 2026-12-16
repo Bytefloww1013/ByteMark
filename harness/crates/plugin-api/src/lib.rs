@@ -1324,6 +1324,9 @@ pub struct RunCounters {
     pub token_limit: Option<u64>,
     /// Configured maximum turns per model pass (`settings.budget.max-turns`).
     pub max_turns: Option<u32>,
+    /// Configured maximum tool-output bytes per model pass
+    /// (`settings.budget.max-tool-output-bytes-per-pass`).
+    pub max_tool_output_bytes_per_pass: Option<u64>,
     /// Total resends used across the run so far.
     pub resends: u32,
 }
@@ -1338,6 +1341,7 @@ impl RunCounters {
             output_tokens: None,
             token_limit: None,
             max_turns: None,
+            max_tool_output_bytes_per_pass: None,
             resends: 0,
         }
     }
@@ -1355,6 +1359,11 @@ impl RunCounters {
 
     pub fn with_max_turns(mut self, limit: Option<u32>) -> Self {
         self.max_turns = limit;
+        self
+    }
+
+    pub fn with_max_tool_output_bytes_per_pass(mut self, limit: Option<u64>) -> Self {
+        self.max_tool_output_bytes_per_pass = limit;
         self
     }
 

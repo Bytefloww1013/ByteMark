@@ -462,6 +462,122 @@ fn budget_guard_refuses_past_run_time_and_turn_limits_and_sets_refused_by() {
 }
 
 #[test]
+fn configured_tool_output_budget_warns_once_before_refusal() {
+    let dir = scratch();
+    let repo = dir.join("repo");
+    git_fixture::init(&repo);
+    let line = "x".repeat(200);
+    git_fixture::commit(
+        &repo,
+        &[("data/lines.txt", Some(&format!("{line}\n")))],
+        "tool output budget",
+    );
+    let out_dir = dir.join("out");
+    let operator = dir.join("operator.yaml");
+    let script_file = dir.join("script.json");
+    let events_file = dir.join("events.jsonl");
+    let requests_file = dir.join("requests.jsonl");
+    fs::write(
+        &operator,
+        "version: 1\nsettings:\n  budget:\n    max-tool-output-bytes-per-pass: 500\n",
+    )
+    .unwrap();
+    let tool_turns: Vec<Value> = (1..=4)
+        .map(|i| {
+            json!({
+                "tool_calls": [{
+                    "id": format!("c{i}"),
+                    "tool": "read",
+                    "arguments": r#"{"path":"data/lines.txt","offset":1,"limit":1}"#,
+                }]
+            })
+        })
+        .collect();
+    let mut turns = tool_turns;
+    turns.push(json!({"text": GOOD_ANSWER}));
+    fs::write(&script_file, json!({"turns": turns}).to_string()).unwrap();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake"])
+        .arg("--operator-config")
+        .arg(&operator)
+        .arg("--fake-script")
+        .arg(&script_file)
+        .arg("--fake-events")
+        .arg(&events_file)
+        .arg("--fake-requests")
+        .arg(&requests_file)
+        .arg("--repo")
+        .arg(&repo)
+        .args(["--base", "HEAD", "--head", "HEAD"])
+        .output()
+        .unwrap();
+    let run = Run {
+        out_dir,
+        events_file,
+        output,
+    };
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    let events = run.events();
+    let refused = events
+        .iter()
+        .find(|event| event["event"] == "tool_result" && event["status"] == "refused")
+        .expect("expected a refused tool_result event");
+    assert_eq!(refused["refused_by"], "budget");
+    assert!(
+        refused["result"]
+            .as_str()
+            .unwrap()
+            .contains("tool output budget exceeded: this pass has collected 609 of 500 bytes"),
+        "{refused}"
+    );
+    let requests: Vec<Value> = fs::read_to_string(&requests_file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 5, "{requests:?}");
+    let warnings: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter_map(|(index, request)| {
+            let results = request["tool_results"].as_array()?;
+            results
+                .iter()
+                .any(|result| {
+                    result["output"]
+                        .as_str()
+                        .is_some_and(|output| output.contains("[review tool-output budget:"))
+                })
+                .then_some(index)
+        })
+        .collect();
+    assert_eq!(
+        warnings,
+        vec![2],
+        "one warning, on the turn after the second result"
+    );
+    let warning = requests[2]["tool_results"][0]["output"].as_str().unwrap();
+    assert!(
+        warning.contains("this pass has used 406 of 500 bytes"),
+        "{warning}"
+    );
+    let refusal_index = requests
+        .iter()
+        .position(|request| {
+            request["tool_results"]
+                .as_array()
+                .is_some_and(|results| results.iter().any(|result| result["status"] == "refused"))
+        })
+        .expect("expected a request carrying the refused result");
+    assert!(
+        warnings[0] < refusal_index,
+        "the warning must appear before the first refusal"
+    );
+}
+
+#[test]
 fn unknown_chain_model_and_repo_catalog_load_fail_at_load_with_exit_2() {
     // Unknown model fails at load naming key path, file, and layer.
     let bad_chain = r#"version: 1
