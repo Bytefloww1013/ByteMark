@@ -343,6 +343,27 @@ class TestSkillsScriptsPortedScenarios(unittest.TestCase):
             self.assertGreaterEqual(churn[0]["commits"], 6)
 
 
+class TestScanGradeParity(unittest.TestCase):
+    """Shared Python/Rust grade, detail and per-status prompt-line parity fixture (#142)."""
+
+    def test_grade_detail_and_prompt_line_match_shared_fixture(self) -> None:
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "scan-grade-parity.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        skills_dir = fixture["skills_dir"]
+        self.assertFalse(Path(skills_dir).is_absolute())
+        for case in fixture["cases"]:
+            status = {
+                key: case[key]
+                for key in ("skill", "scan", "outcome", "exit_code", "seconds", "reason", "records")
+                if key in case
+            }
+            with self.subTest(case=case["id"]):
+                self.assertEqual(scans.derive_grade(status), case["expected_grade"])
+                self.assertEqual(scans.format_status_detail(status), case["expected_detail"])
+                prompt = scans.render_scan_prompt([status], skills_dir, "done")
+                self.assertIn(case["expected_prompt_line"], prompt.splitlines())
+
+
 class TestFitnessFunctionsFF4FF5FF6(unittest.TestCase):
     """FF-4 scan runner & status isolation, FF-5 self-contained records, FF-6 no stale scan instructions."""
 
@@ -647,9 +668,6 @@ class TestFitnessFunctionsFF4FF5FF6(unittest.TestCase):
                 scan_phase="done",
             )
             self.assertIn("## Scan results (ByteMark ran these before you started)", prompt)
-            self.assertIn("docs-drift-review/docs-manifest: complete.", prompt)
-            self.assertIn("Kept 481 of 3,052 records. 2,571 did not fit one page. Shortened values: 1.", prompt)
-            self.assertIn("architecture-review/erosion-scan: failed. Exit code 128.", prompt)
             self.assertIn("The scans are not in your skill directories. Do not look for scan scripts.", prompt)
             self.assertNotIn("bundled Bash scripts", prompt)
 

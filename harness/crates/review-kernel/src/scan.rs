@@ -836,8 +836,17 @@ impl ScanFiles for ScanStore {
 mod tests {
     use super::*;
 
+    use serde_json::json;
+
     fn metadata(json: &str) -> ScanMetadata {
         parse_metadata(json.as_bytes()).expect("metadata parses")
+    }
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .expect("resolve ByteMark repository root")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -924,6 +933,73 @@ mod tests {
             ),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn grade_detail_and_prompt_line_match_shared_fixture() {
+        let fixture_path = repo_root().join("tests/fixtures/scan-grade-parity.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&fixture_path).expect("read scan grade parity fixture"),
+        )
+        .expect("parse scan grade parity fixture");
+        let skills_dir = fixture["skills_dir"]
+            .as_str()
+            .expect("fixture skills_dir is a string");
+        assert!(!Path::new(skills_dir).is_absolute());
+        let cases = fixture["cases"]
+            .as_array()
+            .expect("fixture cases are an array");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let id = case["id"].as_str().expect("case id");
+            let outcome = case
+                .get("outcome")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let records = &case["records"];
+            let metadata_json = json!({
+                "version": METADATA_VERSION,
+                "phase": "done",
+                "statuses": [{
+                    "skill": case["skill"].as_str().expect("skill"),
+                    "scan": case["scan"].as_str().expect("scan"),
+                    "outcome": outcome,
+                    "exit_code": case["exit_code"].as_i64().expect("exit_code"),
+                    "seconds": case["seconds"].as_i64().expect("seconds"),
+                    "reason": case["reason"].as_str().expect("reason"),
+                    "records": {
+                        "emitted": records["emitted"].as_u64().expect("emitted"),
+                        "kept": records["kept"].as_u64().expect("kept"),
+                        "shortened": records["shortened"].as_u64().expect("shortened"),
+                        "over_budget": records["over_budget"].as_u64().expect("over_budget"),
+                        "oversize": records["oversize"].as_u64().expect("oversize"),
+                        "invalid": records["invalid"].as_u64().expect("invalid"),
+                    },
+                }],
+            });
+            let metadata = parse_metadata(metadata_json.to_string().as_bytes())
+                .unwrap_or_else(|err| panic!("case {id}: metadata rejected: {err}"));
+            let status = &metadata.statuses[0];
+            assert_eq!(
+                derive_grade(status),
+                case["expected_grade"].as_str().expect("expected grade"),
+                "case {id}"
+            );
+            assert_eq!(
+                format_status_detail(status),
+                case["expected_detail"].as_str().expect("expected detail"),
+                "case {id}"
+            );
+            let context = ScanContext::new(metadata, PathBuf::from(skills_dir));
+            let prompt = render_prompt(&context);
+            let expected_line = case["expected_prompt_line"]
+                .as_str()
+                .expect("expected prompt line");
+            assert!(
+                prompt.lines().any(|line| line == expected_line),
+                "case {id}: expected status line {expected_line:?} in prompt:\n{prompt}"
+            );
+        }
     }
 
     #[test]
