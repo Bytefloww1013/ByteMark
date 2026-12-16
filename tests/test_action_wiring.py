@@ -9,16 +9,13 @@ Parses action.yml with PyYAML, simulates GitHub Actions composite step execution
 from __future__ import annotations
 
 import hashlib
-import http.server
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -26,6 +23,12 @@ from typing import Any
 import yaml
 
 from bytemark import harness
+from tests.harness_stubs import (
+    SUPPORTED_HELP,
+    make_recording_release_server,
+    stub_harness_bytes,
+    write_exec,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACTION_YML = REPO_ROOT / "action.yml"
@@ -254,11 +257,6 @@ def interpolate(value: Any, ctx: dict[str, Any]) -> str:
     return EXPR_BLOCK_RE.sub(_repl, text)
 
 
-def _write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -337,7 +335,7 @@ def _make_stub_bin(
             'md = "## Summary\\nLooks good.\\n\\n```opencode-review-result\\n" + json.dumps(res) + "\\n```\\n"\n'
             'print(json.dumps({"type": "text", "part": {"messageID": "m1", "type": "text", "text": md}}))\n'
         )
-    _write_exec(fake_opencode, oc_body)
+    write_exec(fake_opencode, oc_body)
 
     # Fake npm creates <prefix>/node_modules/.bin/opencode by copying fake_opencode
     npm_body = (
@@ -352,7 +350,7 @@ def _make_stub_bin(
         "    raise SystemExit(0)\n"
         "raise SystemExit(1)\n"
     )
-    _write_exec(bin_dir / "npm", npm_body)
+    write_exec(bin_dir / "npm", npm_body)
 
     gh_body = (
         f"#!{sys.executable}\n"
@@ -382,8 +380,8 @@ def _make_stub_bin(
         'sys.stderr.write(f"Unexpected gh args: {args}\\n")\n'
         "raise SystemExit(1)\n"
     )
-    _write_exec(bin_dir / "gh", gh_body)
-    _write_exec(
+    write_exec(bin_dir / "gh", gh_body)
+    write_exec(
         bin_dir / "rg",
         f"#!{sys.executable}\nimport sys\nprint('ripgrep 15.0.0-stub')\n",
     )
@@ -791,38 +789,8 @@ class TestActionWiring(unittest.TestCase):
             for sub in ("bytemark", "scripts", "workflows", "agents", "skills", "schemas", "opencode-plugins"):
                 shutil.copytree(REPO_ROOT / sub, action_copy / sub)
 
-            stub_harness_bytes = (
-                f"#!{sys.executable}\n"
-                "import json, pathlib, sys\n"
-                "args = sys.argv[1:]\n"
-                "if '--help' in args or '-h' in args:\n"
-                "    print('Usage: bytemark-review --out-dir <dir>')\n"
-                "    print('\\nOptions:')\n"
-                "    print('  --out-dir <dir>  Where to write the result and the review body.')\n"
-                "    print('  --skills-root <dir>  Trusted read-only skills root directory.')\n"
-                "    print('  --scan-metadata <file>  JSON scan status metadata.')\n"
-                "    raise SystemExit(0)\n"
-                "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
-                "out_dir.mkdir(parents=True, exist_ok=True)\n"
-                "summary = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
-                "summary.write_text('| Attempt | Model |\\n| --- | --- |\\n| 1 | stub |\\n', encoding='utf-8')\n"
-                "result = {\n"
-                "    'schema_version': 1,\n"
-                "    'shell': {'state': 'on'},\n"
-                "    'merge_risk': 2,\n"
-                "    'max_severity': 'low',\n"
-                "    'verdict': 'MERGE_WITH_NOTES',\n"
-                "    'blast_radius': {'reach': 'local', 'safety_fact': 'Verified.', 'proof_step': 4, 'proven': True},\n"
-                "    'risk_breakdown': {'blast_radius': 1, 'finding_severity': 1, 'reversibility': 1, 'verification': 1, 'scope_alignment': 1},\n"
-                "    'findings': [{'id': 'F1', 'severity': 'low', 'confidence': 'high', 'file': 'src/app.ts', 'line': 1, 'title': 'Note', 'summary': 'Check return value.'}],\n"
-                "    'resolved_findings': [],\n"
-                "    'cleared': ['App'],\n"
-                "    'not_checked': [],\n"
-                "}\n"
-                "(out_dir / 'result.json').write_text(json.dumps(result), encoding='utf-8')\n"
-                "(out_dir / 'review-body.md').write_text('## Summary\\nHarness review.\\n', encoding='utf-8')\n"
-            ).encode("utf-8")
-            stub_sha = hashlib.sha256(stub_harness_bytes).hexdigest()
+            stub_bytes = stub_harness_bytes(SUPPORTED_HELP)
+            stub_sha = hashlib.sha256(stub_bytes).hexdigest()
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
@@ -837,22 +805,7 @@ class TestActionWiring(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            class _Handler(http.server.BaseHTTPRequestHandler):
-                def do_GET(self) -> None:  # noqa: N802
-                    if self.path == f"/{tag}/{asset_name}":
-                        self.send_response(200)
-                        self.end_headers()
-                        self.wfile.write(stub_harness_bytes)
-                    else:
-                        self.send_response(404)
-                        self.end_headers()
-
-                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                    pass
-
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 event = {
                     "action": "opened",
@@ -1017,39 +970,12 @@ class TestActionWiring(unittest.TestCase):
                 launch_log = tmp / f"launches-{case}.jsonl"
                 launch_logs[case] = launch_log
                 help_text = "\n".join(help_lines)
-                stub_harness_bytes = (
-                    f"#!{sys.executable}\n"
-                    "import json, pathlib, sys\n"
-                    "args = sys.argv[1:]\n"
-                    "if '--help' in args or '-h' in args:\n"
-                    f"    if {help_exit_code} != 0:\n"
-                    "        sys.stderr.write('probe failed\\n')\n"
-                    f"        raise SystemExit({help_exit_code})\n"
-                    f"    print({help_text!r})\n"
-                    "    raise SystemExit(0)\n"
-                    f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
-                    "    fh.write(json.dumps(sys.argv) + '\\n')\n"
-                    "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
-                    "out_dir.mkdir(parents=True, exist_ok=True)\n"
-                    "summary = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
-                    "summary.write_text('| Attempt | Model |\\n| --- | --- |\\n| 1 | stub |\\n', encoding='utf-8')\n"
-                    "result = {\n"
-                    "    'schema_version': 1,\n"
-                    "    'shell': {'state': 'on'},\n"
-                    "    'merge_risk': 2,\n"
-                    "    'max_severity': 'low',\n"
-                    "    'verdict': 'MERGE_WITH_NOTES',\n"
-                    "    'blast_radius': {'reach': 'local', 'safety_fact': 'Verified.', 'proof_step': 4, 'proven': True},\n"
-                    "    'risk_breakdown': {'blast_radius': 1, 'finding_severity': 1, 'reversibility': 1, 'verification': 1, 'scope_alignment': 1},\n"
-                    "    'findings': [{'id': 'F1', 'severity': 'low', 'confidence': 'high', 'file': 'src/app.ts', 'line': 1, 'title': 'Note', 'summary': 'Check return value.'}],\n"
-                    "    'resolved_findings': [],\n"
-                    "    'cleared': ['App'],\n"
-                    "    'not_checked': [],\n"
-                    "}\n"
-                    "(out_dir / 'result.json').write_text(json.dumps(result), encoding='utf-8')\n"
-                    "(out_dir / 'review-body.md').write_text('## Summary\\nHarness review.\\n', encoding='utf-8')\n"
-                ).encode("utf-8")
-                responses[f"/{tag}/{asset_name}"] = stub_harness_bytes
+                stub_bytes = stub_harness_bytes(
+                    help_text,
+                    help_exit_code=help_exit_code,
+                    launch_log=launch_log,
+                )
+                responses[f"/{tag}/{asset_name}"] = stub_bytes
                 (tmp / f"pin-{case}.json").write_text(
                     json.dumps(
                         {
@@ -1058,7 +984,7 @@ class TestActionWiring(unittest.TestCase):
                             "targets": {
                                 target_key: {
                                     "asset": asset_name,
-                                    "sha256": hashlib.sha256(stub_harness_bytes).hexdigest(),
+                                    "sha256": hashlib.sha256(stub_bytes).hexdigest(),
                                 }
                             },
                         }
@@ -1066,22 +992,7 @@ class TestActionWiring(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-            class _Handler(http.server.BaseHTTPRequestHandler):
-                def do_GET(self) -> None:  # noqa: N802
-                    payload = responses.get(self.path)
-                    if payload is None:
-                        self.send_response(404)
-                        self.end_headers()
-                        return
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(payload)
-
-                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                    pass
-
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            server, _ = make_recording_release_server(responses)
             try:
                 event = {
                     "action": "opened",
@@ -1193,7 +1104,7 @@ class TestActionWiring(unittest.TestCase):
             tmp = Path(td)
             visible_bin = tmp / "visible-bin"
             visible_bin.mkdir()
-            _write_exec(
+            write_exec(
                 visible_bin / "rg",
                 f"#!{sys.executable}\nprint('ripgrep 15.0.0-stub')\n",
             )
@@ -1216,7 +1127,7 @@ class TestActionWiring(unittest.TestCase):
 
             outside_bin = tmp / "outside-bin"
             outside_bin.mkdir()
-            _write_exec(
+            write_exec(
                 outside_bin / "rg",
                 f"#!{sys.executable}\nprint('ripgrep 15.0.0-stub')\n",
             )
@@ -1432,58 +1343,21 @@ class TestActionWiring(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_harness_bytes = (
-                f"#!{sys.executable}\n"
-                "import json, pathlib, sys\n"
-                "args = sys.argv[1:]\n"
-                "if '--help' in args or '-h' in args:\n"
-                "    print('Usage: bytemark-review --out-dir <dir>')\n"
-                "    print('\\nOptions:')\n"
-                "    print('  --out-dir <dir>  Where to write the result and the review body.')\n"
-                "    print('  --skills-root <dir>  Trusted read-only skills root directory.')\n"
-                "    print('  --scan-metadata <file>  JSON scan status metadata.')\n"
-                "    raise SystemExit(0)\n"
-                f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
-                "    fh.write(json.dumps(sys.argv) + '\\n')\n"
-                "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
-                "out_dir.mkdir(parents=True, exist_ok=True)\n"
-                'res = {"schema_version": 1, "shell": {"state": "on"}, "merge_risk": 2, "max_severity": "low", '
-                '"verdict": "MERGE_WITH_NOTES", '
-                '"blast_radius": {"reach": "local", "safety_fact": "Checked.", "proof_step": 4, "proven": True}, '
-                '"risk_breakdown": {"blast_radius": 1, "finding_severity": 1, "reversibility": 1, "verification": 1, "scope_alignment": 1}, '
-                '"findings": [{"id": "F1", "severity": "low", "confidence": "high", "file": "src/app.ts", "line": 1, "title": "Note", "summary": "Ok."}], '
-                '"resolved_findings": [], "cleared": ["App"], "not_checked": []}\n'
-                "(out_dir / 'result.json').write_text(json.dumps(res), encoding='utf-8')\n"
-                "(out_dir / 'review-body.md').write_text('## Summary\\nHarness ok.\\n', encoding='utf-8')\n"
-            ).encode("utf-8")
+            stub_bytes = stub_harness_bytes(SUPPORTED_HELP, launch_log=launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
                         "version": "0.1.0",
                         "tag": tag,
                         "targets": {
-                            target_key: {"asset": asset_name, "sha256": hashlib.sha256(stub_harness_bytes).hexdigest()}
+                            target_key: {"asset": asset_name, "sha256": hashlib.sha256(stub_bytes).hexdigest()}
                         },
                     }
                 ),
                 encoding="utf-8",
             )
 
-            class _Handler(http.server.BaseHTTPRequestHandler):
-                def do_GET(self) -> None:  # noqa: N802
-                    if self.path == f"/{tag}/{asset_name}":
-                        self.send_response(200)
-                        self.end_headers()
-                        self.wfile.write(stub_harness_bytes)
-                    else:
-                        self.send_response(404)
-                        self.end_headers()
-
-                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                    pass
-
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 stub_bin_h = tmp / "bin-h"
                 _make_stub_bin(stub_bin_h, tmp / "state-h", opencode_fail=False)
