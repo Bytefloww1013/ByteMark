@@ -871,6 +871,21 @@ mod tests {
             .expect("resolve ByteMark repository root")
     }
 
+    fn fixture_field<'a, T>(
+        fixture_path: &Path,
+        case_id: &str,
+        container: &'a serde_json::Value,
+        field: &str,
+        parse: impl FnOnce(&'a serde_json::Value) -> Option<T>,
+    ) -> T {
+        container.get(field).and_then(parse).unwrap_or_else(|| {
+            panic!(
+                "fixture {}: case {case_id}: field `{field}` is missing or has the wrong type",
+                fixture_path.display()
+            )
+        })
+    }
+
     #[test]
     fn grade_detail_and_prompt_line_match_shared_fixture() {
         let fixture_path = repo_root().join("tests/fixtures/scan-grade-parity.json");
@@ -886,32 +901,38 @@ mod tests {
             .as_array()
             .expect("fixture cases are an array");
         assert!(!cases.is_empty());
-        for case in cases {
-            let id = case["id"].as_str().expect("case id");
+        for (index, case) in cases.iter().enumerate() {
+            let id = fixture_field(
+                &fixture_path,
+                &format!("at index {index}"),
+                case,
+                "id",
+                serde_json::Value::as_str,
+            );
             // Python also grades a missing key. Rust rejects it at parse time,
             // so this case feeds an empty string.
             let outcome = case
                 .get("outcome")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            let records = &case["records"];
+            let records = fixture_field(&fixture_path, id, case, "records", Some);
             let metadata_json = json!({
                 "version": METADATA_VERSION,
                 "phase": "done",
                 "statuses": [{
-                    "skill": case["skill"].as_str().expect("skill"),
-                    "scan": case["scan"].as_str().expect("scan"),
+                    "skill": fixture_field(&fixture_path, id, case, "skill", serde_json::Value::as_str),
+                    "scan": fixture_field(&fixture_path, id, case, "scan", serde_json::Value::as_str),
                     "outcome": outcome,
-                    "exit_code": case["exit_code"].as_i64().expect("exit_code"),
-                    "seconds": case["seconds"].as_i64().expect("seconds"),
-                    "reason": case["reason"].as_str().expect("reason"),
+                    "exit_code": fixture_field(&fixture_path, id, case, "exit_code", serde_json::Value::as_i64),
+                    "seconds": fixture_field(&fixture_path, id, case, "seconds", serde_json::Value::as_i64),
+                    "reason": fixture_field(&fixture_path, id, case, "reason", serde_json::Value::as_str),
                     "records": {
-                        "emitted": records["emitted"].as_u64().expect("emitted"),
-                        "kept": records["kept"].as_u64().expect("kept"),
-                        "shortened": records["shortened"].as_u64().expect("shortened"),
-                        "over_budget": records["over_budget"].as_u64().expect("over_budget"),
-                        "oversize": records["oversize"].as_u64().expect("oversize"),
-                        "invalid": records["invalid"].as_u64().expect("invalid"),
+                        "emitted": fixture_field(&fixture_path, id, records, "emitted", serde_json::Value::as_u64),
+                        "kept": fixture_field(&fixture_path, id, records, "kept", serde_json::Value::as_u64),
+                        "shortened": fixture_field(&fixture_path, id, records, "shortened", serde_json::Value::as_u64),
+                        "over_budget": fixture_field(&fixture_path, id, records, "over_budget", serde_json::Value::as_u64),
+                        "oversize": fixture_field(&fixture_path, id, records, "oversize", serde_json::Value::as_u64),
+                        "invalid": fixture_field(&fixture_path, id, records, "invalid", serde_json::Value::as_u64),
                     },
                 }],
             });
@@ -920,19 +941,35 @@ mod tests {
             let status = &metadata.statuses[0];
             assert_eq!(
                 derive_grade(status),
-                case["expected_grade"].as_str().expect("expected grade"),
+                fixture_field(
+                    &fixture_path,
+                    id,
+                    case,
+                    "expected_grade",
+                    serde_json::Value::as_str
+                ),
                 "case {id}"
             );
             assert_eq!(
                 format_status_detail(status),
-                case["expected_detail"].as_str().expect("expected detail"),
+                fixture_field(
+                    &fixture_path,
+                    id,
+                    case,
+                    "expected_detail",
+                    serde_json::Value::as_str
+                ),
                 "case {id}"
             );
             let context = ScanContext::new(metadata, PathBuf::from(skills_dir));
             let prompt = render_prompt(&context);
-            let expected_line = case["expected_prompt_line"]
-                .as_str()
-                .expect("expected prompt line");
+            let expected_line = fixture_field(
+                &fixture_path,
+                id,
+                case,
+                "expected_prompt_line",
+                serde_json::Value::as_str,
+            );
             assert!(
                 prompt.lines().any(|line| line == expected_line),
                 "case {id}: expected status line {expected_line:?} in prompt:\n{prompt}"
