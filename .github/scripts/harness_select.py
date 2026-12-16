@@ -24,6 +24,8 @@ SHARED_FILES = (
     b".github/scripts/harness_select.py",
     b"tests/test_harness_crate_graph.py",
     b"tests/test_harness_engine.py",
+    # TestRealBinaryCompatibility reads FIXTURE_DIR from this module (#161).
+    b"tests/harness_stubs.py",
     b"action.yml",
     b"bytemark/post_review.py",
     b"bytemark/run_opencode.py",

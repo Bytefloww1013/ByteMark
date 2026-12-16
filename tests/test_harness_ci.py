@@ -167,6 +167,7 @@ class SelectorTests(unittest.TestCase):
                 ".github/scripts/harness_select.py",
                 "tests/test_harness_crate_graph.py",
                 "tests/test_harness_engine.py",
+                "tests/harness_stubs.py",
                 "action.yml",
                 "harness/Cargo.toml",
                 "agents/new.md",
