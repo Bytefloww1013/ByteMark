@@ -1150,7 +1150,7 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
             summary = json.loads(lines[-1])
             self.assertEqual(summary["summary"], {"total": 251, "kept": 250, "dropped": 1})
 
-    def test_d12_and_ff5_301_docs_x_300_changed_files_under_2s_and_ranking(self) -> None:
+    def test_d12_and_ff5_301_docs_x_300_changed_files_cpu_budget_and_ranking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             repo = tmp / "repo"
