@@ -1566,7 +1566,8 @@ mod tests {
         let ctx = mock_ctx();
         let time_limit = BudgetError::Time.message();
         // Under CPU load, the two slower filters can hit the wall-clock time limit before the step
-        // limit. `indices` reaches the step limit fast enough to assert it strictly.
+        // limit. `indices` reaches the step limit fast enough to assert it strictly, and the 1 MB
+        // string case reaches only the time limit, so each limit has a strict case.
         let cases = [
             (
                 "[range(10000000)] | length",
@@ -1582,6 +1583,12 @@ mod tests {
             (
                 "\"a\" * 1000000 | indices(\"b\")",
                 BudgetError::Steps.message(),
+                false,
+            ),
+            (
+                // Each step reads a 1 MB string, so only the wall-clock time limit stops this filter.
+                "(\"a\" * 1000000) as $s | reduce range(10000000) as $i (0; . + ($s | length))",
+                time_limit.clone(),
                 false,
             ),
             (
