@@ -188,7 +188,11 @@ jobs:
         if: steps.selector.outputs.run == 'true'
         run: cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locked
 
-      # The named runs below repeat tests that the step above already ran, so each check has a
+      - name: Test bytemark-review with no default features
+        if: steps.selector.outputs.run == 'true'
+        run: cargo test --manifest-path harness/Cargo.toml -p bytemark-review --no-default-features --locked
+
+      # The named runs below repeat tests that "Test the harness on the fake provider" already ran, so each check has a
       # step of its own. Each fails if its test is renamed away and nothing runs.
       - name: Load every bundled review profile, reviewer and skill (FF-0002-6)
         if: steps.selector.outputs.run == 'true'

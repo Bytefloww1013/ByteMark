@@ -379,6 +379,17 @@ class WorkflowValueTests(unittest.TestCase):
             runs,
         )
 
+    def test_harness_job_runs_bytemark_review_tests_with_no_default_features(self) -> None:
+        steps = self.workflow["jobs"]["harness"]["steps"]
+        index = [step.get("name") for step in steps].index("Test the harness on the fake provider")
+        step = steps[index + 1]
+        self.assertEqual(step.get("name"), "Test bytemark-review with no default features")
+        self.assertEqual(
+            step.get("run"),
+            "cargo test --manifest-path harness/Cargo.toml -p bytemark-review --no-default-features --locked",
+        )
+        self.assertEqual(step.get("if"), RUN_IF)
+
     def test_harness_job_ensures_rg_with_the_shared_command(self) -> None:
         job = self.workflow["jobs"]["harness"]
         ensure_steps = [step for step in job["steps"] if "ensure-rg" in str(step.get("run", ""))]
