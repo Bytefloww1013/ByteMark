@@ -8,7 +8,6 @@ import os
 import re
 import resource
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +25,7 @@ from tests import (
     load_scan_grade_fixture,
     prepare_home_via_main,
 )
+from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1063,8 +1063,8 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
 
             shim_dir = tmp / "shims"
             shim_dir.mkdir()
-            git_shim = shim_dir / "git"
-            git_shim.write_text(
+            write_exec(
+                shim_dir / "git",
                 f"#!{sys.executable}\n"
                 "import os, sys, time\n"
                 'if "grep" in sys.argv[1:]:\n'
@@ -1074,9 +1074,7 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
                 "    time.sleep(5)\n"
                 "    raise SystemExit(0)\n"
                 f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
-                encoding="utf-8",
             )
-            git_shim.chmod(git_shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
             scans_dir = tmp / "scans"
             st = scans.run_scan(
