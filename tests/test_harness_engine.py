@@ -3696,6 +3696,64 @@ class TestScanForwarding(unittest.TestCase):
                 )
                 path.chmod(0o755)
                 misindented[shape] = path
+            scan_metadata_only: dict[str, Path] = {}
+            for shape, body in {
+                "absent": (
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                ),
+                "mentioned-only": (
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir> [--scan-metadata <file>]\\n'\n"
+                    "printf '\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                    "printf '\\nRequires `--scan-metadata`.\\n'\n"
+                    "printf 'Example: bytemark-review --skills-root ./skills --scan-metadata meta.json\\n'\n"
+                ),
+                "wrapped-synopsis": (
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir>\\n'\n"
+                    "printf '                      --skills-root <dir>\\n'\n"
+                    "printf '                      --scan-metadata <file>\\n'\n"
+                    "printf '\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                ),
+                "suffixed": (
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                    "printf '  --scan-metadata-file <file>  Scan metadata file.\\n'\n"
+                ),
+                "misindented-column-0": (
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                    "printf -- '--scan-metadata <file>\\n'\n"
+                ),
+                "misindented-one-space": (
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                    "printf -- ' --scan-metadata <file>\\n'\n"
+                ),
+                "misindented-tab": (
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                    "printf -- '\\t--scan-metadata <file>\\n'\n"
+                ),
+            }.items():
+                path = tmp / f"scan-metadata-only-{shape}"
+                _write_exec(path, body)
+                scan_metadata_only[shape] = path
             failing = tmp / "failing"
             failing.write_text("#!/bin/sh\necho 'probe failed' >&2\nexit 1\n", encoding="utf-8")
             failing.chmod(0o755)
@@ -3708,6 +3766,9 @@ class TestScanForwarding(unittest.TestCase):
             self.assertEqual(harness._probe_scan_flags(wrapped_synopsis), ("unsupported", ""))
             self.assertEqual(harness._probe_scan_flags(suffixed_flags), ("unsupported", ""))
             for shape, path in misindented.items():
+                with self.subTest(shape=shape):
+                    self.assertEqual(harness._probe_scan_flags(path), ("unsupported", ""))
+            for shape, path in scan_metadata_only.items():
                 with self.subTest(shape=shape):
                     self.assertEqual(harness._probe_scan_flags(path), ("unsupported", ""))
             self.assertEqual(
