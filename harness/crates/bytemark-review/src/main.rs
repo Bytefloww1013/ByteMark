@@ -130,7 +130,7 @@ fn usage() -> String {
          \x20                       Trusted read-only skills root directory outside the reviewed\n\
          \x20                       checkout. Requires `--scan-metadata`.\n\
          \x20 --scan-metadata <file>\n\
-         \x20                       JSON scan status metadata staged by the ByteMark Action.\n\
+         \x20                       JSON scan metadata (scan grades and phase) staged by the ByteMark Action.\n\
          \x20 --pr <number>         Pull request number for read-only GitHub PR tools and context.\n\
          \x20 --github-repo <owner/name>\n\
          \x20                       GitHub repository for `--pr`.\n\

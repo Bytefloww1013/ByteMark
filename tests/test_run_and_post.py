@@ -1285,7 +1285,7 @@ print(
                     self.assertIn("| **Verdict** |", rendered)
                     self.assertIn("| **Blast Radius** |", rendered)
                     self.assertIn("| **Scans** | 1 failed |", rendered)
-                    self.assertIn("**Scan status**", rendered)
+                    self.assertIn("**Scan grades**", rendered)
                     self.assertIn("`blast-radius/blast-scan`: failed. Exit code 2. `base ref missing`", rendered)
                     self.assertIn("Short model body stays intact.", rendered)
                     self.assertNotIn("truncated to fit GitHub's 65,536-character limit", rendered)
@@ -1348,7 +1348,7 @@ print(
             self.assertIn("**Risk guardrails applied:**", rendered_direct)
             self.assertIn("10 more guardrail notes omitted", rendered_direct)
             self.assertIn("... [truncated]", rendered_direct)
-            self.assertIn("**Scan status**", rendered_direct)
+            self.assertIn("**Scan grades**", rendered_direct)
             parsed_direct = route.extract_prior_state([rendered_direct])
             self.assertIsNotNone(parsed_direct)
             assert parsed_direct is not None
@@ -1473,7 +1473,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertIn("| **Scans** | 1 failed |", posted_body)
             self.assertIn("**Safety fact:** Safety fact detail ", posted_body)
             self.assertIn("one-way-door change has an unproven Blast Radius safety fact", posted_body)
-            self.assertIn("**Scan status**", posted_body)
+            self.assertIn("**Scan grades**", posted_body)
             self.assertIn("`blast-radius/blast-scan`: failed. Exit code 2. `base ref missing`", posted_body)
             self.assertIn("... [truncated]", posted_body)
             self.assertIn(post_review.TRUNCATION_NOTICE.strip(), posted_body)
@@ -1502,7 +1502,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
         self.assertEqual(len(exact), 100)
 
     def test_extreme_routed_metadata_and_scan_statuses_stay_within_github_limit(self) -> None:
-        """Fix5 High: extreme matched workflows, skills, scan statuses, and harness fields stay bounded under 65,536 chars."""
+        """Fix5 High: extreme matched workflows, skills, scan grades, and harness fields stay bounded under 65,536 chars."""
         import re
 
         with tempfile.TemporaryDirectory() as td:
@@ -1626,7 +1626,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                     post_inline_comments=False,
                     env=post_env,
                 )
-            self.assertTrue(published, "post_review must succeed even with extreme routed metadata and scan statuses")
+            self.assertTrue(published, "post_review must succeed even with extreme routed metadata and scan grades")
             final_file = tmp / "opencode-review-final.md"
             self.assertTrue(final_file.is_file(), "Expected rendered review file to be written")
             rendered = final_file.read_text(encoding="utf-8")
@@ -1636,12 +1636,12 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertIn("| **Merge Risk** | **2/5 (Low)** |", rendered)
             self.assertIn("| **Workflow** |", rendered)
             self.assertIn("| **Scans** | 300 failed; scan phase did not finish |", rendered)
-            self.assertIn("**Scan status**", rendered)
+            self.assertIn("**Scan grades**", rendered)
             self.assertIn("- The scan phase did not finish.", rendered)
 
             workflow_line = next(line for line in rendered.splitlines() if line.startswith("| **Workflow** |"))
             self.assertRegex(workflow_line, r"\+\d+ more")
-            scan_block = rendered.split("**Scan status**", 1)[1].split("---", 1)[0]
+            scan_block = rendered.split("**Scan grades**", 1)[1].split("---", 1)[0]
             self.assertRegex(scan_block, r"\+\d+ more")
 
             parsed = route.extract_prior_state([rendered])
