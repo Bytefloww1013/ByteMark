@@ -67,7 +67,6 @@ def stub_harness_bytes(
     exit_code: int = 0,
     stdout_lines: list[str] | None = None,
     stderr_lines: list[str] | None = None,
-    shell_state: dict[str, str] | None = None,
     harmless_cargo_comment: bool = False,
     supports_scan_flags: bool = True,
     reject_unknown_args: bool = False,
@@ -75,10 +74,13 @@ def stub_harness_bytes(
     """Return a stub harness script as bytes.
 
     The script answers `--help`, appends each launch's argv to `launch_log` when given, writes the
-    attempt summary when asked, and writes the fixture `result.json` and `review-body.md` to
-    `--out-dir`.
+    attempt summary to `--attempt-summary`, which every run must pass, and writes the fixture
+    `result.json` and `review-body.md` to `--out-dir`.
+
+    `help_text` replaces the generated usage, so `supports_scan_flags` then has no effect. The
+    summary row names no accepted model, so `harness.parse_accepted_model` finds none and
+    `model-used` stays `harness`.
     """
-    shell_obj = shell_state or {"state": "on"}
     extra_stdout = "".join(f"sys.stdout.write({line!r} + '\\n')\n" for line in (stdout_lines or []))
     extra_stderr = "".join(f"sys.stderr.write({line!r} + '\\n')\n" for line in (stderr_lines or []))
     comment = "# Harmless mention of cargo in comment only.\n" if harmless_cargo_comment else ""
@@ -131,15 +133,13 @@ def stub_harness_bytes(
         f"{launch}"
         f"{extra_stdout}"
         f"{extra_stderr}"
-        "if '--attempt-summary' in args:\n"
-        "    summary = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
-        "    summary.write_text('| Attempt | Model |\\n| --- | --- |\\n| 1 | stub |\\n', encoding='utf-8')\n"
+        "summary = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
+        "summary.write_text('| Attempt | Model |\\n| --- | --- |\\n| 1 | stub |\\n', encoding='utf-8')\n"
         f"if {exit_code} != 0:\n"
         f"    raise SystemExit({exit_code})\n"
         "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
         "out_dir.mkdir(parents=True, exist_ok=True)\n"
         f"result = json.loads({(FIXTURE_DIR / 'result.json').read_text(encoding='utf-8')!r})\n"
-        f"result['shell'] = {shell_obj!r}\n"
         "(out_dir / 'result.json').write_text(json.dumps(result), encoding='utf-8')\n"
         f"(out_dir / 'review-body.md').write_text({(FIXTURE_DIR / 'review-body.md').read_text(encoding='utf-8')!r}, encoding='utf-8')\n"
     )
