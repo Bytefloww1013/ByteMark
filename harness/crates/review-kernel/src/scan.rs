@@ -871,6 +871,7 @@ mod tests {
             .expect("resolve ByteMark repository root")
     }
 
+    /// Prints `field` on failure and reads its last `.` segment from `container`.
     fn fixture_field<'a, T>(
         fixture_path: &Path,
         case_id: &str,
@@ -878,7 +879,7 @@ mod tests {
         field: &str,
         parse: impl FnOnce(&'a serde_json::Value) -> Option<T>,
     ) -> T {
-        let key = field.rsplit('.').next().unwrap_or(field);
+        let key = field.rsplit_once('.').map_or(field, |(_, key)| key);
         container.get(key).and_then(parse).unwrap_or_else(|| {
             panic!(
                 "fixture {}: case {case_id}: field `{field}` is missing or has the wrong type",
