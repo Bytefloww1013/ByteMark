@@ -38,6 +38,8 @@ SHARED_FILES = (
     b"schemas/review-result.schema.json",
     # The kernel verdict parity test reads this shared table (#128).
     b"tests/fixtures/verdict-parity.json",
+    # The scan grade parity tests read this shared table (#142).
+    b"tests/fixtures/scan-grade-parity.json",
 )
 
 
