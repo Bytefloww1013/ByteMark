@@ -904,7 +904,7 @@ mod tests {
         for (index, case) in cases.iter().enumerate() {
             let id = fixture_field(
                 &fixture_path,
-                &format!("at index {index} (no id)"),
+                &format!("at index {index}"),
                 case,
                 "id",
                 serde_json::Value::as_str,
