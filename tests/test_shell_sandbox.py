@@ -31,6 +31,7 @@ from typing import Any
 from unittest import mock
 
 from bytemark import common, post_review, prepare_config, run_opencode, sandbox
+from tests.harness_stubs import write_exec
 from tests.stub_provider import FINAL_TEXT, StubProvider, tool_result_text
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -538,17 +539,11 @@ class TestProvisioning(unittest.TestCase):
 
 
 class TestProvisioningRipgrep(unittest.TestCase):
-    def _exec(self, path: Path, body: str) -> Path:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body, encoding="utf-8")
-        path.chmod(0o755)
-        return path
-
     def test_rg_outside_sandbox_mounts_triggers_gated_apt_install(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             outside = tmp / "home-bin"
-            rg_outside = self._exec(outside / "rg", "#!/bin/sh\necho old rg\n")
+            rg_outside = write_exec(outside / "rg", "#!/bin/sh\necho old rg\n")
             toolcache = tmp / "toolcache"
             toolcache.mkdir()
             env = {
@@ -563,7 +558,7 @@ class TestProvisioningRipgrep(unittest.TestCase):
                 if list(cmd) == ["sudo", "-n", "true"]:
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 if "install" in cmd:
-                    self._exec(toolcache / "rg", "#!/bin/sh\necho installed rg\n")
+                    write_exec(toolcache / "rg", "#!/bin/sh\necho installed rg\n")
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 return subprocess.CompletedProcess(cmd, 1, "", "")
 
@@ -613,7 +608,7 @@ class TestProvisioningRipgrep(unittest.TestCase):
             def run(cmd, **kwargs):
                 calls.append((list(cmd), kwargs))
                 if "install" in cmd:
-                    self._exec(toolcache / "rg", "#!/bin/sh\necho installed rg\n")
+                    write_exec(toolcache / "rg", "#!/bin/sh\necho installed rg\n")
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 return subprocess.CompletedProcess(cmd, 1, "", "")
 
@@ -692,7 +687,7 @@ class TestProvisioningRipgrep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             outside = tmp / "home-bin"
-            rg = self._exec(outside / "rg", "#!/bin/sh\necho rg\n")
+            rg = write_exec(outside / "rg", "#!/bin/sh\necho rg\n")
             toolcache = tmp / "toolcache"
             toolcache.mkdir()
             env = {
@@ -719,11 +714,11 @@ class TestProvisioningRipgrep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             workspace = tmp / "workspace"
-            rg_inside = self._exec(workspace / "bin" / "rg", "#!/bin/sh\necho inside rg\n")
+            rg_inside = write_exec(workspace / "bin" / "rg", "#!/bin/sh\necho inside rg\n")
             relative_dir = tmp / "relative-bin"
-            rg_relative = self._exec(relative_dir / "rg", "#!/bin/sh\necho relative rg\n")
+            rg_relative = write_exec(relative_dir / "rg", "#!/bin/sh\necho relative rg\n")
             outside = tmp / "home-bin"
-            rg_outside = self._exec(outside / "rg", "#!/bin/sh\necho outside rg\n")
+            rg_outside = write_exec(outside / "rg", "#!/bin/sh\necho outside rg\n")
             toolcache = tmp / "toolcache"
             toolcache.mkdir()
             relative_entry = os.path.relpath(relative_dir, os.getcwd())
@@ -765,7 +760,7 @@ class TestProvisioningRipgrep(unittest.TestCase):
             tmp = Path(td)
             toolcache = tmp / "toolcache"
             toolcache.mkdir()
-            self._exec(toolcache / "rg", "#!/bin/sh\necho mounted rg\n")
+            write_exec(toolcache / "rg", "#!/bin/sh\necho mounted rg\n")
             missing_env = {
                 "PATH": str(tmp / "empty-bin"),
                 "RUNNER_ENVIRONMENT": "self-hosted",
@@ -778,7 +773,7 @@ class TestProvisioningRipgrep(unittest.TestCase):
             self.assertIn("::error::ripgrep (rg)", stderr.getvalue())
 
             workspace = tmp / "workspace"
-            rg_inside = self._exec(workspace / "bin" / "rg", "#!/bin/sh\necho inside rg\n")
+            rg_inside = write_exec(workspace / "bin" / "rg", "#!/bin/sh\necho inside rg\n")
             inside_env = {
                 "PATH": str(workspace / "bin"),
                 "GITHUB_WORKSPACE": str(workspace),
@@ -804,7 +799,7 @@ class TestProvisioningRipgrep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             toolcache = tmp / "toolcache"
-            rg = self._exec(toolcache / "rg", "#!/bin/sh\necho rg\n")
+            rg = write_exec(toolcache / "rg", "#!/bin/sh\necho rg\n")
             env = {"PATH": str(toolcache), "RUNNER_TOOL_CACHE": str(toolcache)}
             calls: list[list[str]] = []
 
