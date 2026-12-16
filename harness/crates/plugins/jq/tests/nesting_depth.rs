@@ -177,6 +177,12 @@ fn max_length_shapes_return_result_or_tool_error_without_aborting() {
                 "{shape} depth {depth} on {stack_bytes}-byte caller stack failed ({:?}): stdout={stdout} stderr={stderr}",
                 output.status
             );
+            if matches!(shape, "unary" | "pipe" | "comma" | "plus" | "array") {
+                assert!(
+                    stdout.contains("jq_child_completed status=Ok"),
+                    "{shape} depth {depth} lost its result: {stdout}"
+                );
+            }
             assert!(
                 stdout.contains("jq_child_completed status=Ok")
                     || stdout.contains("jq_child_completed status=Error"),

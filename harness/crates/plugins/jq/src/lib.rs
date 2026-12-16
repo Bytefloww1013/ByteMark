@@ -10,10 +10,10 @@ use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 use std::time::{Duration, Instant};
 
 use jaq_core::box_iter::{BoxIter, box_once};
-use jaq_core::load::parse::{Def, Pattern, Term};
+use jaq_core::load::parse::{BinaryOp, Def, Pattern, Term};
 use jaq_core::load::{Arena, File, Loader};
 use jaq_core::native::{Fun, bome, run as native_run, unary, v};
-use jaq_core::{Compiler, Ctx, DataT, Error, Exn, ValR, ValT, ValX, Vars, data, path, val};
+use jaq_core::{Compiler, Ctx, DataT, Error, Exn, Native, ValR, ValT, ValX, Vars, data, path, val};
 use jaq_json::{Num, Val, read, write};
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, OutputRedactor, Plugin, PluginError, RepoPath,
@@ -36,9 +36,8 @@ const MAX_COLLECT_BYTES_CAP: usize = 1024 * 1024;
 const KERNEL_OVERFLOW_MARGIN: usize = 4096;
 const BUDGET_HALT_CODE: i32 = 99;
 /// Stack size for the worker thread that parses, compiles, evaluates, serializes, and drops jq
-/// values. The deepest 4096-byte filters need about 40.5 MiB on the debug profile (6 MiB on
-/// release), so this leaves more than 3x headroom and makes the result independent of the
-/// caller's stack.
+/// values. The maximum-length cases in tests/nesting_depth.rs exercise this stack
+/// independently of the caller's stack.
 const JQ_WORKER_STACK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Native functions removed from `jaq-std` so a filter cannot read process environment variables,
@@ -200,6 +199,9 @@ struct EvalBudget {
 }
 
 thread_local! {
+    // Step-count tests run on their own worker with the wall clock disabled.
+    #[cfg(test)]
+    static COUNT_STEPS: Cell<Option<u64>> = const { Cell::new(None) };
     static BUDGET: Cell<Option<EvalBudget>> = const { Cell::new(None) };
 }
 
@@ -218,8 +220,20 @@ impl BudgetGuard {
 
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if COUNT_STEPS.get().is_some() {
+            COUNT_STEPS.set(BUDGET.get().map(|b| b.steps));
+        }
         BUDGET.set(None);
     }
+}
+
+fn deadline_passed(deadline: Instant) -> bool {
+    #[cfg(test)]
+    if COUNT_STEPS.get().is_some() {
+        return false;
+    }
+    Instant::now() > deadline
 }
 
 fn check_step() -> Result<(), BudgetError> {
@@ -235,7 +249,7 @@ fn check_step() -> Result<(), BudgetError> {
         BUDGET.set(Some(b));
         return Err(BudgetError::Steps);
     }
-    if b.steps & 0xff == 0 && Instant::now() > b.deadline {
+    if b.steps & 0xff == 0 && deadline_passed(b.deadline) {
         b.exceeded = Some(BudgetError::Time);
         BUDGET.set(Some(b));
         return Err(BudgetError::Time);
@@ -260,7 +274,7 @@ fn budget_exceeded() -> Option<BudgetError> {
     if let Some(err) = b.exceeded {
         return Some(err);
     }
-    if Instant::now() > b.deadline {
+    if deadline_passed(b.deadline) {
         b.exceeded = Some(BudgetError::Time);
         BUDGET.set(Some(b));
         return Some(BudgetError::Time);
@@ -1104,109 +1118,240 @@ where
     ])
 }
 
-fn check_no_recursive_user_defs(filter_src: &str) -> Result<(), String> {
-    let Some(term) = jaq_core::load::parse(filter_src, |p| p.term()) else {
-        // Syntax errors are reported by the loader with its normal message.
-        return Ok(());
+// Like jaq's !empty, these names cannot be written as jq identifiers.
+const DEADLINE_TICK: &str = "!bytemark_deadline";
+const TAIL_TICK: &str = "!bytemark_tail";
+
+fn deadline_ticks<D: DataT>() -> [Fun<D>; 2] {
+    let run: jaq_core::RunPtr<D> = |cv| {
+        if budget_exceeded().is_some() {
+            box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
+        } else {
+            box_once(Ok(cv.1))
+        }
     };
-    let mut forbidden = HashSet::new();
-    if term_has_recursive_def(&term, &mut forbidden) {
-        return Err("recursive jq definitions are not allowed".to_string());
-    }
-    Ok(())
+    let native = || {
+        Native::new(run).with_paths(|cv| {
+            if budget_exceeded().is_some() {
+                box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
+            } else {
+                box_once(Ok(cv.1))
+            }
+        })
+    };
+    // jaq optimizes tail calls in run and paths. In update it ignores the
+    // tail-call flag and recurses on the Rust stack instead.
+    let update = native().with_update(|cv, f| {
+        if budget_exceeded().is_some() {
+            box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
+        } else {
+            f(cv.1)
+        }
+    });
+    [(DEADLINE_TICK, v(0), update), (TAIL_TICK, v(0), native())]
 }
 
-fn term_has_recursive_def<'a>(
-    term: &Term<&'a str>,
-    forbidden: &mut HashSet<(&'a str, usize)>,
-) -> bool {
-    match term {
-        Term::Id | Term::Recurse | Term::Num(_) | Term::Break(_) | Term::Var(_) => false,
-        Term::Str(_, parts) => parts.iter().any(|part| match part {
-            jaq_core::load::lex::StrPart::Term(t) => term_has_recursive_def(t, forbidden),
-            _ => false,
-        }),
-        Term::Arr(inner) => inner
-            .as_deref()
-            .is_some_and(|t| term_has_recursive_def(t, forbidden)),
-        Term::Obj(entries) => entries.iter().any(|(k, v)| {
-            term_has_recursive_def(k, forbidden)
-                || v.as_ref()
-                    .is_some_and(|v| term_has_recursive_def(v, forbidden))
-        }),
-        Term::Neg(t) | Term::Label(_, t) => term_has_recursive_def(t, forbidden),
-        Term::BinOp(l, _, r) => {
-            term_has_recursive_def(l, forbidden) || term_has_recursive_def(r, forbidden)
+// Parser::module is private. Split off the same metadata and dependencies, then let
+// Loader validate that prefix with the call to the instrumented body. A metadata
+// expression can itself contain semicolons (for example, a local definition).
+fn parse_filter(src: &str) -> Option<(&str, Term<&str>)> {
+    use jaq_core::load::{Lexer, Parser, span};
+    let tokens = Lexer::new(src).lex().ok()?;
+    let mut rest = tokens.as_slice();
+    let mut prefix = "";
+    while let Some(token) = rest.first() {
+        let start = match token.0 {
+            "module" if prefix.is_empty() => 1,
+            "include" => 2,
+            "import" => 4, // import "path" as name
+            _ => break,
+        };
+        let end = (start..rest.len()).find(|&i| {
+            rest[i].0 == ";"
+                && ((i == start && token.0 != "module")
+                    || Parser::new(&rest[start..i]).parse(|p| p.term()).is_ok())
+        })?;
+        prefix = &src[..span(src, rest[end].0).end];
+        rest = &rest[end + 1..];
+    }
+    let term = Parser::new(rest).parse(|p| p.term()).ok()?;
+    Some((prefix, term))
+}
+
+type Signature<'a> = (&'a str, usize);
+
+#[derive(Clone, Default)]
+struct Scope<'a> {
+    active: HashSet<Signature<'a>>,
+    // jaq can run tail calls in module bodies that the original whole-source
+    // recursion check accepted. A non-tail call still needs the stack guard.
+    module: bool,
+    #[cfg(test)]
+    skip_recursion_check: bool,
+}
+
+impl<'a> Scope<'a> {
+    fn check_no_recursive_user_defs(
+        &self,
+        call: Signature<'a>,
+        tail: Option<Signature<'a>>,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if self.skip_recursion_check {
+            return Ok(());
         }
-        Term::Fold(_, xs, pat, args) => {
-            term_has_recursive_def(xs, forbidden)
-                || pattern_has_recursive_def(pat, forbidden)
-                || args.iter().any(|t| term_has_recursive_def(t, forbidden))
+        if self.active.contains(&call) && !(self.module && Some(call) == tail) {
+            return Err("recursive jq definitions are not allowed".to_string());
         }
-        Term::TryCatch(t, c) => {
-            term_has_recursive_def(t, forbidden)
-                || c.as_deref()
-                    .is_some_and(|c| term_has_recursive_def(c, forbidden))
-        }
-        Term::IfThenElse(branches, els) => {
-            branches.iter().any(|(c, t)| {
-                term_has_recursive_def(c, forbidden) || term_has_recursive_def(t, forbidden)
-            }) || els
-                .as_deref()
-                .is_some_and(|e| term_has_recursive_def(e, forbidden))
-        }
-        Term::Call(name, args) => {
-            forbidden.contains(&(*name, args.len()))
-                || args.iter().any(|a| term_has_recursive_def(a, forbidden))
-        }
-        Term::Path(base, path) => {
-            term_has_recursive_def(base, forbidden)
-                || path.0.iter().any(|(part, _)| match part {
-                    jaq_core::path::Part::Index(t) => term_has_recursive_def(t, forbidden),
-                    jaq_core::path::Part::Range(s, e) => {
-                        s.as_ref()
-                            .is_some_and(|t| term_has_recursive_def(t, forbidden))
-                            || e.as_ref()
-                                .is_some_and(|t| term_has_recursive_def(t, forbidden))
-                    }
-                })
-        }
-        Term::Def(defs, body) => {
-            // Only allow strictly acyclic calls to earlier definitions in the same block; block
-            // self-calls, mutual recursion, and calls to any enclosing definition.
-            for (idx, def) in defs.iter().enumerate() {
-                let mut added = Vec::new();
-                for later in &defs[idx..] {
-                    let key = (later.name, later.args.len());
-                    if forbidden.insert(key) {
-                        added.push(key);
-                    }
-                }
-                let cyclic = term_has_recursive_def(&def.body, forbidden);
-                for key in added {
-                    forbidden.remove(&key);
-                }
-                if cyclic {
-                    return true;
+        Ok(())
+    }
+
+    fn pattern(&self, pat: &mut Pattern<&'a str>) -> Result<(), String> {
+        match pat {
+            Pattern::Var(_) => (),
+            Pattern::Arr(items) => {
+                for item in items {
+                    self.pattern(item)?;
                 }
             }
-            term_has_recursive_def(body, forbidden)
+            Pattern::Obj(entries) => {
+                for (key, pat) in entries {
+                    self.instrument(key, None)?;
+                    self.pattern(pat)?;
+                }
+            }
         }
+        Ok(())
     }
-}
 
-fn pattern_has_recursive_def<'a>(
-    pat: &Pattern<&'a str>,
-    forbidden: &mut HashSet<(&'a str, usize)>,
-) -> bool {
-    match pat {
-        Pattern::Var(_) => false,
-        Pattern::Arr(items) => items
-            .iter()
-            .any(|p| pattern_has_recursive_def(p, forbidden)),
-        Pattern::Obj(entries) => entries.iter().any(|(k, p)| {
-            term_has_recursive_def(k, forbidden) || pattern_has_recursive_def(p, forbidden)
-        }),
+    // Check the deadline inside a single iterator pull, even when no value
+    // operation charges a step. A pipe keeps its right operand in tail position.
+    fn instrument(
+        &self,
+        term: &mut Term<&'a str>,
+        tail: Option<Signature<'a>>,
+    ) -> Result<(), String> {
+        use jaq_core::load::lex::StrPart;
+        let mut tick_name = DEADLINE_TICK;
+        let visit = |t: &mut Term<&'a str>| self.instrument(t, None);
+        match term {
+            Term::Id
+            | Term::Recurse
+            | Term::Num(_)
+            | Term::Break(_)
+            | Term::Var(_)
+            | Term::Arr(None) => (),
+            Term::Str(fmt, parts) => {
+                if let Some(name) = fmt {
+                    self.check_no_recursive_user_defs((name, 0), None)?;
+                }
+                for part in parts {
+                    if let StrPart::Term(t) = part {
+                        visit(t)?;
+                    }
+                }
+            }
+            Term::Arr(Some(t)) | Term::Neg(t) | Term::Label(_, t) => visit(t)?,
+            Term::Obj(entries) => {
+                for (k, v) in entries {
+                    // jaq recognises {$x} by the bare variable in key position.
+                    if v.is_none() && matches!(k, Term::Var(_)) {
+                        continue;
+                    }
+                    visit(k)?;
+                    if let Some(v) = v {
+                        visit(v)?;
+                    }
+                }
+            }
+            Term::BinOp(l, op, r) => {
+                if let BinaryOp::Pipe(Some(pat)) = op {
+                    self.pattern(pat)?;
+                }
+                if matches!(op, BinaryOp::Comma) {
+                    self.instrument(l, tail)?;
+                } else {
+                    visit(l)?;
+                }
+                if matches!(op, BinaryOp::Pipe(_) | BinaryOp::Comma | BinaryOp::Alt) {
+                    self.instrument(r, tail)?;
+                } else {
+                    visit(r)?;
+                }
+            }
+            Term::Fold(_, xs, pat, args) => {
+                visit(xs)?;
+                self.pattern(pat)?;
+                for arg in args {
+                    visit(arg)?;
+                }
+            }
+            Term::TryCatch(t, c) => {
+                visit(t)?;
+                if let Some(c) = c {
+                    visit(c)?;
+                }
+            }
+            Term::IfThenElse(branches, els) => {
+                for (c, t) in branches {
+                    visit(c)?;
+                    self.instrument(t, tail)?;
+                }
+                if let Some(e) = els {
+                    self.instrument(e, tail)?;
+                }
+            }
+            Term::Call(name, args) => {
+                let sig = (*name, args.len());
+                self.check_no_recursive_user_defs(sig, tail)?;
+                if self.active.contains(&sig) {
+                    tick_name = TAIL_TICK;
+                }
+                for arg in args {
+                    visit(arg)?;
+                }
+            }
+            Term::Path(base, path) => {
+                visit(base)?;
+                for (part, _) in &mut path.0 {
+                    match part {
+                        path::Part::Index(i) => visit(i)?,
+                        path::Part::Range(start, end) => {
+                            for i in start.iter_mut().chain(end) {
+                                visit(i)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Term::Def(defs, body) => {
+                // A definition sees itself, its arguments and earlier siblings.
+                // Each completed sibling shadows the same enclosing signature.
+                let mut scope = self.clone();
+                for def in defs {
+                    let sig = (def.name, def.args.len());
+                    let mut local = scope.clone();
+                    for arg in &def.args {
+                        local.active.remove(&(*arg, 0));
+                    }
+                    local.active.insert(sig);
+                    local.instrument(&mut def.body, Some(sig))?;
+                    scope.active.remove(&sig);
+                }
+                scope.instrument(body, tail)?;
+            }
+        }
+        let tick = Term::Call(tick_name, vec![]);
+        *term = if matches!(term, Term::Id) {
+            tick
+        } else {
+            Term::BinOp(
+                Box::new(tick),
+                BinaryOp::Pipe(None),
+                Box::new(std::mem::take(term)),
+            )
+        };
+        Ok(())
     }
 }
 
@@ -1239,7 +1384,15 @@ fn eval_jq(
     redactor: Option<&dyn OutputRedactor>,
 ) -> Result<String, String> {
     run_on_eval_worker(move || {
-        eval_jq_on_worker(bytes, filter_src, max_outputs, output_bound, redactor)
+        eval_jq_on_worker(
+            bytes,
+            filter_src,
+            max_outputs,
+            output_bound,
+            redactor,
+            #[cfg(test)]
+            false,
+        )
     })?
 }
 
@@ -1249,8 +1402,29 @@ fn eval_jq_on_worker(
     max_outputs: usize,
     output_bound: u64,
     redactor: Option<&dyn OutputRedactor>,
+    #[cfg(test)] skip_recursion_check: bool,
 ) -> Result<String, String> {
-    check_no_recursive_user_defs(filter_src)?;
+    let (prefix, mut body) =
+        parse_filter(filter_src).ok_or_else(|| "invalid jq filter (1 parse error)".to_string())?;
+    let scope = Scope {
+        module: !prefix.is_empty(),
+        #[cfg(test)]
+        skip_recursion_check,
+        ..Scope::default()
+    };
+    scope.instrument(&mut body, None)?;
+    // Loader accepts parsed definitions in its prelude. Only parse a call to
+    // the new definition, so instrumentation never adds source nesting.
+    let mut entry = "__bytemark_main".to_owned();
+    while filter_src.contains(&entry) {
+        entry.push('_');
+    }
+    let code = format!("{prefix} {entry}");
+    let main = Def {
+        name: entry.as_str(),
+        args: vec![],
+        body,
+    };
 
     let input =
         read::parse_single(bytes).map_err(|err| format!("file is not valid JSON: {err}"))?;
@@ -1260,25 +1434,28 @@ fn eval_jq_on_worker(
             .into_iter()
             .map(|d| ((d.name, d.args.len()), d))
             .collect();
-    let defs = jaq_core::defs()
+    let mut defs: Vec<_> = jaq_core::defs()
         .map(move |def| {
             replacements
                 .remove(&(def.name, def.args.len()))
                 .unwrap_or(def)
         })
         .chain(jaq_std::defs().filter(|def| !BLOCKED_STD_DEFS.contains(&def.name)))
-        .chain(jaq_json::defs());
+        .chain(jaq_json::defs())
+        .collect();
+    defs.push(main);
     let funs = jaq_core::funs::<data::JustLut<BoundedVal>>()
         .chain(
             jaq_std::funs::<data::JustLut<BoundedVal>>()
                 .filter(|(name, _, _)| !BLOCKED_STD_FUNS.contains(name)),
         )
-        .chain(bounded_json_funs());
+        .chain(bounded_json_funs())
+        .chain(deadline_ticks());
 
     let loader = Loader::new(defs);
     let arena = Arena::default();
     let program = File {
-        code: filter_src,
+        code: code.as_str(),
         path: (),
     };
     let modules = loader.load(&arena, program).map_err(|errs| {
@@ -1600,7 +1777,20 @@ mod tests {
         // Under CPU load, the two slower filters can hit the wall-clock time limit before the step
         // limit. `indices` reaches the step limit fast enough to assert it strictly, and the 1 MB
         // string case reaches only the time limit, so each limit has a strict case.
+        let fanout = ["(.,.)"; 40].join("|");
+        let reduce = format!("reduce ({fanout}) as $x (0; .)");
+        let last = format!("last({fanout})");
+        let imported = format!(r#"import "foo" as $x; {last}"#);
+        let module = format!("module {{}}; {imported}");
+        let pattern = format!(". as {{({last}):$x}} | $x");
+        let object = format!("{{({last}):1}}");
         let cases = [
+            (reduce.as_str(), BudgetError::Steps.message(), true),
+            (last.as_str(), BudgetError::Steps.message(), true),
+            (imported.as_str(), BudgetError::Steps.message(), true),
+            (module.as_str(), BudgetError::Steps.message(), true),
+            (pattern.as_str(), BudgetError::Steps.message(), true),
+            (object.as_str(), BudgetError::Steps.message(), true),
             (
                 "[range(10000000)] | length",
                 BudgetError::CollectionSize.message(),
@@ -1668,6 +1858,111 @@ mod tests {
                 if time_limit_ok { " or time limit" } else { "" },
                 out.text
             );
+        }
+    }
+
+    #[test]
+    fn deadline_stops_unchecked_recursion() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = run_on_eval_worker(|| {
+                eval_jq_on_worker(b"1", "def spin: spin; spin", 1, 1024, None, true)
+            });
+            tx.send(result).unwrap();
+        });
+        let result = rx.recv_timeout(MAX_EVAL_TIME * 10).unwrap().unwrap();
+        assert_eq!(result, Err(BudgetError::Time.message()));
+    }
+
+    #[test]
+    fn preserves_bindings_and_path_semantics() {
+        let query = |filter| eval_jq(br#"{"a":2}"#, filter, 20, 1024, None);
+        for (filter, expected) in [
+            ("module {}; def f: 1; def g: f; def f: 2; g", "1"),
+            (
+                r#". as {(def f: "a"; def g: f; def f: "b"; g):$x} | $x"#,
+                "2",
+            ),
+            (
+                "module {}; def f: if . == 0 then . else .-1|f end; 3|f",
+                "0",
+            ),
+            (r#". as {(def __bytemark_tick: empty; "a"):$x} | $x"#, "2"),
+            (r#"{(def __bytemark_tick: empty; "a"):.a}"#, r#"{"a":2}"#),
+            ("def __bytemark_tick: 3; __bytemark_tick", "3"),
+            ("def f(__bytemark_tick): 4; f(.)", "4"),
+            ("def __bytemark_main: 5; __bytemark_main", "5"),
+            (r#"def f: 1; def g: f; def f: 2; g"#, "1"),
+            ("def f: def f: 6; f; f", "6"),
+            ("def f: def g(f): f; g(7); f", "7"),
+            (r#"module def f: 1; f; import "foo" as $x; .a"#, "2"),
+            (r#"import "foo" as $x; import "bar" as $y; .a"#, "2"),
+            (".a as $a | {$a}", r#"{"a":2}"#),
+            ("path(.a)", r#"["a"]"#),
+            (".a |= .+1", r#"{"a":3}"#),
+        ] {
+            assert_eq!(query(filter).as_deref(), Ok(expected), "{filter}");
+        }
+        for filter in [
+            "path(__bytemark_tick)",
+            "__bytemark_tick |= 5",
+            "module {}; def spin: spin; spin |= 1",
+        ] {
+            assert!(
+                query(filter)
+                    .unwrap_err()
+                    .contains("invalid path expression")
+            );
+        }
+        for filter in [
+            "def f: def g: f; g; f",
+            "def f: . as {(f):$x} | $x; f",
+            "{(def f: f; f):1}",
+            ". as {(def f: f; f):$x} | $x",
+            "module {}; def f: f+1; f",
+        ] {
+            assert_eq!(
+                query(filter).unwrap_err(),
+                "recursive jq definitions are not allowed"
+            );
+        }
+        for filter in [
+            r#"include "foo"; ."#,
+            "def f: g; def g: f; f",
+            "def f(g): f(f(g)); f(.)",
+            r#"import "foo" as foo; ."#,
+            "__bytemark_main",
+            "__bytemark_tick1",
+        ] {
+            assert!(query(filter).is_err(), "{filter}");
+        }
+    }
+
+    #[test]
+    fn deadline_checks_preserve_step_counts() {
+        let count = |input: &[u8], filter: &str| {
+            run_on_eval_worker(|| {
+                COUNT_STEPS.set(Some(0));
+                let result = eval_jq_on_worker(input, filter, 20, 1024, None, false);
+                (COUNT_STEPS.get().unwrap(), result)
+            })
+            .unwrap()
+        };
+        assert_eq!(count(b"1", "__bytemark_tick").0, 1);
+        assert_eq!(count(b"1", "[limit(4; repeat(.))]").0, 12);
+        assert_eq!(
+            count(b"1", "last(limit(130000; repeat(.)))"),
+            (MAX_EVAL_STEPS + 1, Err(BudgetError::Steps.message()))
+        );
+        let rows = format!("[{}]", vec![r#"{"x":1}"#; 60_000].join(","));
+        for (filter, expected) in [
+            ("map(.x) | length", 180_003),
+            ("reduce .[] as $r (0; . + $r.x)", 180_002),
+            ("map(select(.x == 1)) | length", 180_003),
+        ] {
+            let (steps, result) = count(rows.as_bytes(), filter);
+            assert_eq!(result.as_deref(), Ok("60000"), "{filter}");
+            assert_eq!(steps, expected, "{filter}");
         }
     }
 
