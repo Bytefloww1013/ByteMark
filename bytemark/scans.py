@@ -66,7 +66,12 @@ def is_valid_kind(kind: Any, *, line_max: int = LINE_MAX_CHARS) -> bool:
 
 
 def sanitize_reason(raw: str, max_len: int = REASON_MAX_LEN) -> str:
-    """Reduce stderr or refusal text to one safe line without control chars or angle brackets."""
+    """Reduce stderr or refusal text to one safe line without control chars or angle brackets.
+
+    Splits on the same line breaks as str.splitlines(): U+000A, U+000B, U+000C, U+000D,
+    U+001C, U+001D, U+001E, U+0085, U+2028 and U+2029. Strips lines with str.strip(),
+    which also strips U+001C..U+001F.
+    """
     if not raw:
         return ""
     raw = common.sanitize_utf8(raw)

@@ -425,12 +425,34 @@ fn format_count(value: u64) -> String {
     out
 }
 
+/// Returns true for each code point that Python `str.splitlines()` treats as a line break.
+fn is_python_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r'
+            | '\u{000b}'
+            | '\u{000c}'
+            | '\u{001c}'
+            | '\u{001d}'
+            | '\u{001e}'
+            | '\u{0085}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
 /// Sanitizes a scan reason to one bounded line without control characters or angle brackets,
 /// matching `scans.sanitize_reason`.
+///
+/// Splits on the same line breaks as Python `str.splitlines()`: U+000A, U+000B, U+000C,
+/// U+000D, U+001C, U+001D, U+001E, U+0085, U+2028 and U+2029. Trims each line like Python
+/// `str.strip()`, which also strips U+001C..U+001F.
 fn sanitize_reason(raw: &str) -> String {
     let first_line = raw
-        .lines()
-        .map(str::trim)
+        .split(is_python_line_break)
+        .map(|line| {
+            line.trim_matches(|c: char| c.is_whitespace() || ('\u{001c}'..='\u{001f}').contains(&c))
+        })
         .find(|line| !line.is_empty())
         .unwrap_or("");
     let mut cleaned = String::with_capacity(first_line.len());
