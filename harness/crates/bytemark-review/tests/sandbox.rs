@@ -1398,15 +1398,13 @@ fn probe_failure_reaches_the_json_file_as_a_sandbox_denial(root: &Path) {
     commit(&repo, &[("a.txt", Some("hi\n"))], "init");
     let invoke_log = dir.join("bwrap-invocations.log");
     let bwrap = dir.join("bwrap");
-    fs::write(
+    git_fixture::write_executable(
         &bwrap,
-        format!(
+        &format!(
             "#!/bin/bash\necho invoked >> '{}'\necho 'bwrap: simulated probe error' >&2\nexit 1\n",
             invoke_log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let claim = r#"{"state": "on"}"#;
     let answer = format!(
@@ -1561,16 +1559,14 @@ fn a_granted_name_never_reaches_the_git_service() {
         .find(|p| Path::new(p).exists())
         .expect("a git binary");
     let wrapper = wrapper_dir.join("git");
-    fs::write(
+    git_fixture::write_executable(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/bash\nenv >> '{}'\necho '--- end ---' >> '{}'\nexec {real_git} \"$@\"\n",
             env_log.display(),
             env_log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = format!(
         "{}:{}",
         wrapper_dir.display(),

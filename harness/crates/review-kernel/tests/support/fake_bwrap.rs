@@ -2,14 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-
-pub fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
 
 /// Writes a fake bwrap script that extracts `--bind <copy> <checkout>`, `--chdir <dir>`, and
 /// `-- /bin/bash -c <cmd>`, maps `<checkout>` references to `<copy>`, and runs `/bin/bash -c`
@@ -69,5 +62,5 @@ fi
 exec /bin/bash -c "$cmd"
 "#
     );
-    write_executable(path, &script);
+    crate::git_fixture::write_executable(path, &script);
 }
