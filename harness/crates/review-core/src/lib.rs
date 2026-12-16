@@ -15,10 +15,11 @@ use plugin_api::{
 /// The default turn limit for one review pass when no configuration or guard overrides it.
 pub const MAX_TURNS: u32 = 30;
 
-/// Maximum accumulated tool output bytes one model pass sends back to the model. Once a pass
-/// reaches this total, further tool calls are refused with a message to return the final review.
-/// 256 KiB is roughly 64k tokens of text, leaving room for prompts, history and responses in a
-/// 200k-token context window.
+/// Default maximum accumulated tool output bytes one model pass sends back to the model.
+/// `settings.budget.max-tool-output-bytes-per-pass` overrides it. Once a pass reaches its total,
+/// further tool calls are refused with a message to return the final review. 256 KiB is roughly
+/// 64k tokens of text, leaving room for prompts, history and responses in a 200k-token context
+/// window.
 pub const MAX_TOOL_OUTPUT_BYTES_PER_PASS: usize = 256 * 1024;
 
 /// The notice added as trailing user content on the penultimate turn of a pass.
@@ -357,7 +358,7 @@ pub trait Turns {
     /// Runs one planned tool call through the gate and returns how it ended.
     fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome;
     /// Answers a tool call that the loop refuses without running it, for example after the pass
-    /// reaches [`MAX_TOOL_OUTPUT_BYTES_PER_PASS`].
+    /// reaches its tool-output budget.
     fn refuse_tool_call(&mut self, call: &ToolCall, reason: &str) -> ToolOutcome {
         ToolOutcome::new(&call.id, ToolStatus::Refused, reason)
     }
@@ -365,6 +366,10 @@ pub trait Turns {
     fn check_final(&mut self, text: &str) -> FinalCheck;
     /// The maximum provider turns allowed in this pass, when the loop knows the limit.
     fn max_turns(&self) -> Option<u32> {
+        None
+    }
+    /// The maximum tool-output bytes one pass may collect, when the loop knows the limit.
+    fn max_tool_output_bytes_per_pass(&self) -> Option<usize> {
         None
     }
 }
@@ -426,6 +431,10 @@ pub async fn run(
     let mut repair_used = false;
     let mut is_repair = false;
     let mut tool_output_bytes = 0usize;
+    let mut tool_output_warned = false;
+    let max_tool_output_bytes = turns
+        .max_tool_output_bytes_per_pass()
+        .unwrap_or(MAX_TOOL_OUTPUT_BYTES_PER_PASS);
     let model_name = ctx.model.as_ref().map(|m| m.model.clone());
 
     'turns: for turn in 1u32.. {
@@ -546,15 +555,27 @@ pub async fn run(
             turns.response_received(attempt, false, &Ok(response.clone()));
             let mut outcomes = Vec::with_capacity(response.tool_calls.len());
             for call in &response.tool_calls {
-                let outcome = if tool_output_bytes >= MAX_TOOL_OUTPUT_BYTES_PER_PASS {
+                let mut outcome = if tool_output_bytes >= max_tool_output_bytes {
                     let reason = format!(
-                        "tool output budget exceeded: this pass has collected {tool_output_bytes} of {MAX_TOOL_OUTPUT_BYTES_PER_PASS} bytes of tool output; stop calling tools, list the changes you could not read under `not_checked`, and return your final review with a valid result block now"
+                        "tool output budget exceeded: this pass has collected {tool_output_bytes} of {max_tool_output_bytes} bytes of tool output; stop calling tools, list the changes you could not read under `not_checked`, and return your final review with a valid result block now"
                     );
                     turns.refuse_tool_call(call, &reason)
                 } else {
                     turns.call_tool(call)
                 };
                 tool_output_bytes = tool_output_bytes.saturating_add(outcome.output.len());
+                if !tool_output_warned
+                    && max_tool_output_bytes > 0
+                    && (tool_output_bytes as u128) * 4 >= (max_tool_output_bytes as u128) * 3
+                {
+                    if !outcome.output.is_empty() && !outcome.output.ends_with('\n') {
+                        outcome.output.push('\n');
+                    }
+                    outcome.output.push_str(&format!(
+                        "[review tool-output budget: this pass has used {tool_output_bytes} of {max_tool_output_bytes} bytes, at least three quarters of its tool-output budget. Stop calling tools for more output and return your final review with a valid result block now. Once the pass has used the whole budget, further tool calls are refused.]"
+                    ));
+                    tool_output_warned = true;
+                }
                 outcomes.push(outcome);
             }
             history.push(
@@ -1393,6 +1414,187 @@ mod tests {
             "{}",
             refused.output
         );
+        assert!(
+            refused.output.contains("return your final review"),
+            "{}",
+            refused.output
+        );
+    }
+
+    struct BudgetTurns {
+        calls: u32,
+        output_bytes: usize,
+        limit: usize,
+    }
+    impl Turns for BudgetTurns {
+        fn remaining_budget(&self) -> Duration {
+            budget()
+        }
+        fn sleep(&mut self, _wait: Duration) {}
+        fn next_jitter(&mut self) -> f64 {
+            0.0
+        }
+        fn gate(&mut self, _call: &PlannedCall) -> Result<(), (String, String)> {
+            Ok(())
+        }
+        fn is_quota_code(&self, _failure: &SendError) -> bool {
+            false
+        }
+        fn request_sent(&mut self, _turn: u32, _attempt: u32, _request: &Request) {}
+        fn response_received(
+            &mut self,
+            _attempt: u32,
+            _moved_to_next: bool,
+            _result: &Result<Response, SendError>,
+        ) {
+        }
+        fn on_failure(&mut self, _attempt: u32, _error: &SendError, _decision: &Decision) {}
+        fn call_tool(&mut self, call: &ToolCall) -> ToolOutcome {
+            self.calls += 1;
+            ToolOutcome::new(&call.id, ToolStatus::Ok, "x".repeat(self.output_bytes))
+        }
+        fn check_final(&mut self, _text: &str) -> FinalCheck {
+            FinalCheck::Accepted
+        }
+        fn max_tool_output_bytes_per_pass(&self) -> Option<usize> {
+            Some(self.limit)
+        }
+    }
+
+    #[test]
+    fn warns_and_then_refuses_when_one_result_exceeds_the_whole_budget() {
+        let provider = Scripted::new(vec![
+            Ok(Response::new("turn 1").with_tool_calls(vec![ToolCall::new("c1", "read", "{}")])),
+            Ok(Response::new("turn 2").with_tool_calls(vec![ToolCall::new("c2", "read", "{}")])),
+            Ok(Response::new("final answer")),
+        ]);
+        let mut turns = BudgetTurns {
+            calls: 0,
+            output_bytes: 150,
+            limit: 100,
+        };
+        let outcome = ready(run(
+            &provider,
+            &ProviderCtx::new(),
+            &Request::new("review"),
+            &RetryLimits::default(),
+            false,
+            0,
+            &mut turns,
+        ));
+        assert!(
+            matches!(outcome, PassOutcome::Accepted { ref text, .. } if text == "final answer"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            turns.calls, 1,
+            "the second call must be refused without running"
+        );
+        let seen = provider.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let first = &seen[1].tool_results[0];
+        assert_eq!(first.status, ToolStatus::Ok);
+        assert!(
+            first
+                .output
+                .contains("used 150 of 100 bytes, at least three quarters"),
+            "{}",
+            first.output
+        );
+        let second = &seen[2].tool_results[0];
+        assert_eq!(second.status, ToolStatus::Refused);
+        assert!(
+            !second.output.contains("[review tool-output budget:"),
+            "the warning appears once per pass: {}",
+            second.output
+        );
+    }
+
+    #[test]
+    fn warns_once_at_three_quarters_of_the_tool_output_budget_before_refusal() {
+        let provider = Scripted::new(vec![
+            Ok(Response::new("turn 1").with_tool_calls(vec![ToolCall::new("c1", "read", "{}")])),
+            Ok(Response::new("turn 2").with_tool_calls(vec![ToolCall::new("c2", "read", "{}")])),
+            Ok(Response::new("turn 3").with_tool_calls(vec![ToolCall::new("c3", "read", "{}")])),
+            Ok(Response::new("turn 4").with_tool_calls(vec![ToolCall::new("c4", "read", "{}")])),
+            Ok(Response::new("final answer")),
+        ]);
+        let mut turns = BudgetTurns {
+            calls: 0,
+            output_bytes: 40,
+            limit: 100,
+        };
+        let outcome = ready(run(
+            &provider,
+            &ProviderCtx::new(),
+            &Request::new("review"),
+            &RetryLimits::default(),
+            false,
+            0,
+            &mut turns,
+        ));
+        assert!(
+            matches!(outcome, PassOutcome::Accepted { ref text, .. } if text == "final answer"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            turns.calls, 3,
+            "the fourth call must be refused without running"
+        );
+        let seen = provider.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[1].tool_results[0].status, ToolStatus::Ok);
+        assert!(
+            !seen[1].tool_results[0]
+                .output
+                .contains("[review tool-output budget:")
+        );
+        assert!(
+            seen[2].tool_results[0]
+                .output
+                .contains("[review tool-output budget: this pass has used 80 of 100 bytes")
+        );
+        let final_history = &seen[4].history;
+        assert_eq!(final_history.len(), 4);
+        let warnings: Vec<(usize, usize)> = final_history
+            .iter()
+            .enumerate()
+            .filter_map(|(turn, prior)| {
+                prior
+                    .tool_results
+                    .iter()
+                    .position(|result| result.output.contains("[review tool-output budget:"))
+                    .map(|result| (turn, result))
+            })
+            .collect();
+        assert_eq!(
+            warnings,
+            vec![(1, 0)],
+            "the warning must appear once, on the second result"
+        );
+        assert_eq!(final_history[0].tool_results[0].output.len(), 40);
+        assert_eq!(final_history[1].tool_results[0].status, ToolStatus::Ok);
+        assert!(
+            final_history[1].tool_results[0]
+                .output
+                .starts_with(&"x".repeat(40))
+        );
+        assert_eq!(final_history[2].tool_results[0].status, ToolStatus::Ok);
+        assert!(
+            !final_history[2].tool_results[0]
+                .output
+                .contains("[review tool-output budget:")
+        );
+        let refused = &final_history[3].tool_results[0];
+        assert_eq!(refused.status, ToolStatus::Refused);
+        assert!(
+            refused
+                .output
+                .contains("tool output budget exceeded: this pass has collected 120 of 100 bytes"),
+            "{}",
+            refused.output
+        );
+        assert!(refused.output.contains("not_checked"), "{}", refused.output);
         assert!(
             refused.output.contains("return your final review"),
             "{}",

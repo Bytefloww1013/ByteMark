@@ -527,6 +527,7 @@ pub struct Host {
     retry_limits: RetryLimits,
     run_time_limit: Duration,
     max_turns: u32,
+    max_tool_output_bytes_per_pass: usize,
     run_deadline: Option<Instant>,
     token_limit: Option<u64>,
     last_attempts: Mutex<Vec<AttemptRecord>>,
@@ -639,6 +640,7 @@ impl Host {
             retry_limits: RetryLimits::default(),
             run_time_limit: DEFAULT_RUN_TIME,
             max_turns: review_core::MAX_TURNS,
+            max_tool_output_bytes_per_pass: review_core::MAX_TOOL_OUTPUT_BYTES_PER_PASS,
             run_deadline: None,
             token_limit: None,
             last_attempts: Mutex::new(Vec::new()),
@@ -714,6 +716,13 @@ impl Host {
     /// (`settings.budget.max-turns`) for subsequent runs.
     pub fn with_max_turns(mut self, max_turns: u32) -> Self {
         self.max_turns = max_turns;
+        self
+    }
+
+    /// Sets the maximum tool-output bytes per model pass
+    /// (`settings.budget.max-tool-output-bytes-per-pass`) for subsequent runs.
+    pub fn with_max_tool_output_bytes_per_pass(mut self, limit: usize) -> Self {
+        self.max_tool_output_bytes_per_pass = limit;
         self
     }
 
@@ -1469,6 +1478,7 @@ impl Host {
             deadline,
             run_time_limit: self.run_time_limit,
             max_turns: self.max_turns,
+            max_tool_output_bytes_per_pass: self.max_tool_output_bytes_per_pass,
             token_limit,
             turns_completed: 0,
             resends_in_run: 0,
@@ -1708,6 +1718,7 @@ impl Host {
                 deadline,
                 run_time_limit: self.run_time_limit,
                 max_turns: self.max_turns,
+                max_tool_output_bytes_per_pass: self.max_tool_output_bytes_per_pass,
                 token_limit,
                 turns_completed: 0,
                 resends_in_run: *resends_in_run,
@@ -2263,6 +2274,7 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) deadline: Option<Instant>,
     pub(crate) run_time_limit: Duration,
     pub(crate) max_turns: u32,
+    pub(crate) max_tool_output_bytes_per_pass: usize,
     pub(crate) token_limit: Option<u64>,
     pub(crate) turns_completed: u32,
     pub(crate) resends_in_run: u32,
@@ -2369,6 +2381,9 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             .with_tokens(totals.input_tokens, totals.output_tokens)
             .with_token_limit(self.token_limit)
             .with_max_turns(Some(self.max_turns))
+            .with_max_tool_output_bytes_per_pass(Some(
+                u64::try_from(self.max_tool_output_bytes_per_pass).unwrap_or(u64::MAX),
+            ))
             .with_resends(self.resends_in_run);
 
         if self.guards.is_empty() {
@@ -2701,6 +2716,10 @@ impl review_core::Turns for KernelTurns<'_, '_> {
 
     fn max_turns(&self) -> Option<u32> {
         Some(self.max_turns)
+    }
+
+    fn max_tool_output_bytes_per_pass(&self) -> Option<usize> {
+        Some(self.max_tool_output_bytes_per_pass)
     }
 
     fn check_final(&mut self, text: &str) -> FinalCheck {

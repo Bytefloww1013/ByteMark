@@ -449,7 +449,10 @@ fn check_provider_rows() {
             .with_http_transport(transport)
             .with_retry_limits(config.retry_limits())
             .with_run_time(config.run_time.value.as_std())
-            .with_max_turns(config.max_turns.value);
+            .with_max_turns(config.max_turns.value)
+            .with_max_tool_output_bytes_per_pass(
+                usize::try_from(config.max_tool_output_bytes_per_pass.value).unwrap_or(usize::MAX),
+            );
         host.review_chain(&chain, None, &setup_out.request, &case.out())
             .unwrap_or_else(|e| panic!("with provider `{removed_id}` removed, review failed: {e}"));
 
@@ -565,7 +568,10 @@ fn check_catalog_rows() {
             .unwrap()
             .with_retry_limits(config.retry_limits())
             .with_run_time(config.run_time.value.as_std())
-            .with_max_turns(config.max_turns.value);
+            .with_max_turns(config.max_turns.value)
+            .with_max_tool_output_bytes_per_pass(
+                usize::try_from(config.max_tool_output_bytes_per_pass.value).unwrap_or(usize::MAX),
+            );
         host.review_chain(
             &chain,
             Some(plugin_fake_provider::ID),

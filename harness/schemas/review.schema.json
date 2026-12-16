@@ -4,6 +4,15 @@
       "additionalProperties": false,
       "description": "The run budget, which the `budget` Guard enforces.",
       "properties": {
+        "max-tool-output-bytes-per-pass": {
+          "description": "The most tool-output bytes one model pass collects. Default `262144` (256 KiB).",
+          "format": "uint64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "max-turns": {
           "description": "The maximum number of provider turns in one model pass. Default `30`.",
           "format": "uint32",

@@ -104,6 +104,8 @@ pub struct Config {
     pub run_time: Sourced<Duration>,
     /// The maximum number of provider turns in one model pass.
     pub max_turns: Sourced<u32>,
+    /// The maximum tool-output bytes one model pass collects.
+    pub max_tool_output_bytes_per_pass: Sourced<u64>,
     pub shell: ShellSettings,
     pub output_bounds: BTreeMap<PluginId, Sourced<u64>>,
     pub chains: BTreeMap<Tier, Sourced<Vec<ModelId>>>,
@@ -143,6 +145,9 @@ impl Config {
             load: None,
             run_time: Sourced::default(Duration::from_secs(30 * 60)),
             max_turns: Sourced::default(review_core::MAX_TURNS),
+            max_tool_output_bytes_per_pass: Sourced::default(
+                review_core::MAX_TOOL_OUTPUT_BYTES_PER_PASS as u64,
+            ),
             shell: ShellSettings {
                 command_timeout: Sourced::default(DEFAULT_SHELL_COMMAND_TIMEOUT),
                 max_command_timeout: Sourced::default(DEFAULT_SHELL_MAX_COMMAND_TIMEOUT),
@@ -564,6 +569,7 @@ fn apply(
         if let Some(BudgetFile {
             run_time,
             max_turns,
+            max_tool_output_bytes_per_pass,
         }) = budget
         {
             set_limit(
@@ -584,6 +590,19 @@ fn apply(
                 max_turns,
                 source,
                 "settings.budget.max-turns",
+            )?;
+            if max_tool_output_bytes_per_pass == Some(0) {
+                return Err(ConfigError::at(
+                    source,
+                    "settings.budget.max-tool-output-bytes-per-pass",
+                    "the tool-output budget must be greater than 0",
+                ));
+            }
+            set_limit(
+                &mut config.max_tool_output_bytes_per_pass,
+                max_tool_output_bytes_per_pass,
+                source,
+                "settings.budget.max-tool-output-bytes-per-pass",
             )?;
         }
         if let Some(ShellFile {

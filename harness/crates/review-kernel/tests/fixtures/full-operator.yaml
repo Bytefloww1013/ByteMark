@@ -29,6 +29,7 @@ settings:
   budget:
     run-time: 30m
     max-turns: 25
+    max-tool-output-bytes-per-pass: 131072
   output-bounds:
     grep: 16384
     read: 8192

@@ -366,6 +366,10 @@ pub struct BudgetFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub max_turns: Option<u32>,
+    /// The most tool-output bytes one model pass collects. Default `262144` (256 KiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub max_tool_output_bytes_per_pass: Option<u64>,
 }
 
 /// Per-command time limits for the built-in `shell` tool.
