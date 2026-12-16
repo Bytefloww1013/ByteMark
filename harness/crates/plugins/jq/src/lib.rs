@@ -167,6 +167,7 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
 enum BudgetError {
     Steps,
     Time,
+    Stack,
     CollectionSize,
     StringSize,
 }
@@ -181,6 +182,7 @@ impl BudgetError {
                 "jq filter exceeded the {}-second execution time limit",
                 MAX_EVAL_TIME.as_secs()
             ),
+            BudgetError::Stack => "jq filter exceeded the evaluation stack limit".to_string(),
             BudgetError::CollectionSize => {
                 format!("jq filter exceeded the {MAX_COLLECTION_LEN}-element collection limit")
             }
@@ -195,6 +197,7 @@ impl BudgetError {
 struct EvalBudget {
     steps: u64,
     deadline: Instant,
+    stack_start: usize,
     exceeded: Option<BudgetError>,
 }
 
@@ -212,6 +215,7 @@ impl BudgetGuard {
         BUDGET.set(Some(EvalBudget {
             steps: 0,
             deadline,
+            stack_start: stack_position(),
             exceeded: None,
         }));
         BudgetGuard
@@ -269,10 +273,22 @@ fn trip_budget(err: BudgetError) -> BudgetError {
     err
 }
 
+// The worker has a fixed, contiguous native stack. Compare addresses on that
+// thread only. Leave a quarter of it for jaq to propagate the halt and drop
+// iterators. In particular, jaq does not optimize tail calls during updates.
+#[inline(never)]
+fn stack_position() -> usize {
+    let marker = 0u8;
+    std::ptr::from_ref(&marker).addr()
+}
+
 fn budget_exceeded() -> Option<BudgetError> {
     let mut b = BUDGET.get()?;
     if let Some(err) = b.exceeded {
         return Some(err);
+    }
+    if stack_position().abs_diff(b.stack_start) > JQ_WORKER_STACK_BYTES * 3 / 4 {
+        return Some(trip_budget(BudgetError::Stack));
     }
     if deadline_passed(b.deadline) {
         b.exceeded = Some(BudgetError::Time);
@@ -1118,11 +1134,10 @@ where
     ])
 }
 
-// Like jaq's !empty, these names cannot be written as jq identifiers.
+// Like jaq's !empty, this name cannot be written as a jq identifier.
 const DEADLINE_TICK: &str = "!bytemark_deadline";
-const TAIL_TICK: &str = "!bytemark_tail";
 
-fn deadline_ticks<D: DataT>() -> [Fun<D>; 2] {
+fn deadline_tick<D: DataT>() -> Fun<D> {
     let run: jaq_core::RunPtr<D> = |cv| {
         if budget_exceeded().is_some() {
             box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
@@ -1130,40 +1145,51 @@ fn deadline_ticks<D: DataT>() -> [Fun<D>; 2] {
             box_once(Ok(cv.1))
         }
     };
-    let native = || {
-        Native::new(run).with_paths(|cv| {
+    let native = Native::new(run)
+        .with_paths(|cv| {
             if budget_exceeded().is_some() {
                 box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
             } else {
                 box_once(Ok(cv.1))
             }
         })
-    };
-    // jaq optimizes tail calls in run and paths. In update it ignores the
-    // tail-call flag and recurses on the Rust stack instead.
-    let update = native().with_update(|cv, f| {
-        if budget_exceeded().is_some() {
-            box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
-        } else {
-            f(cv.1)
-        }
-    });
-    [(DEADLINE_TICK, v(0), update), (TAIL_TICK, v(0), native())]
+        .with_update(|cv, f| {
+            if budget_exceeded().is_some() {
+                box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
+            } else {
+                f(cv.1)
+            }
+        });
+    (DEADLINE_TICK, v(0), native)
 }
 
 // Parser::module is private. Split off the same metadata and dependencies, then let
 // Loader validate that prefix with the call to the instrumented body. A metadata
 // expression can itself contain semicolons (for example, a local definition).
-fn parse_filter(src: &str) -> Option<(&str, Term<&str>)> {
+struct ParsedFilter<'a> {
+    prefix: &'a str,
+    imports: Vec<&'a str>,
+    body: Term<&'a str>,
+}
+
+fn parse_filter(src: &str) -> Option<ParsedFilter<'_>> {
     use jaq_core::load::{Lexer, Parser, span};
     let tokens = Lexer::new(src).lex().ok()?;
     let mut rest = tokens.as_slice();
     let mut prefix = "";
+    let mut imports = vec![];
     while let Some(token) = rest.first() {
         let start = match token.0 {
             "module" if prefix.is_empty() => 1,
             "include" => 2,
-            "import" => 4, // import "path" as name
+            "import" => {
+                // import "path" as name
+                let name = rest.get(3)?.0;
+                if name.starts_with('$') {
+                    imports.push(name);
+                }
+                4
+            }
             _ => break,
         };
         let end = (start..rest.len()).find(|&i| {
@@ -1175,7 +1201,11 @@ fn parse_filter(src: &str) -> Option<(&str, Term<&str>)> {
         rest = &rest[end + 1..];
     }
     let term = Parser::new(rest).parse(|p| p.term()).ok()?;
-    Some((prefix, term))
+    Some(ParsedFilter {
+        prefix,
+        imports,
+        body: term,
+    })
 }
 
 type Signature<'a> = (&'a str, usize);
@@ -1183,24 +1213,20 @@ type Signature<'a> = (&'a str, usize);
 #[derive(Clone, Default)]
 struct Scope<'a> {
     active: HashSet<Signature<'a>>,
-    // jaq can run tail calls in module bodies that the original whole-source
-    // recursion check accepted. A non-tail call still needs the stack guard.
+    // The original recursion check skipped modules and imports.
+    // Keep their terminating results and enforce the limits at runtime.
     module: bool,
     #[cfg(test)]
     skip_recursion_check: bool,
 }
 
 impl<'a> Scope<'a> {
-    fn check_no_recursive_user_defs(
-        &self,
-        call: Signature<'a>,
-        tail: Option<Signature<'a>>,
-    ) -> Result<(), String> {
+    fn check_no_recursive_user_defs(&self, call: Signature<'a>) -> Result<(), String> {
         #[cfg(test)]
         if self.skip_recursion_check {
             return Ok(());
         }
-        if self.active.contains(&call) && !(self.module && Some(call) == tail) {
+        if !self.module && self.active.contains(&call) {
             return Err("recursive jq definitions are not allowed".to_string());
         }
         Ok(())
@@ -1216,7 +1242,7 @@ impl<'a> Scope<'a> {
             }
             Pattern::Obj(entries) => {
                 for (key, pat) in entries {
-                    self.instrument(key, None)?;
+                    self.instrument(key)?;
                     self.pattern(pat)?;
                 }
             }
@@ -1226,14 +1252,8 @@ impl<'a> Scope<'a> {
 
     // Check the deadline inside a single iterator pull, even when no value
     // operation charges a step. A pipe keeps its right operand in tail position.
-    fn instrument(
-        &self,
-        term: &mut Term<&'a str>,
-        tail: Option<Signature<'a>>,
-    ) -> Result<(), String> {
+    fn instrument(&self, term: &mut Term<&'a str>) -> Result<(), String> {
         use jaq_core::load::lex::StrPart;
-        let mut tick_name = DEADLINE_TICK;
-        let visit = |t: &mut Term<&'a str>| self.instrument(t, None);
         match term {
             Term::Id
             | Term::Recurse
@@ -1243,24 +1263,26 @@ impl<'a> Scope<'a> {
             | Term::Arr(None) => (),
             Term::Str(fmt, parts) => {
                 if let Some(name) = fmt {
-                    self.check_no_recursive_user_defs((name, 0), None)?;
+                    self.check_no_recursive_user_defs((name, 0))?;
                 }
                 for part in parts {
                     if let StrPart::Term(t) = part {
-                        visit(t)?;
+                        self.instrument(t)?;
                     }
                 }
             }
-            Term::Arr(Some(t)) | Term::Neg(t) | Term::Label(_, t) => visit(t)?,
+            Term::Arr(Some(t)) | Term::Neg(t) | Term::Label(_, t) => self.instrument(t)?,
             Term::Obj(entries) => {
                 for (k, v) in entries {
-                    // jaq recognises {$x} by the bare variable in key position.
-                    if v.is_none() && matches!(k, Term::Var(_)) {
-                        continue;
+                    // Expand {$x} before a tick hides the variable from jaq's
+                    // shorthand check in Compiler::obj_entry.
+                    if let (Term::Var(name), None) = (&*k, &*v) {
+                        *v = Some(Term::Var(*name));
+                        *k = Term::Str(None, vec![StrPart::Str(&name[1..])]);
                     }
-                    visit(k)?;
+                    self.instrument(k)?;
                     if let Some(v) = v {
-                        visit(v)?;
+                        self.instrument(v)?;
                     }
                 }
             }
@@ -1268,57 +1290,45 @@ impl<'a> Scope<'a> {
                 if let BinaryOp::Pipe(Some(pat)) = op {
                     self.pattern(pat)?;
                 }
-                if matches!(op, BinaryOp::Comma) {
-                    self.instrument(l, tail)?;
-                } else {
-                    visit(l)?;
-                }
-                if matches!(op, BinaryOp::Pipe(_) | BinaryOp::Comma | BinaryOp::Alt) {
-                    self.instrument(r, tail)?;
-                } else {
-                    visit(r)?;
-                }
+                self.instrument(l)?;
+                self.instrument(r)?;
             }
             Term::Fold(_, xs, pat, args) => {
-                visit(xs)?;
+                self.instrument(xs)?;
                 self.pattern(pat)?;
                 for arg in args {
-                    visit(arg)?;
+                    self.instrument(arg)?;
                 }
             }
             Term::TryCatch(t, c) => {
-                visit(t)?;
+                self.instrument(t)?;
                 if let Some(c) = c {
-                    visit(c)?;
+                    self.instrument(c)?;
                 }
             }
             Term::IfThenElse(branches, els) => {
                 for (c, t) in branches {
-                    visit(c)?;
-                    self.instrument(t, tail)?;
+                    self.instrument(c)?;
+                    self.instrument(t)?;
                 }
                 if let Some(e) = els {
-                    self.instrument(e, tail)?;
+                    self.instrument(e)?;
                 }
             }
             Term::Call(name, args) => {
-                let sig = (*name, args.len());
-                self.check_no_recursive_user_defs(sig, tail)?;
-                if self.active.contains(&sig) {
-                    tick_name = TAIL_TICK;
-                }
+                self.check_no_recursive_user_defs((*name, args.len()))?;
                 for arg in args {
-                    visit(arg)?;
+                    self.instrument(arg)?;
                 }
             }
             Term::Path(base, path) => {
-                visit(base)?;
+                self.instrument(base)?;
                 for (part, _) in &mut path.0 {
                     match part {
-                        path::Part::Index(i) => visit(i)?,
+                        path::Part::Index(i) => self.instrument(i)?,
                         path::Part::Range(start, end) => {
                             for i in start.iter_mut().chain(end) {
-                                visit(i)?;
+                                self.instrument(i)?;
                             }
                         }
                     }
@@ -1335,13 +1345,13 @@ impl<'a> Scope<'a> {
                         local.active.remove(&(*arg, 0));
                     }
                     local.active.insert(sig);
-                    local.instrument(&mut def.body, Some(sig))?;
+                    local.instrument(&mut def.body)?;
                     scope.active.remove(&sig);
                 }
-                scope.instrument(body, tail)?;
+                scope.instrument(body)?;
             }
         }
-        let tick = Term::Call(tick_name, vec![]);
+        let tick = Term::Call(DEADLINE_TICK, vec![]);
         *term = if matches!(term, Term::Id) {
             tick
         } else {
@@ -1404,15 +1414,18 @@ fn eval_jq_on_worker(
     redactor: Option<&dyn OutputRedactor>,
     #[cfg(test)] skip_recursion_check: bool,
 ) -> Result<String, String> {
-    let (prefix, mut body) =
-        parse_filter(filter_src).ok_or_else(|| "invalid jq filter (1 parse error)".to_string())?;
+    let ParsedFilter {
+        prefix,
+        imports,
+        mut body,
+    } = parse_filter(filter_src).ok_or_else(|| "invalid jq filter (1 parse error)".to_string())?;
     let scope = Scope {
         module: !prefix.is_empty(),
         #[cfg(test)]
         skip_recursion_check,
         ..Scope::default()
     };
-    scope.instrument(&mut body, None)?;
+    scope.instrument(&mut body)?;
     // Loader accepts parsed definitions in its prelude. Only parse a call to
     // the new definition, so instrumentation never adds source nesting.
     let mut entry = "__bytemark_main".to_owned();
@@ -1450,7 +1463,8 @@ fn eval_jq_on_worker(
                 .filter(|(name, _, _)| !BLOCKED_STD_FUNS.contains(name)),
         )
         .chain(bounded_json_funs())
-        .chain(deadline_ticks());
+        .chain([deadline_tick()])
+        .collect::<Vec<_>>();
 
     let loader = Loader::new(defs);
     let arena = Arena::default();
@@ -1463,6 +1477,9 @@ fn eval_jq_on_worker(
         format!("invalid jq filter ({} parse {noun})", errs.len())
     })?;
     let filter = Compiler::<_, data::JustLut<BoundedVal>>::default()
+        // Data imports belong to the main module. Preserve their visibility in
+        // the prelude body, including references in branches that never run.
+        .with_global_vars(imports)
         .with_funs(funs)
         .compile(modules)
         .map_err(|errs| {
@@ -1898,16 +1915,21 @@ mod tests {
             (r#"module def f: 1; f; import "foo" as $x; .a"#, "2"),
             (r#"import "foo" as $x; import "bar" as $y; .a"#, "2"),
             (".a as $a | {$a}", r#"{"a":2}"#),
+            (r#"import "foo" as $x; if false then $x else 1 end"#, "1"),
+            (
+                "module {}; def f: if . == 0 then . else (.-1 | f) + 1 end; 3|f",
+                "3",
+            ),
+            (
+                "module {}; def f: if type == \"object\" then .a | f else . end; f |= 3",
+                r#"{"a":3}"#,
+            ),
             ("path(.a)", r#"["a"]"#),
             (".a |= .+1", r#"{"a":3}"#),
         ] {
             assert_eq!(query(filter).as_deref(), Ok(expected), "{filter}");
         }
-        for filter in [
-            "path(__bytemark_tick)",
-            "__bytemark_tick |= 5",
-            "module {}; def spin: spin; spin |= 1",
-        ] {
+        for filter in ["path(__bytemark_tick)", "__bytemark_tick |= 5"] {
             assert!(
                 query(filter)
                     .unwrap_err()
@@ -1919,7 +1941,6 @@ mod tests {
             "def f: . as {(f):$x} | $x; f",
             "{(def f: f; f):1}",
             ". as {(def f: f; f):$x} | $x",
-            "module {}; def f: f+1; f",
         ] {
             assert_eq!(
                 query(filter).unwrap_err(),
@@ -1935,6 +1956,20 @@ mod tests {
             "__bytemark_tick1",
         ] {
             assert!(query(filter).is_err(), "{filter}");
+        }
+    }
+
+    #[test]
+    fn stops_recursive_module_calls_that_grow_the_worker_stack() {
+        for filter in [
+            "module {}; def f: f+1; f",
+            "module {}; def spin: spin; spin |= 1",
+        ] {
+            let error = eval_jq(b"1", filter, 20, 1024, None).unwrap_err();
+            assert!(
+                error == BudgetError::Stack.message() || error == BudgetError::Time.message(),
+                "{filter}: {error}"
+            );
         }
     }
 
