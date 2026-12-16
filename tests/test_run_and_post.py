@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import signal
-import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -16,14 +15,9 @@ from unittest import mock
 
 from bytemark import post_review, prepare_config, route, run_opencode, sandbox
 from tests import patch_unprepared_shell_state, prepare_home_via_main, prepare_main_env
+from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _write_exec(path: Path, body: str) -> Path:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
 
 
 SAMPLE_ROUTE = {
@@ -93,7 +87,7 @@ class TestRunAndPostPortedScenarios(unittest.TestCase):
             iso_home = tmp / "iso-home"
             prepare_home_via_main(str(REPO_ROOT), str(route_file), str(iso_home))
 
-            mock_bin = _write_exec(
+            mock_bin = write_exec(
                 tmp / "mock-opencode",
                 """#!/usr/bin/env bash
 set -euo pipefail
@@ -374,7 +368,7 @@ class TestDefectFixesAndInvariants(unittest.TestCase):
 
             argv_log = tmp / "argv.txt"
             stdin_len = tmp / "stdin_len.txt"
-            mock_bin = _write_exec(
+            mock_bin = write_exec(
                 tmp / "mock-opencode",
                 f"""#!/usr/bin/env python3
 import sys
@@ -427,7 +421,7 @@ print("## Summary\\nok\\n\\n```opencode-review-result\\n{{\\"merge_risk\\":1,\\"
             self.assertEqual(attempts[0]["exit_code"], 127)
 
             # Explicit exit 126 stops after 1 attempt
-            bad_bin = _write_exec(tmp / "bad-126", "#!/usr/bin/env bash\nexit 126\n")
+            bad_bin = write_exec(tmp / "bad-126", "#!/usr/bin/env bash\nexit 126\n")
             out2 = tmp / "out-126"
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 ok = run_opencode.run_opencode_chain(str(bad_bin), str(route_file), str(tmp / "iso"), str(out2))
@@ -441,7 +435,7 @@ print("## Summary\\nok\\n\\n```opencode-review-result\\n{{\\"merge_risk\\":1,\\"
             tmp = Path(td)
             route_file = tmp / "route.json"
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
-            mock_bin = _write_exec(
+            mock_bin = write_exec(
                 tmp / "mock-opencode",
                 """#!/usr/bin/env bash
 set -euo pipefail
@@ -572,7 +566,7 @@ printf '{"type":"text","part":{"messageID":"m2","type":"text","text":"## Summary
             bin_dir.mkdir()
             calls_log = tmp / "calls.jsonl"
             # Fake gh rejects review with inline comments and rejects REQUEST_CHANGES, succeeds on COMMENT body-only.
-            _write_exec(
+            write_exec(
                 bin_dir / "gh",
                 f"""#!/usr/bin/env python3
 import json, sys
@@ -972,7 +966,7 @@ with open({str(marker_b)!r}, "w", encoding="utf-8") as fh:
                 encoding="utf-8",
             )
 
-            mock_bin = _write_exec(
+            mock_bin = write_exec(
                 tmp / "mock-opencode",
                 f"""#!/usr/bin/env python3
 import json, os, subprocess, sys, time
@@ -1425,7 +1419,7 @@ print(
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
             calls_log = tmp / "gh-calls.jsonl"
-            _write_exec(
+            write_exec(
                 bin_dir / "gh",
                 f"""#!/usr/bin/env python3
 import json, sys
@@ -1710,7 +1704,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                 )
                 + "\n```\n"
             )
-            fake_bin = _write_exec(
+            fake_bin = write_exec(
                 tmp / "fake-opencode-1",
                 f"#!{sys.executable}\n"
                 "import sys\n"
@@ -1770,7 +1764,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                     },
                 }
             )
-            fake_bin_2 = _write_exec(
+            fake_bin_2 = write_exec(
                 tmp / "fake-opencode-2",
                 f"#!{sys.executable}\n"
                 "import sys\n"
@@ -1796,7 +1790,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertTrue((out2 / "attempt-2.md").is_file())
 
             # Part 3: Scan output containing an escaped unpaired surrogate in NDJSON is tolerated without crashing.
-            scan_script = _write_exec(
+            scan_script = write_exec(
                 tmp / "surrogate-scan.py",
                 f"#!{sys.executable}\n"
                 "import sys\n"
@@ -2020,7 +2014,7 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                 ),
                 encoding="utf-8",
             )
-            mock_bin = _write_exec(
+            mock_bin = write_exec(
                 tmp / "mock-opencode",
                 f"#!{sys.executable}\n"
                 "import json, sys\n"

@@ -6,7 +6,6 @@ import http.server
 import io
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
@@ -16,14 +15,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from bytemark import common, finalize, install, opencode_version, scans
+from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _write_exec(path: Path, body: str) -> Path:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
 
 
 class TestCommon(unittest.TestCase):
@@ -115,7 +109,7 @@ class TestCommon(unittest.TestCase):
             bin_dir = Path(td) / "bin"
             bin_dir.mkdir()
             capture = Path(td) / "captured.json"
-            _write_exec(
+            write_exec(
                 bin_dir / "gh",
                 f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -214,7 +208,7 @@ class TestInstall(unittest.TestCase):
             bin_dir.mkdir()
             calls_log = Path(td) / "npm.log"
             install_dir = Path(td) / "install"
-            _write_exec(
+            write_exec(
                 bin_dir / "npm",
                 f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -356,7 +350,7 @@ class TestScansStubFinalizeAndLauncher(unittest.TestCase):
             bin_dir = Path(td) / "bin"
             bin_dir.mkdir()
             log_file = Path(td) / "gh-status.jsonl"
-            _write_exec(
+            write_exec(
                 bin_dir / "gh",
                 f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -412,7 +406,7 @@ printf '\\n' >>"{log_file}"
             tmp = Path(td)
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
-            _write_exec(
+            write_exec(
                 bin_dir / "gh",
                 """#!/usr/bin/env bash
 echo "HTTP 403: Resource not accessible by integration" >&2
@@ -452,7 +446,7 @@ exit 1
             ok_bin = tmp / "ok-bin"
             ok_bin.mkdir()
             log_file = tmp / "status.jsonl"
-            _write_exec(
+            write_exec(
                 ok_bin / "gh",
                 f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -489,7 +483,7 @@ printf '\\n' >>"{log_file}"
             fail_bin = tmp / "fail-bin"
             fail_bin.mkdir()
             post_calls = tmp / "post-calls.log"
-            _write_exec(
+            write_exec(
                 fail_bin / "gh",
                 f"""#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"{post_calls}"
@@ -553,7 +547,7 @@ exit 1
             ok_bin = tmp / "ok-bin"
             ok_bin.mkdir()
             log_file = tmp / "status.jsonl"
-            _write_exec(
+            write_exec(
                 ok_bin / "gh",
                 f"""#!/usr/bin/env bash
 set -euo pipefail
