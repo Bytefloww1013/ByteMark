@@ -604,11 +604,14 @@ class WorkflowValueTests(unittest.TestCase):
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
 class WorkflowTimeoutTests(unittest.TestCase):
     def test_every_workflow_job_sets_a_timeout_limit(self) -> None:
-        for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        workflows = ROOT / ".github" / "workflows"
+        paths = sorted(p for p in workflows.iterdir() if p.suffix in {".yml", ".yaml"})
+        self.assertTrue(paths)
+        for path in paths:
             workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
             for name, job in workflow["jobs"].items():
                 with self.subTest(workflow=path.name, job=name):
-                    self.assertIsInstance(job.get("timeout-minutes"), int)
+                    self.assertIs(type(job.get("timeout-minutes")), int)
                     self.assertGreater(job["timeout-minutes"], 0)
 
 
