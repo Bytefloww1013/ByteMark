@@ -5,15 +5,16 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 use std::time::{Duration, Instant};
 
 use jaq_core::box_iter::{BoxIter, box_once};
-use jaq_core::load::parse::{Def, Pattern, Term};
+use jaq_core::load::parse::{BinaryOp, Def, Pattern, Term};
 use jaq_core::load::{Arena, File, Loader};
 use jaq_core::native::{Fun, bome, run as native_run, unary, v};
-use jaq_core::{Compiler, Ctx, DataT, Error, Exn, ValR, ValT, ValX, Vars, data, path, val};
+use jaq_core::{Compiler, Ctx, DataT, Error, Exn, Native, ValR, ValT, ValX, Vars, data, path, val};
 use jaq_json::{Num, Val, read, write};
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, OutputRedactor, Plugin, PluginError, RepoPath,
@@ -35,6 +36,7 @@ const MAX_COLLECTION_LEN: usize = 100_000;
 const MAX_COLLECT_BYTES_CAP: usize = 1024 * 1024;
 const KERNEL_OVERFLOW_MARGIN: usize = 4096;
 const BUDGET_HALT_CODE: i32 = 99;
+const TICK_NAME: &str = "__bytemark_tick";
 
 /// Native functions removed from `jaq-std` so a filter cannot read process environment variables,
 /// write unredacted text to stderr/logs, or request process exit.
@@ -1005,6 +1007,33 @@ where
         .into_vec()
         .into_iter()
         .map(native_run)
+        .chain(std::iter::once(tick_fun::<D>()))
+}
+
+fn tick_fun<D: DataT>() -> Fun<D> {
+    let run: jaq_core::RunPtr<D> = |cv| {
+        if check_step().is_err() {
+            box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
+        } else {
+            box_once(Ok(cv.1))
+        }
+    };
+    let native = Native::new(run)
+        .with_paths(|cv| {
+            if check_step().is_err() {
+                box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
+            } else {
+                box_once(Ok(cv.1))
+            }
+        })
+        .with_update(|cv, f| {
+            if check_step().is_err() {
+                box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
+            } else {
+                f(cv.1)
+            }
+        });
+    (TICK_NAME, v(0), native)
 }
 
 fn bounded_json_funs_raw<D: DataT>() -> Box<[jaq_core::native::Filter<jaq_core::RunPtr<D>>]>
@@ -1018,13 +1047,6 @@ where
         res.map(|b| V::from_val(b.0)).map_err(map_err_for)
     }
     Box::new([
-        ("__bytemark_tick", v(0), |cv| {
-            if check_step().is_err() {
-                box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
-            } else {
-                box_once(Ok(cv.1))
-            }
-        }),
         ("fromjson", v(0), |cv| {
             if let Err(err) = check_step() {
                 return box_once(Err(Exn::from(Error::str(err.message()))));
@@ -1100,7 +1122,7 @@ where
 }
 
 fn check_no_recursive_user_defs(filter_src: &str) -> Result<(), String> {
-    let Some(term) = jaq_core::load::parse(filter_src, |p| p.term()) else {
+    let Some(term) = jaq_core::load::parse(filter_term_source(filter_src), |p| p.term()) else {
         // Syntax errors are reported by the loader with its normal message.
         return Ok(());
     };
@@ -1109,6 +1131,98 @@ fn check_no_recursive_user_defs(filter_src: &str) -> Result<(), String> {
         return Err("recursive jq definitions are not allowed".to_string());
     }
     Ok(())
+}
+
+fn check_reserved_tick_name(filter_src: &str) -> Result<(), String> {
+    let Some(term) = jaq_core::load::parse(filter_term_source(filter_src), |p| p.term()) else {
+        return Ok(());
+    };
+    if term_uses_reserved_tick(&term) {
+        return Err(format!("`{TICK_NAME}` is a reserved filter name"));
+    }
+    Ok(())
+}
+
+/// Return the filter body after an optional `module <term>;` header, so checks and
+/// instrumentation see the same term the loader compiles.
+fn filter_term_source(filter_src: &str) -> &str {
+    let Ok(tokens) = jaq_core::load::Lexer::new(filter_src).lex() else {
+        return filter_src;
+    };
+    if tokens.first().is_none_or(|token| token.0 != "module") {
+        return filter_src;
+    }
+    for (idx, token) in tokens.iter().enumerate().skip(1) {
+        if token.0 != ";" {
+            continue;
+        }
+        if jaq_core::load::Parser::new(&tokens[1..idx])
+            .parse(|p| p.term())
+            .is_ok()
+        {
+            let end = token.0.as_ptr() as usize - filter_src.as_ptr() as usize + token.0.len();
+            return &filter_src[end..];
+        }
+    }
+    filter_src
+}
+
+fn term_uses_reserved_tick(term: &Term<&str>) -> bool {
+    match term {
+        Term::Id | Term::Recurse | Term::Num(_) | Term::Var(_) | Term::Break(_) => false,
+        Term::Str(_, parts) => parts.iter().any(|part| match part {
+            jaq_core::load::lex::StrPart::Term(t) => term_uses_reserved_tick(t),
+            _ => false,
+        }),
+        Term::Arr(inner) => inner.as_deref().is_some_and(|t| term_uses_reserved_tick(t)),
+        Term::Obj(entries) => entries.iter().any(|(k, v)| {
+            term_uses_reserved_tick(k) || v.as_ref().is_some_and(|t| term_uses_reserved_tick(t))
+        }),
+        Term::Neg(t) | Term::Label(_, t) => term_uses_reserved_tick(t),
+        Term::BinOp(l, _, r) => term_uses_reserved_tick(l) || term_uses_reserved_tick(r),
+        Term::Fold(_, xs, pat, args) => {
+            term_uses_reserved_tick(xs)
+                || pattern_uses_reserved_tick(pat)
+                || args.iter().any(term_uses_reserved_tick)
+        }
+        Term::TryCatch(t, c) => {
+            term_uses_reserved_tick(t) || c.as_deref().is_some_and(|c| term_uses_reserved_tick(c))
+        }
+        Term::IfThenElse(branches, els) => {
+            branches
+                .iter()
+                .any(|(c, t)| term_uses_reserved_tick(c) || term_uses_reserved_tick(t))
+                || els.as_deref().is_some_and(|e| term_uses_reserved_tick(e))
+        }
+        Term::Call(name, args) => *name == TICK_NAME || args.iter().any(term_uses_reserved_tick),
+        Term::Path(base, path) => {
+            term_uses_reserved_tick(base)
+                || path.0.iter().any(|(part, _)| match part {
+                    path::Part::Index(t) => term_uses_reserved_tick(t),
+                    path::Part::Range(s, e) => {
+                        s.as_ref().is_some_and(|t| term_uses_reserved_tick(t))
+                            || e.as_ref().is_some_and(|t| term_uses_reserved_tick(t))
+                    }
+                })
+        }
+        Term::Def(defs, body) => {
+            defs.iter().any(|def| {
+                def.name == TICK_NAME
+                    || def.args.contains(&TICK_NAME)
+                    || term_uses_reserved_tick(&def.body)
+            }) || term_uses_reserved_tick(body)
+        }
+    }
+}
+
+fn pattern_uses_reserved_tick(pat: &Pattern<&str>) -> bool {
+    match pat {
+        Pattern::Var(_) => false,
+        Pattern::Arr(items) => items.iter().any(pattern_uses_reserved_tick),
+        Pattern::Obj(entries) => entries
+            .iter()
+            .any(|(k, p)| term_uses_reserved_tick(k) || pattern_uses_reserved_tick(p)),
+    }
 }
 
 fn term_has_recursive_def<'a>(
@@ -1205,6 +1319,327 @@ fn pattern_has_recursive_def<'a>(
     }
 }
 
+fn instrument_filter_source(filter_src: &str) -> String {
+    let body = filter_term_source(filter_src);
+    let prefix = &filter_src[..filter_src.len() - body.len()];
+    let Some(term) = jaq_core::load::parse(body, |p| p.term()) else {
+        return filter_src.to_string();
+    };
+    let mut out = String::with_capacity(prefix.len() + body.len() * 2);
+    out.push_str(prefix);
+    write_wrapped_term(&mut out, &term);
+    out
+}
+
+fn write_wrapped_term(out: &mut String, term: &Term<&str>) {
+    out.push_str("(__bytemark_tick | (");
+    write_term(out, term);
+    out.push_str("))");
+}
+
+fn write_term(out: &mut String, term: &Term<&str>) {
+    match term {
+        Term::Id => out.push('.'),
+        Term::Recurse => out.push_str(".."),
+        Term::Num(n) => out.push_str(n),
+        Term::Str(fmt, parts) => write_str_literal(out, fmt.as_deref(), parts),
+        Term::Arr(None) => out.push_str("[]"),
+        Term::Arr(Some(t)) => {
+            out.push('[');
+            write_wrapped_term(out, t);
+            out.push(']');
+        }
+        Term::Obj(entries) => {
+            out.push('{');
+            for (idx, (key, value)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_obj_entry(out, key, value.as_ref());
+            }
+            out.push('}');
+        }
+        Term::Neg(t) => {
+            out.push('-');
+            write_wrapped_term(out, t);
+        }
+        Term::BinOp(l, op, r) => write_binop(out, l, op, r),
+        Term::Label(name, t) => {
+            out.push_str("label ");
+            out.push_str(name);
+            out.push_str(" | ");
+            write_wrapped_term(out, t);
+        }
+        Term::Break(name) => {
+            out.push_str("break ");
+            out.push_str(name);
+        }
+        Term::Fold(name, xs, pat, args) => {
+            out.push_str(name);
+            out.push(' ');
+            write_wrapped_term(out, xs);
+            out.push_str(" as ");
+            write_pattern(out, pat);
+            if !args.is_empty() {
+                out.push_str(" (");
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str("; ");
+                    }
+                    write_wrapped_term(out, arg);
+                }
+                out.push(')');
+            }
+        }
+        Term::TryCatch(t, catch) => {
+            out.push_str("try ");
+            write_wrapped_term(out, t);
+            if let Some(catch) = catch {
+                out.push_str(" catch ");
+                write_wrapped_term(out, catch);
+            }
+        }
+        Term::IfThenElse(branches, els) => {
+            for (idx, (cond, then)) in branches.iter().enumerate() {
+                out.push_str(if idx == 0 { "if " } else { " elif " });
+                write_wrapped_term(out, cond);
+                out.push_str(" then ");
+                write_wrapped_term(out, then);
+            }
+            if let Some(els) = els {
+                out.push_str(" else ");
+                write_wrapped_term(out, els);
+            }
+            out.push_str(" end");
+        }
+        Term::Def(defs, body) => {
+            for def in defs {
+                out.push_str("def ");
+                out.push_str(def.name);
+                if !def.args.is_empty() {
+                    out.push('(');
+                    for (idx, arg) in def.args.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str("; ");
+                        }
+                        out.push_str(arg);
+                    }
+                    out.push(')');
+                }
+                out.push_str(": ");
+                write_wrapped_term(out, &def.body);
+                out.push_str("; ");
+            }
+            write_wrapped_term(out, body);
+        }
+        Term::Call(name, args) => {
+            out.push_str(name);
+            if !args.is_empty() {
+                out.push('(');
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str("; ");
+                    }
+                    write_wrapped_term(out, arg);
+                }
+                out.push(')');
+            }
+        }
+        Term::Var(v) => out.push_str(v),
+        Term::Path(base, path) => {
+            write_wrapped_term(out, base);
+            write_path(out, path);
+        }
+    }
+}
+
+fn write_binop(out: &mut String, l: &Term<&str>, op: &BinaryOp<&str>, r: &Term<&str>) {
+    match op {
+        BinaryOp::Pipe(None) => {
+            write_wrapped_term(out, l);
+            out.push_str(" | ");
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::Pipe(Some(pat)) => {
+            write_wrapped_term(out, l);
+            out.push_str(" as ");
+            write_pattern(out, pat);
+            out.push_str(" | ");
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::Comma => {
+            write_wrapped_term(out, l);
+            out.push_str(", ");
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::Alt => {
+            write_wrapped_term(out, l);
+            out.push_str(" // ");
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::Or => {
+            write_wrapped_term(out, l);
+            out.push_str(" or ");
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::And => {
+            write_wrapped_term(out, l);
+            out.push_str(" and ");
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::Math(m) => {
+            write_wrapped_term(out, l);
+            let _ = write!(out, " {} ", m.as_str());
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::Cmp(c) => {
+            write_wrapped_term(out, l);
+            let _ = write!(out, " {} ", c.as_str());
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::Assign => {
+            write_wrapped_term(out, l);
+            out.push_str(" = ");
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::Update => {
+            write_wrapped_term(out, l);
+            out.push_str(" |= ");
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::UpdateMath(m) => {
+            write_wrapped_term(out, l);
+            let _ = write!(out, " {}= ", m.as_str());
+            write_wrapped_term(out, r);
+        }
+        BinaryOp::UpdateAlt => {
+            write_wrapped_term(out, l);
+            out.push_str(" //= ");
+            write_wrapped_term(out, r);
+        }
+    }
+}
+
+fn write_obj_entry(out: &mut String, key: &Term<&str>, value: Option<&Term<&str>>) {
+    match (key, value) {
+        (Term::Var(name), None) => out.push_str(name),
+        (Term::Str(fmt, parts), None) => write_str_literal(out, fmt.as_deref(), parts),
+        (Term::Var(name), Some(value)) => {
+            out.push_str(name);
+            out.push_str(": ");
+            write_wrapped_term(out, value);
+        }
+        (Term::Str(fmt, parts), Some(value)) => {
+            write_str_literal(out, fmt.as_deref(), parts);
+            out.push_str(": ");
+            write_wrapped_term(out, value);
+        }
+        (key, Some(value)) => {
+            out.push('(');
+            write_wrapped_term(out, key);
+            out.push_str("): ");
+            write_wrapped_term(out, value);
+        }
+        (key, None) => {
+            out.push('(');
+            write_wrapped_term(out, key);
+            out.push(')');
+        }
+    }
+}
+
+fn write_str_literal(
+    out: &mut String,
+    fmt: Option<&str>,
+    parts: &[jaq_core::load::lex::StrPart<&str, Term<&str>>],
+) {
+    if let Some(fmt) = fmt {
+        out.push_str(fmt);
+        out.push(' ');
+    }
+    out.push('"');
+    for part in parts {
+        match part {
+            jaq_core::load::lex::StrPart::Str(s) => out.push_str(s),
+            jaq_core::load::lex::StrPart::Char(c) => match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{0008}' => out.push_str("\\b"),
+                '\u{000c}' => out.push_str("\\f"),
+                c if c.is_control() => {
+                    let _ = write!(out, "\\u{:04x}", *c as u32);
+                }
+                c => out.push(*c),
+            },
+            jaq_core::load::lex::StrPart::Term(t) => {
+                out.push_str("\\(");
+                write_wrapped_term(out, t);
+                out.push(')');
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn write_pattern(out: &mut String, pat: &Pattern<&str>) {
+    match pat {
+        Pattern::Var(v) => out.push_str(v),
+        Pattern::Arr(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_pattern(out, item);
+            }
+            out.push(']');
+        }
+        Pattern::Obj(entries) => {
+            out.push('{');
+            for (idx, (key, pat)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push('(');
+                write_wrapped_term(out, key);
+                out.push_str("): ");
+                write_pattern(out, pat);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_path(out: &mut String, path: &path::Path<Term<&str>>) {
+    for (part, opt) in &path.0 {
+        match part {
+            path::Part::Index(i) => {
+                out.push('[');
+                write_wrapped_term(out, i);
+                out.push(']');
+            }
+            path::Part::Range(None, None) => out.push_str("[]"),
+            path::Part::Range(a, b) => {
+                out.push('[');
+                if let Some(a) = a {
+                    write_wrapped_term(out, a);
+                }
+                out.push(':');
+                if let Some(b) = b {
+                    write_wrapped_term(out, b);
+                }
+                out.push(']');
+            }
+        }
+        if matches!(opt, path::Opt::Optional) {
+            out.push('?');
+        }
+    }
+}
+
 fn guarded_core_defs() -> Vec<Def<&'static str>> {
     jaq_core::load::parse(GUARDED_CORE_DEFS, |p| p.defs())
         .expect("bundled guarded jq definitions must parse")
@@ -1218,9 +1653,20 @@ fn eval_jq(
     redactor: Option<&dyn OutputRedactor>,
 ) -> Result<String, String> {
     check_no_recursive_user_defs(filter_src)?;
+    check_reserved_tick_name(filter_src)?;
+    eval_jq_unchecked(bytes, filter_src, max_outputs, output_bound, redactor)
+}
 
+fn eval_jq_unchecked(
+    bytes: &[u8],
+    filter_src: &str,
+    max_outputs: usize,
+    output_bound: u64,
+    redactor: Option<&dyn OutputRedactor>,
+) -> Result<String, String> {
     let input =
         read::parse_single(bytes).map_err(|err| format!("file is not valid JSON: {err}"))?;
+    let instrumented = instrument_filter_source(filter_src);
 
     let mut replacements: std::collections::HashMap<(&'static str, usize), Def<&'static str>> =
         guarded_core_defs()
@@ -1245,7 +1691,7 @@ fn eval_jq(
     let loader = Loader::new(defs);
     let arena = Arena::default();
     let program = File {
-        code: filter_src,
+        code: instrumented.as_str(),
         path: (),
     };
     let modules = loader.load(&arena, program).map_err(|errs| {
@@ -1564,47 +2010,73 @@ mod tests {
     #[test]
     fn stops_slow_aggregations_and_infinite_loops_synchronously() {
         let time_limit = BudgetError::Time.message();
+        let fanout = vec!["(.,.)"; 40].join(" | ");
         // Under CPU load, the two slower filters can hit the wall-clock time limit before the step
         // limit. `indices` reaches the step limit fast enough to assert it strictly, and the 1 MB
         // string case reaches only the time limit, so each limit has a strict case.
-        let cases = [
+        let cases = vec![
             (
-                "[range(10000000)] | length",
+                "[range(10000000)] | length".to_string(),
                 BudgetError::CollectionSize.message(),
                 false,
             ),
             (
-                "reduce range(10000000) as $i (0; . + $i)",
+                "reduce range(10000000) as $i (0; . + $i)".to_string(),
                 BudgetError::Steps.message(),
                 true,
             ),
-            ("until(false; .)", BudgetError::Steps.message(), true),
             (
-                "\"a\" * 1000000 | indices(\"b\")",
+                "until(false; .)".to_string(),
+                BudgetError::Steps.message(),
+                true,
+            ),
+            (
+                "\"a\" * 1000000 | indices(\"b\")".to_string(),
                 BudgetError::Steps.message(),
                 false,
             ),
             (
                 // Each step scans a 1 MB string, so the time limit stops this filter about 11x
                 // sooner than the step limit would. If string `length` gets cheaper, grow the string.
-                "(\"a\" * 1000000) as $s | reduce range(10000000) as $i (0; . + ($s | length))",
+                "(\"a\" * 1000000) as $s | reduce range(10000000) as $i (0; . + ($s | length))"
+                    .to_string(),
                 time_limit.clone(),
                 false,
             ),
             (
-                "def spin: spin; spin",
+                "def spin: spin; spin".to_string(),
                 "recursive jq definitions are not allowed".to_string(),
                 false,
             ),
             (
-                "try ([range(10000000)]) catch \"escaped\"",
+                "try ([range(10000000)]) catch \"escaped\"".to_string(),
                 BudgetError::CollectionSize.message(),
                 false,
             ),
             (
-                "\"a\" * 1000000000",
+                "\"a\" * 1000000000".to_string(),
                 BudgetError::StringSize.message(),
                 false,
+            ),
+            (
+                format!("reduce ({fanout}) as $x (0; .)"),
+                BudgetError::Steps.message(),
+                true,
+            ),
+            (
+                format!("last({fanout})"),
+                BudgetError::Steps.message(),
+                true,
+            ),
+            (
+                "module {}; def spin: spin; spin".to_string(),
+                "recursive jq definitions are not allowed".to_string(),
+                false,
+            ),
+            (
+                format!("module {{}}; last({fanout})"),
+                BudgetError::Steps.message(),
+                true,
             ),
         ];
         for (runaway, expected_error, time_limit_ok) in cases {
@@ -1635,6 +2107,137 @@ mod tests {
                 if time_limit_ok { " or time limit" } else { "" },
                 out.text
             );
+        }
+    }
+
+    #[test]
+    fn stops_recursive_definition_when_recursion_check_is_skipped() {
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::spawn(move || {
+            let result = eval_jq_unchecked(
+                br#"{"name":"default"}"#,
+                "def spin: spin; spin",
+                1,
+                16_384,
+                None,
+            );
+            let _ = tx.send(result);
+        });
+        let result = match rx.recv_timeout(MAX_EVAL_TIME * 10) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!(
+                    "recursive filter did not return within {:?}",
+                    MAX_EVAL_TIME * 10
+                )
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("recursive filter worker thread stopped without a result")
+            }
+        };
+        let message = result.expect_err("recursive definition must hit an evaluation limit");
+        let accepted =
+            message == BudgetError::Steps.message() || message == BudgetError::Time.message();
+        assert!(accepted, "expected step or time limit, got {message:?}");
+    }
+
+    #[test]
+    fn rejects_reserved_tick_name() {
+        let ctx = mock_ctx();
+        for filter in [
+            "__bytemark_tick",
+            "def __bytemark_tick: .; __bytemark_tick",
+            "def f(__bytemark_tick): __bytemark_tick; f(.)",
+            "module {}; __bytemark_tick",
+        ] {
+            let args = serde_json::json!({
+                "path": "workflows/default.json",
+                "filter": filter,
+            })
+            .to_string();
+            let out = run(&ctx, &args);
+            assert_eq!(out.status, ToolStatus::Error, "{filter}: {}", out.text);
+            assert_eq!(
+                out.text, "`__bytemark_tick` is a reserved filter name",
+                "{filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn instrumented_filter_preserves_paths_updates_and_strings() {
+        let ctx = mock_ctx();
+        let cases = [
+            (r#"path(.name)"#, r#"["name"]"#),
+            (r#".name |= ("x" + .) | .name"#, r#""xdefault""#),
+            (r#"{a: .name} | .a"#, r#""default""#),
+            (r#"{name} | .name"#, r#""default""#),
+            (r#""hello \(.name)""#, r#""hello default""#),
+            (r#"module {}; .name"#, r#""default""#),
+        ];
+        for (filter, expected) in cases {
+            let args = serde_json::json!({
+                "path": "workflows/default.json",
+                "filter": filter,
+            })
+            .to_string();
+            let out = run(&ctx, &args);
+            assert_eq!(out.status, ToolStatus::Ok, "{filter}: {}", out.text);
+            assert_eq!(out.text, expected, "{filter}");
+        }
+    }
+
+    #[test]
+    fn instrumented_filter_preserves_filter_syntax() {
+        let ctx = mock_ctx();
+        let cases = [
+            (
+                r#"if .name == "default" then "yes" elif false then "no" else "other" end"#,
+                r#""yes""#,
+            ),
+            (r#". as {name: $n} | $n"#, r#""default""#),
+            (r#".items as [$a, $b] | [$a, $b]"#, r#"[1,2]"#),
+            (r#".items | reduce .[] as $x (0; . + $x)"#, r#"15"#),
+            (
+                r#"[foreach .items[] as $x (0; . + $x; .)]"#,
+                r#"[1,3,6,10,15]"#,
+            ),
+            (
+                r#"label $out | .items[] | if . > 2 then break $out else . end"#,
+                "1\n2",
+            ),
+            (r#""a\"b\\c\n\t\u0001" | length"#, r#"8"#),
+            (r#".items[1:3]"#, r#"[2,3]"#),
+            (r#".items[1:]"#, r#"[2,3,4,5]"#),
+            (r#".items[:2]"#, r#"[1,2]"#),
+            (r#".missing?"#, "null"),
+            (r#".name // "fallback""#, r#""default""#),
+            (r#".items[0] += 2 | .items[0]"#, r#"3"#),
+            (
+                r#"(.name == "default") and (.items | length == 5)"#,
+                r#"true"#,
+            ),
+            (r#"(.name == "x") or (.items | length == 5)"#, r#"true"#),
+            (r#". as $root | {($root.name): 1} | .default"#, r#"1"#),
+            (r#".name as $n | {$n} | .n"#, r#""default""#),
+            (r#"{"a b": 1} | .["a b"]"#, r#"1"#),
+            (r#"-.items[0]"#, r#"-1"#),
+            (r#"try (1 + 1) catch "caught""#, r#"2"#),
+            (
+                r#"def double(f): f | f; .name | double(. + "!")"#,
+                r#""default!!""#,
+            ),
+            (r#"[.. | numbers]"#, r#"[1,2,3,4,5]"#),
+        ];
+        for (filter, expected) in cases {
+            let args = serde_json::json!({
+                "path": "workflows/default.json",
+                "filter": filter,
+            })
+            .to_string();
+            let out = run(&ctx, &args);
+            assert_eq!(out.status, ToolStatus::Ok, "{filter}: {}", out.text);
+            assert_eq!(out.text, expected, "{filter}");
         }
     }
 
