@@ -1586,7 +1586,8 @@ mod tests {
                 false,
             ),
             (
-                // Each step reads a 1 MB string, so only the wall-clock time limit stops this filter.
+                // Each step scans a 1 MB string, so the time limit stops this filter about 6x
+                // sooner than the step limit would. If string `length` gets cheaper, grow the string.
                 "(\"a\" * 1000000) as $s | reduce range(10000000) as $i (0; . + ($s | length))",
                 time_limit.clone(),
                 false,
