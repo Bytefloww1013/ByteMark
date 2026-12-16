@@ -3630,7 +3630,7 @@ class TestScanForwarding(unittest.TestCase):
             self.assertIn("0.3.0", stderr.getvalue())
             self.assertFalse(list(run_dir.rglob("scan-metadata.json")))
 
-    def test_probe_scan_flags_reports_supported_unsupported_and_timeout(self) -> None:
+    def test_probe_scan_flags_reports_each_probe_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             supported = tmp / "supported"
@@ -3659,6 +3659,36 @@ class TestScanForwarding(unittest.TestCase):
                 encoding="utf-8",
             )
             mentioned_only.chmod(0o755)
+            wrapped_synopsis = tmp / "wrapped-synopsis"
+            wrapped_synopsis.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir>\\n'\n"
+                "printf '                      --skills-root <dir>\\n'\n"
+                "printf '                      --scan-metadata <file>\\n'\n"
+                "printf '\\nOptions:\\n  --out-dir <dir>  Output directory.\\n'\n",
+                encoding="utf-8",
+            )
+            wrapped_synopsis.chmod(0o755)
+            suffixed_flags = tmp / "suffixed-flags"
+            suffixed_flags.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                "printf '  --skills-root-dir <dir>  Skills root directory.\\n'\n"
+                "printf '  --scan-metadata-file <file>  Scan metadata file.\\n'\n",
+                encoding="utf-8",
+            )
+            suffixed_flags.chmod(0o755)
+            wrong_indent = tmp / "wrong-indent"
+            wrong_indent.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                "printf -- '--skills-root <dir>\\n'\n"
+                "printf '\\t--scan-metadata <file>\\n'\n",
+                encoding="utf-8",
+            )
+            wrong_indent.chmod(0o755)
             failing = tmp / "failing"
             failing.write_text("#!/bin/sh\necho 'probe failed' >&2\nexit 1\n", encoding="utf-8")
             failing.chmod(0o755)
@@ -3668,6 +3698,9 @@ class TestScanForwarding(unittest.TestCase):
             self.assertEqual(harness._probe_scan_flags(supported), ("supported", ""))
             self.assertEqual(harness._probe_scan_flags(unsupported), ("unsupported", ""))
             self.assertEqual(harness._probe_scan_flags(mentioned_only), ("unsupported", ""))
+            self.assertEqual(harness._probe_scan_flags(wrapped_synopsis), ("unsupported", ""))
+            self.assertEqual(harness._probe_scan_flags(suffixed_flags), ("unsupported", ""))
+            self.assertEqual(harness._probe_scan_flags(wrong_indent), ("unsupported", ""))
             self.assertEqual(
                 harness._probe_scan_flags(failing),
                 ("probe-failed", "--help exited with status 1"),
@@ -3882,7 +3915,11 @@ class TestRealBinaryCompatibility(unittest.TestCase):
             scan_metadata.write_text(
                 '{"version":1,"phase":"done","statuses":[]}', encoding="utf-8"
             )
-            self.assertTrue(harness._binary_supports_scan_flags(default_bin))
+            self.assertTrue(
+                harness._binary_supports_scan_flags(default_bin),
+                "bytemark-review --help no longer lists --skills-root and --scan-metadata as option "
+                "lines. See the help-pin comment above SKILLS_ROOT_FLAG in bytemark/harness.py",
+            )
 
             base_route: dict[str, Any] = {
                 "skip": False,

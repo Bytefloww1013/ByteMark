@@ -3692,24 +3692,20 @@ mod feature_selection_tests {
 
     #[test]
     fn scan_flag_options_are_listed_in_help() {
-        // The ByteMark Action probe reads the options list to detect scan-flag support.
+        // The ByteMark Action gate reads these option lines in `bytemark/harness.py`
+        // (`_help_lists_option`, `SKILLS_ROOT_FLAG`, `SCAN_METADATA_FLAG`). Change both together.
         let help = usage();
         let lists_option = |flag: &str| {
             help.lines().any(|line| {
-                let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')) else {
-                    return false;
-                };
-                let rest = rest.trim_start_matches([' ', '\t']);
-                let Some(after) = rest.strip_prefix(flag) else {
-                    return false;
-                };
-                after.is_empty() || after.starts_with(' ') || after.starts_with('\t')
+                line.strip_prefix("  ")
+                    .and_then(|rest| rest.strip_prefix(flag))
+                    .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t']))
             })
         };
         for flag in ["--skills-root", "--scan-metadata"] {
             assert!(
                 lists_option(flag),
-                "usage() options list must have a line for {flag}:\n{help}"
+                "usage() options list must have a line for {flag} (see bytemark/harness.py):\n{help}"
             );
         }
     }

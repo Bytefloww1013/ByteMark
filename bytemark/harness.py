@@ -563,9 +563,10 @@ def fetch_verified(
     return final_path
 
 
-# The help-pin contract: `bytemark-review --help` has an options line for each
-# scan flag, whose first token after leading whitespace is the flag. The Rust
-# test `scan_flag_options_are_listed_in_help` pins the contract.
+# The help-pin contract: `bytemark-review --help` has an option line for each
+# scan flag: two spaces, then the flag. The Rust test
+# `scan_flag_options_are_listed_in_help` in
+# `harness/crates/bytemark-review/src/main.rs` pins the contract.
 SKILLS_ROOT_FLAG = "--skills-root"
 SCAN_METADATA_FLAG = "--scan-metadata"
 CAPABILITY_PROBE_TIMEOUT_SECONDS = 10
@@ -576,8 +577,8 @@ _SCAN_FLAG_SUPPORT_CACHE: dict[tuple[str, int, int], tuple[str, str]] = {}
 
 
 def _help_lists_option(help_text: str, flag: str) -> bool:
-    """Return whether `--help` has an option line whose first token is `flag`."""
-    return re.search(rf"^[ \t]+{re.escape(flag)}(?=[ \t]|$)", help_text, re.MULTILINE) is not None
+    """Return whether `--help` has an option line: two spaces, then `flag` as the first word."""
+    return re.search(rf"^ {{2}}{re.escape(flag)}(?=[ \t]|$)", help_text, re.MULTILINE) is not None
 
 
 def _probe_scan_flags(
@@ -587,9 +588,10 @@ def _probe_scan_flags(
 ) -> tuple[str, str]:
     """Return `(state, detail)` from the binary's `--help` capability probe.
 
-    `state` is `supported` when `--help` lists both scan flags, `unsupported` when
-    `--help` succeeds without them, and `probe-failed` when the probe cannot complete,
-    with a short reason in `detail`.
+    `state` is `supported` when `--help` has an option line (two spaces, then the
+    flag) for both scan flags, `unsupported` when `--help` succeeds without them,
+    and `probe-failed` when the probe cannot complete, with a short reason in
+    `detail`.
     """
     path = Path(binary_path)
     try:
@@ -640,7 +642,7 @@ def _binary_supports_scan_flags(
     *,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return whether the resolved harness binary's --help lists both scan flags."""
+    """Return whether the resolved harness binary's --help has an option line (two spaces, then the flag) for both scan flags."""
     return _probe_scan_flags(binary_path, env=env)[0] == SCAN_FLAGS_SUPPORTED
 
 
@@ -2816,7 +2818,7 @@ def build_harness_command(
     if trusted_skills_dir is not None and str(trusted_skills_dir):
         cmd.extend([SKILLS_ROOT_FLAG, str(trusted_skills_dir)])
     if scan_metadata_file is not None and str(scan_metadata_file):
-        cmd.extend(["--scan-metadata", str(scan_metadata_file)])
+        cmd.extend([SCAN_METADATA_FLAG, str(scan_metadata_file)])
     cmd.extend(
         [
             "--action-inputs",

@@ -969,8 +969,8 @@ class TestActionWiring(unittest.TestCase):
         """Issue #143: the Action covers supported, unsupported and probe-failed scan probes."""
         case_defs = {
             "supported": (
-                "0.1.0",
-                "harness-v0.1.0",
+                "0.3.0",
+                "harness-v0.3.0",
                 [
                     "Usage: bytemark-review --out-dir <dir> --skills-root <dir> --scan-metadata <file>",
                     "",
@@ -985,19 +985,16 @@ class TestActionWiring(unittest.TestCase):
                 "0.2.1",
                 "harness-v0.2.1",
                 [
-                    "Usage: bytemark-review --out-dir <dir> [--skills-root <dir> --scan-metadata <file>]",
+                    "Usage: bytemark-review --out-dir <dir>",
                     "",
                     "Options:",
                     "  --out-dir <dir>       Where to write the result and the review body.",
-                    "",
-                    "Requires `--scan-metadata` and `--skills-root`.",
-                    "Example: bytemark-review --skills-root ./skills --scan-metadata meta.json",
                 ],
                 0,
             ),
             "probe-failed": (
-                "0.3.0",
-                "harness-v0.3.0",
+                "0.2.2",
+                "harness-v0.2.2",
                 ["probe failed"],
                 1,
             ),
