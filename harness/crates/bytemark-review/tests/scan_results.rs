@@ -16,6 +16,28 @@ use serde_json::{Value, json};
 const BIN: &str = env!("CARGO_BIN_EXE_bytemark-review");
 const FINAL_ANSWER: &str = "## Summary\nChecked.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n";
 
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve ByteMark repository root")
+}
+
+fn scan_grade_fixture() -> Value {
+    let path = repo_root().join("tests/fixtures/scan-grade-parity.json");
+    serde_json::from_str(&fs::read_to_string(&path).expect("read scan grade parity fixture"))
+        .expect("parse scan grade parity fixture")
+}
+
+fn fixture_case<'a>(fixture: &'a Value, case_id: &str) -> &'a Value {
+    fixture["cases"]
+        .as_array()
+        .expect("fixture cases are an array")
+        .iter()
+        .find(|case| case["id"] == case_id)
+        .unwrap_or_else(|| panic!("scan grade parity fixture has no case {case_id}"))
+}
+
 struct Run {
     output: Output,
     events: Vec<Value>,
@@ -46,43 +68,25 @@ impl Run {
     }
 }
 
-fn write_metadata(root: &Path) -> PathBuf {
+fn write_metadata(root: &Path, fixture: &Value) -> PathBuf {
+    let status = |case_id: &str| {
+        let case = fixture_case(fixture, case_id);
+        json!({
+            "skill": case["skill"],
+            "scan": case["scan"],
+            "outcome": case["outcome"],
+            "exit_code": case["exit_code"],
+            "seconds": case["seconds"],
+            "reason": case["reason"],
+            "records": case["records"],
+        })
+    };
     let metadata = json!({
         "version": 1,
         "phase": "done",
         "statuses": [
-            {
-                "skill": "blast-radius",
-                "scan": "blast-scan",
-                "outcome": "ok",
-                "exit_code": 0,
-                "seconds": 2,
-                "reason": "",
-                "records": {
-                    "emitted": 2,
-                    "kept": 2,
-                    "shortened": 0,
-                    "over_budget": 0,
-                    "oversize": 0,
-                    "invalid": 0
-                }
-            },
-            {
-                "skill": "docs-drift-review",
-                "scan": "docs-manifest",
-                "outcome": "failed",
-                "exit_code": 1,
-                "seconds": 1,
-                "reason": "boom <tag>",
-                "records": {
-                    "emitted": 0,
-                    "kept": 0,
-                    "shortened": 0,
-                    "over_budget": 0,
-                    "oversize": 0,
-                    "invalid": 0
-                }
-            }
+            status("complete-blast-scan"),
+            status("failed-sanitized-angle-tag"),
         ]
     });
     let path = root.join("scan-metadata.json");
@@ -173,8 +177,9 @@ fn scan_summary_prompt_and_scan_read_tool_work_when_shell_is_disabled() {
     init(&repo);
     let base = commit(&repo, &[("src/a.rs", Some("fn a() {}\n"))], "base");
     let head = commit(&repo, &[("src/a.rs", Some("fn b() {}\n"))], "head");
+    let fixture = scan_grade_fixture();
     let (scan_root, blast) = create_scan_root(&root);
-    let metadata = write_metadata(&root);
+    let metadata = write_metadata(&root, &fixture);
     let absolute_blast = blast.to_string_lossy().into_owned();
     let no_shell = "version: 1\nplugins:\n  tools:\n    disable: [shell]\n";
     let script = json!({
@@ -211,13 +216,26 @@ fn scan_summary_prompt_and_scan_read_tool_work_when_shell_is_disabled() {
         prompt.contains("untrusted repository-derived data"),
         "{prompt}"
     );
+    let skills_prefix = format!(
+        "{}/",
+        fixture["skills_dir"]
+            .as_str()
+            .expect("fixture skills_dir is a string")
+    );
+    let scan_root_prefix = format!("{}/", scan_root.display());
+    let expected_prompt_line = |case_id: &str| {
+        fixture_case(&fixture, case_id)["expected_prompt_line"]
+            .as_str()
+            .expect("fixture expected_prompt_line is a string")
+            .replace(&skills_prefix, &scan_root_prefix)
+    };
     assert!(
-        prompt.contains("- blast-radius/blast-scan: complete. Read "),
+        prompt.contains(&expected_prompt_line("complete-blast-scan")),
         "{prompt}"
     );
     assert!(prompt.contains(&absolute_blast), "{prompt}");
     assert!(
-        prompt.contains("- docs-drift-review/docs-manifest: failed. Exit code 1. `boom tag` Read "),
+        prompt.contains(&expected_prompt_line("failed-sanitized-angle-tag")),
         "{prompt}"
     );
 
@@ -271,7 +289,7 @@ fn disabled_scan_read_tool_is_not_named_in_the_prompt() {
     let base = commit(&repo, &[("src/a.rs", Some("fn a() {}\n"))], "base");
     let head = commit(&repo, &[("src/a.rs", Some("fn b() {}\n"))], "head");
     let (scan_root, _) = create_scan_root(&root);
-    let metadata = write_metadata(&root);
+    let metadata = write_metadata(&root, &scan_grade_fixture());
     let script = json!({"turns": [{"text": FINAL_ANSWER}]});
     let no_scan_read = "version: 1\nplugins:\n  tools:\n    disable: [scan-read]\n";
     let run = run_script(
@@ -301,7 +319,7 @@ fn symlinked_and_in_repo_scan_directories_are_rejected() {
     let repo = root.join("repo");
     init(&repo);
     let base = commit(&repo, &[("src/a.rs", Some("fn a() {}\n"))], "base");
-    let metadata = write_metadata(&root);
+    let metadata = write_metadata(&root, &scan_grade_fixture());
     let (scan_root, _) = create_scan_root(&root);
 
     let link = root.join("scan-link");

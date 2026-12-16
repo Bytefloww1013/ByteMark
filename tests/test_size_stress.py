@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from bytemark import post_review, route, run_opencode, scans
-from tests import patch_unprepared_shell_state
+from tests import expected_scan_review_row, load_scan_grade_fixture, patch_unprepared_shell_state
 from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -260,9 +260,10 @@ class TestSizeStressFF2(unittest.TestCase):
                 ],
                 scan_phase="done",
             )
+            fixture = load_scan_grade_fixture()
             self.assertLessEqual(len(rendered), post_review.MAX_REVIEW_BODY_CHARS)
-            self.assertIn("| **Scans** | 1 failed |", rendered)
-            self.assertIn("**Scan grades**", rendered)
+            self.assertIn(expected_scan_review_row(fixture, failed=1), rendered)
+            self.assertIn(fixture["review_comment"]["grades_header"], rendered)
             self.assertIn("<!-- bytemark-state:", rendered)
 
     def test_d6_prior_reviews_exceeding_2x_max_arg_strlen(self) -> None:
