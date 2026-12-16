@@ -563,6 +563,9 @@ def fetch_verified(
     return final_path
 
 
+# The help-pin contract: `bytemark-review --help` has an options line for each
+# scan flag, whose first token after leading whitespace is the flag. The Rust
+# test `scan_flag_options_are_listed_in_help` pins the contract.
 SKILLS_ROOT_FLAG = "--skills-root"
 SCAN_METADATA_FLAG = "--scan-metadata"
 CAPABILITY_PROBE_TIMEOUT_SECONDS = 10
@@ -570,6 +573,11 @@ SCAN_FLAGS_SUPPORTED = "supported"
 SCAN_FLAGS_UNSUPPORTED = "unsupported"
 SCAN_FLAGS_PROBE_FAILED = "probe-failed"
 _SCAN_FLAG_SUPPORT_CACHE: dict[tuple[str, int, int], tuple[str, str]] = {}
+
+
+def _help_lists_option(help_text: str, flag: str) -> bool:
+    """Return whether `--help` has an option line whose first token is `flag`."""
+    return re.search(rf"^[ \t]+{re.escape(flag)}(?=[ \t]|$)", help_text, re.MULTILINE) is not None
 
 
 def _probe_scan_flags(
@@ -617,7 +625,9 @@ def _probe_scan_flags(
                 SCAN_FLAGS_PROBE_FAILED,
                 f"--help exited with status {proc.returncode}",
             )
-        elif SKILLS_ROOT_FLAG in proc.stdout and SCAN_METADATA_FLAG in proc.stdout:
+        elif _help_lists_option(proc.stdout, SKILLS_ROOT_FLAG) and _help_lists_option(
+            proc.stdout, SCAN_METADATA_FLAG
+        ):
             result = (SCAN_FLAGS_SUPPORTED, "")
         else:
             result = (SCAN_FLAGS_UNSUPPORTED, "")

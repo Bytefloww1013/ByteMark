@@ -3691,6 +3691,30 @@ mod feature_selection_tests {
     use super::*;
 
     #[test]
+    fn scan_flag_options_are_listed_in_help() {
+        // The ByteMark Action probe reads the options list to detect scan-flag support.
+        let help = usage();
+        let lists_option = |flag: &str| {
+            help.lines().any(|line| {
+                let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')) else {
+                    return false;
+                };
+                let rest = rest.trim_start_matches([' ', '\t']);
+                let Some(after) = rest.strip_prefix(flag) else {
+                    return false;
+                };
+                after.is_empty() || after.starts_with(' ') || after.starts_with('\t')
+            })
+        };
+        for flag in ["--skills-root", "--scan-metadata"] {
+            assert!(
+                lists_option(flag),
+                "usage() options list must have a line for {flag}:\n{help}"
+            );
+        }
+    }
+
+    #[test]
     fn telemetry_log_cli_and_opt_in_registry_match_feature_flag() {
         let help = usage();
         let argv = [

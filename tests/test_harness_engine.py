@@ -446,9 +446,22 @@ def _make_stub_harness_binary(
     extra_stdout = "".join(f"sys.stdout.write({line!r} + '\\n')\n" for line in (stdout_lines or []))
     extra_stderr = "".join(f"sys.stderr.write({line!r} + '\\n')\n" for line in (stderr_lines or []))
     comment = "# Harmless mention of cargo in comment only.\n" if harmless_cargo_comment else ""
-    usage = "Usage: bytemark-review --out-dir <dir> --route <file> --bundle-dir <path>"
+    usage_lines = [
+        "Usage: bytemark-review --out-dir <dir> --route <file> --bundle-dir <path>",
+        "",
+        "Options:",
+        "  --out-dir <dir>       Where to write the result and the review body.",
+        "  --route <file>        The JSON route file.",
+        "  --bundle-dir <path>   Action bundle root.",
+    ]
     if supports_scan_flags:
-        usage += " --skills-root <dir> --scan-metadata <file>"
+        usage_lines += [
+            "  --skills-root <dir>",
+            "                        Trusted read-only skills root directory outside the reviewed checkout.",
+            "  --scan-metadata <file>",
+            "                        JSON scan status metadata staged by the ByteMark Action.",
+        ]
+    usage = "\n".join(usage_lines)
     reject_snippet = (
         "known = {'--route','--bundle-dir','--tier','--operator-config','--action-inputs',"
         "'--out-dir','--attempt-summary','--repo','--base','--head','--pr-author','--pr-from',"
@@ -3621,21 +3634,50 @@ class TestScanForwarding(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             supported = tmp / "supported"
-            supported.write_text("#!/bin/sh\necho '--skills-root --scan-metadata'\n", encoding="utf-8")
+            supported.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                "printf '  --out-dir <dir>  Where to write the result and the review body.\\n'\n"
+                "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
+                "printf '  --scan-metadata <file>  JSON scan status metadata.\\n'\n",
+                encoding="utf-8",
+            )
             supported.chmod(0o755)
             unsupported = tmp / "unsupported"
-            unsupported.write_text("#!/bin/sh\necho '--out-dir'\n", encoding="utf-8")
+            unsupported.write_text(
+                "#!/bin/sh\nprintf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n  --out-dir <dir>\\n'\n",
+                encoding="utf-8",
+            )
             unsupported.chmod(0o755)
+            mentioned_only = tmp / "mentioned-only"
+            mentioned_only.write_text(
+                "#!/bin/sh\n"
+                "printf 'Usage: bytemark-review --out-dir <dir> [--skills-root <dir> --scan-metadata <file>]\\n'\n"
+                "printf '\\nOptions:\\n  --out-dir <dir>  Output directory.\\n'\n"
+                "printf '\\nRequires `--scan-metadata` and `--skills-root`.\\n'\n"
+                "printf 'Example: bytemark-review --skills-root ./skills --scan-metadata meta.json\\n'\n",
+                encoding="utf-8",
+            )
+            mentioned_only.chmod(0o755)
             failing = tmp / "failing"
             failing.write_text("#!/bin/sh\necho 'probe failed' >&2\nexit 1\n", encoding="utf-8")
             failing.chmod(0o755)
+            not_executable = tmp / "not-executable"
+            not_executable.write_text("#!/bin/sh\necho 'unused'\n", encoding="utf-8")
 
             self.assertEqual(harness._probe_scan_flags(supported), ("supported", ""))
             self.assertEqual(harness._probe_scan_flags(unsupported), ("unsupported", ""))
+            self.assertEqual(harness._probe_scan_flags(mentioned_only), ("unsupported", ""))
             self.assertEqual(
                 harness._probe_scan_flags(failing),
                 ("probe-failed", "--help exited with status 1"),
             )
+            state, detail = harness._probe_scan_flags(not_executable)
+            self.assertEqual(state, "probe-failed")
+            self.assertIn("--help could not run", detail)
+            state, detail = harness._probe_scan_flags(tmp / "missing")
+            self.assertEqual(state, "probe-failed")
+            self.assertIn("could not inspect binary", detail)
             timed_out = tmp / "timed-out"
             shutil.copy2(supported, timed_out)
             with mock.patch.object(
