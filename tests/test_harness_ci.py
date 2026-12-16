@@ -19,6 +19,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from tests.harness_stubs import write_exec
+
 try:
     import yaml
 except ImportError:  # pragma: no cover - CI installs PyYAML
@@ -420,13 +422,12 @@ class WorkflowValueTests(unittest.TestCase):
             tmp = Path(td)
             stub_bin = tmp / "stub-bin"
             stub_bin.mkdir()
-            rg_stub = stub_bin / "rg"
-            rg_stub.write_text(
-                f"#!{sys.executable}\nprint('ripgrep 15.0.0-stub')\n", encoding="utf-8"
+            rg_stub = write_exec(
+                stub_bin / "rg",
+                f"#!{sys.executable}\nprint('ripgrep 15.0.0-stub')\n",
             )
-            rg_stub.chmod(0o755)
-            fake_binary = stub_bin / "bytemark-review"
-            fake_binary.write_text(
+            fake_binary = write_exec(
+                stub_bin / "bytemark-review",
                 f"#!{sys.executable}\n"
                 "import json, os, pathlib, sys\n"
                 "args = sys.argv[1:]\n"
@@ -446,9 +447,7 @@ class WorkflowValueTests(unittest.TestCase):
                 "    'result': os.environ.get('PROBE_STUB_INSIDE', '/usr/bin/rg\\nripgrep 15.0.0-stub'),\n"
                 "}\n"
                 "events.write_text(json.dumps(payload) + '\\n', encoding='utf-8')\n",
-                encoding="utf-8",
             )
-            fake_binary.chmod(0o755)
             git_dir = shutil.which("git")
             git_path = str(Path(git_dir).parent) if git_dir else "/usr/bin"
             summary = tmp / "summary.md"

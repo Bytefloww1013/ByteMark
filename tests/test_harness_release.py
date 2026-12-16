@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.harness_stubs import write_exec
+
 try:
     import yaml
 except ImportError:  # pragma: no cover - CI installs PyYAML
@@ -400,14 +402,12 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
             tmp_path = Path(tmp)
             fake_bin = tmp_path / "bin"
             fake_bin.mkdir()
-            stub_gh = fake_bin / "gh"
-            stub_gh.write_text(
+            stub_gh = write_exec(
+                fake_bin / "gh",
                 "#!/usr/bin/env bash\n"
                 'printf \'{"data":{"repository":{"releases":{"nodes":[{"tagName":"harness-v0.1.0","isLatest":false}],"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}}}\\n\'\n'
                 "exit 1\n",
-                encoding="utf-8",
             )
-            stub_gh.chmod(0o755)
             github_output = tmp_path / "github-output.txt"
             env = {
                 **os.environ,
@@ -462,12 +462,10 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
             tmp_path = Path(tmp)
             fake_bin = tmp_path / "bin"
             fake_bin.mkdir()
-            stub_gh = fake_bin / "gh"
-            stub_gh.write_text(
+            stub_gh = write_exec(
+                fake_bin / "gh",
                 '#!/usr/bin/env bash\nprintf \'%s\\n\' "$STUB_GH_JSON"\n',
-                encoding="utf-8",
             )
-            stub_gh.chmod(0o755)
             github_output = tmp_path / "github-output.txt"
             base_env = {
                 **os.environ,

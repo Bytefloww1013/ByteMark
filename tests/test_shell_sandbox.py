@@ -76,7 +76,8 @@ def make_repo(path: Path) -> tuple[str, str]:
 
 def write_fake_bwrap(path: Path, log: Path) -> None:
     """A stand-in for bwrap: records argv and env, then runs the command after `--` in the --chdir dir."""
-    path.write_text(
+    write_exec(
+        path,
         f"""#!{sys.executable} -I
 import json, os, sys
 argv = sys.argv[1:]
@@ -87,9 +88,7 @@ if "--chdir" in argv:
     os.chdir(argv[argv.index("--chdir") + 1])
 os.execv(cmd[0], cmd)
 """,
-        encoding="utf-8",
     )
-    path.chmod(0o755)
 
 
 @contextmanager
@@ -470,8 +469,7 @@ class TestSetupShell(unittest.TestCase):
             # A different executable at the wrapper path is not the wrapper prepare installed.
             sandbox.install_deny_wrapper(str(REPO_ROOT), paths)
             self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_DENY, wrapper))
-            Path(wrapper).write_text('#!/bin/sh\nexec /bin/sh "$@"\n', encoding="utf-8")
-            os.chmod(wrapper, 0o700)
+            write_exec(Path(wrapper), '#!/bin/sh\nexec /bin/sh "$@"\n')
             with self.assertRaisesRegex(sandbox.SandboxError, "does not match the wrapper prepare installed"):
                 sandbox.require_shell_state(str(iso))
             # Without the digest prepare recorded at install, recording the state again proves nothing.
@@ -832,9 +830,7 @@ class TestWorkspaceCopy(unittest.TestCase):
                 ("remote.origin.url", "https://x-access-token:ghs_abc@github.com/o/r"),
             ):
                 _git("config", "--local", key, value, cwd=ws)
-            hook = ws / ".git" / "hooks" / "post-checkout"
-            hook.write_text("#!/bin/sh\ntouch /tmp/pwned\n", encoding="utf-8")
-            hook.chmod(0o755)
+            hook = write_exec(ws / ".git" / "hooks" / "post-checkout", "#!/bin/sh\ntouch /tmp/pwned\n")
             (ws / "untracked.txt").write_text("u\n", encoding="utf-8")
             os.symlink("/etc/hostname", ws / "link")
             dest = tmp / "copy"
@@ -1042,9 +1038,7 @@ class TestRunStepShellGate(unittest.TestCase):
 
     def _chain(self, tmp: Path, iso: Path) -> tuple[bool, str, Path]:
         marker = tmp / "opencode-started"
-        fake_bin = tmp / "opencode"
-        fake_bin.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
-        fake_bin.chmod(0o755)
+        fake_bin = write_exec(tmp / "opencode", f"#!/bin/sh\ntouch {marker}\n")
         route = tmp / "route.json"
         route.write_text(json.dumps({**SAMPLE_ROUTE, "model_chain": ["stub/model"]}), encoding="utf-8")
         with quiet() as out:
@@ -1393,11 +1387,10 @@ class TestShellDeniedFloor(unittest.TestCase):
             block = json.dumps({**UNPROVEN_ONE_WAY_DOOR, "risk_breakdown": {}, "not_checked": ["the proof"]})
             reply = "## Summary\nChanged the stored format.\n\n```opencode-review-result\n" + block + "\n```\n"
             event = {"type": "text", "part": {"messageID": "m1", "type": "text", "text": reply}}
-            fake_bin = tmp / "opencode"
-            fake_bin.write_text(
-                "#!/bin/sh\ncat >/dev/null\ncat <<'JSONL'\n" + json.dumps(event) + "\nJSONL\n", encoding="utf-8"
+            fake_bin = write_exec(
+                tmp / "opencode",
+                "#!/bin/sh\ncat >/dev/null\ncat <<'JSONL'\n" + json.dumps(event) + "\nJSONL\n",
             )
-            fake_bin.chmod(0o755)
             run_out = tmp / "run-out"
             with quiet() as out:
                 ok = run_opencode.run_opencode_chain(
@@ -1460,9 +1453,7 @@ try {{
 
     def test_modes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            wrapper = Path(td) / "bash"
-            wrapper.write_text("#!/bin/sh\n", encoding="utf-8")
-            wrapper.chmod(0o700)
+            wrapper = write_exec(Path(td) / "bash", "#!/bin/sh\n")
             res = self._run_hook("sandbox", str(wrapper))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["shell"], str(wrapper))

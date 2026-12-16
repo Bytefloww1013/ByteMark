@@ -23,11 +23,15 @@ SUPPORTED_HELP = "\n".join(
 )
 
 
-def write_exec(path: Path, body: str) -> Path:
+def write_exec_bytes(path: Path, data: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body, encoding="utf-8")
+    path.write_bytes(data)
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return path
+
+
+def write_exec(path: Path, body: str) -> Path:
+    return write_exec_bytes(path, body.encode("utf-8"))
 
 
 def make_recording_release_server(
@@ -147,6 +151,4 @@ def stub_harness_bytes(
 
 
 def write_stub_harness(path: Path, help_text: str, **kwargs: Any) -> Path:
-    path.write_bytes(stub_harness_bytes(help_text=help_text, **kwargs))
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+    return write_exec_bytes(path, stub_harness_bytes(help_text=help_text, **kwargs))

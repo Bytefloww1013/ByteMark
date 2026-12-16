@@ -32,6 +32,7 @@ from tests.harness_stubs import (
     make_recording_release_server,
     stub_harness_bytes,
     write_exec,
+    write_exec_bytes,
     write_stub_harness,
 )
 from tests.test_action_wiring import eval_if, interpolate
@@ -2737,9 +2738,7 @@ class TestOperatorConfigFile(unittest.TestCase):
             action_copy = tmp / "action"
             _copy_action_tree(action_copy)
             launch_log = tmp / "launches.jsonl"
-            stub_bin_path = tmp / "stub-bytemark-review"
-            stub_bin_path.write_bytes(stub_harness_bytes(launch_log=launch_log))
-            stub_bin_path.chmod(0o755)
+            stub_bin_path = write_exec_bytes(tmp / "stub-bytemark-review", stub_harness_bytes(launch_log=launch_log))
 
             route_file = tmp / "route.json"
             route_file.write_text(

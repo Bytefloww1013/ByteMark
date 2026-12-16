@@ -5,12 +5,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests.harness_stubs import write_exec
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "harness" / "scripts" / "release_harness.py"
@@ -300,8 +301,8 @@ class ExecutionTests(unittest.TestCase):
             state_file = tmp_path / "run_list_count.txt"
             state_file.write_text("0", encoding="utf-8")
 
-            stub_gh = fake_bin / "gh"
-            stub_gh.write_text(
+            stub_gh = write_exec(
+                fake_bin / "gh",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
                 f"LOG = pathlib.Path({str(gh_log)!r})\n"
@@ -323,9 +324,7 @@ class ExecutionTests(unittest.TestCase):
                 "    print(json.dumps([{'number': 42, 'url': 'https://example.test/pull/42', 'title': 'chore(harness): bump harness pin', 'headRefName': 'chore/bump-harness-pin-0.9.9'}]))\n"
                 "    raise SystemExit(0)\n"
                 "raise SystemExit(1)\n",
-                encoding="utf-8",
             )
-            stub_gh.chmod(stub_gh.stat().st_mode | stat.S_IXUSR)
 
             env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
             proc = run_cli(
@@ -363,17 +362,15 @@ class ExecutionTests(unittest.TestCase):
             fake_bin.mkdir()
             cargo_log = tmp_path / "cargo_calls.jsonl"
 
-            stub_cargo = fake_bin / "cargo"
-            stub_cargo.write_text(
+            stub_cargo = write_exec(
+                fake_bin / "cargo",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
                 f"with pathlib.Path({str(cargo_log)!r}).open('a', encoding='utf-8') as fh:\n"
                 "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
                 "if sys.argv[1:2] == ['metadata']:\n"
                 "    print('{}')\n",
-                encoding="utf-8",
             )
-            stub_cargo.chmod(stub_cargo.stat().st_mode | stat.S_IXUSR)
 
             workspace_cargo = tmp_path / "harness" / "Cargo.toml"
             workspace_cargo.parent.mkdir(parents=True)
@@ -412,29 +409,25 @@ class ExecutionTests(unittest.TestCase):
             gh_log = tmp_path / "gh_calls.jsonl"
             git_log = tmp_path / "git_calls.jsonl"
 
-            stub_cargo = fake_bin / "cargo"
-            stub_cargo.write_text(
+            stub_cargo = write_exec(
+                fake_bin / "cargo",
                 f"#!{sys.executable}\n"
                 "import sys\n"
                 "if sys.argv[1:2] == ['metadata']:\n"
                 "    print('{}')\n",
-                encoding="utf-8",
             )
-            stub_cargo.chmod(stub_cargo.stat().st_mode | stat.S_IXUSR)
 
-            stub_git = fake_bin / "git"
-            stub_git.write_text(
+            stub_git = write_exec(
+                fake_bin / "git",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
                 f"with pathlib.Path({str(git_log)!r}).open('a', encoding='utf-8') as fh:\n"
                 "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
                 "raise SystemExit(0)\n",
-                encoding="utf-8",
             )
-            stub_git.chmod(stub_git.stat().st_mode | stat.S_IXUSR)
 
-            stub_gh = fake_bin / "gh"
-            stub_gh.write_text(
+            stub_gh = write_exec(
+                fake_bin / "gh",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
                 f"with pathlib.Path({str(gh_log)!r}).open('a', encoding='utf-8') as fh:\n"
@@ -443,9 +436,7 @@ class ExecutionTests(unittest.TestCase):
                 "    print('https://example.test/pull/101')\n"
                 "    raise SystemExit(0)\n"
                 "raise SystemExit(1)\n",
-                encoding="utf-8",
             )
-            stub_gh.chmod(stub_gh.stat().st_mode | stat.S_IXUSR)
 
             workspace_cargo = tmp_path / "harness" / "Cargo.toml"
             workspace_cargo.parent.mkdir(parents=True)
@@ -510,8 +501,8 @@ class ExecutionTests(unittest.TestCase):
             fake_bin.mkdir()
             gh_log = tmp_path / "gh_calls.jsonl"
 
-            stub_gh = fake_bin / "gh"
-            stub_gh.write_text(
+            stub_gh = write_exec(
+                fake_bin / "gh",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
                 f"with pathlib.Path({str(gh_log)!r}).open('a', encoding='utf-8') as fh:\n"
@@ -519,9 +510,7 @@ class ExecutionTests(unittest.TestCase):
                 "if sys.argv[1:3] == ['workflow', 'run']:\n"
                 "    raise SystemExit(0)\n"
                 "raise SystemExit(1)\n",
-                encoding="utf-8",
             )
-            stub_gh.chmod(stub_gh.stat().st_mode | stat.S_IXUSR)
 
             env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
             proc = run_cli(
@@ -580,13 +569,13 @@ class ExecutionTests(unittest.TestCase):
 
     def _make_stub_gh(self, fake_bin: Path, gh_log: Path, *, open_pin_pr: bool = False) -> None:
         fake_bin.mkdir(parents=True, exist_ok=True)
-        stub_gh = fake_bin / "gh"
         pr_payload = (
             [{"number": 55, "url": "https://example.test/pull/55", "title": "chore(harness): bump harness pin", "headRefName": "chore/bump-harness-pin-0.2.0"}]
             if open_pin_pr
             else []
         )
-        stub_gh.write_text(
+        stub_gh = write_exec(
+            fake_bin / "gh",
             f"#!{sys.executable}\n"
             "import json, pathlib, sys\n"
             f"with pathlib.Path({str(gh_log)!r}).open('a', encoding='utf-8') as fh:\n"
@@ -597,9 +586,7 @@ class ExecutionTests(unittest.TestCase):
             "if sys.argv[1:3] == ['release', 'create']:\n"
             "    raise SystemExit(0)\n"
             "raise SystemExit(1)\n",
-            encoding="utf-8",
         )
-        stub_gh.chmod(stub_gh.stat().st_mode | stat.S_IXUSR)
 
     def test_tag_action_refuses_dirty_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
