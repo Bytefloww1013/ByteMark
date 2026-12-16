@@ -380,6 +380,11 @@ class WorkflowValueTests(unittest.TestCase):
             runs,
         )
 
+    def test_harness_job_sets_a_timeout_limit(self) -> None:
+        job = self.workflow["jobs"].get("harness")
+        self.assertIsNotNone(job)
+        self.assertEqual(job["timeout-minutes"], 15)
+
     def test_harness_job_runs_bytemark_review_tests_with_no_default_features(self) -> None:
         steps = self.workflow["jobs"]["harness"]["steps"]
         index = [step.get("name") for step in steps].index("Test the harness on the fake provider")
