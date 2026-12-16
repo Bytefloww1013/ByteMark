@@ -1053,10 +1053,15 @@ mod tests {
         let prompt = render_prompt(&ScanContext::new(empty, PathBuf::from("/run/skills")));
         assert!(prompt.contains("## Scan results (ByteMark ran these before you started)"));
         assert!(prompt.contains("untrusted"));
-        assert!(
-            prompt.contains("- The scan phase did not finish."),
-            "{prompt}"
-        );
+        let fixture_path = repo_root().join("tests/fixtures/scan-grade-parity.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&fixture_path).expect("read scan grade parity fixture"),
+        )
+        .expect("parse scan grade parity fixture");
+        let incomplete = fixture["phase_incomplete_line"]
+            .as_str()
+            .expect("fixture phase_incomplete_line is a string");
+        assert!(prompt.contains(incomplete), "{prompt}");
         let done = metadata(r#"{"version":1,"phase":"done","statuses":[]}"#);
         assert_eq!(
             render_prompt(&ScanContext::new(done, PathBuf::from("/run/skills"))),
