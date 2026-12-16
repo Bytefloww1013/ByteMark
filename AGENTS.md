@@ -29,6 +29,7 @@ Run the Rust harness checks when changing `harness/` or any shared path listed i
 cargo fmt --manifest-path harness/Cargo.toml --all --check
 cargo clippy --manifest-path harness/Cargo.toml --workspace --all-features --all-targets --locked -- -D warnings
 cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locked
+cargo test --manifest-path harness/Cargo.toml -p bytemark-review --no-default-features --locked
 ```
 
 Opt-in integration suites and release automation:
