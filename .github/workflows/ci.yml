@@ -153,6 +153,7 @@ jobs:
     # A required check. ADR-0002 invariant 6: harness CI must pass against the pull request's
     # current base before a change to the harness or a shared file merges. The job always runs;
     # the selector skips the later steps only for a current merge commit with no shared path.
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
