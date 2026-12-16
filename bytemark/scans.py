@@ -569,7 +569,7 @@ def _read_cached_status(target_dir: Path, head_sha: str, base_ref: str = "") -> 
     try:
         cached = common.read_json_file(status_path)
     except (OSError, json.JSONDecodeError) as exc:
-        common.warn(f"Ignoring unreadable cached scan status '{status_path}': {exc}")
+        common.warn(f"Ignoring unreadable scan cache file '{status_path}': {exc}")
         return None
     if (
         isinstance(cached, dict)
@@ -998,7 +998,7 @@ def render_scan_status(
 
     status_block = ""
     if non_complete_lines or phase_incomplete:
-        header = "\n**Scan status** (recorded by ByteMark before the model ran):\n"
+        header = "\n**Scan grades** (recorded by ByteMark before the model ran):\n"
         phase_line = "- The scan phase did not finish."
         used_chars = len(header) + 1  # trailing newline
         if phase_incomplete:
@@ -1011,7 +1011,7 @@ def render_scan_status(
                 break
             remaining_after = total_entries - (idx + 1)
             omitted_reserve = (
-                len(f"- +{remaining_after} more scan status entries.") + 1 if remaining_after > 0 else 0
+                len(f"- +{remaining_after} more scan entries.") + 1 if remaining_after > 0 else 0
             )
             line_cost = len(line) + (1 if kept_lines else 0)
             if used_chars + line_cost + omitted_reserve > MAX_SCAN_STATUS_BLOCK_CHARS:
@@ -1021,7 +1021,7 @@ def render_scan_status(
 
         omitted = total_entries - len(kept_lines)
         if omitted > 0:
-            kept_lines.append(f"- +{omitted} more scan status entries.")
+            kept_lines.append(f"- +{omitted} more scan entries.")
         if phase_incomplete:
             kept_lines.append(phase_line)
 

@@ -683,7 +683,7 @@ class TestFitnessFunctionsFF4FF5FF6(unittest.TestCase):
             self.assertLessEqual(len(rendered), 65536)
             self.assertIn("| **Merge Risk** | **2/5 (Low)** |", rendered)  # Failed scan did NOT alter Merge Risk
             self.assertIn("| **Scans** | 1 complete, 1 partial, 1 failed |", rendered)
-            self.assertIn("**Scan status** (recorded by ByteMark before the model ran):", rendered)
+            self.assertIn("**Scan grades** (recorded by ByteMark before the model ran):", rendered)
             self.assertIn("`blast-radius/blast-scan`: partial. Kept 481 of 3,052 records.", rendered)
             self.assertIn("`architecture-review/erosion-scan`: failed. Exit code 128.", rendered)
             self.assertIn("<!-- bytemark-state:", rendered)

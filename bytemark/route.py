@@ -725,7 +725,7 @@ def route_pr(
                 detail = doc_status.get("reason") or f"grade={grade}"
                 common.warn(
                     f"docs-manifest scan was incomplete ({detail}); "
-                    "adding docs-drift-review so the partial scan status is reported."
+                    "adding docs-drift-review so the partial scan grade is reported."
                 )
                 skills_set.add("docs-drift-review")
             elif doc_hits >= 1:

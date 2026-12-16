@@ -267,7 +267,7 @@ class TestSizeStressFF2(unittest.TestCase):
             )
             self.assertLessEqual(len(rendered), post_review.MAX_REVIEW_BODY_CHARS)
             self.assertIn("| **Scans** | 1 failed |", rendered)
-            self.assertIn("**Scan status**", rendered)
+            self.assertIn("**Scan grades**", rendered)
             self.assertIn("<!-- bytemark-state:", rendered)
 
     def test_d6_prior_reviews_exceeding_2x_max_arg_strlen(self) -> None:
