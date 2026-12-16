@@ -115,7 +115,11 @@ def make_stub_harness_binary(
     reject_unknown_args: bool = False,
     help_exit_code: int = 0,
 ) -> bytes:
-    """Create an executable stub harness binary that records its launches and writes sink outputs."""
+    """Return a stub harness script as bytes.
+
+    The script appends each launch's argv to `launch_log`, writes the attempt summary when asked,
+    and writes the fixture `result.json` and `review-body.md` to `--out-dir`.
+    """
     shell_obj = shell_state or {"state": "on"}
     extra_stdout = "".join(f"sys.stdout.write({line!r} + '\\n')\n" for line in (stdout_lines or []))
     extra_stderr = "".join(f"sys.stderr.write({line!r} + '\\n')\n" for line in (stderr_lines or []))

@@ -27,6 +27,7 @@ import yaml
 
 from bytemark import collect_logs, common, harness, post_review, prepare_config, route, run_opencode, sandbox
 from tests.harness_stubs import (
+    FIXTURE_DIR,
     SUPPORTED_HELP,
     make_recording_release_server,
     make_stub_harness_binary,
@@ -38,7 +39,6 @@ from tests.test_run_and_post import SAMPLE_ROUTE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACTION_YML = REPO_ROOT / "action.yml"
-FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "harness"
 RESULT_SCHEMA = json.loads(run_opencode.RESULT_SCHEMA_PATH.read_text(encoding="utf-8"))
 RESULT_VALIDATOR = jsonschema.Draft202012Validator(RESULT_SCHEMA)
 REVIEW_CONFIG_SCHEMA = json.loads((REPO_ROOT / "harness" / "schemas" / "review.schema.json").read_text(encoding="utf-8"))
