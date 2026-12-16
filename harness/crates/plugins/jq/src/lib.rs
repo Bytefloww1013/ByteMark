@@ -1564,14 +1564,51 @@ mod tests {
     #[test]
     fn stops_slow_aggregations_and_infinite_loops_synchronously() {
         let ctx = mock_ctx();
-        for runaway in [
-            "[range(10000000)] | length",
-            "reduce range(10000000) as $i (0; . + $i)",
-            "until(false; .)",
-            "def spin: spin; spin",
-            "try ([range(10000000)]) catch \"escaped\"",
-            "\"a\" * 1000000000",
-        ] {
+        let time_limit = BudgetError::Time.message();
+        // Under CPU load, the two slower filters can hit the wall-clock time limit before the step
+        // limit. `indices` reaches the step limit fast enough to assert it strictly, and the 1 MB
+        // string case reaches only the time limit, so each limit has a strict case.
+        let cases = [
+            (
+                "[range(10000000)] | length",
+                BudgetError::CollectionSize.message(),
+                false,
+            ),
+            (
+                "reduce range(10000000) as $i (0; . + $i)",
+                BudgetError::Steps.message(),
+                true,
+            ),
+            ("until(false; .)", BudgetError::Steps.message(), true),
+            (
+                "\"a\" * 1000000 | indices(\"b\")",
+                BudgetError::Steps.message(),
+                false,
+            ),
+            (
+                // Each step scans a 1 MB string, so the time limit stops this filter about 6x
+                // sooner than the step limit would. If string `length` gets cheaper, grow the string.
+                "(\"a\" * 1000000) as $s | reduce range(10000000) as $i (0; . + ($s | length))",
+                time_limit.clone(),
+                false,
+            ),
+            (
+                "def spin: spin; spin",
+                "recursive jq definitions are not allowed".to_string(),
+                false,
+            ),
+            (
+                "try ([range(10000000)]) catch \"escaped\"",
+                BudgetError::CollectionSize.message(),
+                false,
+            ),
+            (
+                "\"a\" * 1000000000",
+                BudgetError::StringSize.message(),
+                false,
+            ),
+        ];
+        for (runaway, expected_error, time_limit_ok) in cases {
             let started = Instant::now();
             let out = run(
                 &ctx,
@@ -1583,8 +1620,15 @@ mod tests {
             );
             let elapsed = started.elapsed();
             assert_eq!(out.status, ToolStatus::Error, "{runaway}: {}", out.text);
+            let accepted = out.text == expected_error || (time_limit_ok && out.text == time_limit);
             assert!(
-                elapsed < Duration::from_secs(2),
+                accepted,
+                "{runaway}: expected {expected_error:?}{}, got {:?}",
+                if time_limit_ok { " or time limit" } else { "" },
+                out.text
+            );
+            assert!(
+                elapsed < MAX_EVAL_TIME * 10,
                 "{runaway} took {elapsed:?}: {}",
                 out.text
             );
