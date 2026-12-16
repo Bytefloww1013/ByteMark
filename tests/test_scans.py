@@ -1063,7 +1063,7 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
 
             shim_dir = tmp / "shims"
             shim_dir.mkdir()
-            git_shim = write_exec(
+            write_exec(
                 shim_dir / "git",
                 f"#!{sys.executable}\n"
                 "import os, sys, time\n"

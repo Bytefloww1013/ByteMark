@@ -830,7 +830,7 @@ class TestWorkspaceCopy(unittest.TestCase):
                 ("remote.origin.url", "https://x-access-token:ghs_abc@github.com/o/r"),
             ):
                 _git("config", "--local", key, value, cwd=ws)
-            hook = write_exec(ws / ".git" / "hooks" / "post-checkout", "#!/bin/sh\ntouch /tmp/pwned\n")
+            write_exec(ws / ".git" / "hooks" / "post-checkout", "#!/bin/sh\ntouch /tmp/pwned\n")
             (ws / "untracked.txt").write_text("u\n", encoding="utf-8")
             os.symlink("/etc/hostname", ws / "link")
             dest = tmp / "copy"

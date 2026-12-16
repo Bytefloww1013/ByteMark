@@ -402,7 +402,7 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
             tmp_path = Path(tmp)
             fake_bin = tmp_path / "bin"
             fake_bin.mkdir()
-            stub_gh = write_exec(
+            write_exec(
                 fake_bin / "gh",
                 "#!/usr/bin/env bash\n"
                 'printf \'{"data":{"repository":{"releases":{"nodes":[{"tagName":"harness-v0.1.0","isLatest":false}],"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}}}\\n\'\n'
@@ -462,7 +462,7 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
             tmp_path = Path(tmp)
             fake_bin = tmp_path / "bin"
             fake_bin.mkdir()
-            stub_gh = write_exec(
+            write_exec(
                 fake_bin / "gh",
                 '#!/usr/bin/env bash\nprintf \'%s\\n\' "$STUB_GH_JSON"\n',
             )

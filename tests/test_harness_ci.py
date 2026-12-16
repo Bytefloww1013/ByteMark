@@ -422,7 +422,7 @@ class WorkflowValueTests(unittest.TestCase):
             tmp = Path(td)
             stub_bin = tmp / "stub-bin"
             stub_bin.mkdir()
-            rg_stub = write_exec(
+            write_exec(
                 stub_bin / "rg",
                 f"#!{sys.executable}\nprint('ripgrep 15.0.0-stub')\n",
             )

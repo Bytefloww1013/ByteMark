@@ -301,7 +301,7 @@ class ExecutionTests(unittest.TestCase):
             state_file = tmp_path / "run_list_count.txt"
             state_file.write_text("0", encoding="utf-8")
 
-            stub_gh = write_exec(
+            write_exec(
                 fake_bin / "gh",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
@@ -362,7 +362,7 @@ class ExecutionTests(unittest.TestCase):
             fake_bin.mkdir()
             cargo_log = tmp_path / "cargo_calls.jsonl"
 
-            stub_cargo = write_exec(
+            write_exec(
                 fake_bin / "cargo",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
@@ -409,7 +409,7 @@ class ExecutionTests(unittest.TestCase):
             gh_log = tmp_path / "gh_calls.jsonl"
             git_log = tmp_path / "git_calls.jsonl"
 
-            stub_cargo = write_exec(
+            write_exec(
                 fake_bin / "cargo",
                 f"#!{sys.executable}\n"
                 "import sys\n"
@@ -417,7 +417,7 @@ class ExecutionTests(unittest.TestCase):
                 "    print('{}')\n",
             )
 
-            stub_git = write_exec(
+            write_exec(
                 fake_bin / "git",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
@@ -426,7 +426,7 @@ class ExecutionTests(unittest.TestCase):
                 "raise SystemExit(0)\n",
             )
 
-            stub_gh = write_exec(
+            write_exec(
                 fake_bin / "gh",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
@@ -501,7 +501,7 @@ class ExecutionTests(unittest.TestCase):
             fake_bin.mkdir()
             gh_log = tmp_path / "gh_calls.jsonl"
 
-            stub_gh = write_exec(
+            write_exec(
                 fake_bin / "gh",
                 f"#!{sys.executable}\n"
                 "import json, pathlib, sys\n"
@@ -574,7 +574,7 @@ class ExecutionTests(unittest.TestCase):
             if open_pin_pr
             else []
         )
-        stub_gh = write_exec(
+        write_exec(
             fake_bin / "gh",
             f"#!{sys.executable}\n"
             "import json, pathlib, sys\n"
