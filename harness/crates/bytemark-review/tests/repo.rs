@@ -1009,20 +1009,15 @@ fn git_gets_no_credential_grant_or_stray_git_variable() {
     fs::create_dir_all(&shim_dir).unwrap();
     let log = fixture.root.join("git-env.log");
     let shim = shim_dir.join("git");
-    fs::write(
+    script(
         &shim,
-        format!(
-            "#!/bin/sh\nenv >> '{}'\necho --- >> '{}'\nexec '{}' \"$@\"\n",
+        &format!(
+            "env >> '{}'\necho --- >> '{}'\nexec '{}' \"$@\"",
             log.display(),
             log.display(),
             real_git().display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let mut path = OsString::from(&shim_dir);
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap());
@@ -1058,9 +1053,7 @@ fn git_gets_no_credential_grant_or_stray_git_variable() {
 
 /// Writes an executable `sh` script.
 fn script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    git_fixture::write_executable(path, &format!("#!/bin/sh\n{body}"));
 }
 
 /// `entries` joined into a `PATH`, followed by the harness's own `PATH`.

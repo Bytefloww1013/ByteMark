@@ -52,6 +52,33 @@ pub fn init(dir: &Path) {
     git(dir, &["init", "-q", "-b", "main"]);
 }
 
+/// Writes an executable script through a child process, so no writable descriptor exists
+/// in the test process when another test thread forks.
+pub fn write_executable(path: &Path, text: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "failed to write {}",
+        path.display()
+    );
+}
+
 /// Writes each `(path, text)`, removes each path whose text is `None`, commits everything and
 /// returns the commit id.
 pub fn commit(dir: &Path, files: &[(&str, Option<&str>)], message: &str) -> String {
@@ -135,47 +162,39 @@ impl Fixture {
     /// Set after the commits, so building the repository runs none of them.
     pub fn arm(&self) {
         let record = self.root.join("record");
-        fs::write(
+        write_executable(
             &record,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$0 $1\" >> {}\nif [ \"$1\" = input ]; then cat; fi\n",
                 quote(&self.marker)
             ),
-        )
-        .unwrap();
+        );
         let ext_diff = self.root.join("ext-diff");
-        fs::write(
+        write_executable(
             &ext_diff,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"ext-diff $1\" >> {}\n",
                 quote(&self.marker)
             ),
-        )
-        .unwrap();
+        );
         let textconv = self.root.join("textconv");
-        fs::write(
+        write_executable(
             &textconv,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"textconv $1\" >> {}\ncat \"$1\"\n",
                 quote(&self.marker)
             ),
-        )
-        .unwrap();
+        );
         let gpg = self.root.join("gpg");
-        fs::write(
+        write_executable(
             &gpg,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"gpg $1\" >> {}\nexit 0\n",
                 quote(&self.marker)
             ),
-        )
-        .unwrap();
+        );
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            for tool in [&record, &ext_diff, &textconv, &gpg] {
-                fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
-            }
             let hooks = self.root.join("hooks");
             fs::create_dir_all(&hooks).unwrap();
             for hook in [

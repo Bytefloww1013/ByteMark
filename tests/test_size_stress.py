@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import resource
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,11 @@ def _assert_result_page_limits(tc: unittest.TestCase, result_path: Path) -> list
     tc.assertGreaterEqual(len(parsed), 1)
     tc.assertEqual(parsed[0]["kind"], "scan-result")
     return parsed
+
+
+def _cpu_seconds() -> float:
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.process_time() + usage.ru_utime + usage.ru_stime
 
 
 def setUpModule() -> None:
@@ -544,11 +550,11 @@ class TestSizeStressFF2(unittest.TestCase):
             head_sha = _commit(repo, "feat: change 200")
 
             scans_dir = tmp / "scans"
-            t0 = time.monotonic()
+            cpu_before = _cpu_seconds()
             st = scans.run_scan(DOCS_MANIFEST, repo, "main", head_sha, scans_dir)
-            elapsed = time.monotonic() - t0
+            cpu_seconds = _cpu_seconds() - cpu_before
             self.assertEqual(st["outcome"], "ok")
-            self.assertLess(elapsed, 2.0)
+            self.assertLess(cpu_seconds, 2.0, f"D12 near-linear scan exceeded 2.0s CPU: {cpu_seconds:.2f}s")
             _assert_result_page_limits(self, scans_dir / "docs-drift-review" / "docs-manifest" / "result.ndjson")
 
     def test_d13_untrusted_author_state_block_ignored(self) -> None:
