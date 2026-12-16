@@ -849,92 +849,6 @@ mod tests {
             .expect("resolve ByteMark repository root")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn status_json(
-        skill: &str,
-        scan: &str,
-        outcome: &str,
-        reason: &str,
-        emitted: u64,
-        kept: u64,
-        shortened: u64,
-        over_budget: u64,
-        oversize: u64,
-        invalid: u64,
-    ) -> String {
-        format!(
-            r#"{{"version":1,"phase":"done","statuses":[{{"skill":"{skill}","scan":"{scan}","outcome":"{outcome}","exit_code":1,"seconds":3,"reason":"{reason}","records":{{"emitted":{emitted},"kept":{kept},"shortened":{shortened},"over_budget":{over_budget},"oversize":{oversize},"invalid":{invalid}}}}}]}}"#
-        )
-    }
-
-    #[test]
-    fn parses_and_renders_complete_partial_and_failed_grades_with_scan_paths() {
-        let complete = metadata(&status_json(
-            "docs-drift-review",
-            "docs-manifest",
-            "ok",
-            "",
-            3,
-            3,
-            0,
-            0,
-            0,
-            0,
-        ));
-        let context = ScanContext::new(complete, PathBuf::from("/run/skills"));
-        let prompt = render_prompt(&context);
-        assert!(prompt.contains("## Scan results (ByteMark ran these before you started)"));
-        assert!(prompt.contains("untrusted"));
-        assert!(
-            prompt.contains(
-                "- docs-drift-review/docs-manifest: complete. Read /run/skills/docs-drift-review/scan-results/docs-manifest.ndjson"
-            ),
-            "{prompt}"
-        );
-
-        let partial = metadata(&status_json(
-            "blast-radius",
-            "blast-scan",
-            "ok",
-            "base ref did not resolve",
-            12,
-            10,
-            1,
-            2,
-            0,
-            0,
-        ));
-        let context = ScanContext::new(partial, PathBuf::from("/run/skills"));
-        let prompt = render_prompt(&context);
-        assert!(
-            prompt.contains(
-                "- blast-radius/blast-scan: partial. Kept 10 of 12 records. 2 did not fit one page. Shortened values: 1. `base ref did not resolve` Read /run/skills/blast-radius/scan-results/blast-scan.ndjson"
-            ),
-            "{prompt}"
-        );
-
-        let failed = metadata(&status_json(
-            "architecture-review",
-            "erosion-scan",
-            "timeout",
-            "timed out",
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ));
-        let context = ScanContext::new(failed, PathBuf::from("/run/skills"));
-        let prompt = render_prompt(&context);
-        assert!(
-            prompt.contains(
-                "- architecture-review/erosion-scan: failed. Timed out after 3s. `timed out` Read /run/skills/architecture-review/scan-results/erosion-scan.ndjson"
-            ),
-            "{prompt}"
-        );
-    }
-
     #[test]
     fn grade_detail_and_prompt_line_match_shared_fixture() {
         let fixture_path = repo_root().join("tests/fixtures/scan-grade-parity.json");
@@ -952,6 +866,8 @@ mod tests {
         assert!(!cases.is_empty());
         for case in cases {
             let id = case["id"].as_str().expect("case id");
+            // Python also grades a missing key. Rust rejects it at parse time,
+            // so this case feeds an empty string.
             let outcome = case
                 .get("outcome")
                 .and_then(serde_json::Value::as_str)
@@ -1006,6 +922,8 @@ mod tests {
     fn renders_incomplete_phase_without_statuses_and_rejects_bad_metadata() {
         let empty = metadata(r#"{"version":1,"phase":"failed","statuses":[]}"#);
         let prompt = render_prompt(&ScanContext::new(empty, PathBuf::from("/run/skills")));
+        assert!(prompt.contains("## Scan results (ByteMark ran these before you started)"));
+        assert!(prompt.contains("untrusted"));
         assert!(
             prompt.contains("- The scan phase did not finish."),
             "{prompt}"

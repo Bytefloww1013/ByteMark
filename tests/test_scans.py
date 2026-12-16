@@ -351,6 +351,7 @@ class TestScanGradeParity(unittest.TestCase):
         fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
         skills_dir = fixture["skills_dir"]
         self.assertFalse(Path(skills_dir).is_absolute())
+        self.assertTrue(fixture["cases"])
         for case in fixture["cases"]:
             status = {
                 key: case[key]
@@ -668,6 +669,8 @@ class TestFitnessFunctionsFF4FF5FF6(unittest.TestCase):
                 scan_phase="done",
             )
             self.assertIn("## Scan results (ByteMark ran these before you started)", prompt)
+            iso_skills = os.path.join(str(tmp / "iso"), ".config", "opencode", "skills")
+            self.assertIn(scans.render_scan_prompt(step_statuses, iso_skills, "done"), prompt)
             self.assertIn("The scans are not in your skill directories. Do not look for scan scripts.", prompt)
             self.assertNotIn("bundled Bash scripts", prompt)
 
