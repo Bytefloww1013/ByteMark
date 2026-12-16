@@ -35,6 +35,11 @@ const MAX_COLLECTION_LEN: usize = 100_000;
 const MAX_COLLECT_BYTES_CAP: usize = 1024 * 1024;
 const KERNEL_OVERFLOW_MARGIN: usize = 4096;
 const BUDGET_HALT_CODE: i32 = 99;
+/// Stack size for the worker thread that parses, compiles, evaluates, serializes, and drops jq
+/// values. The deepest 4096-byte filters need about 40.5 MiB on the debug profile (6 MiB on
+/// release), so this leaves more than 3x headroom and makes the result independent of the
+/// caller's stack.
+const JQ_WORKER_STACK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Native functions removed from `jaq-std` so a filter cannot read process environment variables,
 /// write unredacted text to stderr/logs, or request process exit.
@@ -1210,7 +1215,35 @@ fn guarded_core_defs() -> Vec<Def<&'static str>> {
         .expect("bundled guarded jq definitions must parse")
 }
 
+fn run_on_eval_worker<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("jq-eval".to_string())
+            .stack_size(JQ_WORKER_STACK_BYTES)
+            .spawn_scoped(scope, work);
+        match handle {
+            Ok(handle) => match handle.join() {
+                Ok(result) => Ok(result),
+                Err(_) => Err("jq evaluation worker panicked".to_string()),
+            },
+            Err(err) => Err(format!("could not start jq evaluation worker: {err}")),
+        }
+    })
+}
+
 fn eval_jq(
+    bytes: &[u8],
+    filter_src: &str,
+    max_outputs: usize,
+    output_bound: u64,
+    redactor: Option<&dyn OutputRedactor>,
+) -> Result<String, String> {
+    run_on_eval_worker(move || {
+        eval_jq_on_worker(bytes, filter_src, max_outputs, output_bound, redactor)
+    })?
+}
+
+fn eval_jq_on_worker(
     bytes: &[u8],
     filter_src: &str,
     max_outputs: usize,
@@ -1783,5 +1816,11 @@ mod tests {
         let secret = run(&ctx, r#"{"path":"big.json","filter":".secret"}"#);
         assert_eq!(secret.status, ToolStatus::Ok, "{}", secret.text);
         assert_eq!(secret.text, "\"[REDACTED]\"");
+    }
+
+    #[test]
+    fn maps_eval_worker_panic_to_error() {
+        let result: Result<(), String> = run_on_eval_worker(|| panic!("simulated jq worker panic"));
+        assert_eq!(result.unwrap_err(), "jq evaluation worker panicked");
     }
 }
