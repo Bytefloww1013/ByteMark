@@ -7,7 +7,6 @@ mod git_fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -389,15 +388,13 @@ fn search_timeout_kills_the_process_and_redacts_partial_output() {
     let secrets = Secrets::new([secret.to_string()]);
 
     let script = root.join("fake-rg");
-    fs::write(
+    git_fixture::write_executable(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf 'src/a.txt\\0001:prefix {}' >&1\nsleep 5\n",
             &secret[..8]
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let search = HeadSearch::new(&pinned, pinned.head_files(), secrets)
         .with_program(&script, None)
@@ -447,14 +444,12 @@ fn search_stderr_flood_does_not_swallow_errors_or_leak_stdout_secret_prefix() {
     let secret = "stderr-flood-secret-89";
     let prefix = &secret[..8];
     let script = dir.path().join("fake-rg");
-    fs::write(
+    git_fixture::write_executable(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf 'src/a.txt\\0001:prefix {prefix}' >&1\nsleep 0.1\ni=0\nwhile [ \"$i\" -lt 20000 ]; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' >&2; i=$((i+1)); done\nsleep 5\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let secrets = Secrets::new([secret.to_string()]);
     let search = HeadSearch::new(
         &pinned,
@@ -485,12 +480,10 @@ fn search_stdout_cap_with_sigpipe_returns_truncated_results() {
     let base = commit(&repo_dir, &[("src/a.txt", Some("needle\n"))], "base");
     let pinned = repo(&repo_dir, &base, &base);
     let script = dir.path().join("flood-stdout");
-    fs::write(
+    git_fixture::write_executable(
         &script,
         "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 100000 ]; do printf 'src/a.txt\\0001:needle line %s\\n' \"$i\"; i=$((i+1)); done\n",
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let search = HeadSearch::new(&pinned, pinned.head_files(), Secrets::default())
         .with_program(&script, None)
         .with_timeout(Duration::from_secs(3));
@@ -516,17 +509,15 @@ fn search_stdout_cap_kill_suppresses_trailing_secret_prefix() {
     let record_prefix = format!("src/a.txt{}1:", '\0');
     let padding = read_cap - record_prefix.len() - secret_prefix.len();
     let script = dir.path().join("cap-rg");
-    fs::write(
+    git_fixture::write_executable(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf 'src/a.txt\\0001:{}{}{}' >&1\nsleep 5\n",
             "x".repeat(padding),
             secret_prefix,
             &secret[8..],
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let secrets = Secrets::new([secret.to_string()]);
     let search = HeadSearch::new(
         &pinned,

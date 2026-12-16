@@ -536,12 +536,7 @@ fn end_to_end_bounds_unknown_tool_and_jq_limits() {
 }
 
 fn executable_script(path: &std::path::Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, body).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    git_fixture::write_executable(path, body);
 }
 
 fn find_on_path(name: &str) -> PathBuf {

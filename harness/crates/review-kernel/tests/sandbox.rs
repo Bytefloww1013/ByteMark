@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fake_bwrap::{write_executable, write_fake_bwrap};
-use git_fixture::{commit, git, init};
+use fake_bwrap::write_fake_bwrap;
+use git_fixture::{commit, git, init, write_executable};
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Event, Form, Level, Manifest, Observer, Plugin, PluginError,
     Provider, ProviderCtx, Request, Response, Review, RunEvent, SandboxError, SandboxExec,
