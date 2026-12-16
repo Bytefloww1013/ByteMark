@@ -26,6 +26,12 @@ import jsonschema
 import yaml
 
 from bytemark import collect_logs, common, harness, post_review, prepare_config, route, run_opencode, sandbox
+from tests.harness_stubs import (
+    SUPPORTED_HELP,
+    make_recording_release_server,
+    write_exec,
+    write_stub_harness,
+)
 from tests.test_action_wiring import eval_if, interpolate
 from tests.test_run_and_post import SAMPLE_ROUTE
 
@@ -286,11 +292,6 @@ def validate_action_steps_against_review_list(action_doc: dict[str, Any]) -> lis
     return problems
 
 
-def _write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -314,7 +315,7 @@ def _create_checkout_with_harness_source_and_conflicting_pin(repo: Path) -> tupl
     # Put harness source and a build script inside the reviewed checkout.
     (repo / "harness").mkdir()
     (repo / "harness" / "Cargo.toml").write_text('[package]\nname = "decoy"\nversion = "0.1.0"\n', encoding="utf-8")
-    _write_exec(repo / "harness" / "build.sh", "#!/usr/bin/env bash\necho decoy-build\n")
+    write_exec(repo / "harness" / "build.sh", "#!/usr/bin/env bash\necho decoy-build\n")
     # Put a conflicting pin in the reviewed checkout to prove the Action reads ONLY its own pin.
     (repo / "bytemark").mkdir()
     (repo / "bytemark" / "harness-pin.json").write_text(
@@ -341,35 +342,6 @@ def _create_checkout_with_harness_source_and_conflicting_pin(repo: Path) -> tupl
     _git(repo, "commit", "-q", "-m", "feat: bump value")
     head_sha = _git(repo, "rev-parse", "HEAD")
     return base_sha, head_sha
-
-
-def _make_recording_release_server(
-    assets: dict[str, bytes],
-) -> tuple[http.server.ThreadingHTTPServer, list[str]]:
-    requested: list[str] = []
-    lock = threading.Lock()
-
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            with lock:
-                requested.append(self.path)
-            payload = assets.get(self.path)
-            if payload is None:
-                self.send_response(404)
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, requested
 
 
 def _make_ff0002_5_stub_bin(bin_dir: Path, state_dir: Path) -> dict[str, Path]:
@@ -408,7 +380,7 @@ def _make_ff0002_5_stub_bin(bin_dir: Path, state_dir: Path) -> dict[str, Path]:
         'sys.stderr.write(f"Unexpected gh args: {args}\\n")\n'
         "raise SystemExit(1)\n"
     )
-    _write_exec(bin_dir / "gh", gh_body)
+    write_exec(bin_dir / "gh", gh_body)
 
     for forbidden in ("opencode", "npm", "cargo", "rustc"):
         trap = (
@@ -419,9 +391,9 @@ def _make_ff0002_5_stub_bin(bin_dir: Path, state_dir: Path) -> dict[str, Path]:
             f"sys.stderr.write('FORBIDDEN TOOL INVOKED: {forbidden}\\n')\n"
             "raise SystemExit(99)\n"
         )
-        _write_exec(bin_dir / forbidden, trap)
+        write_exec(bin_dir / forbidden, trap)
 
-    _write_exec(
+    write_exec(
         bin_dir / "rg",
         f"#!{sys.executable}\nimport sys\nprint('ripgrep 15.0.0-stub')\n",
     )
@@ -892,7 +864,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             )
 
             # Serve the pinned asset plus a competing later release and a similarly named asset.
-            server, requested = _make_recording_release_server(
+            server, requested = make_recording_release_server(
                 {
                     f"/{tag}/{asset_name}": stub_bytes,
                     f"/harness-v9.9.9/{asset_name}": b"competing-later-release",
@@ -1013,7 +985,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                server, requested = _make_recording_release_server(served)
+                server, requested = make_recording_release_server(served)
                 try:
                     event = {
                         "action": "opened",
@@ -1144,7 +1116,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 event = {
                     "action": "opened",
@@ -1223,7 +1195,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             decoy_dir = runner_temp / "decoy"
             decoy_dir.mkdir()
             decoy_bin = decoy_dir / asset_name
-            _write_exec(decoy_bin, f"#!{sys.executable}\nraise SystemExit(0)\n")
+            write_exec(decoy_bin, f"#!{sys.executable}\nraise SystemExit(0)\n")
 
             # Inject execution of the decoy binary alongside the legitimate verified binary.
             harness_py = action_copy / "bytemark" / "harness.py"
@@ -1249,7 +1221,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 event = {
                     "action": "opened",
@@ -2123,7 +2095,7 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
             summary = tmp / "summary.md"
             run_dir = tmp / "run-out"
 
-            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 out_buf = io.StringIO()
                 err_buf = io.StringIO()
@@ -2369,7 +2341,7 @@ class TestOperatorConfigFile(unittest.TestCase):
                 json.dumps({**SAMPLE_ROUTE, "base_sha": base_sha, "head_sha": head_sha}),
                 encoding="utf-8",
             )
-            server, requested = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            server, requested = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 err_buf = io.StringIO()
                 with redirect_stderr(err_buf):
@@ -2547,7 +2519,7 @@ class TestOperatorConfigFile(unittest.TestCase):
                 encoding="utf-8",
             )
             run_dir = tmp / "run-out"
-            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 rc = harness.main_run(
                     env={
@@ -3448,7 +3420,7 @@ class TestScanForwarding(unittest.TestCase):
                 }
             ]
             run_dir = tmp / "run-out"
-            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 rc = harness.main_run(
                     env={
@@ -3522,7 +3494,7 @@ class TestScanForwarding(unittest.TestCase):
             run_dir = tmp / "run-out"
             stdout = io.StringIO()
             stderr = io.StringIO()
-            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 with redirect_stdout(stdout), redirect_stderr(stderr):
                     rc = harness.main_run(
@@ -3593,7 +3565,7 @@ class TestScanForwarding(unittest.TestCase):
             run_dir = tmp / "run-out"
             stdout = io.StringIO()
             stderr = io.StringIO()
-            server, _ = _make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
             try:
                 with redirect_stdout(stdout), redirect_stderr(stderr):
                     rc = harness.main_run(
@@ -3633,130 +3605,142 @@ class TestScanForwarding(unittest.TestCase):
     def test_probe_scan_flags_reports_each_probe_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            supported = tmp / "supported"
-            supported.write_text(
-                "#!/bin/sh\n"
-                "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                "printf '  --out-dir <dir>  Where to write the result and the review body.\\n'\n"
-                "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
-                "printf '  --scan-metadata <file>  JSON scan status metadata.\\n'\n",
-                encoding="utf-8",
+            supported = write_stub_harness(tmp / "supported", SUPPORTED_HELP)
+            unsupported = write_stub_harness(
+                tmp / "unsupported",
+                "\n".join(
+                    [
+                        "Usage: bytemark-review --out-dir <dir>",
+                        "",
+                        "Options:",
+                        "  --out-dir <dir>",
+                    ]
+                ),
             )
-            supported.chmod(0o755)
-            unsupported = tmp / "unsupported"
-            unsupported.write_text(
-                "#!/bin/sh\nprintf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n  --out-dir <dir>\\n'\n",
-                encoding="utf-8",
+            mentioned_only = write_stub_harness(
+                tmp / "mentioned-only",
+                "\n".join(
+                    [
+                        "Usage: bytemark-review --out-dir <dir> [--skills-root <dir> --scan-metadata <file>]",
+                        "",
+                        "Options:",
+                        "  --out-dir <dir>  Output directory.",
+                        "",
+                        "Requires `--scan-metadata` and `--skills-root`.",
+                        "Example: bytemark-review --skills-root ./skills --scan-metadata meta.json",
+                    ]
+                ),
             )
-            unsupported.chmod(0o755)
-            mentioned_only = tmp / "mentioned-only"
-            mentioned_only.write_text(
-                "#!/bin/sh\n"
-                "printf 'Usage: bytemark-review --out-dir <dir> [--skills-root <dir> --scan-metadata <file>]\\n'\n"
-                "printf '\\nOptions:\\n  --out-dir <dir>  Output directory.\\n'\n"
-                "printf '\\nRequires `--scan-metadata` and `--skills-root`.\\n'\n"
-                "printf 'Example: bytemark-review --skills-root ./skills --scan-metadata meta.json\\n'\n",
-                encoding="utf-8",
+            wrapped_synopsis = write_stub_harness(
+                tmp / "wrapped-synopsis",
+                "\n".join(
+                    [
+                        "Usage: bytemark-review --out-dir <dir>",
+                        "                      --skills-root <dir>",
+                        "                      --scan-metadata <file>",
+                        "",
+                        "Options:",
+                        "  --out-dir <dir>  Output directory.",
+                    ]
+                ),
             )
-            mentioned_only.chmod(0o755)
-            wrapped_synopsis = tmp / "wrapped-synopsis"
-            wrapped_synopsis.write_text(
-                "#!/bin/sh\n"
-                "printf 'Usage: bytemark-review --out-dir <dir>\\n'\n"
-                "printf '                      --skills-root <dir>\\n'\n"
-                "printf '                      --scan-metadata <file>\\n'\n"
-                "printf '\\nOptions:\\n  --out-dir <dir>  Output directory.\\n'\n",
-                encoding="utf-8",
+            suffixed_flags = write_stub_harness(
+                tmp / "suffixed-flags",
+                "\n".join(
+                    [
+                        "Usage: bytemark-review --out-dir <dir>",
+                        "",
+                        "Options:",
+                        "  --out-dir <dir>  Output directory.",
+                        "  --skills-root-dir <dir>  Skills root directory.",
+                        "  --scan-metadata-file <file>  Scan metadata file.",
+                    ]
+                ),
             )
-            wrapped_synopsis.chmod(0o755)
-            suffixed_flags = tmp / "suffixed-flags"
-            suffixed_flags.write_text(
-                "#!/bin/sh\n"
-                "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                "printf '  --skills-root-dir <dir>  Skills root directory.\\n'\n"
-                "printf '  --scan-metadata-file <file>  Scan metadata file.\\n'\n",
-                encoding="utf-8",
-            )
-            suffixed_flags.chmod(0o755)
             misindented: dict[str, Path] = {}
             for shape, flag_line in {
                 "column-0": "--skills-root <dir>",
                 "one-space": " --skills-root <dir>",
                 "tab": "\t--skills-root <dir>",
             }.items():
-                path = tmp / f"misindented-{shape}"
-                path.write_text(
-                    "#!/bin/sh\n"
-                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                    f"printf -- '{flag_line}\\n'\n"
-                    "printf '  --scan-metadata <file>  JSON scan status metadata.\\n'\n",
-                    encoding="utf-8",
+                misindented[shape] = write_stub_harness(
+                    tmp / f"misindented-{shape}",
+                    "\n".join(
+                        [
+                            "Usage: bytemark-review --out-dir <dir>",
+                            "",
+                            "Options:",
+                            "  --out-dir <dir>  Output directory.",
+                            flag_line,
+                            "  --scan-metadata <file>  JSON scan status metadata.",
+                        ]
+                    ),
                 )
-                path.chmod(0o755)
-                misindented[shape] = path
             scan_metadata_only: dict[str, Path] = {}
-            for shape, body in {
-                "absent": (
-                    "#!/bin/sh\n"
-                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
-                ),
-                "mentioned-only": (
-                    "#!/bin/sh\n"
-                    "printf 'Usage: bytemark-review --out-dir <dir> [--scan-metadata <file>]\\n'\n"
-                    "printf '\\nOptions:\\n'\n"
-                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
-                    "printf '\\nRequires `--scan-metadata`.\\n'\n"
-                    "printf 'Example: bytemark-review --skills-root ./skills --scan-metadata meta.json\\n'\n"
-                ),
-                "wrapped-synopsis": (
-                    "#!/bin/sh\n"
-                    "printf 'Usage: bytemark-review --out-dir <dir>\\n'\n"
-                    "printf '                      --skills-root <dir>\\n'\n"
-                    "printf '                      --scan-metadata <file>\\n'\n"
-                    "printf '\\nOptions:\\n'\n"
-                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
-                ),
-                "suffixed": (
-                    "#!/bin/sh\n"
-                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
-                    "printf '  --scan-metadata-file <file>  Scan metadata file.\\n'\n"
-                ),
-                "misindented-column-0": (
-                    "#!/bin/sh\n"
-                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
-                    "printf -- '--scan-metadata <file>\\n'\n"
-                ),
-                "misindented-one-space": (
-                    "#!/bin/sh\n"
-                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
-                    "printf -- ' --scan-metadata <file>\\n'\n"
-                ),
-                "misindented-tab": (
-                    "#!/bin/sh\n"
-                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                    "printf '  --skills-root <dir>  Trusted read-only skills root directory.\\n'\n"
-                    "printf -- '\\t--scan-metadata <file>\\n'\n"
-                ),
+            for shape, help_lines in {
+                "absent": [
+                    "Usage: bytemark-review --out-dir <dir>",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>  Output directory.",
+                    "  --skills-root <dir>  Trusted read-only skills root directory.",
+                ],
+                "mentioned-only": [
+                    "Usage: bytemark-review --out-dir <dir> [--scan-metadata <file>]",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>  Output directory.",
+                    "  --skills-root <dir>  Trusted read-only skills root directory.",
+                    "",
+                    "Requires `--scan-metadata`.",
+                    "Example: bytemark-review --skills-root ./skills --scan-metadata meta.json",
+                ],
+                "wrapped-synopsis": [
+                    "Usage: bytemark-review --out-dir <dir>",
+                    "                      --skills-root <dir>",
+                    "                      --scan-metadata <file>",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>  Output directory.",
+                    "  --skills-root <dir>  Trusted read-only skills root directory.",
+                ],
+                "suffixed": [
+                    "Usage: bytemark-review --out-dir <dir>",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>  Output directory.",
+                    "  --skills-root <dir>  Trusted read-only skills root directory.",
+                    "  --scan-metadata-file <file>  Scan metadata file.",
+                ],
+                "misindented-column-0": [
+                    "Usage: bytemark-review --out-dir <dir>",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>  Output directory.",
+                    "  --skills-root <dir>  Trusted read-only skills root directory.",
+                    "--scan-metadata <file>",
+                ],
+                "misindented-one-space": [
+                    "Usage: bytemark-review --out-dir <dir>",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>  Output directory.",
+                    "  --skills-root <dir>  Trusted read-only skills root directory.",
+                    " --scan-metadata <file>",
+                ],
+                "misindented-tab": [
+                    "Usage: bytemark-review --out-dir <dir>",
+                    "",
+                    "Options:",
+                    "  --out-dir <dir>  Output directory.",
+                    "  --skills-root <dir>  Trusted read-only skills root directory.",
+                    "\t--scan-metadata <file>",
+                ],
             }.items():
-                path = tmp / f"scan-metadata-only-{shape}"
-                _write_exec(path, body)
-                scan_metadata_only[shape] = path
-            failing = tmp / "failing"
-            failing.write_text("#!/bin/sh\necho 'probe failed' >&2\nexit 1\n", encoding="utf-8")
-            failing.chmod(0o755)
+                scan_metadata_only[shape] = write_stub_harness(
+                    tmp / f"scan-metadata-only-{shape}", "\n".join(help_lines)
+                )
+            failing = write_stub_harness(tmp / "failing", "", help_exit_code=1)
             not_executable = tmp / "not-executable"
             not_executable.write_text("#!/bin/sh\necho 'unused'\n", encoding="utf-8")
 
