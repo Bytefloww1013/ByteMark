@@ -431,7 +431,8 @@ def _make_stub_harness_binary(
             "  --skills-root <dir>",
             "                        Trusted read-only skills root directory outside the reviewed checkout.",
             "  --scan-metadata <file>",
-            "                        JSON scan metadata (scan grades and phase) staged by the ByteMark Action.",
+            "                        JSON scan metadata staged by the ByteMark Action: the scan phase",
+            "                        and each scan's outcome and record counts.",
         ]
     usage = "\n".join(usage_lines)
     reject_snippet = (
@@ -3672,7 +3673,7 @@ class TestScanForwarding(unittest.TestCase):
                             "Options:",
                             "  --out-dir <dir>  Output directory.",
                             flag_line,
-                            "  --scan-metadata <file>  JSON scan metadata (scan grades and phase).",
+                            "  --scan-metadata <file>  JSON scan metadata: the scan phase and each scan's outcome.",
                         ]
                     ),
                 )

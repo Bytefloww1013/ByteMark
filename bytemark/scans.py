@@ -569,7 +569,7 @@ def _read_cached_status(target_dir: Path, head_sha: str, base_ref: str = "") -> 
     try:
         cached = common.read_json_file(status_path)
     except (OSError, json.JSONDecodeError) as exc:
-        common.warn(f"Ignoring unreadable cached scan metadata '{status_path}': {exc}")
+        common.warn(f"Ignoring unreadable scan cache file '{status_path}': {exc}")
         return None
     if (
         isinstance(cached, dict)

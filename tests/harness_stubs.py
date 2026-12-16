@@ -16,7 +16,7 @@ SUPPORTED_HELP = "\n".join(
         "Options:",
         "  --out-dir <dir>  Where to write the result and the review body.",
         "  --skills-root <dir>  Trusted read-only skills root directory.",
-        "  --scan-metadata <file>  JSON scan metadata (scan grades and phase).",
+        "  --scan-metadata <file>  JSON scan metadata: the scan phase and each scan's outcome.",
     ]
 )
 
