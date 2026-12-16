@@ -27,8 +27,10 @@ import yaml
 
 from bytemark import collect_logs, common, harness, post_review, prepare_config, route, run_opencode, sandbox
 from tests.harness_stubs import (
+    FIXTURE_DIR,
     SUPPORTED_HELP,
     make_recording_release_server,
+    make_stub_harness_binary,
     write_exec,
     write_stub_harness,
 )
@@ -37,7 +39,6 @@ from tests.test_run_and_post import SAMPLE_ROUTE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACTION_YML = REPO_ROOT / "action.yml"
-FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "harness"
 RESULT_SCHEMA = json.loads(run_opencode.RESULT_SCHEMA_PATH.read_text(encoding="utf-8"))
 RESULT_VALIDATOR = jsonschema.Draft202012Validator(RESULT_SCHEMA)
 REVIEW_CONFIG_SCHEMA = json.loads((REPO_ROOT / "harness" / "schemas" / "review.schema.json").read_text(encoding="utf-8"))
@@ -399,90 +400,6 @@ def _make_ff0002_5_stub_bin(bin_dir: Path, state_dir: Path) -> dict[str, Path]:
     )
 
     return {"reviews": reviews_log, "statuses": statuses_log, "forbidden": forbidden_log}
-
-
-def _make_stub_harness_binary(
-    launch_log: Path,
-    *,
-    exit_code: int = 0,
-    stdout_lines: list[str] | None = None,
-    stderr_lines: list[str] | None = None,
-    shell_state: dict[str, str] | None = None,
-    harmless_cargo_comment: bool = False,
-    supports_scan_flags: bool = True,
-    reject_unknown_args: bool = False,
-    help_exit_code: int = 0,
-) -> bytes:
-    """Create an executable stub harness binary that records its launches and writes sink outputs."""
-    shell_obj = shell_state or {"state": "on"}
-    extra_stdout = "".join(f"sys.stdout.write({line!r} + '\\n')\n" for line in (stdout_lines or []))
-    extra_stderr = "".join(f"sys.stderr.write({line!r} + '\\n')\n" for line in (stderr_lines or []))
-    comment = "# Harmless mention of cargo in comment only.\n" if harmless_cargo_comment else ""
-    usage_lines = [
-        "Usage: bytemark-review --out-dir <dir> --route <file> --bundle-dir <path>",
-        "",
-        "Options:",
-        "  --out-dir <dir>       Where to write the result and the review body.",
-        "  --route <file>        The JSON route file.",
-        "  --bundle-dir <path>   Action bundle root.",
-    ]
-    if supports_scan_flags:
-        usage_lines += [
-            "  --skills-root <dir>",
-            "                        Trusted read-only skills root directory outside the reviewed checkout.",
-            "  --scan-metadata <file>",
-            "                        JSON scan metadata staged by the ByteMark Action: the scan phase",
-            "                        and each scan's outcome and record counts.",
-        ]
-    usage = "\n".join(usage_lines)
-    reject_snippet = (
-        "known = {'--route','--bundle-dir','--tier','--operator-config','--action-inputs',"
-        "'--out-dir','--attempt-summary','--repo','--base','--head','--pr-author','--pr-from',"
-        "'--pr','--github-repo'}\n"
-        "for arg in args:\n"
-        "    if arg.startswith('-') and arg not in known:\n"
-        "        sys.stderr.write(f'unknown argument: {arg}\\n')\n"
-        "        raise SystemExit(2)\n"
-        if reject_unknown_args
-        else ""
-    )
-    body = (
-        f"#!{sys.executable}\n"
-        f"{comment}"
-        "import json, pathlib, sys\n"
-        "args = sys.argv[1:]\n"
-        f"USAGE = {usage!r}\n"
-        "if '--help' in args or '-h' in args:\n"
-        f"    if {help_exit_code} != 0:\n"
-        "        sys.stderr.write('probe failed\\n')\n"
-        f"        raise SystemExit({help_exit_code})\n"
-        "    sys.stdout.write(USAGE + '\\n')\n"
-        "    raise SystemExit(0)\n"
-        f"{reject_snippet}"
-        f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
-        "    fh.write(json.dumps(sys.argv) + '\\n')\n"
-        f"{extra_stdout}"
-        f"{extra_stderr}"
-        "args = sys.argv[1:]\n"
-        "if '--attempt-summary' in args:\n"
-        "    summary_path = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
-        "    summary_path.write_text(\n"
-        "        '### Model attempts\\n\\n'\n"
-        "        '| Attempt | Model | Turn | Outcome | HTTP status | Detail / Moved to | Tokens / Duration |\\n'\n"
-        "        '| --- | --- | --- | --- | --- | --- | --- |\\n'\n"
-        "        '| 1 | `stub/model` | 1 | ok | - | - | 100 in / 25 out, 34ms |\\n',\n"
-        "        encoding='utf-8',\n"
-        "    )\n"
-        f"if {exit_code} != 0:\n"
-        f"    raise SystemExit({exit_code})\n"
-        "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
-        "out_dir.mkdir(parents=True, exist_ok=True)\n"
-        f"result = json.loads({(FIXTURE_DIR / 'result.json').read_text(encoding='utf-8')!r})\n"
-        f"result['shell'] = {shell_obj!r}\n"
-        "(out_dir / 'result.json').write_text(json.dumps(result), encoding='utf-8')\n"
-        f"(out_dir / 'review-body.md').write_text({(FIXTURE_DIR / 'review-body.md').read_text(encoding='utf-8')!r}, encoding='utf-8')\n"
-    )
-    return body.encode("utf-8")
 
 
 def _copy_action_tree(dest: Path) -> None:
@@ -850,7 +767,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = _make_stub_harness_binary(launch_log, harmless_cargo_comment=True)
+            stub_bytes = make_stub_harness_binary(launch_log, harmless_cargo_comment=True)
             stub_sha = hashlib.sha256(stub_bytes).hexdigest()
 
             (action_copy / "bytemark" / "harness-pin.json").write_text(
@@ -959,7 +876,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                 runner_temp = tmp / "runner-temp"
                 runner_temp.mkdir()
 
-                stub_bytes = _make_stub_harness_binary(launch_log)
+                stub_bytes = make_stub_harness_binary(launch_log)
                 good_sha = hashlib.sha256(stub_bytes).hexdigest()
 
                 if case == "sha256_mismatch":
@@ -1106,7 +1023,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = _make_stub_harness_binary(launch_log)
+            stub_bytes = make_stub_harness_binary(launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -1190,7 +1107,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = _make_stub_harness_binary(launch_log)
+            stub_bytes = make_stub_harness_binary(launch_log)
 
             # Plant an unrelated executable with the EXACT pinned basename under RUNNER_TEMP.
             decoy_dir = runner_temp / "decoy"
@@ -2071,7 +1988,7 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
             secret_token = "sk-ant-secret-value-12345678"
-            stub_bytes = _make_stub_harness_binary(
+            stub_bytes = make_stub_harness_binary(
                 launch_log,
                 exit_code=1,
                 stdout_lines=[f"child stdout leaked {secret_token}"],
@@ -2326,7 +2243,7 @@ class TestOperatorConfigFile(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = _make_stub_harness_binary(launch_log)
+            stub_bytes = make_stub_harness_binary(launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -2503,7 +2420,7 @@ class TestOperatorConfigFile(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = _make_stub_harness_binary(launch_log)
+            stub_bytes = make_stub_harness_binary(launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -2821,7 +2738,7 @@ class TestOperatorConfigFile(unittest.TestCase):
             _copy_action_tree(action_copy)
             launch_log = tmp / "launches.jsonl"
             stub_bin_path = tmp / "stub-bytemark-review"
-            stub_bin_path.write_bytes(_make_stub_harness_binary(launch_log))
+            stub_bin_path.write_bytes(make_stub_harness_binary(launch_log))
             stub_bin_path.chmod(0o755)
 
             route_file = tmp / "route.json"
@@ -3383,7 +3300,7 @@ class TestScanForwarding(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.1.0"
-            stub_bytes = _make_stub_harness_binary(launch_log)
+            stub_bytes = make_stub_harness_binary(launch_log)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -3470,7 +3387,7 @@ class TestScanForwarding(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.2.1"
-            stub_bytes = _make_stub_harness_binary(
+            stub_bytes = make_stub_harness_binary(
                 launch_log, supports_scan_flags=False, reject_unknown_args=True
             )
             (action_copy / "bytemark" / "harness-pin.json").write_text(
@@ -3541,7 +3458,7 @@ class TestScanForwarding(unittest.TestCase):
             target_key = harness.platform_target()
             asset_name = f"bytemark-review-{target_key}"
             tag = "harness-v0.3.0"
-            stub_bytes = _make_stub_harness_binary(
+            stub_bytes = make_stub_harness_binary(
                 launch_log, help_exit_code=1, reject_unknown_args=True
             )
             (action_copy / "bytemark" / "harness-pin.json").write_text(

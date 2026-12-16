@@ -9,6 +9,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "harness"
+
 SUPPORTED_HELP = "\n".join(
     [
         "Usage: bytemark-review --out-dir <dir>",
@@ -21,9 +23,10 @@ SUPPORTED_HELP = "\n".join(
 )
 
 
-def write_exec(path: Path, body: str) -> None:
+def write_exec(path: Path, body: str) -> Path:
     path.write_text(body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
 
 
 def make_recording_release_server(
@@ -98,6 +101,94 @@ def stub_harness_bytes(
         "(out_dir / 'result.json').write_text(json.dumps(result), encoding='utf-8')\n"
         "(out_dir / 'review-body.md').write_text('## Summary\\nHarness review.\\n', encoding='utf-8')\n"
     ).encode("utf-8")
+
+
+def make_stub_harness_binary(
+    launch_log: Path,
+    *,
+    exit_code: int = 0,
+    stdout_lines: list[str] | None = None,
+    stderr_lines: list[str] | None = None,
+    shell_state: dict[str, str] | None = None,
+    harmless_cargo_comment: bool = False,
+    supports_scan_flags: bool = True,
+    reject_unknown_args: bool = False,
+    help_exit_code: int = 0,
+) -> bytes:
+    """Return a stub harness script as bytes.
+
+    The script appends each launch's argv to `launch_log`, writes the attempt summary when asked,
+    and writes the fixture `result.json` and `review-body.md` to `--out-dir`.
+    """
+    shell_obj = shell_state or {"state": "on"}
+    extra_stdout = "".join(f"sys.stdout.write({line!r} + '\\n')\n" for line in (stdout_lines or []))
+    extra_stderr = "".join(f"sys.stderr.write({line!r} + '\\n')\n" for line in (stderr_lines or []))
+    comment = "# Harmless mention of cargo in comment only.\n" if harmless_cargo_comment else ""
+    usage_lines = [
+        "Usage: bytemark-review --out-dir <dir> --route <file> --bundle-dir <path>",
+        "",
+        "Options:",
+        "  --out-dir <dir>       Where to write the result and the review body.",
+        "  --route <file>        The JSON route file.",
+        "  --bundle-dir <path>   Action bundle root.",
+    ]
+    if supports_scan_flags:
+        usage_lines += [
+            "  --skills-root <dir>",
+            "                        Trusted read-only skills root directory outside the reviewed checkout.",
+            "  --scan-metadata <file>",
+            "                        JSON scan metadata staged by the ByteMark Action: the scan phase",
+            "                        and each scan's outcome and record counts.",
+        ]
+    usage = "\n".join(usage_lines)
+    reject_snippet = (
+        "known = {'--route','--bundle-dir','--tier','--operator-config','--action-inputs',"
+        "'--out-dir','--attempt-summary','--repo','--base','--head','--pr-author','--pr-from',"
+        "'--pr','--github-repo'}\n"
+        "for arg in args:\n"
+        "    if arg.startswith('-') and arg not in known:\n"
+        "        sys.stderr.write(f'unknown argument: {arg}\\n')\n"
+        "        raise SystemExit(2)\n"
+        if reject_unknown_args
+        else ""
+    )
+    body = (
+        f"#!{sys.executable}\n"
+        f"{comment}"
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        f"USAGE = {usage!r}\n"
+        "if '--help' in args or '-h' in args:\n"
+        f"    if {help_exit_code} != 0:\n"
+        "        sys.stderr.write('probe failed\\n')\n"
+        f"        raise SystemExit({help_exit_code})\n"
+        "    sys.stdout.write(USAGE + '\\n')\n"
+        "    raise SystemExit(0)\n"
+        f"{reject_snippet}"
+        f"with open({str(launch_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(sys.argv) + '\\n')\n"
+        f"{extra_stdout}"
+        f"{extra_stderr}"
+        "args = sys.argv[1:]\n"
+        "if '--attempt-summary' in args:\n"
+        "    summary_path = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
+        "    summary_path.write_text(\n"
+        "        '### Model attempts\\n\\n'\n"
+        "        '| Attempt | Model | Turn | Outcome | HTTP status | Detail / Moved to | Tokens / Duration |\\n'\n"
+        "        '| --- | --- | --- | --- | --- | --- | --- |\\n'\n"
+        "        '| 1 | `stub/model` | 1 | ok | - | - | 100 in / 25 out, 34ms |\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        f"if {exit_code} != 0:\n"
+        f"    raise SystemExit({exit_code})\n"
+        "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
+        "out_dir.mkdir(parents=True, exist_ok=True)\n"
+        f"result = json.loads({(FIXTURE_DIR / 'result.json').read_text(encoding='utf-8')!r})\n"
+        f"result['shell'] = {shell_obj!r}\n"
+        "(out_dir / 'result.json').write_text(json.dumps(result), encoding='utf-8')\n"
+        f"(out_dir / 'review-body.md').write_text({(FIXTURE_DIR / 'review-body.md').read_text(encoding='utf-8')!r}, encoding='utf-8')\n"
+    )
+    return body.encode("utf-8")
 
 
 def write_stub_harness(path: Path, help_text: str, **kwargs: Any) -> Path:

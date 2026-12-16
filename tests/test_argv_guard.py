@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -20,17 +19,14 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from tests.harness_stubs import write_exec
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = REPO_ROOT / "scripts" / "bytemark.py"
 QUOTE_CHECK = REPO_ROOT / "skills" / "docs-drift-review" / "scripts" / "quote_check.py"
 
 CONTENT_CANARY = "BYTEMARK_CONTENT_CANARY_9f8e7d6c"
 PATH_CANARY = "bmpathcanary"
-
-
-def _write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def _guard_preamble(
@@ -97,14 +93,14 @@ def _make_guard_shims(
 
     real_git = shutil.which("git")
     assert real_git is not None, "git must be installed"
-    _write_exec(
+    write_exec(
         shim_dir / "git",
         preamble + f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
     )
 
     real_bash = shutil.which("bash")
     if real_bash:
-        _write_exec(
+        write_exec(
             shim_dir / "bash",
             preamble + f"os.execv({real_bash!r}, [{real_bash!r}, *sys.argv[1:]])\n",
         )
@@ -176,7 +172,7 @@ sys.stderr.write(f"Unexpected gh invocation: {args}\\n")
 raise SystemExit(1)
 """
     )
-    _write_exec(shim_dir / "gh", gh_body)
+    write_exec(shim_dir / "gh", gh_body)
 
     opencode_body = (
         preamble
@@ -239,7 +235,7 @@ ev = {"type": "text", "part": {"messageID": "m1", "type": "text", "text": review
 sys.stdout.write(json.dumps(ev) + "\\n")
 """
     )
-    _write_exec(shim_dir / "opencode", opencode_body)
+    write_exec(shim_dir / "opencode", opencode_body)
 
     return {
         "posted_review": posted_review_file,

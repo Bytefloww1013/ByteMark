@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import stat
 import subprocess
 import tempfile
 import unittest
@@ -15,14 +14,9 @@ from typing import Any
 from unittest import mock
 
 from bytemark import route, scans
+from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _write_exec(path: Path, body: str) -> Path:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
 
 
 def _make_event(
@@ -276,7 +270,7 @@ class TestRoutingFixesAndEdgeCases(unittest.TestCase):
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
             # Stub gh emits three 60 KB trusted review bodies (>180 KB total > 128 KiB MAX_ARG_STRLEN).
-            _write_exec(
+            write_exec(
                 bin_dir / "gh",
                 """#!/usr/bin/env python3
 import json, sys
@@ -307,7 +301,7 @@ print(json.dumps(reviews))
         with tempfile.TemporaryDirectory() as td:
             bin_dir = Path(td) / "bin"
             bin_dir.mkdir()
-            _write_exec(bin_dir / "gh", "#!/usr/bin/env bash\necho 'API rate limited' >&2\nexit 1\n")
+            write_exec(bin_dir / "gh", "#!/usr/bin/env bash\necho 'API rate limited' >&2\nexit 1\n")
             env = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "GH_TOKEN": "tok", "RUNNER_TEMP": td}
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
@@ -322,7 +316,7 @@ print(json.dumps(reviews))
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
             calls_log = tmp / "gh-calls.log"
-            _write_exec(
+            write_exec(
                 bin_dir / "gh",
                 f"""#!/usr/bin/env python3
 import json, sys

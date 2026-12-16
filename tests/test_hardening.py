@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
@@ -22,6 +21,7 @@ from typing import Any
 
 from bytemark import collect_logs, common, prepare_config, run_opencode, sandbox
 from tests import patch_unprepared_shell_state, prepare_home_via_main, prepare_main_env
+from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_FILE = REPO_ROOT / "opencode-plugins" / "bytemark-scrub-env.js"
@@ -52,12 +52,6 @@ SAMPLE_ROUTE = {
     "review_mode": "initial",
     "prior_state": None,
 }
-
-
-def _write_exec(path: Path, body: str) -> Path:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
 
 
 def _parse_github_output(path: Path) -> dict[str, str]:
@@ -255,7 +249,7 @@ class TestRunOpencodeHardening(unittest.TestCase):
             prepare_home_via_main(str(REPO_ROOT), str(route_file), str(iso_home))
 
             capture_file = tmp / "captured.json"
-            mock_bin = _write_exec(
+            mock_bin = write_exec(
                 tmp / "mock-opencode",
                 f"""#!{sys.executable}
 import json, os, sys
@@ -327,7 +321,7 @@ print('## Summary\\nAll clean.\\n\\n```opencode-review-result\\n{{"merge_risk":1
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
             iso_home = tmp / "iso"
             capture_file = tmp / "captured.json"
-            mock_bin = _write_exec(
+            mock_bin = write_exec(
                 tmp / "mock-opencode",
                 f"""#!{sys.executable}
 import json, os, sys
@@ -369,7 +363,7 @@ print('## Summary\\nOk.\\n\\n```opencode-review-result\\n{{"merge_risk":1,"max_s
             route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
             iso_home = tmp / "iso"
             iso_home.mkdir()
-            mock_bin = _write_exec(
+            mock_bin = write_exec(
                 tmp / "mock-opencode",
                 f"#!{sys.executable}\nimport sys\nsys.stdin.read()\nsys.stderr.write('ordinary error without plugin line\\n')\nraise SystemExit(1)\n",
             )
