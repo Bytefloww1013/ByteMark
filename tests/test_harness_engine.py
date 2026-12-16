@@ -3679,16 +3679,23 @@ class TestScanForwarding(unittest.TestCase):
                 encoding="utf-8",
             )
             suffixed_flags.chmod(0o755)
-            wrong_indent = tmp / "wrong-indent"
-            wrong_indent.write_text(
-                "#!/bin/sh\n"
-                "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
-                "printf '  --out-dir <dir>  Output directory.\\n'\n"
-                "printf -- '--skills-root <dir>\\n'\n"
-                "printf '\\t--scan-metadata <file>\\n'\n",
-                encoding="utf-8",
-            )
-            wrong_indent.chmod(0o755)
+            misindented: dict[str, Path] = {}
+            for shape, flag_line in {
+                "column-0": "--skills-root <dir>",
+                "one-space": " --skills-root <dir>",
+                "tab": "\t--skills-root <dir>",
+            }.items():
+                path = tmp / f"misindented-{shape}"
+                path.write_text(
+                    "#!/bin/sh\n"
+                    "printf 'Usage: bytemark-review --out-dir <dir>\\n\\nOptions:\\n'\n"
+                    "printf '  --out-dir <dir>  Output directory.\\n'\n"
+                    f"printf -- '{flag_line}\\n'\n"
+                    "printf '  --scan-metadata <file>  JSON scan status metadata.\\n'\n",
+                    encoding="utf-8",
+                )
+                path.chmod(0o755)
+                misindented[shape] = path
             failing = tmp / "failing"
             failing.write_text("#!/bin/sh\necho 'probe failed' >&2\nexit 1\n", encoding="utf-8")
             failing.chmod(0o755)
@@ -3700,7 +3707,9 @@ class TestScanForwarding(unittest.TestCase):
             self.assertEqual(harness._probe_scan_flags(mentioned_only), ("unsupported", ""))
             self.assertEqual(harness._probe_scan_flags(wrapped_synopsis), ("unsupported", ""))
             self.assertEqual(harness._probe_scan_flags(suffixed_flags), ("unsupported", ""))
-            self.assertEqual(harness._probe_scan_flags(wrong_indent), ("unsupported", ""))
+            for shape, path in misindented.items():
+                with self.subTest(shape=shape):
+                    self.assertEqual(harness._probe_scan_flags(path), ("unsupported", ""))
             self.assertEqual(
                 harness._probe_scan_flags(failing),
                 ("probe-failed", "--help exited with status 1"),
