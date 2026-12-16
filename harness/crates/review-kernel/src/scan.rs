@@ -878,7 +878,8 @@ mod tests {
         field: &str,
         parse: impl FnOnce(&'a serde_json::Value) -> Option<T>,
     ) -> T {
-        container.get(field).and_then(parse).unwrap_or_else(|| {
+        let key = field.rsplit('.').next().unwrap_or(field);
+        container.get(key).and_then(parse).unwrap_or_else(|| {
             panic!(
                 "fixture {}: case {case_id}: field `{field}` is missing or has the wrong type",
                 fixture_path.display()
@@ -915,24 +916,92 @@ mod tests {
                 .get("outcome")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            let records = fixture_field(&fixture_path, id, case, "records", Some);
+            let records = fixture_field(&fixture_path, id, case, "records", |v| {
+                v.is_object().then_some(v)
+            });
             let metadata_json = json!({
                 "version": METADATA_VERSION,
                 "phase": "done",
                 "statuses": [{
-                    "skill": fixture_field(&fixture_path, id, case, "skill", serde_json::Value::as_str),
-                    "scan": fixture_field(&fixture_path, id, case, "scan", serde_json::Value::as_str),
+                    "skill": fixture_field(
+                        &fixture_path,
+                        id,
+                        case,
+                        "skill",
+                        serde_json::Value::as_str,
+                    ),
+                    "scan": fixture_field(
+                        &fixture_path,
+                        id,
+                        case,
+                        "scan",
+                        serde_json::Value::as_str,
+                    ),
                     "outcome": outcome,
-                    "exit_code": fixture_field(&fixture_path, id, case, "exit_code", serde_json::Value::as_i64),
-                    "seconds": fixture_field(&fixture_path, id, case, "seconds", serde_json::Value::as_i64),
-                    "reason": fixture_field(&fixture_path, id, case, "reason", serde_json::Value::as_str),
+                    "exit_code": fixture_field(
+                        &fixture_path,
+                        id,
+                        case,
+                        "exit_code",
+                        serde_json::Value::as_i64,
+                    ),
+                    "seconds": fixture_field(
+                        &fixture_path,
+                        id,
+                        case,
+                        "seconds",
+                        serde_json::Value::as_i64,
+                    ),
+                    "reason": fixture_field(
+                        &fixture_path,
+                        id,
+                        case,
+                        "reason",
+                        serde_json::Value::as_str,
+                    ),
                     "records": {
-                        "emitted": fixture_field(&fixture_path, id, records, "emitted", serde_json::Value::as_u64),
-                        "kept": fixture_field(&fixture_path, id, records, "kept", serde_json::Value::as_u64),
-                        "shortened": fixture_field(&fixture_path, id, records, "shortened", serde_json::Value::as_u64),
-                        "over_budget": fixture_field(&fixture_path, id, records, "over_budget", serde_json::Value::as_u64),
-                        "oversize": fixture_field(&fixture_path, id, records, "oversize", serde_json::Value::as_u64),
-                        "invalid": fixture_field(&fixture_path, id, records, "invalid", serde_json::Value::as_u64),
+                        "emitted": fixture_field(
+                            &fixture_path,
+                            id,
+                            records,
+                            "records.emitted",
+                            serde_json::Value::as_u64,
+                        ),
+                        "kept": fixture_field(
+                            &fixture_path,
+                            id,
+                            records,
+                            "records.kept",
+                            serde_json::Value::as_u64,
+                        ),
+                        "shortened": fixture_field(
+                            &fixture_path,
+                            id,
+                            records,
+                            "records.shortened",
+                            serde_json::Value::as_u64,
+                        ),
+                        "over_budget": fixture_field(
+                            &fixture_path,
+                            id,
+                            records,
+                            "records.over_budget",
+                            serde_json::Value::as_u64,
+                        ),
+                        "oversize": fixture_field(
+                            &fixture_path,
+                            id,
+                            records,
+                            "records.oversize",
+                            serde_json::Value::as_u64,
+                        ),
+                        "invalid": fixture_field(
+                            &fixture_path,
+                            id,
+                            records,
+                            "records.invalid",
+                            serde_json::Value::as_u64,
+                        ),
                     },
                 }],
             });
