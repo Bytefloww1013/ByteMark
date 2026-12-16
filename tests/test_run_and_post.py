@@ -14,7 +14,14 @@ from pathlib import Path
 from unittest import mock
 
 from bytemark import post_review, prepare_config, route, run_opencode, sandbox
-from tests import patch_unprepared_shell_state, prepare_home_via_main, prepare_main_env
+from tests import (
+    expected_scan_review_line,
+    expected_scan_review_row,
+    load_scan_grade_fixture,
+    patch_unprepared_shell_state,
+    prepare_home_via_main,
+    prepare_main_env,
+)
 from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1115,6 +1122,7 @@ print(
 
     def test_oversized_model_fields_stay_within_github_limit_and_preserve_fixed_sections(self) -> None:
         """Fix4 E2: oversized model-supplied values in every fixed section are visibly cut so the review always fits."""
+        fixture = load_scan_grade_fixture()
         scan_statuses = [
             {
                 "skill": "blast-radius",
@@ -1278,9 +1286,9 @@ print(
                     self.assertIn("| **Merge Risk** | **2/5 (Low)** |", rendered)
                     self.assertIn("| **Verdict** |", rendered)
                     self.assertIn("| **Blast Radius** |", rendered)
-                    self.assertIn("| **Scans** | 1 failed |", rendered)
-                    self.assertIn("**Scan grades**", rendered)
-                    self.assertIn("`blast-radius/blast-scan`: failed. Exit code 2. `base ref missing`", rendered)
+                    self.assertIn(expected_scan_review_row(fixture, failed=1), rendered)
+                    self.assertIn(fixture["review_comment"]["grades_header"], rendered)
+                    self.assertIn(expected_scan_review_line(fixture, "failed-blast-scan-base-ref-missing"), rendered)
                     self.assertIn("Short model body stays intact.", rendered)
                     self.assertNotIn("truncated to fit GitHub's 65,536-character limit", rendered)
                     if case_name == "verdict":
@@ -1342,7 +1350,7 @@ print(
             self.assertIn("**Risk guardrails applied:**", rendered_direct)
             self.assertIn("10 more guardrail notes omitted", rendered_direct)
             self.assertIn("... [truncated]", rendered_direct)
-            self.assertIn("**Scan grades**", rendered_direct)
+            self.assertIn(fixture["review_comment"]["grades_header"], rendered_direct)
             parsed_direct = route.extract_prior_state([rendered_direct])
             self.assertIsNotNone(parsed_direct)
             assert parsed_direct is not None
@@ -1464,11 +1472,11 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertIn("| **Verdict** | `FIX_BEFORE_MERGE` (max severity: `medium`) |", posted_body)
             self.assertIn("| **Scores** | blast 4-", posted_body)
             self.assertIn("| **Blast Radius** | reach: `cross-module-", posted_body)
-            self.assertIn("| **Scans** | 1 failed |", posted_body)
+            self.assertIn(expected_scan_review_row(fixture, failed=1), posted_body)
             self.assertIn("**Safety fact:** Safety fact detail ", posted_body)
             self.assertIn("one-way-door change has an unproven Blast Radius safety fact", posted_body)
-            self.assertIn("**Scan grades**", posted_body)
-            self.assertIn("`blast-radius/blast-scan`: failed. Exit code 2. `base ref missing`", posted_body)
+            self.assertIn(fixture["review_comment"]["grades_header"], posted_body)
+            self.assertIn(expected_scan_review_line(fixture, "failed-blast-scan-base-ref-missing"), posted_body)
             self.assertIn("... [truncated]", posted_body)
             self.assertIn(post_review.TRUNCATION_NOTICE.strip(), posted_body)
 
@@ -1499,6 +1507,8 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
         """Fix5 High: extreme matched workflows, skills, scan grades, and harness fields stay bounded under 65,536 chars."""
         import re
 
+        fixture = load_scan_grade_fixture()
+        header = fixture["review_comment"]["grades_header"]
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             repo = tmp / "repo"
@@ -1629,13 +1639,13 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
             self.assertIn("Model body text stays visible.", rendered)
             self.assertIn("| **Merge Risk** | **2/5 (Low)** |", rendered)
             self.assertIn("| **Workflow** |", rendered)
-            self.assertIn("| **Scans** | 300 failed; scan phase did not finish |", rendered)
-            self.assertIn("**Scan grades**", rendered)
-            self.assertIn("- The scan phase did not finish.", rendered)
+            self.assertIn(expected_scan_review_row(fixture, failed=300, phase_incomplete=True), rendered)
+            self.assertIn(header, rendered)
+            self.assertIn(fixture["phase_incomplete_line"], rendered)
 
             workflow_line = next(line for line in rendered.splitlines() if line.startswith("| **Workflow** |"))
             self.assertRegex(workflow_line, r"\+\d+ more")
-            scan_block = rendered.split("**Scan grades**", 1)[1].split("---", 1)[0]
+            scan_block = rendered.split(header, 1)[1].split("---", 1)[0]
             self.assertRegex(scan_block, r"\+\d+ more")
 
             parsed = route.extract_prior_state([rendered])

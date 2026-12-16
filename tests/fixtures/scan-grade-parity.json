@@ -1,5 +1,16 @@
 {
   "skills_dir": "skills",
+  "phase_incomplete_line": "- The scan phase did not finish.",
+  "review_comment": {
+    "scans_row_format": "| **Scans** | {value} |",
+    "grade_labels": {"complete": "complete", "partial": "partial", "failed": "failed"},
+    "grade_count_format": "{count} {label}",
+    "count_joiner": ", ",
+    "phase_incomplete_only": "scan phase did not finish",
+    "phase_incomplete_suffix": "; scan phase did not finish",
+    "grades_header": "**Scan grades** (recorded by ByteMark before the model ran):",
+    "status_line_format": "- `{skill}/{scan}`: {detail}"
+  },
   "cases": [
     {
       "id": "complete",
@@ -467,6 +478,58 @@
       "expected_grade": "partial",
       "expected_detail": "partial. `first second`",
       "expected_prompt_line": "- bug-design-review/bug-hotspot-scan: partial. `first second` Read skills/bug-design-review/scan-results/bug-hotspot-scan.ndjson"
+    },
+    {
+      "id": "complete-blast-scan",
+      "skill": "blast-radius",
+      "scan": "blast-scan",
+      "outcome": "ok",
+      "exit_code": 0,
+      "seconds": 2,
+      "reason": "",
+      "records": {"emitted": 2, "kept": 2, "shortened": 0, "over_budget": 0, "oversize": 0, "invalid": 0},
+      "expected_grade": "complete",
+      "expected_detail": "complete.",
+      "expected_prompt_line": "- blast-radius/blast-scan: complete. Read skills/blast-radius/scan-results/blast-scan.ndjson"
+    },
+    {
+      "id": "failed-blast-scan-base-ref-missing",
+      "skill": "blast-radius",
+      "scan": "blast-scan",
+      "outcome": "failed",
+      "exit_code": 2,
+      "seconds": 1,
+      "reason": "base ref missing",
+      "records": {"emitted": 0, "kept": 0, "shortened": 0, "over_budget": 0, "oversize": 0, "invalid": 0},
+      "expected_grade": "failed",
+      "expected_detail": "failed. Exit code 2. `base ref missing`",
+      "expected_prompt_line": "- blast-radius/blast-scan: failed. Exit code 2. `base ref missing` Read skills/blast-radius/scan-results/blast-scan.ndjson"
+    },
+    {
+      "id": "failed-sanitized-angle-tag",
+      "skill": "docs-drift-review",
+      "scan": "docs-manifest",
+      "outcome": "failed",
+      "exit_code": 1,
+      "seconds": 1,
+      "reason": "boom <tag>",
+      "records": {"emitted": 0, "kept": 0, "shortened": 0, "over_budget": 0, "oversize": 0, "invalid": 0},
+      "expected_grade": "failed",
+      "expected_detail": "failed. Exit code 1. `boom tag`",
+      "expected_prompt_line": "- docs-drift-review/docs-manifest: failed. Exit code 1. `boom tag` Read skills/docs-drift-review/scan-results/docs-manifest.ndjson"
+    },
+    {
+      "id": "failed-review-unresolved-base",
+      "skill": "architecture-review",
+      "scan": "erosion-scan",
+      "outcome": "failed",
+      "exit_code": 128,
+      "seconds": 0,
+      "reason": "fatal: bad revision 'origin/main...HEAD'",
+      "records": {"emitted": 0, "kept": 0, "shortened": 0, "over_budget": 0, "oversize": 0, "invalid": 0},
+      "expected_grade": "failed",
+      "expected_detail": "failed. Exit code 128. `fatal: bad revision 'origin/main...HEAD'`",
+      "expected_prompt_line": "- architecture-review/erosion-scan: failed. Exit code 128. `fatal: bad revision 'origin/main...HEAD'` Read skills/architecture-review/scan-results/erosion-scan.ndjson"
     }
   ]
 }

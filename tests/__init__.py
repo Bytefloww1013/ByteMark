@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from bytemark import sandbox
@@ -145,3 +147,45 @@ def patch_unprepared_shell_state() -> None:
     patcher = mock.patch.object(sandbox, "_read_shell_record", _require)
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
+
+
+def load_scan_grade_fixture() -> dict[str, Any]:
+    path = Path(__file__).resolve().parent / "fixtures" / "scan-grade-parity.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def scan_grade_case(fixture: dict[str, Any], case_id: str) -> dict[str, Any]:
+    for case in fixture["cases"]:
+        if case["id"] == case_id:
+            return case
+    raise KeyError(f"scan-grade-parity fixture has no case {case_id!r}")
+
+
+def expected_scan_review_row(
+    fixture: dict[str, Any],
+    *,
+    complete: int = 0,
+    partial: int = 0,
+    failed: int = 0,
+    phase_incomplete: bool = False,
+) -> str:
+    wording = fixture["review_comment"]
+    counts = [
+        wording["grade_count_format"].format(count=count, label=wording["grade_labels"][grade])
+        for grade, count in (("complete", complete), ("partial", partial), ("failed", failed))
+        if count
+    ]
+    if counts and phase_incomplete:
+        value = f"{wording['count_joiner'].join(counts)}{wording['phase_incomplete_suffix']}"
+    elif counts:
+        value = wording["count_joiner"].join(counts)
+    else:
+        value = wording["phase_incomplete_only"]
+    return wording["scans_row_format"].format(value=value)
+
+
+def expected_scan_review_line(fixture: dict[str, Any], case_id: str) -> str:
+    case = scan_grade_case(fixture, case_id)
+    return fixture["review_comment"]["status_line_format"].format(
+        skill=case["skill"], scan=case["scan"], detail=case["expected_detail"]
+    )

@@ -19,7 +19,12 @@ from typing import Any
 from unittest import mock
 
 from bytemark import post_review, prepare_config, route, run_opencode, scans
-from tests import prepare_home_via_main
+from tests import (
+    expected_scan_review_line,
+    expected_scan_review_row,
+    load_scan_grade_fixture,
+    prepare_home_via_main,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -679,20 +684,21 @@ class TestFitnessFunctionsFF4FF5FF6(unittest.TestCase):
                 "SCAN_STATUSES": json.dumps(step_statuses),
                 "SCAN_PHASE": "done",
             }
+            fixture = load_scan_grade_fixture()
             rendered = post_review.render_review_markdown(route_file, result_file, body_file, "opencode/x", env=env)
             self.assertLessEqual(len(rendered), 65536)
             self.assertIn("| **Merge Risk** | **2/5 (Low)** |", rendered)  # Failed scan did NOT alter Merge Risk
-            self.assertIn("| **Scans** | 1 complete, 1 partial, 1 failed |", rendered)
-            self.assertIn("**Scan grades** (recorded by ByteMark before the model ran):", rendered)
-            self.assertIn("`blast-radius/blast-scan`: partial. Kept 481 of 3,052 records.", rendered)
-            self.assertIn("`architecture-review/erosion-scan`: failed. Exit code 128.", rendered)
+            self.assertIn(expected_scan_review_row(fixture, complete=1, partial=1, failed=1), rendered)
+            self.assertIn(fixture["review_comment"]["grades_header"], rendered)
+            self.assertIn(expected_scan_review_line(fixture, "partial-kept-over-budget-shortened"), rendered)
+            self.assertIn(expected_scan_review_line(fixture, "failed-review-unresolved-base"), rendered)
             self.assertIn("<!-- bytemark-state:", rendered)
 
             # Incomplete scan phase
             rendered_inc = post_review.render_review_markdown(
                 route_file, result_file, body_file, "opencode/x", env={"SCAN_STATUSES": "", "SCAN_PHASE": ""}
             )
-            self.assertIn("The scan phase did not finish.", rendered_inc)
+            self.assertIn(fixture["phase_incomplete_line"], rendered_inc)
 
             # scans.main always exits 0 even when ROUTE_FILE is unreadable (I5)
             gh_out = tmp / "gh-out.txt"
@@ -851,8 +857,9 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
                 summaries.append(scans.summarize_status(st))
 
             # Review scan block shows partial grade and fallback reason
+            fixture = load_scan_grade_fixture()
             row, block = scans.render_scan_status(summaries, "done")
-            self.assertIn("4 partial", row)
+            self.assertIn(expected_scan_review_row(fixture, partial=4), row)
             self.assertIn("HEAD~1..HEAD", block)
             self.assertIn("origin/missing-base", block)
 
@@ -1020,8 +1027,9 @@ class TestDefectFixesD1ThroughD12(unittest.TestCase):
             route_file.write_text(json.dumps(routed), encoding="utf-8")
             skills_root = tmp / "iso-skills"
             summaries = scans.run_scans(route_file, REPO_ROOT, repo, skills_root)
+            fixture = load_scan_grade_fixture()
             row, block = scans.render_scan_status(summaries, "done")
-            self.assertIn("partial", row)
+            self.assertIn(fixture["review_comment"]["grade_labels"]["partial"], row)
             self.assertIn("docs-drift-review/docs-manifest", block)
             self.assertIn("HEAD~1..HEAD", block)
 

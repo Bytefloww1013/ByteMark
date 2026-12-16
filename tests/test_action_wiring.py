@@ -23,6 +23,7 @@ from typing import Any
 import yaml
 
 from bytemark import harness
+from tests import load_scan_grade_fixture
 from tests.harness_stubs import (
     SUPPORTED_HELP,
     make_recording_release_server,
@@ -636,7 +637,8 @@ class TestActionWiring(unittest.TestCase):
             posted_reviews = [json.loads(line) for line in logs["reviews"].read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual(len(posted_reviews), 1)
             self.assertIn("ByteMark bot: Merge Risk 2/5 (Low)", posted_reviews[0]["body"])
-            self.assertIn("| **Scans** |", posted_reviews[0]["body"])
+            scans_row_prefix = load_scan_grade_fixture()["review_comment"]["scans_row_format"].partition("{value}")[0]
+            self.assertIn(scans_row_prefix.rstrip(), posted_reviews[0]["body"])
 
             # Commit statuses: pending + success from post, and finalize did NOT overwrite it with error
             statuses = [json.loads(line) for line in logs["statuses"].read_text(encoding="utf-8").splitlines() if line.strip()]
