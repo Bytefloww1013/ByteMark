@@ -1462,7 +1462,7 @@ impl Write for BoundedWriter {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
 
     use plugin_api::{RepoFiles, RepoListing, ToolStatus};
 
@@ -1563,7 +1563,6 @@ mod tests {
 
     #[test]
     fn stops_slow_aggregations_and_infinite_loops_synchronously() {
-        let ctx = mock_ctx();
         let time_limit = BudgetError::Time.message();
         // Under CPU load, the two slower filters can hit the wall-clock time limit before the step
         // limit. `indices` reaches the step limit fast enough to assert it strictly, and the 1 MB
@@ -1586,7 +1585,7 @@ mod tests {
                 false,
             ),
             (
-                // Each step scans a 1 MB string, so the time limit stops this filter about 6x
+                // Each step scans a 1 MB string, so the time limit stops this filter about 11x
                 // sooner than the step limit would. If string `length` gets cheaper, grow the string.
                 "(\"a\" * 1000000) as $s | reduce range(10000000) as $i (0; . + ($s | length))",
                 time_limit.clone(),
@@ -1609,15 +1608,26 @@ mod tests {
             ),
         ];
         for (runaway, expected_error, time_limit_ok) in cases {
+            let args = serde_json::json!({
+                "path": "workflows/default.json",
+                "filter": runaway,
+            })
+            .to_string();
+            let (tx, rx) = mpsc::channel();
             let started = Instant::now();
-            let out = run(
-                &ctx,
-                &serde_json::json!({
-                    "path": "workflows/default.json",
-                    "filter": runaway,
-                })
-                .to_string(),
-            );
+            let _ = std::thread::spawn(move || {
+                let ctx = mock_ctx();
+                let _ = tx.send(run(&ctx, &args));
+            });
+            let out = match rx.recv_timeout(MAX_EVAL_TIME * 10) {
+                Ok(out) => out,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("{runaway} did not return within {:?}", MAX_EVAL_TIME * 10)
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("{runaway} worker thread stopped without a result")
+                }
+            };
             let elapsed = started.elapsed();
             assert_eq!(out.status, ToolStatus::Error, "{runaway}: {}", out.text);
             let accepted = out.text == expected_error || (time_limit_ok && out.text == time_limit);
