@@ -93,6 +93,13 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["publish"]["needs"], ["check-tag", "build"])
         self.assertEqual(jobs["pin-bump"]["needs"], ["check-tag", "publish"])
 
+    def test_jobs_set_timeout_limits(self) -> None:
+        expected = {"check-tag": 15, "build": 30, "publish": 30, "pin-bump": 30}
+        jobs = self.workflow["jobs"]
+        for name, minutes in expected.items():
+            with self.subTest(job=name):
+                self.assertEqual(jobs[name].get("timeout-minutes"), minutes)
+
     def test_check_tag_fetches_all_tags_and_runs_ff_0002_3_before_any_build(self) -> None:
         steps = self.workflow["jobs"]["check-tag"]["steps"]
         runs = "\n".join(s.get("run", "") for s in steps)

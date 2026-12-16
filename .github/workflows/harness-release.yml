@@ -19,6 +19,7 @@ permissions:
 jobs:
   check-tag:
     name: Check release tag (FF-0002-3)
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
@@ -68,6 +69,7 @@ jobs:
   build:
     name: Build static musl binary (${{ matrix.asset }})
     needs: check-tag
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -178,6 +180,7 @@ jobs:
   publish:
     name: Draft, attest, publish, and verify Latest (FF-0002-4)
     needs: [check-tag, build]
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     concurrency:
       group: release-publish
@@ -302,6 +305,7 @@ jobs:
   pin-bump:
     name: Open harness pin-bump pull request
     needs: [check-tag, publish]
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -385,6 +385,16 @@ class WorkflowValueTests(unittest.TestCase):
         self.assertIsNotNone(job)
         self.assertEqual(job["timeout-minutes"], 15)
 
+    def test_verify_job_sets_a_timeout_limit(self) -> None:
+        job = self.workflow["jobs"].get("verify")
+        self.assertIsNotNone(job)
+        self.assertEqual(job["timeout-minutes"], 10)
+
+    def test_live_opencode_job_sets_a_timeout_limit(self) -> None:
+        job = self.workflow["jobs"].get("live-opencode")
+        self.assertIsNotNone(job)
+        self.assertEqual(job["timeout-minutes"], 10)
+
     def test_harness_job_runs_bytemark_review_tests_with_no_default_features(self) -> None:
         steps = self.workflow["jobs"]["harness"]["steps"]
         index = [step.get("name") for step in steps].index("Test the harness on the fake provider")
@@ -589,6 +599,17 @@ class WorkflowValueTests(unittest.TestCase):
         self.assertFalse(evaluate(RUN_IF, {}))
         with self.assertRaises(ValueError):
             evaluate("always()", {})
+
+
+@unittest.skipIf(yaml is None, "PyYAML is not installed")
+class WorkflowTimeoutTests(unittest.TestCase):
+    def test_every_workflow_job_sets_a_timeout_limit(self) -> None:
+        for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for name, job in workflow["jobs"].items():
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertIsInstance(job.get("timeout-minutes"), int)
+                    self.assertGreater(job["timeout-minutes"], 0)
 
 
 if __name__ == "__main__":

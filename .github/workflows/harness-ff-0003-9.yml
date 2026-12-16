@@ -12,6 +12,7 @@ permissions:
 jobs:
   kernel-review-label:
     name: Require kernel-reviewed label for new plugin + kernel changes (FF-0003-9)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
