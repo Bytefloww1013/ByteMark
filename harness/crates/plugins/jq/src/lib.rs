@@ -301,6 +301,8 @@ fn trip_budget(err: BudgetError) -> BudgetError {
 // release profile returns up to N = 23,387 (main: 61,226) and the debug
 // profile up to N = 2,625 (main: 6,948). One level deeper, this code returns
 // the stack-limit error and main overflows the stack and aborts.
+// Even shallow calls can reach this limit within one entry. Tail and non-tail
+// calls keep their binding charges until the entry's iterator drops.
 #[inline(never)]
 fn stack_position() -> usize {
     let marker = 0u8;
@@ -1243,7 +1245,10 @@ fn budget_tick<const RECURSION: bool>() -> Fun<data::JustLut<BoundedVal>> {
     }
 }
 
-// Wrap the entry to a chain, never the recursive edge. jaq must still see tail calls.
+// Wrap only the chain entry. A native argument hides tail calls from jaq,
+// so wrapping a tail call would grow the native stack. Even a scoped non-tail
+// call can retain its iterator while jaq evaluates the other operand of +.
+// Both kinds of call keep their charges until the entry's iterator drops.
 // A consumer such as first can drop the iterator before it reaches the end.
 const BINDING_SCOPE: &str = "!bytemark_binding_scope";
 
@@ -2340,6 +2345,39 @@ mod tests {
                 "{args}"
             );
         }
+    }
+
+    #[test]
+    fn recursive_loop_bindings_accumulate_within_one_entry() {
+        let prefix = "module {}; def f($n;a;b;c): if $n > 0 then f($n-1;a;b;c) elif $n == 0 then .";
+        let inside = format!("{prefix} else last(range(2000) | f(80;a;b;c)) end; f(-1;.;.;.)");
+        let tail = format!("{prefix} else range(2000) | f(80;a;b;c) end; last(f(-1;.;.;.))");
+        assert_eq!(
+            count_steps(b"1", &inside).1,
+            Err(BudgetError::Stack.message())
+        );
+        assert_eq!(
+            count_steps(b"1", &tail).1,
+            Err(BudgetError::Stack.message())
+        );
+    }
+
+    #[test]
+    fn recursive_tree_bindings_accumulate_within_one_entry() {
+        let args = "a;b;c;e;g;h;k;l;m;o;p;q";
+        let tree = |op, body| {
+            format!(
+                "module {{}}; def t($d;{args}): if $d == 0 then 1 else \
+                 t($d-1;{args}) {op} t($d-1;{args}) end; {body}"
+            )
+        };
+        let sum = tree("+", "t(15;.;.;.;.;.;.;.;.;.;.;.;.)");
+        let comma = tree(",", "[t(15;.;.;.;.;.;.;.;.;.;.;.;.)] | length");
+        assert_eq!(count_steps(b"1", &sum).1, Err(BudgetError::Stack.message()));
+        assert_eq!(
+            count_steps(b"1", &comma).1,
+            Err(BudgetError::Stack.message())
+        );
     }
 
     #[test]
