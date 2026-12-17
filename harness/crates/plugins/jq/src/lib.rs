@@ -44,6 +44,11 @@ const BUDGET_HALT_CODE: i32 = 99;
 /// deepest filter that carries limit checks, a 2,047-stage pipe, returns on 40 MiB (24 MiB on
 /// main). `budget_exceeded` reports the stack limit at three quarters of this size.
 const JQ_WORKER_STACK_BYTES: usize = 128 * 1024 * 1024;
+/// Worker stack to keep free for each binding that recursion behind a `module` or `import`
+/// prefix chains on the heap, because dropping the chain recurses once for each binding.
+/// Measured on a 128 MiB worker: the debug profile drops 1,016,608 bindings and overflows past
+/// that, which is 132 bytes each. The release profile takes at most 34 bytes each.
+const BINDING_DROP_STACK_BYTES: usize = 160;
 
 /// Native functions removed from `jaq-std` so a filter cannot read process environment variables,
 /// write unredacted text to stderr/logs, or request process exit.
@@ -201,8 +206,9 @@ impl BudgetError {
 #[derive(Clone, Copy)]
 struct EvalBudget {
     steps: u64,
-    // Bindings added by recursive calls behind a `module` or `import` prefix.
-    recursive_bindings: u64,
+    // Recursive calls behind a `module` or `import` prefix, and the bindings they added.
+    recursive_calls: u64,
+    recursive_bindings: usize,
     deadline: Instant,
     stack_start: usize,
     exceeded: Option<BudgetError>,
@@ -221,6 +227,7 @@ impl BudgetGuard {
     fn install(deadline: Instant) -> Self {
         BUDGET.set(Some(EvalBudget {
             steps: 0,
+            recursive_calls: 0,
             recursive_bindings: 0,
             deadline,
             stack_start: stack_position(),
@@ -284,6 +291,8 @@ fn trip_budget(err: BudgetError) -> BudgetError {
 // The worker has a fixed, contiguous native stack. Compare addresses on that
 // thread only. Leave a quarter of it for jaq to propagate the halt and drop
 // iterators. In particular, jaq does not optimize tail calls during updates.
+// The bindings that recursion chained on the heap need stack when they drop,
+// so `budget_exceeded` counts that stack as used.
 //
 // The limit checks add stack to each level of recursion, and the limit trips
 // before the stack is full. Non-tail recursion behind a `module` or `import`
@@ -303,7 +312,11 @@ fn budget_exceeded() -> Option<BudgetError> {
     if let Some(err) = b.exceeded {
         return Some(err);
     }
-    if stack_position().abs_diff(b.stack_start) > JQ_WORKER_STACK_BYTES * 3 / 4 {
+    let stack = stack_position().abs_diff(b.stack_start);
+    let chain = b
+        .recursive_bindings
+        .saturating_mul(BINDING_DROP_STACK_BYTES);
+    if stack.saturating_add(chain) > JQ_WORKER_STACK_BYTES * 3 / 4 {
         return Some(trip_budget(BudgetError::Stack));
     }
     if deadline_passed(b.deadline) {
@@ -1167,29 +1180,27 @@ const RECURSION_TICK: &str = "!bytemark_recursion";
 
 // A tail call with a filter argument keeps the caller's bindings alive, so recursion behind a
 // prefix can grow a chain of bindings on the heap while the stack stays flat. Dropping a long
-// chain overflows the worker stack: the debug profile drops 960,000 bindings and overflows at
-// 1,920,000. So count the bindings and stop at MAX_EVAL_STEPS. They have their own counter, and
-// a terminating recursion keeps the step count it has on main.
+// chain overflows the worker stack. So count the bindings toward the stack limit, and stop an
+// endless recursion at MAX_EVAL_STEPS calls. Both have their own counters, and a terminating
+// recursion keeps the step count it has on main.
 fn recursion_exceeded(added: &BoundedVal) -> bool {
-    if budget_exceeded().is_some() {
-        return true;
+    if let Some(mut b) = BUDGET.get()
+        && b.exceeded.is_none()
+    {
+        // Scope::instrument passes the count as the code point of a one-character string.
+        let added = match &added.0 {
+            Val::TStr(s) => std::str::from_utf8(s).ok().and_then(|s| s.chars().next()),
+            _ => None,
+        };
+        let added = added.map_or(usize::MAX, |count| count as usize);
+        b.recursive_bindings = b.recursive_bindings.saturating_add(added);
+        b.recursive_calls += 1;
+        if b.recursive_calls > MAX_EVAL_STEPS {
+            b.exceeded = Some(BudgetError::Steps);
+        }
+        BUDGET.set(Some(b));
     }
-    let Some(mut b) = BUDGET.get() else {
-        return false;
-    };
-    // Scope::instrument passes the count as the code point of a one-character string.
-    let added = match &added.0 {
-        Val::TStr(s) => std::str::from_utf8(s).ok().and_then(|s| s.chars().next()),
-        _ => None,
-    };
-    b.recursive_bindings = b
-        .recursive_bindings
-        .saturating_add(added.map_or(u64::MAX, u64::from));
-    if b.recursive_bindings > MAX_EVAL_STEPS {
-        b.exceeded = Some(BudgetError::Steps);
-    }
-    BUDGET.set(Some(b));
-    b.exceeded.is_some()
+    budget_exceeded().is_some()
 }
 
 // Halts the filter once a limit is exceeded and passes the input on otherwise. The recursion
@@ -1303,6 +1314,7 @@ impl<'a> Scope<'a> {
     // For a recursive call that a prefix lets through, returns the number of
     // bindings the call adds to the chain its callee keeps alive: the callee's
     // arguments and each variable and label bound since its definition.
+    // The count is an upper bound.
     fn check_no_recursive_user_defs(&self, call: Signature<'a>) -> Result<Option<usize>, String> {
         #[cfg(test)]
         if self.skip_recursion_check {
@@ -1310,7 +1322,7 @@ impl<'a> Scope<'a> {
         }
         match self.active.get(&call) {
             Some(_) if !self.module => Err("recursive jq definitions are not allowed".to_string()),
-            Some(defined) => Ok(Some((self.bindings - defined).max(1))),
+            Some(defined) => Ok(Some(self.bindings - defined)),
             None => Ok(None),
         }
     }
@@ -2159,14 +2171,14 @@ mod tests {
     }
 
     #[test]
-    fn limits_the_bindings_of_recursion_behind_a_prefix_apart_from_steps() {
-        let limit = Err(BudgetError::Steps.message());
-        // An endless tail call charges no step. Its bindings reach the limit.
+    fn limits_recursion_behind_a_prefix_apart_from_steps() {
+        // An endless tail call charges no step. The count of its calls reaches the limit.
         assert_eq!(
             count_steps(b"1", "module {}; def f(g): f(g); f(.)"),
-            (0, limit.clone())
+            (0, Err(BudgetError::Steps.message()))
         );
-        // A recursion that ends keeps the step count and the result it has on main.
+        // A recursion that ends keeps the step count and the result it has on main, down to the
+        // depth the step limit allows.
         assert_eq!(
             count_steps(
                 b"1",
@@ -2174,7 +2186,6 @@ mod tests {
             ),
             (3, Ok("0".to_string()))
         );
-        // One binding for each level: the step limit still decides the depth, as on main.
         assert_eq!(
             count_steps(
                 b"1",
@@ -2182,15 +2193,24 @@ mod tests {
             ),
             (249_999, Ok("0".to_string()))
         );
-        // Two bindings for each level: 125,000 levels reach the limit and one more passes it.
-        let two = |levels: u32| {
-            let filter = format!(
-                "module {{}}; def f(g; $n): if $n == 0 then . else f(g; $n - 1) end; f(.; {levels})"
-            );
-            count_steps(b"1", &filter)
-        };
-        assert_eq!(two(125_000), (125_000, Ok("1".to_string())));
-        assert_eq!(two(125_001), (125_000, limit));
+        assert_eq!(
+            count_steps(
+                b"1",
+                "module {}; def f(g; $n): if $n == 0 then . else f(g; $n - 1) end; f(.; 249999)"
+            ),
+            (249_999, Ok("1".to_string()))
+        );
+        // Each call adds 9 bindings here. Dropping 900,000 of them would need more stack than
+        // the limit leaves free, so the stack limit ends the recursion first.
+        let args = "a;b;c;d;e;g;h;i";
+        let dots = ".;.;.;.;.;.;.;.";
+        let wide = format!(
+            "module {{}}; def f({args}; $n): if $n == 0 then . else f({args}; $n - 1) end; \
+             f({dots}; 100000)"
+        );
+        let (steps, result) = count_steps(b"1", &wide);
+        assert_eq!(result, Err(BudgetError::Stack.message()));
+        assert!(steps < 100_000, "{steps}");
     }
 
     #[test]
