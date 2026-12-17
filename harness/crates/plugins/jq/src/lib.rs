@@ -268,7 +268,7 @@ fn check_step() -> Result<(), BudgetError> {
         BUDGET.set(Some(b));
         return Err(BudgetError::Steps);
     }
-    if b.steps & 0xff == 0 && deadline_passed(b.deadline) {
+    if deadline_passed(b.deadline) {
         b.exceeded = Some(BudgetError::Time);
         BUDGET.set(Some(b));
         return Err(BudgetError::Time);
@@ -2038,6 +2038,29 @@ mod tests {
                 "{shown}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn array_subtraction_checks_the_deadline_before_step_256() {
+        // Each subtraction rebuilds a set from the original input, even after
+        // the first subtraction empties the left side.
+        // Permute the integers because jaq builds sets faster from sorted input.
+        let input = serde_json::to_vec(
+            &(0..160_000u64)
+                .map(|i| i * 98_789 % 160_000)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let filter = format!(".{}", "-.".repeat(255));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(eval_jq(&input, &filter, 20, 1024, None));
+        });
+        let result = rx.recv_timeout(MAX_EVAL_TIME * 10).unwrap();
+        assert!(
+            result == Err(BudgetError::Time.message()) || result.as_deref() == Ok("[]"),
+            "{result:?}"
+        );
     }
 
     #[test]
