@@ -206,7 +206,7 @@ impl BudgetError {
 #[derive(Clone, Copy)]
 struct EvalBudget {
     steps: u64,
-    // Recursive calls behind a `module` or `import` prefix, and the bindings they added.
+    // Recursive calls behind a `module` or `import` prefix, and bindings still reserved.
     recursive_calls: u64,
     recursive_bindings: usize,
     deadline: Instant,
@@ -1194,6 +1194,7 @@ fn recursion_exceeded(added: &BoundedVal) -> bool {
         };
         let added = added.map_or(usize::MAX, |count| count as usize);
         b.recursive_bindings = b.recursive_bindings.saturating_add(added);
+        CHAIN_BINDINGS.set(CHAIN_BINDINGS.get().saturating_add(added));
         b.recursive_calls += 1;
         if b.recursive_calls > MAX_EVAL_STEPS {
             b.exceeded = Some(BudgetError::Steps);
@@ -1240,6 +1241,60 @@ fn budget_tick<const RECURSION: bool>() -> Fun<data::JustLut<BoundedVal>> {
     } else {
         (DEADLINE_TICK, v(0), native)
     }
+}
+
+// Wrap the entry to a chain, never the recursive edge. jaq must still see tail calls.
+// A consumer such as first can drop the iterator before it reaches the end.
+const BINDING_SCOPE: &str = "!bytemark_binding_scope";
+
+// Two live iterators can take turns (for example, in a Cartesian product).
+// Charge each one only for bindings added while it runs. The budget still
+// reserves stack for both chains until their iterators drop.
+thread_local! {
+    static CHAIN_BINDINGS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Default)]
+struct BindingScope(usize);
+
+impl BindingScope {
+    fn run<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        let enclosing = CHAIN_BINDINGS.replace(self.0);
+        let result = f();
+        self.0 = CHAIN_BINDINGS.replace(enclosing);
+        result
+    }
+}
+
+impl Drop for BindingScope {
+    fn drop(&mut self) {
+        if let Some(mut b) = BUDGET.get() {
+            b.recursive_bindings = b.recursive_bindings.saturating_sub(self.0);
+            BUDGET.set(Some(b));
+        }
+    }
+}
+
+fn scoped_bindings<'a, T: 'a>(start: impl FnOnce() -> BoxIter<'a, T>) -> BoxIter<'a, T> {
+    let mut scope = BindingScope::default();
+    let mut iter = scope.run(start);
+    Box::new(std::iter::from_fn(move || scope.run(|| iter.next())))
+}
+
+fn binding_scope() -> Fun<data::JustLut<BoundedVal>> {
+    let native = Native::<data::JustLut<BoundedVal>>::new(|mut cv| {
+        let (f, ctx) = cv.0.pop_fun();
+        scoped_bindings(|| f.run((ctx, cv.1)))
+    })
+    .with_paths(|mut cv| {
+        let (f, ctx) = cv.0.pop_fun();
+        scoped_bindings(|| f.paths((ctx, cv.1)))
+    })
+    .with_update(|mut cv, update| {
+        let (f, ctx) = cv.0.pop_fun();
+        scoped_bindings(|| f.update((ctx, cv.1), update))
+    });
+    (BINDING_SCOPE, Box::new([jaq_core::Bind::Fun(())]), native)
 }
 
 // Parser::module is private. Split off the same metadata and dependencies, then let
@@ -1289,11 +1344,20 @@ fn parse_filter(src: &str) -> Option<ParsedFilter<'_>> {
 
 type Signature<'a> = (&'a str, usize);
 
+#[derive(Clone)]
+enum Definition {
+    // Only a filter parameter captures the caller's environment. Value parameters
+    // still count toward the call cap but do not link successive environments.
+    Active {
+        base: Option<usize>,
+        recursive: std::rc::Rc<Cell<bool>>,
+    },
+    ChainEntry,
+}
+
 #[derive(Clone, Default)]
 struct Scope<'a> {
-    // Definitions whose body is being instrumented, each with the number of
-    // bindings in scope where it was defined.
-    active: HashMap<Signature<'a>, usize>,
+    definitions: HashMap<Signature<'a>, Definition>,
     // Variables, filter arguments and labels in scope.
     bindings: usize,
     // The original recursion check skipped modules and imports.
@@ -1320,11 +1384,14 @@ impl<'a> Scope<'a> {
         if self.skip_recursion_check {
             return Ok(None);
         }
-        match self.active.get(&call) {
-            Some(_) if !self.module => Err("recursive jq definitions are not allowed".to_string()),
-            Some(defined) => Ok(Some(self.bindings - defined)),
-            None => Ok(None),
+        let Some(Definition::Active { base, recursive }) = self.definitions.get(&call) else {
+            return Ok(None);
+        };
+        if !self.module {
+            return Err("recursive jq definitions are not allowed".to_string());
         }
+        recursive.set(true);
+        Ok(Some(base.map_or(0, |defined| self.bindings - defined)))
     }
 
     // Instruments the computed keys and returns the number of variables the pattern binds.
@@ -1426,9 +1493,13 @@ impl<'a> Scope<'a> {
                 false
             }
             Term::Call(name, args) => {
-                recursion = self.check_no_recursive_user_defs((*name, args.len()))?;
+                let sig = (*name, args.len());
+                recursion = self.check_no_recursive_user_defs(sig)?;
                 for arg in args {
                     self.instrument(arg)?;
+                }
+                if matches!(self.definitions.get(&sig), Some(Definition::ChainEntry)) {
+                    *term = Term::Call(BINDING_SCOPE, vec![std::mem::take(term)]);
                 }
                 false
             }
@@ -1455,11 +1526,23 @@ impl<'a> Scope<'a> {
                     let sig = (def.name, def.args.len());
                     let mut local = scope.bind(def.args.len());
                     for arg in &def.args {
-                        local.active.remove(&(*arg, 0));
+                        local.definitions.remove(&(*arg, 0));
                     }
-                    local.active.insert(sig, scope.bindings);
+                    let captures = def.args.iter().any(|arg| !arg.starts_with('$'));
+                    let recursive = std::rc::Rc::new(Cell::new(false));
+                    local.definitions.insert(
+                        sig,
+                        Definition::Active {
+                            base: captures.then_some(scope.bindings),
+                            recursive: recursive.clone(),
+                        },
+                    );
                     local.instrument(&mut def.body)?;
-                    scope.active.remove(&sig);
+                    if captures && recursive.get() {
+                        scope.definitions.insert(sig, Definition::ChainEntry);
+                    } else {
+                        scope.definitions.remove(&sig);
+                    }
                 }
                 scope.instrument(body)?;
                 false
@@ -1584,7 +1667,11 @@ fn eval_jq_on_worker(
                 .filter(|(name, _, _)| !BLOCKED_STD_FUNS.contains(name)),
         )
         .chain(bounded_json_funs())
-        .chain([budget_tick::<false>(), budget_tick::<true>()])
+        .chain([
+            budget_tick::<false>(),
+            budget_tick::<true>(),
+            binding_scope(),
+        ])
         .collect::<Vec<_>>();
 
     let loader = Loader::new(defs);
@@ -2234,6 +2321,25 @@ mod tests {
         let (steps, result) = count_steps(b"1", &wide);
         assert_eq!(result, Err(BudgetError::Stack.message()));
         assert!(steps < 100_000, "{steps}");
+    }
+
+    #[test]
+    fn shallow_calls_release_their_bindings() {
+        for (args, call) in [
+            ("a;b;c", "f(80;.;.;.)"),
+            ("$a;$b;$c", "f(80;.;.;.)"),
+            ("a;b;c", "first(f(80;.;.;.))"),
+        ] {
+            let filter = format!(
+                "module {{}}; def f($n;{args}): if $n == 0 then . else f($n-1;{args}) end; \
+                 last(range(2000) | {call})"
+            );
+            assert_eq!(
+                count_steps(b"1", &filter),
+                (162_000, Ok("1999".into())),
+                "{args}"
+            );
+        }
     }
 
     #[test]
