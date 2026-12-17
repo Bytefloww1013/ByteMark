@@ -554,8 +554,14 @@ impl ValT for BoundedVal {
             return box_once(Err(budget_err(err)));
         }
         let mut inner = self.0.key_values();
+        // jaq drops the errors that `..` and `.[]?` meet, so end after the first limit error.
+        let mut done = false;
         Box::new(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
             if let Err(err) = check_step() {
+                done = true;
                 return Some(Err(budget_err(err)));
             }
             inner.next().map(|res| match res {
@@ -570,8 +576,13 @@ impl ValT for BoundedVal {
             return box_once(Err(budget_err(err)));
         }
         let mut inner = self.0.values();
+        let mut done = false;
         Box::new(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
             if let Err(err) = check_step() {
+                done = true;
                 return Some(Err(budget_err(err)));
             }
             inner
@@ -1874,6 +1885,46 @@ mod tests {
                 "{runaway}: expected {expected_error:?}{}, got {:?}",
                 if time_limit_ok { " or time limit" } else { "" },
                 out.text
+            );
+        }
+    }
+
+    #[test]
+    fn ends_value_iteration_after_the_first_limit_error() {
+        // jaq drops the errors that `..` and `.[]?` meet. An iterator that returns the limit
+        // error on every later pull then never ends, and one pull runs forever.
+        let ones = format!("[{}]", vec!["1"; 300_000].join(","));
+        let rows = format!(
+            r#"{{"rows":[{}]}}"#,
+            vec![r#"{"id":1,"tags":["a","b"]}"#; 30_000].join(",")
+        );
+        let small = r#"{"a":"abc","b":[1,2,3],"t":true}"#.to_string();
+        let stage = r#"(.. | select(type=="boolean")|not|not), ."#;
+        let fanout = format!("[{} | empty]", [stage; 22].join("|"));
+        let cases = [
+            (&ones, "last(..)"),
+            (&ones, "last(.[]?)"),
+            (&ones, "last(paths)"),
+            (&ones, "reduce .[]? as $x (0; .)"),
+            (&rows, "[.. | strings] | length"),
+            (&small, fanout.as_str()),
+            (&small, "module {}; def f: [.[]?,1]|f; []|f"),
+        ];
+        for (input, filter) in cases {
+            let (tx, rx) = mpsc::channel();
+            let (input, filter) = (input.clone(), filter.to_string());
+            let shown = filter.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(eval_jq(input.as_bytes(), &filter, 20, 1024, None));
+            });
+            let result = rx
+                .recv_timeout(MAX_EVAL_TIME * 10)
+                .unwrap_or_else(|_| panic!("{shown} did not return within the bound"));
+            // Under CPU load the time limit can come before the step limit.
+            let error = result.unwrap_err();
+            assert!(
+                error == BudgetError::Steps.message() || error == BudgetError::Time.message(),
+                "{shown}: {error}"
             );
         }
     }
