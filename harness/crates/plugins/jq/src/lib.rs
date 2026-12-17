@@ -3,7 +3,7 @@
 //! removed.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
@@ -38,6 +38,11 @@ const BUDGET_HALT_CODE: i32 = 99;
 /// Stack size for the worker thread that parses, compiles, evaluates, serializes, and drops jq
 /// values. The maximum-length cases in tests/nesting_depth.rs exercise this stack
 /// independently of the caller's stack.
+///
+/// Measured on the debug profile: the deepest 4,096-byte filter, 4,095 unary minus signs, returns
+/// on a 44 MiB worker and overflows a 40 MiB one, as on main, so 128 MiB leaves about 2.9x. The
+/// deepest filter that carries limit checks, a 2,047-stage pipe, returns on 40 MiB (24 MiB on
+/// main). `budget_exceeded` reports the stack limit at three quarters of this size.
 const JQ_WORKER_STACK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Native functions removed from `jaq-std` so a filter cannot read process environment variables,
@@ -196,6 +201,8 @@ impl BudgetError {
 #[derive(Clone, Copy)]
 struct EvalBudget {
     steps: u64,
+    // Bindings added by recursive calls behind a `module` or `import` prefix.
+    recursive_bindings: u64,
     deadline: Instant,
     stack_start: usize,
     exceeded: Option<BudgetError>,
@@ -214,6 +221,7 @@ impl BudgetGuard {
     fn install(deadline: Instant) -> Self {
         BUDGET.set(Some(EvalBudget {
             steps: 0,
+            recursive_bindings: 0,
             deadline,
             stack_start: stack_position(),
             exceeded: None,
@@ -276,6 +284,14 @@ fn trip_budget(err: BudgetError) -> BudgetError {
 // The worker has a fixed, contiguous native stack. Compare addresses on that
 // thread only. Leave a quarter of it for jaq to propagate the halt and drop
 // iterators. In particular, jaq does not optimize tail calls during updates.
+//
+// The limit checks add stack to each level of recursion, and the limit trips
+// before the stack is full. Non-tail recursion behind a `module` or `import`
+// prefix therefore stops at a lower depth than on main. Measured with
+// `module {}; def f: if . == 0 then 0 else (. - 1 | f) + 1 end; N | f`: the
+// release profile returns up to N = 23,387 (main: 61,226) and the debug
+// profile up to N = 2,625 (main: 6,948). One level deeper, this code returns
+// the stack-limit error and main overflows the stack and aborts.
 #[inline(never)]
 fn stack_position() -> usize {
     let marker = 0u8;
@@ -1145,33 +1161,74 @@ where
     ])
 }
 
-// Like jaq's !empty, this name cannot be written as a jq identifier.
+// Like jaq's !empty, these names cannot be written as jq identifiers.
 const DEADLINE_TICK: &str = "!bytemark_deadline";
+const RECURSION_TICK: &str = "!bytemark_recursion";
 
-fn deadline_tick<D: DataT>() -> Fun<D> {
-    let run: jaq_core::RunPtr<D> = |cv| {
-        if budget_exceeded().is_some() {
+// A tail call with a filter argument keeps the caller's bindings alive, so recursion behind a
+// prefix can grow a chain of bindings on the heap while the stack stays flat. Dropping a long
+// chain overflows the worker stack: the debug profile drops 960,000 bindings and overflows at
+// 1,920,000. So count the bindings and stop at MAX_EVAL_STEPS. They have their own counter, and
+// a terminating recursion keeps the step count it has on main.
+fn recursion_exceeded(added: &BoundedVal) -> bool {
+    if budget_exceeded().is_some() {
+        return true;
+    }
+    let Some(mut b) = BUDGET.get() else {
+        return false;
+    };
+    // Scope::instrument passes the count as the code point of a one-character string.
+    let added = match &added.0 {
+        Val::TStr(s) => std::str::from_utf8(s).ok().and_then(|s| s.chars().next()),
+        _ => None,
+    };
+    b.recursive_bindings = b
+        .recursive_bindings
+        .saturating_add(added.map_or(u64::MAX, u64::from));
+    if b.recursive_bindings > MAX_EVAL_STEPS {
+        b.exceeded = Some(BudgetError::Steps);
+    }
+    BUDGET.set(Some(b));
+    b.exceeded.is_some()
+}
+
+// Halts the filter once a limit is exceeded and passes the input on otherwise. The recursion
+// check takes the number of bindings its call adds as a variable argument.
+fn budget_tick<const RECURSION: bool>() -> Fun<data::JustLut<BoundedVal>> {
+    fn exceeded<const RECURSION: bool>(ctx: &mut Ctx<'_, data::JustLut<BoundedVal>>) -> bool {
+        if RECURSION {
+            recursion_exceeded(&ctx.pop_var())
+        } else {
+            budget_exceeded().is_some()
+        }
+    }
+    let run: jaq_core::RunPtr<data::JustLut<BoundedVal>> = |mut cv| {
+        if exceeded::<RECURSION>(&mut cv.0) {
             box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
         } else {
             box_once(Ok(cv.1))
         }
     };
-    let native = Native::new(run)
-        .with_paths(|cv| {
-            if budget_exceeded().is_some() {
+    let native = Native::<data::JustLut<BoundedVal>>::new(run)
+        .with_paths(|mut cv| {
+            if exceeded::<RECURSION>(&mut cv.0) {
                 box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
             } else {
                 box_once(Ok(cv.1))
             }
         })
-        .with_update(|cv, f| {
-            if budget_exceeded().is_some() {
+        .with_update(|mut cv, f| {
+            if exceeded::<RECURSION>(&mut cv.0) {
                 box_once(Err(Exn::halt(BUDGET_HALT_CODE)))
             } else {
                 f(cv.1)
             }
         });
-    (DEADLINE_TICK, v(0), native)
+    if RECURSION {
+        (RECURSION_TICK, v(1), native)
+    } else {
+        (DEADLINE_TICK, v(0), native)
+    }
 }
 
 // Parser::module is private. Split off the same metadata and dependencies, then let
@@ -1223,7 +1280,11 @@ type Signature<'a> = (&'a str, usize);
 
 #[derive(Clone, Default)]
 struct Scope<'a> {
-    active: HashSet<Signature<'a>>,
+    // Definitions whose body is being instrumented, each with the number of
+    // bindings in scope where it was defined.
+    active: HashMap<Signature<'a>, usize>,
+    // Variables, filter arguments and labels in scope.
+    bindings: usize,
     // The original recursion check skipped modules and imports.
     // Keep their terminating results and enforce the limits at runtime.
     module: bool,
@@ -1232,90 +1293,115 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn check_no_recursive_user_defs(&self, call: Signature<'a>) -> Result<(), String> {
-        #[cfg(test)]
-        if self.skip_recursion_check {
-            return Ok(());
+    fn bind(&self, count: usize) -> Self {
+        Scope {
+            bindings: self.bindings + count,
+            ..self.clone()
         }
-        if !self.module && self.active.contains(&call) {
-            return Err("recursive jq definitions are not allowed".to_string());
-        }
-        Ok(())
     }
 
-    fn pattern(&self, pat: &mut Pattern<&'a str>) -> Result<(), String> {
+    // For a recursive call that a prefix lets through, returns the number of
+    // bindings the call adds to the chain its callee keeps alive: the callee's
+    // arguments and each variable and label bound since its definition.
+    fn check_no_recursive_user_defs(&self, call: Signature<'a>) -> Result<Option<usize>, String> {
+        #[cfg(test)]
+        if self.skip_recursion_check {
+            return Ok(None);
+        }
+        match self.active.get(&call) {
+            Some(_) if !self.module => Err("recursive jq definitions are not allowed".to_string()),
+            Some(defined) => Ok(Some((self.bindings - defined).max(1))),
+            None => Ok(None),
+        }
+    }
+
+    // Instruments the computed keys and returns the number of variables the pattern binds.
+    fn pattern(&self, pat: &mut Pattern<&'a str>) -> Result<usize, String> {
+        let mut bound = 0;
         match pat {
-            Pattern::Var(_) => (),
+            Pattern::Var(_) => bound = 1,
             Pattern::Arr(items) => {
                 for item in items {
-                    self.pattern(item)?;
+                    bound += self.pattern(item)?;
                 }
             }
             Pattern::Obj(entries) => {
                 for (key, pat) in entries {
                     self.instrument(key)?;
-                    self.pattern(pat)?;
+                    bound += self.pattern(pat)?;
                 }
             }
         }
-        Ok(())
+        Ok(bound)
     }
 
-    // Check the deadline inside a single iterator pull, even when no value
-    // operation charges a step. A pipe keeps its right operand in tail position.
-    fn instrument(&self, term: &mut Term<&'a str>) -> Result<(), String> {
+    // Puts a limit check in front of a term, so a limit can stop the filter
+    // inside a single iterator pull even when no value operation charges a
+    // step. A pipe keeps its right operand in tail position.
+    //
+    // Returns true for a term that needs no check and gets none. Such a term
+    // yields at most one value, and each operation in it takes constant time
+    // or charges a step, so `check_step` bounds it as on main. Every call,
+    // loop and fan-out passes through a term that keeps its check.
+    fn instrument(&self, term: &mut Term<&'a str>) -> Result<bool, String> {
         use jaq_core::load::lex::StrPart;
-        match term {
-            Term::Id
-            | Term::Recurse
-            | Term::Num(_)
-            | Term::Break(_)
-            | Term::Var(_)
-            | Term::Arr(None) => (),
+        let mut recursion = None;
+        let cheap = match term {
+            Term::Id | Term::Num(_) | Term::Break(_) | Term::Var(_) | Term::Arr(None) => true,
+            Term::Recurse => false,
             Term::Str(fmt, parts) => {
                 if let Some(name) = fmt {
-                    self.check_no_recursive_user_defs((name, 0))?;
+                    recursion = self.check_no_recursive_user_defs((name, 0))?;
                 }
+                let mut cheap = fmt.is_none();
                 for part in parts {
                     if let StrPart::Term(t) = part {
                         self.instrument(t)?;
+                        cheap = false;
                     }
                 }
+                cheap
             }
-            Term::Arr(Some(t)) | Term::Neg(t) | Term::Label(_, t) => self.instrument(t)?,
+            Term::Arr(Some(t)) | Term::Neg(t) => self.instrument(t)?,
+            Term::Label(_, t) => {
+                self.bind(1).instrument(t)?;
+                false
+            }
             Term::Obj(entries) => {
+                let mut cheap = true;
                 for (k, v) in entries {
-                    // Expand {$x} before a tick hides the variable from jaq's
-                    // shorthand check in Compiler::obj_entry.
-                    if let (Term::Var(name), None) = (&*k, &*v) {
-                        *v = Some(Term::Var(*name));
-                        *k = Term::Str(None, vec![StrPart::Str(&name[1..])]);
-                    }
-                    self.instrument(k)?;
+                    cheap &= self.instrument(k)?;
                     if let Some(v) = v {
-                        self.instrument(v)?;
+                        cheap &= self.instrument(v)?;
                     }
                 }
+                cheap
             }
             Term::BinOp(l, op, r) => {
-                if let BinaryOp::Pipe(Some(pat)) = op {
-                    self.pattern(pat)?;
-                }
-                self.instrument(l)?;
-                self.instrument(r)?;
+                let l = self.instrument(l)?;
+                let r = match op {
+                    BinaryOp::Pipe(Some(pat)) => {
+                        let bound = self.pattern(pat)?;
+                        self.bind(bound).instrument(r)?
+                    }
+                    _ => self.instrument(r)?,
+                };
+                l && r && matches!(op, BinaryOp::Math(_))
             }
             Term::Fold(_, xs, pat, args) => {
                 self.instrument(xs)?;
-                self.pattern(pat)?;
+                let scope = self.bind(self.pattern(pat)?);
                 for arg in args {
-                    self.instrument(arg)?;
+                    scope.instrument(arg)?;
                 }
+                false
             }
             Term::TryCatch(t, c) => {
                 self.instrument(t)?;
                 if let Some(c) = c {
                     self.instrument(c)?;
                 }
+                false
             }
             Term::IfThenElse(branches, els) => {
                 for (c, t) in branches {
@@ -1325,25 +1411,29 @@ impl<'a> Scope<'a> {
                 if let Some(e) = els {
                     self.instrument(e)?;
                 }
+                false
             }
             Term::Call(name, args) => {
-                self.check_no_recursive_user_defs((*name, args.len()))?;
+                recursion = self.check_no_recursive_user_defs((*name, args.len()))?;
                 for arg in args {
                     self.instrument(arg)?;
                 }
+                false
             }
             Term::Path(base, path) => {
-                self.instrument(base)?;
+                let mut cheap = self.instrument(base)?;
                 for (part, _) in &mut path.0 {
                     match part {
-                        path::Part::Index(i) => self.instrument(i)?,
+                        path::Part::Index(i) => cheap &= self.instrument(i)?,
                         path::Part::Range(start, end) => {
                             for i in start.iter_mut().chain(end) {
                                 self.instrument(i)?;
                             }
+                            cheap = false;
                         }
                     }
                 }
+                cheap
             }
             Term::Def(defs, body) => {
                 // A definition sees itself, its arguments and earlier siblings.
@@ -1351,28 +1441,37 @@ impl<'a> Scope<'a> {
                 let mut scope = self.clone();
                 for def in defs {
                     let sig = (def.name, def.args.len());
-                    let mut local = scope.clone();
+                    let mut local = scope.bind(def.args.len());
                     for arg in &def.args {
                         local.active.remove(&(*arg, 0));
                     }
-                    local.active.insert(sig);
+                    local.active.insert(sig, scope.bindings);
                     local.instrument(&mut def.body)?;
                     scope.active.remove(&sig);
                 }
                 scope.instrument(body)?;
+                false
             }
-        }
-        let tick = Term::Call(DEADLINE_TICK, vec![]);
-        *term = if matches!(term, Term::Id) {
-            tick
-        } else {
-            Term::BinOp(
-                Box::new(tick),
-                BinaryOp::Pipe(None),
-                Box::new(std::mem::take(term)),
-            )
         };
-        Ok(())
+        if cheap {
+            return Ok(true);
+        }
+        let tick = match recursion {
+            // A number literal would charge a step, so the count travels as
+            // the code point of a one-character string.
+            Some(bindings) => {
+                let count = u32::try_from(bindings).ok().and_then(char::from_u32);
+                let count = StrPart::Char(count.unwrap_or(char::MAX));
+                Term::Call(RECURSION_TICK, vec![Term::Str(None, vec![count])])
+            }
+            None => Term::Call(DEADLINE_TICK, vec![]),
+        };
+        *term = Term::BinOp(
+            Box::new(tick),
+            BinaryOp::Pipe(None),
+            Box::new(std::mem::take(term)),
+        );
+        Ok(false)
     }
 }
 
@@ -1453,11 +1552,10 @@ fn eval_jq_on_worker(
     let input =
         read::parse_single(bytes).map_err(|err| format!("file is not valid JSON: {err}"))?;
 
-    let mut replacements: std::collections::HashMap<(&'static str, usize), Def<&'static str>> =
-        guarded_core_defs()
-            .into_iter()
-            .map(|d| ((d.name, d.args.len()), d))
-            .collect();
+    let mut replacements: HashMap<(&'static str, usize), Def<&'static str>> = guarded_core_defs()
+        .into_iter()
+        .map(|d| ((d.name, d.args.len()), d))
+        .collect();
     let mut defs: Vec<_> = jaq_core::defs()
         .map(move |def| {
             replacements
@@ -1474,7 +1572,7 @@ fn eval_jq_on_worker(
                 .filter(|(name, _, _)| !BLOCKED_STD_FUNS.contains(name)),
         )
         .chain(bounded_json_funs())
-        .chain([deadline_tick()])
+        .chain([budget_tick::<false>(), budget_tick::<true>()])
         .collect::<Vec<_>>();
 
     let loader = Loader::new(defs);
@@ -1804,7 +1902,8 @@ mod tests {
         let time_limit = BudgetError::Time.message();
         // Under CPU load, the two slower filters can hit the wall-clock time limit before the step
         // limit. `indices` reaches the step limit fast enough to assert it strictly, and the 1 MB
-        // string case reaches only the time limit, so each limit has a strict case.
+        // string case reaches only the time limit, so each limit has a strict case. The six
+        // fan-out filters charge no steps, so only the time limit can stop them.
         let fanout = ["(.,.)"; 40].join("|");
         let reduce = format!("reduce ({fanout}) as $x (0; .)");
         let last = format!("last({fanout})");
@@ -1813,12 +1912,12 @@ mod tests {
         let pattern = format!(". as {{({last}):$x}} | $x");
         let object = format!("{{({last}):1}}");
         let cases = [
-            (reduce.as_str(), BudgetError::Steps.message(), true),
-            (last.as_str(), BudgetError::Steps.message(), true),
-            (imported.as_str(), BudgetError::Steps.message(), true),
-            (module.as_str(), BudgetError::Steps.message(), true),
-            (pattern.as_str(), BudgetError::Steps.message(), true),
-            (object.as_str(), BudgetError::Steps.message(), true),
+            (reduce.as_str(), time_limit.clone(), false),
+            (last.as_str(), time_limit.clone(), false),
+            (imported.as_str(), time_limit.clone(), false),
+            (module.as_str(), time_limit.clone(), false),
+            (pattern.as_str(), time_limit.clone(), false),
+            (object.as_str(), time_limit.clone(), false),
             (
                 "[range(10000000)] | length",
                 BudgetError::CollectionSize.message(),
@@ -2015,6 +2114,7 @@ mod tests {
         for filter in [
             "module {}; def f: f+1; f",
             "module {}; def spin: spin; spin |= 1",
+            r#"module {}; def @x: @x "y\(.)"; @x "z\(.)""#,
         ] {
             let error = eval_jq(b"1", filter, 20, 1024, None).unwrap_err();
             assert!(
@@ -2025,15 +2125,77 @@ mod tests {
     }
 
     #[test]
-    fn deadline_checks_preserve_step_counts() {
-        let count = |input: &[u8], filter: &str| {
-            run_on_eval_worker(|| {
-                COUNT_STEPS.set(Some(0));
-                let result = eval_jq_on_worker(input, filter, 20, 1024, None, false);
-                (COUNT_STEPS.get().unwrap(), result)
-            })
-            .unwrap()
+    fn module_recursion_returns_inside_the_stack_limit() {
+        // The limit checks add stack to each level. 1,000 levels of non-tail recursion still
+        // return on the debug profile, as values, in a collected array and in an update.
+        for (filter, expected) in [
+            (
+                "module {}; def f: if . == 0 then 0 else (. - 1 | f) + 1 end; 1000 | f",
+                "1000",
+            ),
+            (
+                "module {}; def f: if . == 0 then 0 else [. - 1 | f] end; 1000 | f | flatten",
+                "[0]",
+            ),
+            (
+                "module {}; def f: if type == \"array\" and length > 0 then .[0] | f else . end; \
+                 reduce range(1000) as $i (0; [.]) | (f |= 7) | flatten",
+                "[7]",
+            ),
+        ] {
+            let result = eval_jq(b"1", filter, 20, 1024, None);
+            assert_eq!(result.as_deref(), Ok(expected), "{filter}");
+        }
+    }
+
+    // Runs a filter with the wall clock off and returns the steps it charged with its result.
+    fn count_steps(input: &[u8], filter: &str) -> (u64, Result<String, String>) {
+        run_on_eval_worker(|| {
+            COUNT_STEPS.set(Some(0));
+            let result = eval_jq_on_worker(input, filter, 20, 1024, None, false);
+            (COUNT_STEPS.get().unwrap(), result)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn limits_the_bindings_of_recursion_behind_a_prefix_apart_from_steps() {
+        let limit = Err(BudgetError::Steps.message());
+        // An endless tail call charges no step. Its bindings reach the limit.
+        assert_eq!(
+            count_steps(b"1", "module {}; def f(g): f(g); f(.)"),
+            (0, limit.clone())
+        );
+        // A recursion that ends keeps the step count and the result it has on main.
+        assert_eq!(
+            count_steps(
+                b"1",
+                "module {}; def f: if . == 0 then . else .-1|f end; 3|f"
+            ),
+            (3, Ok("0".to_string()))
+        );
+        // One binding for each level: the step limit still decides the depth, as on main.
+        assert_eq!(
+            count_steps(
+                b"1",
+                "module {}; def f(g): if . == 0 then . else .-1 | f(g) end; 249999 | f(.)"
+            ),
+            (249_999, Ok("0".to_string()))
+        );
+        // Two bindings for each level: 125,000 levels reach the limit and one more passes it.
+        let two = |levels: u32| {
+            let filter = format!(
+                "module {{}}; def f(g; $n): if $n == 0 then . else f(g; $n - 1) end; f(.; {levels})"
+            );
+            count_steps(b"1", &filter)
         };
+        assert_eq!(two(125_000), (125_000, Ok("1".to_string())));
+        assert_eq!(two(125_001), (125_000, limit));
+    }
+
+    #[test]
+    fn deadline_checks_preserve_step_counts() {
+        let count = count_steps;
         assert_eq!(count(b"1", "__bytemark_tick").0, 1);
         assert_eq!(count(b"1", "[limit(4; repeat(.))]").0, 12);
         assert_eq!(

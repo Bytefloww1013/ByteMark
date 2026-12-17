@@ -148,6 +148,9 @@ fn nesting_depth_child() {
         out.status,
         out.text.len()
     );
+    if out.status == ToolStatus::Error {
+        println!("jq_child_error={}", out.text);
+    }
 }
 
 #[test]
@@ -189,6 +192,64 @@ fn max_length_shapes_return_result_or_tool_error_without_aborting() {
                 "{shape} depth {depth} child did not complete: stdout={stdout} stderr={stderr}"
             );
         }
+    }
+}
+
+/// Tail calls that a `module` or `import` prefix lets past the static recursion check. Each
+/// call binds its arguments to the caller's bindings, so the chain grows on the heap while the
+/// stack stays flat. Dropping a long chain overflowed the worker stack and aborted the process.
+fn recursion_shapes() -> Vec<String> {
+    let mut shapes: Vec<String> = [
+        "module {}; def f(g): f(g); f(.)",
+        "module {}; def f(g): f(g|g); f(.)",
+        "module {}; def f(g): f(g,g); f(.)",
+        "module {}; def f(g): f(f(g)); f(.)",
+        "module {}; def f(g): f([g]); f(.)",
+        "module {}; def f(g): f(def h: g; h); f(.)",
+        "module {}; def f(g; h): f(h; g|h); f(.; .)",
+        r#"import "foo" as $x; def f(g): f(g|g); f(.)"#,
+        r#"module {}; import "foo" as $x; def f(g): f(g|g); f(.)"#,
+        "module {}; def @x: @x; @x",
+    ]
+    .map(String::from)
+    .into();
+    // One call can add many bindings: one for each argument and one for each variable or
+    // label in scope at the call.
+    let names: Vec<String> = (0..32).map(|i| format!("a{i}")).collect();
+    let args = names.join(";");
+    let dots = vec!["."; names.len()].join(";");
+    shapes.push(format!("module {{}}; def f({args}): f({args}); f({dots})"));
+    for binders in [". as $a|", "[.,.] as [$a,$b]|"] {
+        let prefix = binders.repeat(64);
+        shapes.push(format!("module {{}}; def f(g): {prefix}f(g); f(.)"));
+    }
+    shapes.push(format!(
+        "module {{}}; def f(g): reduce . as $a (0; {}f(g)); f(.)",
+        ". as $b|".repeat(64)
+    ));
+    shapes
+}
+
+#[test]
+fn recursion_behind_a_prefix_returns_a_limit_error_without_aborting() {
+    let exe = std::env::current_exe().expect("test executable path");
+    for filter in recursion_shapes() {
+        let output = run_child(&exe, &filter, 8 * 1024 * 1024);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{filter} failed ({:?}): stdout={stdout} stderr={stderr}",
+            output.status
+        );
+        // The step limit stops these filters. Under CPU load the time limit can come first.
+        assert!(
+            stdout.contains("jq_child_error=jq filter exceeded the 250000-step evaluation limit")
+                || stdout.contains(
+                    "jq_child_error=jq filter exceeded the 2-second execution time limit"
+                ),
+            "{filter} returned no limit error: stdout={stdout} stderr={stderr}"
+        );
     }
 }
 
