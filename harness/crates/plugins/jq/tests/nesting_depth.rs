@@ -148,6 +148,9 @@ fn nesting_depth_child() {
         out.status,
         out.text.len()
     );
+    if out.status == ToolStatus::Error {
+        println!("jq_child_error={}", out.text);
+    }
 }
 
 #[test]
@@ -177,12 +180,83 @@ fn max_length_shapes_return_result_or_tool_error_without_aborting() {
                 "{shape} depth {depth} on {stack_bytes}-byte caller stack failed ({:?}): stdout={stdout} stderr={stderr}",
                 output.status
             );
+            if matches!(shape, "unary" | "pipe" | "comma" | "plus" | "array") {
+                assert!(
+                    stdout.contains("jq_child_completed status=Ok"),
+                    "{shape} depth {depth} lost its result: {stdout}"
+                );
+            }
             assert!(
                 stdout.contains("jq_child_completed status=Ok")
                     || stdout.contains("jq_child_completed status=Error"),
                 "{shape} depth {depth} child did not complete: stdout={stdout} stderr={stderr}"
             );
         }
+    }
+}
+
+const STEP_LIMIT: &str = "jq_child_error=jq filter exceeded the 250000-step evaluation limit";
+const TIME_LIMIT: &str = "jq_child_error=jq filter exceeded the 2-second execution time limit";
+const STACK_LIMIT: &str = "jq_child_error=jq filter exceeded the evaluation stack limit";
+
+/// Tail calls that a `module` or `import` prefix lets past the static recursion check. Each
+/// call binds its arguments to the caller's bindings, so the chain grows on the heap while the
+/// stack stays flat. Dropping a long chain overflowed the worker stack and aborted the process.
+const TAIL_CALL_SHAPES: &[&str] = &[
+    "module {}; def f(g): f(g); f(.)",
+    "module {}; def f(g): f(g|g); f(.)",
+    "module {}; def f(g): f(g,g); f(.)",
+    "module {}; def f(g): f(f(g)); f(.)",
+    "module {}; def f(g): f([g]); f(.)",
+    "module {}; def f(g): f(def h: g; h); f(.)",
+    "module {}; def f(g; h): f(h; g|h); f(.; .)",
+    r#"import "foo" as $x; def f(g): f(g|g); f(.)"#,
+    r#"module {}; import "foo" as $x; def f(g): f(g|g); f(.)"#,
+    "module {}; def @x: @x; @x",
+];
+
+/// Tail calls that add many bindings each: one for each argument and one for each variable in
+/// scope at the call. The bindings count toward the stack limit, because dropping them needs
+/// stack.
+fn binding_heavy_shapes() -> Vec<String> {
+    let names: Vec<String> = (0..32).map(|i| format!("a{i}")).collect();
+    let args = names.join(";");
+    let dots = vec!["."; names.len()].join(";");
+    let mut shapes = vec![format!("module {{}}; def f({args}): f({args}); f({dots})")];
+    shapes.push(format!(
+        "module {{}}; def f(g): {}f(g); f(.)",
+        ". as $a|".repeat(64)
+    ));
+    shapes.push(format!(
+        "module {{}}; def f(g): reduce . as $a (0; {}f(g)); f(.)",
+        ". as $b|".repeat(64)
+    ));
+    shapes
+}
+
+#[test]
+fn recursion_behind_a_prefix_returns_a_limit_error_without_aborting() {
+    let exe = std::env::current_exe().expect("test executable path");
+    let tail_calls = TAIL_CALL_SHAPES
+        .iter()
+        .map(|shape| (shape.to_string(), STEP_LIMIT));
+    let binding_heavy = binding_heavy_shapes()
+        .into_iter()
+        .map(|shape| (shape, STACK_LIMIT));
+    for (filter, limit) in tail_calls.chain(binding_heavy) {
+        let output = run_child(&exe, &filter, 8 * 1024 * 1024);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{filter} failed ({:?}): stdout={stdout} stderr={stderr}",
+            output.status
+        );
+        // Under CPU load the time limit can come first.
+        assert!(
+            stdout.contains(limit) || stdout.contains(TIME_LIMIT),
+            "{filter} did not return its limit error: stdout={stdout} stderr={stderr}"
+        );
     }
 }
 
