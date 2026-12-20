@@ -1689,10 +1689,12 @@ fn eval_jq_on_worker(
         let noun = if errs.len() == 1 { "error" } else { "errors" };
         format!("invalid jq filter ({} parse {noun})", errs.len())
     })?;
+    // No data file is ever loaded, so `Ctx` has no value for an imported `$name`,
+    // and jaq panics when a filter reads one.
+    if !imports.is_empty() {
+        return Err("jq data imports are not supported".to_string());
+    }
     let filter = Compiler::<_, data::JustLut<BoundedVal>>::default()
-        // Data imports belong to the main module. Preserve their visibility in
-        // the prelude body, including references in branches that never run.
-        .with_global_vars(imports)
         .with_funs(funs)
         .compile(modules)
         .map_err(|errs| {
@@ -2006,19 +2008,17 @@ mod tests {
         let time_limit = BudgetError::Time.message();
         // Under CPU load, the two slower filters can hit the wall-clock time limit before the step
         // limit. `indices` reaches the step limit fast enough to assert it strictly, and the 1 MB
-        // string case reaches only the time limit, so each limit has a strict case. The six
+        // string case reaches only the time limit, so each limit has a strict case. The five
         // fan-out filters charge no steps, so only the time limit can stop them.
         let fanout = ["(.,.)"; 40].join("|");
         let reduce = format!("reduce ({fanout}) as $x (0; .)");
         let last = format!("last({fanout})");
-        let imported = format!(r#"import "foo" as $x; {last}"#);
-        let module = format!("module {{}}; {imported}");
+        let module = format!("module {{}}; {last}");
         let pattern = format!(". as {{({last}):$x}} | $x");
         let object = format!("{{({last}):1}}");
         let cases = [
             (reduce.as_str(), time_limit.clone(), false),
             (last.as_str(), time_limit.clone(), false),
-            (imported.as_str(), time_limit.clone(), false),
             (module.as_str(), time_limit.clone(), false),
             (pattern.as_str(), time_limit.clone(), false),
             (object.as_str(), time_limit.clone(), false),
@@ -2189,10 +2189,7 @@ mod tests {
             (r#"def f: 1; def g: f; def f: 2; g"#, "1"),
             ("def f: def f: 6; f; f", "6"),
             ("def f: def g(f): f; g(7); f", "7"),
-            (r#"module def f: 1; f; import "foo" as $x; .a"#, "2"),
-            (r#"import "foo" as $x; import "bar" as $y; .a"#, "2"),
             (".a as $a | {$a}", r#"{"a":2}"#),
-            (r#"import "foo" as $x; if false then $x else 1 end"#, "1"),
             (
                 "module {}; def f: if . == 0 then . else (.-1 | f) + 1 end; 3|f",
                 "3",
@@ -2482,6 +2479,41 @@ mod tests {
         }
         let no_repo = run(&ToolCtx::new(16_384), r#"{"path":"a.json","filter":"."}"#);
         assert_eq!(no_repo.status, ToolStatus::Error);
+    }
+
+    #[test]
+    fn rejects_data_imports_and_keeps_module_import_errors() {
+        const DATA_IMPORT: &str = "jq data imports are not supported";
+        const MODULE_IMPORT: &str = "invalid jq filter (1 parse error)";
+        let ctx = mock_ctx();
+        let cases = [
+            // Reads the imported variable.
+            (r#"import "foo" as $x; $x"#, DATA_IMPORT),
+            // Imports data without reading it.
+            (
+                r#"import "foo" as $x; if false then $x else 1 end"#,
+                DATA_IMPORT,
+            ),
+            (r#"import "foo" as $x; import "bar" as $y; .a"#, DATA_IMPORT),
+            (r#"module def f: 1; f; import "foo" as $x; .a"#, DATA_IMPORT),
+            (r#"import "foo" as $x; def f(g): f(g|g); f(.)"#, DATA_IMPORT),
+            // Module imports, which no reader can load.
+            (r#"include "foo"; ."#, MODULE_IMPORT),
+            (r#"import "foo" as foo; ."#, MODULE_IMPORT),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|&(filter, _)| {
+                let args = serde_json::json!({"path": "workflows/default.json", "filter": filter});
+                let out = run(&ctx, &args.to_string());
+                (filter, out.status, out.text)
+            })
+            .collect();
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|&(filter, text)| (filter, ToolStatus::Error, text.to_string()))
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     struct StubRedactor {
