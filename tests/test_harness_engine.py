@@ -749,6 +749,19 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
         )
         self.assertTrue(validate_action_steps_against_review_list(mutated_new))
 
+    def test_every_engine_reading_step_passes_engine(self) -> None:
+        """Each step that reads `ENGINE` gets it from the `engine` input, so none falls back to `DEFAULT_ENGINE`."""
+        engine_readers = ("harness-warnings", "prepare", "route")
+        found: list[tuple[str, dict[str, Any]]] = []
+        for step in self.action_doc["runs"]["steps"]:
+            words = str(step.get("run", "")).split()
+            if words and words[-1] in engine_readers:
+                found.append((words[-1], step))
+        self.assertEqual(sorted(name for name, _ in found), sorted(engine_readers))
+        for name, step in found:
+            with self.subTest(step=name):
+                self.assertEqual((step.get("env") or {}).get("ENGINE"), "${{ inputs.engine }}")
+
     def test_harness_run_traced_pinned_asset_only_no_build(self) -> None:
         """Full FF-0002-5 happy path: exact pin downloaded once, verified stub launched once, all execs allowlisted."""
         with tempfile.TemporaryDirectory() as td:

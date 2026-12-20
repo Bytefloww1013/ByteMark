@@ -25,6 +25,7 @@ from typing import Any
 from bytemark import collect_logs, common, run_opencode, sandbox, scans
 
 VALID_ENGINES: tuple[str, ...] = ("opencode", "harness")
+# The Action always passes `ENGINE` from its `engine` input. This fallback serves direct callers only.
 DEFAULT_ENGINE = "opencode"
 
 PIN_RELATIVE_PATH: tuple[str, ...] = ("bytemark", "harness-pin.json")
