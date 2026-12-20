@@ -1353,8 +1353,9 @@ struct Scope<'a> {
     definitions: HashMap<Signature<'a>, Definition>,
     // Variables, filter arguments and labels in scope.
     bindings: usize,
-    // The original recursion check skipped modules and imports.
-    // Keep their terminating results and enforce the limits at runtime.
+    // The original recursion check skipped modules and imports. Data imports are
+    // now rejected before evaluation, so only a `module` prefix reaches here: keep
+    // its terminating results and enforce the limits at runtime.
     module: bool,
     #[cfg(test)]
     skip_recursion_check: bool,
