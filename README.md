@@ -10,10 +10,10 @@ ByteMark is a self-contained GitHub Action powered by the harness, its Rust revi
 - **Python 3.10+ standard library runtime.** ByteMark runs on Python 3.10 or newer with zero third-party runtime packages and no `jq` dependency. If the runner lacks Python 3.10+, the action installs Python 3.12 with `actions/setup-python@v7`.
 - **Label-driven workflow routing.** ByteMark queries closing issues via GraphQL `closingIssuesReferences`, merges issue and PR labels, and falls back to Conventional Commit PR titles.
 - **Door labels.** First-class support for `one-way-door` and `two-way-door` labels across all workflows and the Merge Risk rubric.
-- **Precomputed scans with visible scan grades.** ByteMark runs bundled scans before OpenCode starts, bounds every result to one read page, and reports each scan grade directly in the review.
+- **Precomputed scans with visible scan grades.** ByteMark runs bundled scans before the review engine starts, bounds every result to one read page, and reports each scan grade directly in the review.
 - **Merge Risk from 1 to 5.** Combines Blast Radius reach and proof level, finding severity, reversibility, test verification, and scope alignment. Fails commit status and requests changes when `merge_risk >= fail-on-risk` (`4` by default).
 - **Severity-driven re-reviews.** Stores review state in a hidden HTML comment on the PR review so follow-up commits pick full re-review, delta re-review, or quick re-review automatically.
-- **Isolated execution.** Runs OpenCode inside an ephemeral `$RUNNER_TEMP` home with write, edit, question, and web tools denied, project config disabled, GitHub and runner tokens stripped, shell commands sandboxed with bubblewrap and their secrets scrubbed, and redacted run logs saved as artifacts.
+- **Isolated execution.** Under `engine: opencode`, ByteMark runs OpenCode inside an ephemeral `$RUNNER_TEMP` home with write, edit, question, and web tools denied, project config disabled, GitHub and runner tokens stripped, shell commands sandboxed with bubblewrap and their secrets scrubbed, and redacted run logs saved as artifacts.
 
 ## Quick start
 
@@ -59,9 +59,9 @@ jobs:
 
 ByteMark keeps PR-sized content out of command arguments and environment strings so large documents, diffs, comments, and prompts never hit Linux `MAX_ARG_STRLEN` (128 KiB) or `ARG_MAX` limits.
 
-- **Stdin and files only.** ByteMark sends GraphQL queries, review payloads, and commit statuses to `gh api --input -`. It sends the review prompt to `opencode run` on stdin and reads prior reviews and diffs as streams. Only short identifiers (file paths, git refs, numbers, and enums) cross process arguments.
+- **Stdin and files only.** ByteMark sends GraphQL queries, review payloads, and commit statuses to `gh api --input -`. Under `engine: opencode`, it sends the review prompt to `opencode run` on stdin. It reads prior reviews and diffs as streams. Only short identifiers (file paths, git refs, numbers, and enums) cross process arguments.
 - **Isolated Python invocation.** Every action step runs `python3 -I scripts/bytemark.py <command>` so PR workspace files and `PYTHON*` environment variables cannot shadow ByteMark modules.
-- **Precomputed scans run by ByteMark.** Before OpenCode starts, ByteMark runs every routed bundled scan in a token-free environment (no `GH_TOKEN`, `GITHUB_TOKEN`, or provider API keys), capped by `scan-timeout-seconds` (default `120`) and a 64 MiB raw output limit. Bundled scans run even when `allow-bash` is `false`.
+- **Precomputed scans run by ByteMark.** Before the review engine starts, ByteMark runs every routed bundled scan in a token-free environment (no `GH_TOKEN`, `GITHUB_TOKEN`, or provider API keys), capped by `scan-timeout-seconds` (default `120`) and a 64 MiB raw output limit. Bundled scans run even when `allow-bash` is `false`.
 - **One read page per scan result.** ByteMark writes each scan output to `<isolated-skills>/<skill>/scan-results/<scan>.ndjson` bounded to at most 2,000 lines, 51,200 bytes, and 2,000 characters per line. Line 1 is the ByteMark header with the scan grade and counts; any omitted records are counted in `scan-left-out` lines.
 - **Docs manifest without doc text.** The `docs-drift-review` scan emits a manifest listing affected docs, exact changed-file line citations, and broad folder or glob matches, with no embedded doc text. The model reads docs from the checkout and verifies quotes by piping candidate JSON to `quote_check.py` on stdin.
 - **Fallback visibility.** If a base ref does not resolve and `HEAD~1` does, bundled scans fall back to `HEAD~1..HEAD`, emit a `base_fallback` record explaining the range, and grade `partial`. If neither resolves, the scan exits non-zero and grades `failed`.
@@ -143,10 +143,13 @@ This input has no effect under `engine: harness`. There ByteMark reads `repo-con
 
 Pass additional options directly under `with:` in your workflow (see [action.yml](action.yml) for the complete input list):
 
-- `custom-prompt`: inline instructions appended to the review prompt. GitHub Actions passes step inputs through environment strings, so Linux caps `custom-prompt` at 128 KiB.
-- `custom-prompt-file`: repository-relative path to a prompt file of any size, appended to the review prompt.
+- `custom-prompt` (OpenCode only): inline instructions appended to the review prompt. GitHub Actions passes step inputs through environment strings, so Linux caps `custom-prompt` at 128 KiB.
+- `custom-prompt-file` (OpenCode only): repository-relative path to a prompt file of any size, appended to the review prompt.
 - `scan-timeout-seconds`: maximum seconds allowed for each bundled skill scan (default `"120"`).
-- `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, `workflow`, `agent`, `model`, `bot-name`, `bot-avatar-url`, and `post-inline-comments`.
+- `extra-skills`, `extra-skills-dir`, `extra-agents-dir`, `opencode-config-file`, and `agent` (OpenCode only).
+- `workflow`, `model`, `bot-name`, `bot-avatar-url`, and `post-inline-comments`.
+
+Under `engine: harness`, the harness ignores OpenCode-only inputs and warns about each one, as [Per-engine input warnings](#per-engine-input-warnings) describes.
 
 ## Review engines (`opencode` and `harness`)
 
@@ -158,12 +161,16 @@ Use the `engine` input to choose which review engine runs:
 To keep OpenCode, set `engine: opencode`:
 
 ```yaml
-- uses: Bytefloww1013/ByteMark@v2
+- uses: Bytefloww1013/ByteMark@v3
   with:
     engine: opencode
 ```
 
-Set `engine: opencode` if your runner is not Linux x64 or Linux arm64, because the harness fails the job on other platforms. Set it also if your workflow sets an OpenCode-only input such as `custom-prompt` or `opencode-config-file`. The harness ignores those inputs and warns about each one, as [Per-engine input warnings](#per-engine-input-warnings) describes.
+Set `engine: opencode` in these cases:
+
+- Your runner is not Linux x64 or Linux arm64. The harness fails the job on other platforms.
+- Your runner has no `rg` on `PATH`, and ByteMark cannot install ripgrep with `apt-get`, which needs root or passwordless sudo.
+- Your workflow sets an OpenCode-only input such as `custom-prompt` or `opencode-config-file`. The harness ignores those inputs and warns about each one, as [Per-engine input warnings](#per-engine-input-warnings) describes.
 
 ### What the harness needs
 
@@ -185,7 +192,7 @@ These parts work differently from OpenCode:
 ### Platform support and fail-closed verification
 
 - **Supported targets:** Linux x64 (`linux-x64`) and Linux arm64 (`linux-arm64`).
-- **Unsupported platforms:** On any other runner OS or architecture (for example macOS or Windows), the job fails immediately with an error naming the platform and pointing to `engine: opencode`.
+- **Unsupported platforms:** On any other runner OS or architecture (for example macOS or Windows), the job fails immediately with an error naming the platform and pointing to `engine: opencode`. If the runner has no `rg`, the `ensure-rg` step fails first, with an error that names ripgrep.
 - **No silent fallback:** A SHA-256 mismatch, an unpinned or empty digest, or a missing release or asset fails the job immediately without executing the binary and without falling back to OpenCode. A failed harness run writes no result and posts no review.
 - **Base-commit routing:** Under `engine: harness`, ByteMark reads `.github/bytemark.json` (or `repo-config-path`) from the pull request's base commit so routing and the harness evaluate the same commit.
 - **Precomputed scans:** Under `engine: harness`, ByteMark forwards each scan's outcome and record counts, the scan phase, and the trusted skills directory that holds `scan-results/*.ndjson` to the harness. The prompt shows each scan grade and file path as untrusted data. The model reads the files with the `scan-read` tool when the shell is disabled, or through the read-only sandbox mount when the shell is on. ByteMark runs `bytemark-review --help` on the pinned binary and forwards scan results only when two things hold. The command must exit 0. The help text must also have a line whose first word is `--skills-root` and another whose first word is `--scan-metadata`, and each of those lines must start with exactly two spaces. The options list indents each flag by two spaces. Other lines, such as the synopsis and wrapped descriptions, start with other text or with more indentation, so they do not count. If either line is missing, the run continues without forwarded scan results and logs a notice. If `--help` exits non-zero, times out, or cannot start, the probe reports `probe-failed` and the run continues without forwarded scan results and logs a warning.
