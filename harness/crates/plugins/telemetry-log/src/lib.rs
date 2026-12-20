@@ -194,7 +194,10 @@ impl Writer {
     /// without its text, so text always goes before whole events.
     fn write_within(&mut self, event: &RunEvent, limit: u64) -> Result<(), PluginError> {
         let whole = encode(event)?;
-        if !self.text_dropping && self.fits(&whole, limit) {
+        // `run_finished` keeps `skills_applied` whenever it fits whole, even after earlier events
+        // lost their text, because the reserve before the cap is kept for it.
+        let finishing = matches!(event.event, Event::RunFinished { .. });
+        if (!self.text_dropping || finishing) && self.fits(&whole, limit) {
             return self.write_line(&whole);
         }
         self.text_dropping = true;
@@ -725,6 +728,40 @@ mod tests {
         let written = (lines.len() - 1) as u64;
         assert!(sent > written, "the test must reach the second stage");
         assert_eq!(capped["events_dropped"], sent - written);
+    }
+
+    #[test]
+    fn run_finished_keeps_skills_applied_after_the_cap_drops_text() {
+        let capture = Capture::new(Level::Full, 40 * 1024);
+        let mut events = vec![
+            Event::run_started(vec![]),
+            Event::skill_loaded("default", "blast-radius", Source::BuiltIn, None, 42),
+            Event::tool_called(
+                "c0",
+                "read",
+                Some(r#"{"path":"blast-radius/notes.md"}"#.into()),
+            ),
+        ];
+        for i in 1..60 {
+            events.push(result_with(&format!("c{i}"), "x".repeat(1024)));
+        }
+        events.push(finished());
+        capture.send(events);
+
+        let lines = capture.lines();
+        assert_eq!(lines.last().unwrap()["event"], TRACE_CAPPED);
+        let finished = &lines[lines.len() - 2];
+        assert_eq!(finished["event"], "run_finished");
+        assert_eq!(
+            finished["skills_applied"],
+            serde_json::json!([{"skill": "blast-radius", "applied": true, "evidence": [3]}])
+        );
+        let cut = lines
+            .iter()
+            .filter(|l| l["event"] == "tool_result" && l.get("result").is_none())
+            .count() as u64;
+        assert!(cut > 0, "the test must reach the text-dropping stage");
+        assert_eq!(lines.last().unwrap()["events_text_dropped"], cut);
     }
 
     #[test]

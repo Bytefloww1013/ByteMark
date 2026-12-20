@@ -63,7 +63,7 @@ At the cap, the observer drops text first, then whole events, and ends the file 
 
 ## Trace schema
 
-Each line is one `RunEvent` from the run-event schema in [ADR-0004](adr/0004-run-event-schema.md), serialized as a JSON object. Every line carries `schema_version` (`1`), `run_id`, `seq` (from 1 with no gaps), `time` (RFC 3339 UTC with milliseconds), and `event`, plus the event's fields. `text_cut` appears when the kernel's text bound cut a text field, mapped to the bytes cut from each field.
+Each line is one `RunEvent` from the run-event schema in [ADR-0004](adr/0004-run-event-schema.md), serialized as a JSON object. Every line carries `schema_version` (`1`), `run_id`, `seq` (from 1, with gaps only where the file cap dropped events), `time` (RFC 3339 UTC with milliseconds), and `event`, plus the event's fields. `text_cut` appears when the kernel's text bound cut a text field, mapped to the bytes cut from each field.
 
 | Event | Content |
 | --- | --- |

@@ -1,8 +1,10 @@
 """Unit tests for bytemark.run_trace: the OpenCode converter, writer-side redaction and the scorer.
 
 `tests/fixtures/run_trace/harness-full.jsonl` is a real `bytemark-review` trace from a fake-provider
-run at the full level. `opencode-2.4.5.jsonl` is the same run in the shape that
-`opencode run --format json` 2.4.5 writes. To regenerate the harness fixture, build bytemark-review
+run at the full level. `opencode-2.4.5.jsonl` is the same run, written by hand in the shape that
+`opencode run --format json` 2.4.5 writes according to its source. `opencode-2.6.5-stub.jsonl` is
+real `opencode run --format json` 2.6.5 output from a run against `tests/stub_provider.py` that
+calls `read` once, with temporary paths replaced by `<tmp>`. To regenerate the harness fixture, build bytemark-review
 with `--features test-provider` and run it with `--telemetry-log` on the two-turn fake script that
 holds the token counts below (one `read` call, then the review).
 """
@@ -22,6 +24,7 @@ from bytemark import run_trace
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "run_trace"
 HARNESS_TRACE = FIXTURES / "harness-full.jsonl"
 OPENCODE_STREAM = FIXTURES / "opencode-2.4.5.jsonl"
+OPENCODE_REAL_STREAM = FIXTURES / "opencode-2.6.5-stub.jsonl"
 
 TOKEN_AND_TOOL_FIELDS = (
     "requests",
@@ -97,6 +100,40 @@ class TestOneScorerForBothRuns(unittest.TestCase):
         )
         self.assertEqual({ev["run_id"] for ev in trace}, {"ses_fixture01"})
         self.assertEqual(trace[0]["time"], "2025-12-20T15:58:55.000Z")
+
+
+class TestRealOpencodeStream(unittest.TestCase):
+    def test_a_real_opencode_stream_converts_to_the_same_fields(self) -> None:
+        events = run_trace.parse_opencode_stream(OPENCODE_REAL_STREAM.read_text(encoding="utf-8"))
+        trace = run_trace.convert_opencode(events, level="full")
+        self.assertEqual(
+            [ev["event"] for ev in trace],
+            [
+                "run_started",
+                "request_sent",
+                "tool_called",
+                "tool_result",
+                "response_received",
+                "request_sent",
+                "response_received",
+                "run_finished",
+            ],
+        )
+        (called,) = events_named(trace, "tool_called")
+        (result,) = events_named(trace, "tool_result")
+        self.assertEqual(called["call"], result["call"])
+        self.assertEqual(called["call"], "toolu_bytemark_stub_0")
+        self.assertEqual(called["arguments"], '{"path":"src/lib.rs"}')
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("fn b() {}", result["result"])
+        for received in events_named(trace, "response_received"):
+            self.assertEqual(received["input_tokens"], 1)
+            self.assertEqual(received["output_tokens"], 1)
+        self.assertEqual(trace[0]["run_id"], events[0]["sessionID"])
+        harness = run_trace.score(run_trace.read_trace(HARNESS_TRACE.read_text(encoding="utf-8")))
+        score = run_trace.score(trace)
+        self.assertEqual(score.keys(), harness.keys())
+        self.assertEqual((score["requests"], score["tool_calls"], score["tools"]), (2, 1, {"read": 1}))
 
 
 class TestConvertOpencode(unittest.TestCase):

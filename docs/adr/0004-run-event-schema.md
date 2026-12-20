@@ -29,7 +29,7 @@ A trace is a JSON Lines file. Each line is one JSON object, and every object car
 | --- | --- |
 | `schema_version` | `1`. The rule below says when it changes. |
 | `run_id` | The run's id. A converted OpenCode run uses its `sessionID`. |
-| `seq` | The event's position in the run, from 1 with no gaps. |
+| `seq` | The event's position in the run, from 1. It has gaps only where the file cap dropped an event. A copy that `collect-logs` cut does not start at 1. |
 | `time` | RFC 3339 UTC with milliseconds, such as `2026-12-20T15:58:55.086Z`. |
 | `event` | The event name. |
 | `text_cut` | Present only when the text bound cut a field. It maps each cut field to the bytes cut. |
@@ -94,7 +94,7 @@ The writer fills the field from the events it received. The kernel never fills i
 
 When an event does not fit, the writer acts in this order:
 
-1. From that event on, it writes each event without its `full` text, as at `summary`.
+1. From that event on, it writes each event without its `full` text, as at `summary`. `run_finished` is the exception: it keeps `skills_applied` when it fits whole.
 2. When the event does not fit even then, it drops the event.
 3. After `run_finished`, it writes one `trace_capped` line.
 
@@ -106,13 +106,13 @@ Events other than `run_finished` stop 16 KiB before the cap. `run_finished` stop
 | `events_text_dropped` | The events written without their `full` text. |
 | `events_dropped` | The events left out. |
 
-Its `seq` follows the last written event, and its `time` repeats that event's time. A trace that the cap did not touch has no `trace_capped` line. Apart from `skills_applied` and the redaction above, it is the same file that `telemetry-log` wrote before this ADR.
+Its `seq` follows the last written event, and its `time` repeats that event's time. A trace that the cap did not touch has no `trace_capped` line. A run that stops before `run_finished`, for example when something kills the process, gets no `trace_capped` line either. Apart from `skills_applied` and the redaction above, it is the same file that `telemetry-log` wrote before this ADR.
 
 This answers the #27 question of which cap fits a review run. A model pass has at most 30 turns by default. A tool call at `full` adds at most about 8.5 KiB: 4 KiB of arguments, 4 KiB of result and two envelopes. So 20 MiB holds about 2,400 tool calls at the text bound, which is more than one review run makes, model moves included. This is arithmetic, not a measurement. How often the 4 KiB bound cuts useful evidence is not measured yet. `run_finished.text_fields_cut` and `text_bytes_cut` give the counts per run, and the #70 replay set is the place to sum them.
 
 ### A converter maps OpenCode runs onto the schema
 
-`python3 -m bytemark.run_trace convert-opencode` reads the output of `opencode run --format json` and writes a trace. It runs outside the kernel, beside the scorer. Its mapping follows the OpenCode 2.4.5 source, the version that ByteMark pins.
+`python3 -m bytemark.run_trace convert-opencode` reads the output of `opencode run --format json` and writes a trace. It runs outside the kernel, beside the scorer. Its mapping follows the OpenCode 2.4.5 source, the version that ByteMark pins. The tests also convert real output of OpenCode 2.6.5.
 
 | OpenCode event | Run event | Mapping |
 | --- | --- | --- |

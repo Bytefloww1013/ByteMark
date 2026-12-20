@@ -324,6 +324,8 @@ The shell switch needs no new key. `plugins.tools.disable: [shell]` in the opera
 | `settings.budget.max-tool-output-bytes-per-pass` | The most tool-output bytes one model pass collects, default `262144` (256 KiB), at least `1` | Every layer. The repo layer may only lower it |
 | `settings.output-bounds.<tool>` | A tool's output bound in bytes | Every layer, at most the kernel bound. The repo layer may only lower it |
 | `settings.refuter` | `true` runs the [`refuter` pass](#the-opt-in-refuter-pass) after the passes of every review profile. Default `false`. Never `null` | Operator layer |
+| `settings.telemetry-log.level` | The trace level of `telemetry-log`, `summary` or `full`, default `full` | Every layer. The repo layer may only lower it |
+| `settings.telemetry-log.max-file-bytes` | The trace file cap in bytes, default `20971520` (20 MiB), at least `65536` (64 KiB) | Every layer. The repo layer may only lower it |
 | `models.chains.<tier>` | One model chain per tier | Every layer. A later layer replaces a tier's whole chain |
 | `models.retry` | `resends-per-request` (2), `resends-per-run` (6), `backoff-start` (`1s`), `backoff-max` (`20s`), `retry-after-max` (`60s`) | Every layer. The repo layer may only lower them |
 | `providers` | Each provider's `id`, `https://` `origin` and `credential-env`, the name of the variable that holds the credential. Never `null` | Operator layer |

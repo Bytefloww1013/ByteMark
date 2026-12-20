@@ -81,8 +81,9 @@ fn usage() -> String {
          \x20                       operator config the default path is <dir>/telemetry.jsonl. Repo\n\
          \x20                       config cannot enable it and may disable it. The path must resolve\n\
          \x20                       outside the reviewed repository and must not already exist.\n\
-         \x20                       `settings.telemetry-log` sets its level (`summary` or `full`, the\n\
-         \x20                       default) and its file cap (`max-file-bytes`, default 20 MiB).\n"
+         \x20                       `settings.telemetry-log.level` picks `summary` or `full`, default\n\
+         \x20                       `full`. `settings.telemetry-log.max-file-bytes` caps the file,\n\
+         \x20                       default 20 MiB.\n"
     } else {
         ""
     };
