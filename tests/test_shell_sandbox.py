@@ -355,7 +355,7 @@ class TestSetupShell(unittest.TestCase):
             with quiet() as out:
                 mode, wrapper = sandbox.setup_shell(
                     str(REPO_ROOT), str(iso), str(skills), str(ws), env,
-                    allow_bash=True, allow_unsandboxed=False, bwrap=str(tmp / "no-bwrap"),
+                    allow_bash=True, allow_unsandboxed=False, engine="opencode", bwrap=str(tmp / "no-bwrap"),
                 )
             paths = sandbox.SandboxPaths.under(str(iso))
             self.assertEqual((mode, wrapper), (sandbox.MODE_DENY, paths.wrapper))
@@ -376,12 +376,12 @@ class TestSetupShell(unittest.TestCase):
             tmp = Path(td)
             ws, iso, skills, env = self._fixture(tmp)
             with quiet() as out:
-                mode, _ = sandbox.setup_shell(str(REPO_ROOT), str(iso), str(skills), str(ws), env, allow_bash=False, allow_unsandboxed=True)
+                mode, _ = sandbox.setup_shell(str(REPO_ROOT), str(iso), str(skills), str(ws), env, allow_bash=False, allow_unsandboxed=True, engine="opencode")
             self.assertEqual(mode, sandbox.MODE_DENY)
             self.assertEqual(out.getvalue(), "")
             self.assertEqual(sandbox.recorded_shell_state(str(iso)), sandbox.ShellState(sandbox.ShellDenial.OPERATOR))
             with quiet() as out:
-                mode, _ = sandbox.setup_shell(str(REPO_ROOT), str(iso), str(skills), str(ws), env, allow_bash=True, allow_unsandboxed=True)
+                mode, _ = sandbox.setup_shell(str(REPO_ROOT), str(iso), str(skills), str(ws), env, allow_bash=True, allow_unsandboxed=True, engine="opencode")
             self.assertEqual(mode, sandbox.MODE_UNSANDBOXED)
             self.assertIn("::warning::allow-unsandboxed-bash is enabled", out.getvalue())
             self.assertEqual(sandbox.require_shell_state(str(iso)), (sandbox.MODE_UNSANDBOXED, ""))
@@ -395,7 +395,7 @@ class TestSetupShell(unittest.TestCase):
             with quiet():
                 mode, wrapper = sandbox.setup_shell(
                     str(REPO_ROOT), str(iso), str(skills), str(ws), env,
-                    allow_bash=True, allow_unsandboxed=False, bwrap=str(fake),
+                    allow_bash=True, allow_unsandboxed=False, engine="opencode", bwrap=str(fake),
                 )
             self.assertEqual(mode, sandbox.MODE_SANDBOX)
             paths = sandbox.SandboxPaths.under(str(iso))
@@ -419,7 +419,7 @@ class TestSetupShell(unittest.TestCase):
             with quiet() as out:
                 mode, _ = sandbox.setup_shell(
                     str(REPO_ROOT), str(iso), str(skills), str(ws), env,
-                    allow_bash=True, allow_unsandboxed=False, bwrap="/bin/false",
+                    allow_bash=True, allow_unsandboxed=False, engine="opencode", bwrap="/bin/false",
                 )
             self.assertEqual(mode, sandbox.MODE_DENY)
             self.assertIn("the smoke command failed", out.getvalue())
@@ -490,7 +490,7 @@ class TestSetupShell(unittest.TestCase):
             with self.assertRaises(OSError):
                 sandbox.setup_shell(
                     str(broken_action), str(iso), str(skills), str(ws), env,
-                    allow_bash=True, allow_unsandboxed=False, bwrap=str(tmp / "no-bwrap"),
+                    allow_bash=True, allow_unsandboxed=False, engine="opencode", bwrap=str(tmp / "no-bwrap"),
                 )
             self.assertFalse(os.path.lexists(sandbox.SandboxPaths.under(str(iso)).state))
 
