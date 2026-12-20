@@ -282,7 +282,7 @@ Callers on the moving `@v2` tag get these changes without editing their workflow
 
 ## Local verification
 
-With no flag, `bash scripts/verify.sh` runs the first four commands below, with `--locked` on the crate-graph check, plus the repository contract, layout and lint checks. It adds the last command, the planted-edge test, only when `BYTEMARK_HARNESS_CARGO_TESTS=1` is set in its environment. [Verification](docs/verification.md) describes its modes, the PyYAML and jsonschema packages that some tests need, single-test commands, and where each CI fitness function runs.
+With no flag, `bash scripts/verify.sh` runs the first four commands below, with `--locked` on the crate-graph check, plus the `bytemark-review` test without default features and the repository contract, layout and lint checks. It adds the last command, the planted-edge test, only when `BYTEMARK_HARNESS_CARGO_TESTS=1` is set in its environment. [Verification](docs/verification.md) describes its modes, the PyYAML and jsonschema packages that some tests need, single-test commands, and where each CI fitness function runs.
 
 Run the compile check and full Python test suite:
 
