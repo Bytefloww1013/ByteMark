@@ -180,10 +180,11 @@ fn docs_reviewer_pass_leaves_the_refuter_pass_to_the_harness() {
         "`docs-refuter` subagent",
         "second pass",
         "references/refuter.md",
+        "an independent refuter pass",
     ] {
         assert!(
             !lowered.contains(forbidden),
-            "the reviewer pass must not tell the model to call `docs-refuter` or to refute candidates itself; found `{forbidden}`. If skills/docs-drift-review/SKILL.md or agents/docs-reviewer.md changed, update DOCS_DRIFT_HARNESS_REFUTER_TEXT in harness/crates/plugins/markdown/src/lib.rs:\n{sent}"
+            "the reviewer pass must not tell the model to call `docs-refuter` or to refute candidates itself; found `{forbidden}`. If skills/docs-drift-review/SKILL.md or agents/docs-reviewer.md changed, update DOCS_DRIFT_HARNESS_REFUTER_TEXT in harness/crates/plugins/markdown/src/lib.rs. Keep the `focus` in workflows/docs.json true for both engines:\n{sent}"
         );
     }
 

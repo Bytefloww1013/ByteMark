@@ -8,5 +8,5 @@
   "subagents": ["docs-refuter"],
   "model_tier": "light",
   "skills": ["docs-drift-review"],
-  "focus": "Focus strictly on documentation accuracy and catching drift against the code those docs describe using the precomputed docs manifest, quote_check.py, and an independent refuter pass. Skip unrelated code architecture checks."
+  "focus": "Focus strictly on documentation accuracy and catching drift against the code those docs describe using the precomputed docs manifest and quote_check.py. Candidates then get an independent refuter check. Skip unrelated code architecture checks."
 }
