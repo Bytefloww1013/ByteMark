@@ -510,6 +510,19 @@ pub(crate) fn build_review_prompt(
     Ok(prompt)
 }
 
+/// Which `## Required process` text a subagent pass gets. The caller sets it from what built
+/// the pass, never from the subagent's name, so a bundle subagent cannot take a harness role by
+/// its name alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubagentRole {
+    /// The bundled `docs-refuter` reviewer of the `docs-drift-review` skill.
+    DocsRefuter,
+    /// The opt-in refuter pass that `MarkdownProfile::refuter_pass` builds.
+    Refuter,
+    /// Any other subagent reviewer a profile lists.
+    Other,
+}
+
 /// Builds the user prompt for one subagent pass (for example `docs-refuter` on `docs`).
 ///
 /// Subagent passes receive the prior reviewer pass's candidate findings as untrusted data from the
@@ -518,12 +531,12 @@ pub(crate) fn build_review_prompt(
 pub(crate) fn build_subagent_prompt(
     profile: &ProfileSpec,
     subagent_name: &str,
+    role: SubagentRole,
     door: Door,
     schema_text: &str,
     reference_brief: Option<&str>,
 ) -> Result<String, MarkdownError> {
     let result_section = render_result_block_section(schema_text)?;
-    let is_docs_refuter = subagent_name == crate::DOCS_REFUTER_REVIEWER;
 
     let mut prompt = String::new();
     prompt.push_str(
@@ -545,7 +558,7 @@ pub(crate) fn build_subagent_prompt(
         prompt.push_str("\n\n");
     }
 
-    if is_docs_refuter {
+    if role == SubagentRole::DocsRefuter {
         prompt.push_str(
             "## Required process\n\
              1. You receive ONLY doc-drift candidate identifiers, file and line locations, and verbatim doc and code quotes below. Each `evidence` entry has the form `path:line: quote`, doc entry first, then the code entry. The finder's rationale is withheld. Inspect both locations in the real repository files using the available read-only tools. Never modify files.\n\
@@ -553,12 +566,12 @@ pub(crate) fn build_subagent_prompt(
              3. Return ONLY the candidates you uphold in `findings`, keeping each candidate's `id`, `file`, and `line`. Omit every refuted candidate. Never add findings outside the candidate list and never remove unrelated primary-pass findings; the harness combines your upheld candidates with the rest of the primary review.\n\
              4. Each upheld finding must still include the schema-required `severity`, `title`, and `summary` fields derived from the quoted contradiction. Write the final concise review and result block.\n\n",
         );
-    } else if subagent_name == crate::REFUTER_REVIEWER {
+    } else if role == SubagentRole::Refuter {
         prompt.push_str(
             "## Required process\n\
              1. You receive the candidate findings of the earlier review pass below. Each candidate has its `id`, file and line location, severity, title and summary, and any `evidence` entries. Inspect each location in the real repository files using the available read-only tools. Never modify files.\n\
              2. For every candidate, try to refute its claim: look for a guard, fallback, caller contract, type, default, test or other code path that makes the code correct, and check that the location holds the code the claim describes.\n\
-             3. Return ONLY the candidates you uphold in `findings`, and keep each candidate's `id`, `file`, and `line` unchanged. Omit every refuted candidate. Never add findings outside the candidate list. The harness removes each candidate that you omit and keeps the rest of the review.\n\
+             3. Return ONLY the candidates you uphold in `findings`, and keep each candidate's `id`, `file`, and `line` unchanged. Omit every refuted candidate. If you refute every candidate, return `\"findings\": []`, because a result block without `findings` keeps them all. Never add findings outside the candidate list. The harness removes each candidate that you omit and keeps the rest of the review.\n\
              4. Each upheld finding must still include the schema-required `severity`, `title`, and `summary` fields. Write the final concise review and result block, and recompute Merge Risk (1-5) for the upheld findings.\n\n",
         );
     } else {

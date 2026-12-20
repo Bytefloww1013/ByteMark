@@ -1141,6 +1141,22 @@ impl Host {
         }
     }
 
+    /// Whether a `RefuteFindings` pass that failed with `error` leaves the prior review as the
+    /// final review: a budget stop (a Guard that refuses a turn is one), or a provider or model
+    /// that returned no valid answer. A filter plugin error still fails the run.
+    fn refuter_stop_keeps_prior(&self, error: &RunError) -> bool {
+        match error {
+            RunError::BudgetSpent(_)
+            | RunError::AllModelsFailed { .. }
+            | RunError::NoResult
+            | RunError::Contract(_) => true,
+            RunError::Plugin { plugin, .. } => {
+                self.providers.iter().any(|provider| &provider.id == plugin)
+            }
+            RunError::UnknownProvider(_) | RunError::UnknownProfile(_) => false,
+        }
+    }
+
     fn find_provider(&self, id: &str) -> Result<&LoadedProvider, RunError> {
         self.providers
             .iter()
@@ -1400,8 +1416,14 @@ impl Host {
                 prepared.run_all_filters,
                 &mut requests,
                 &mut rng_state,
-            )?;
-            review = reconcile_if_candidate_pass(bus, tally, prior_review, next, sub);
+            );
+            review = match next {
+                Ok(next) => reconcile_if_candidate_pass(bus, tally, prior_review, next, sub),
+                Err(error) if refutes_findings(sub) && self.refuter_stop_keeps_prior(&error) => {
+                    keep_prior_after_refuter_stop(prior_review, sub)
+                }
+                Err(error) => return Err(error),
+            };
         }
 
         self.publish_and_write(bus, review, out_dir, clock.deadline)
@@ -1633,8 +1655,14 @@ impl Host {
                 &mut requests,
                 &mut resends_in_run,
                 &mut rng_state,
-            )?;
-            review = reconcile_if_candidate_pass(bus, tally, prior_review, next, sub);
+            );
+            review = match next {
+                Ok(next) => reconcile_if_candidate_pass(bus, tally, prior_review, next, sub),
+                Err(error) if refutes_findings(sub) && self.refuter_stop_keeps_prior(&error) => {
+                    keep_prior_after_refuter_stop(prior_review, sub)
+                }
+                Err(error) => return Err(error),
+            };
         }
 
         self.publish_and_write(bus, review, out_dir, clock.deadline)
@@ -2140,11 +2168,17 @@ fn append_refuter_line(markdown: &mut String, label: &str, refuted_ids: &[String
 /// Keeps the prior review as the final review and removes only candidate findings that a
 /// candidate-only subagent pass did not uphold by stable id and location. Returns the review and
 /// the removed findings.
+///
+/// With `refutes_findings` (a `RefuteFindings` pass), two rules differ from `RefuteCandidates`.
+/// An answer with no `findings` key keeps every candidate, while `"findings": []` refutes them
+/// all. When the pass refutes at least one finding, `merge_risk` becomes the lower of the prior
+/// value and the pass's value; otherwise it stays at the prior value.
 fn reconcile_candidate_pass(
     prior: Review,
     refuter: Review,
     rule: &CandidateRule,
     label: &str,
+    refutes_findings: bool,
 ) -> (Review, Vec<Finding>) {
     let candidate_ids: BTreeSet<String> = prior
         .result
@@ -2158,6 +2192,8 @@ fn reconcile_candidate_pass(
         .iter()
         .any(|finding| candidate_ids.contains(&finding.id));
     let ids_did_not_match = !refuter_findings.is_empty() && !matched_candidate_id;
+    let no_findings_key = refutes_findings && refuter.result.findings.is_none();
+    let keep_every_candidate = ids_did_not_match || no_findings_key;
     let is_upheld = |finding: &Finding| {
         refuter_findings
             .iter()
@@ -2166,7 +2202,7 @@ fn reconcile_candidate_pass(
     let mut findings = Vec::with_capacity(prior.result.findings().len());
     let mut refuted = Vec::new();
     for finding in prior.result.findings() {
-        if !rule.matches(finding) || ids_did_not_match || is_upheld(finding) {
+        if !rule.matches(finding) || keep_every_candidate || is_upheld(finding) {
             findings.push(finding.clone());
         } else {
             refuted.push(finding.clone());
@@ -2176,7 +2212,11 @@ fn reconcile_candidate_pass(
     let mut result = prior.result;
     let has_findings = !findings.is_empty();
     result.findings = Some(findings);
-    if !has_findings {
+    if refutes_findings {
+        if !refuted.is_empty() {
+            result.merge_risk = result.merge_risk.min(refuter.result.merge_risk);
+        }
+    } else if !has_findings {
         result.merge_risk = refuter.result.merge_risk;
     }
     reconcile_summary_result(&mut result);
@@ -2186,9 +2226,26 @@ fn reconcile_candidate_pass(
             .get_or_insert_with(Vec::new)
             .push(format!("{label} ids did not match"));
     }
+    if no_findings_key {
+        result
+            .not_checked
+            .get_or_insert_with(Vec::new)
+            .push(format!("{label} returned no findings key"));
+    }
     let mut markdown = prior.markdown;
     append_refuter_line(&mut markdown, label, &refuted_ids);
     (Review::new(markdown, result), refuted)
+}
+
+/// The prior review, kept as the final review because the `RefuteFindings` pass `sub` stopped
+/// before it answered. `not_checked` records that the refuter did not finish.
+fn keep_prior_after_refuter_stop(mut prior: Review, sub: &ReviewPass) -> Review {
+    prior
+        .result
+        .not_checked
+        .get_or_insert_with(Vec::new)
+        .push(format!("{} did not finish", subagent_label(sub)));
+    prior
 }
 
 /// Combines a subagent pass's review with the prior review. A `RefuteFindings` pass emits a
@@ -2204,8 +2261,9 @@ fn reconcile_if_candidate_pass(
         return refuter;
     };
     let label = subagent_label(sub);
-    let (review, refuted) = reconcile_candidate_pass(prior, refuter, rule, label);
-    if refutes_findings(sub) {
+    let refutes = refutes_findings(sub);
+    let (review, refuted) = reconcile_candidate_pass(prior, refuter, rule, label, refutes);
+    if refutes {
         for finding in &refuted {
             bus.emit(|full| Event::finding_dropped(label, finding, full));
         }

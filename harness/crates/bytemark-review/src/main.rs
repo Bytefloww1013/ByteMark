@@ -1984,17 +1984,36 @@ fn check_bundle(bundle_dir: &Path) -> Result<String, String> {
     let profile_count = bundle.profiles.len();
     let reviewer_count = bundle.reviewers.len();
     let skill_count = bundle.skills.len();
-    let profile_specs: Vec<(String, String)> = bundle
+    let profile_specs: Vec<(String, String, bool)> = bundle
         .profiles
         .values()
-        .map(|p| (p.name.clone(), p.model_tier.clone()))
+        .map(|p| {
+            let lists_refuter = p
+                .subagents
+                .iter()
+                .any(|name| name == plugin_markdown::REFUTER_REVIEWER);
+            (p.name.clone(), p.model_tier.clone(), lists_refuter)
+        })
         .collect();
-    let plugin = plugin_markdown::MarkdownProfile::new(bundle, plugin_schema::SCHEMA_TEXT)
+    let plugin = plugin_markdown::MarkdownProfile::new(bundle.clone(), plugin_schema::SCHEMA_TEXT)
         .map_err(|e| e.to_string())?;
-    for (name, tier) in profile_specs {
+    let with_refuter = plugin_markdown::MarkdownProfile::new(bundle, plugin_schema::SCHEMA_TEXT)
+        .map_err(|e| e.to_string())?
+        .with_refuter(true);
+    for (name, tier, lists_refuter) in profile_specs {
+        let route = RouteInput::new(&name, Door::OneWayDoor, &tier);
         plugin
-            .pass(&RouteInput::new(&name, Door::OneWayDoor, &tier))
+            .pass(&route)
             .map_err(|e| format!("profile `{name}` failed pass construction: {e}"))?;
+        // A profile with its own `refuter` subagent is valid while the key is off. A run that
+        // turns the key on reports the clash itself, so the check skips that build.
+        if !lists_refuter {
+            with_refuter.pass(&route).map_err(|e| {
+                format!(
+                    "profile `{name}` failed pass construction with `settings.refuter: true`: {e}"
+                )
+            })?;
+        }
     }
     Ok(format!(
         "bundle ok: {profile_count} profiles, {reviewer_count} reviewers, {skill_count} skills"

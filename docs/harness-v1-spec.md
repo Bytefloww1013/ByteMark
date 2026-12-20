@@ -274,15 +274,18 @@ When the bundle loads from disk, the sandbox mounts the bundle's `skills/` direc
 
 [#207](https://github.com/Bytefloww1013/ByteMark/issues/207) adds a `refuter` pass that checks the findings of every review profile. It is off by default. The operator turns it on with `settings.refuter: true`, and repo config cannot set the key (see [The keys in version 1](#the-keys-in-version-1)). It stays opt-in until replay-set numbers show that it lowers false findings and keeps recall.
 
-When the key is `true`, the `markdown` plugin adds the `refuter` subagent pass after every other pass of the review profile, `docs-refuter` included. The harness owns the prompts of the pass, so the bundled `agents/` and `skills/` files stay the same and the OpenCode engine does not change. The pass may use the tools of the review profile except `write` and `edit`, like `docs-refuter`.
+When the key is `true`, the `markdown` plugin adds the `refuter` subagent pass after every other pass of the review profile, `docs-refuter` included. The harness owns the prompts of the pass, so the bundled `agents/` and `skills/` files stay the same and the OpenCode engine does not change. The pass may use the tools of the review profile except `write` and `edit`, like `docs-refuter`. A review profile that lists its own subagent named `refuter` fails with a config error when the key is `true`, because the two passes would share one reviewer name.
 
-The pass follows the candidate-only rules in [Docs drift review](#docs-drift-review), with three differences:
+The pass follows the candidate-only rules in [Docs drift review](#docs-drift-review), with these differences:
 
 - Every finding is a candidate.
 - The kernel also sends the `severity`, `title` and `summary` of each candidate, because most findings outside the `docs` profile carry no `evidence`.
 - The kernel emits a `finding_dropped` event with `filter` set to `refuter` for each finding that the pass removes, before any `finding_produced` event. The `findings_dropped` map of `run_finished` counts them under `refuter`.
+- A result block with no `findings` key does not answer the question. The kernel keeps every candidate and adds `refuter returned no findings key` to `not_checked`. A result block with `"findings": []` refutes every candidate.
+- When the pass refutes at least one finding, the final `merge_risk` is the lower of the reviewer's value and the refuter's value. When it refutes none, `merge_risk` stays at the reviewer's value. The critical and high severity floors then set `verdict`, as for every candidate-only pass.
+- A pass that stops on a budget limit, or whose provider or model returns no valid answer, does not fail the run. A Guard that refuses a turn of the pass is a budget stop. The kernel keeps the prior review as the final review and adds `refuter did not finish` to `not_checked`. No finding is dropped and `findings_dropped` has no `refuter` entry. A filter plugin error in the pass still fails the run, and so does a failed `docs-refuter` pass.
 
-The pass runs inside the run budget. Its tokens add to the run totals that the `budget` Guard checks, and it shares the run-time deadline. Like every model pass, it has its own `settings.budget.max-turns` limit.
+The pass shares the run-time deadline. If the deadline passes during the pass, the run fails, because no `Sink` writes after the deadline. Its tokens add to the run totals that the run reports. Only a pass-level token limit, which no shipped profile sets, stops a run on tokens. Like every model pass, it has its own `settings.budget.max-turns` limit, so a run with the pass on can take up to `max-turns` more turns.
 
 ### Config schema
 

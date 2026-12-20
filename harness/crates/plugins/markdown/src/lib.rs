@@ -656,6 +656,7 @@ impl MarkdownProfile {
         let prompt = prompt::build_subagent_prompt(
             profile,
             REFUTER_REVIEWER,
+            prompt::SubagentRole::Refuter,
             door,
             &self.schema_text,
             None,
@@ -832,6 +833,12 @@ impl Profile for MarkdownProfile {
         {
             subagent_names.push(DOCS_REFUTER_REVIEWER.to_string());
         }
+        if self.refuter && subagent_names.iter().any(|name| name == REFUTER_REVIEWER) {
+            return Err(PluginError::Config(format!(
+                "profile `{}` lists subagent `{REFUTER_REVIEWER}`, which clashes with the `{REFUTER_REVIEWER}` pass that `settings.refuter` adds; rename the subagent",
+                profile.name
+            )));
+        }
         let mut subagent_passes = Vec::with_capacity(subagent_names.len());
         for sub_name in &subagent_names {
             let sub_reviewer = self.bundle.reviewers.get(sub_name).ok_or_else(|| {
@@ -866,9 +873,15 @@ impl Profile for MarkdownProfile {
             } else {
                 None
             };
+            let role = if sub_reviewer.name == DOCS_REFUTER_REVIEWER {
+                prompt::SubagentRole::DocsRefuter
+            } else {
+                prompt::SubagentRole::Other
+            };
             let sub_prompt = prompt::build_subagent_prompt(
                 profile,
                 &sub_reviewer.name,
+                role,
                 route.door,
                 &self.schema_text,
                 reference_brief.as_deref(),
@@ -2294,6 +2307,66 @@ mod tests {
             routed.prompt.contains("- Doc-drift candidates:"),
             "docs-drift prompt guidance missing:\n{}",
             routed.prompt
+        );
+    }
+
+    #[test]
+    fn bundle_subagent_named_refuter_keeps_the_generic_prompt_and_clashes_when_turned_on() {
+        let mut bundle = minimal_bundle_with_subagent();
+        {
+            let profile = bundle.profiles.get_mut("docs").unwrap();
+            profile.skills.clear();
+            profile.subagents = vec![REFUTER_REVIEWER.to_string()];
+        }
+        bundle.reviewers.insert(
+            REFUTER_REVIEWER.to_string(),
+            ReviewerSpec {
+                name: REFUTER_REVIEWER.to_string(),
+                mode: Some("subagent".to_string()),
+                description: None,
+                tool_restrictions: ToolRestrictions::default(),
+                body: "Bundle refuter instructions.".to_string(),
+                source: Source::BuiltIn,
+                sha: None,
+            },
+        );
+        let route = RouteInput::new("docs", Door::TwoWayDoor, "light");
+
+        let off = MarkdownProfile::new(bundle.clone(), MINIMAL_SCHEMA).unwrap();
+        let pass = off.pass(&route).unwrap();
+        assert_eq!(pass.subagent_passes.len(), 1);
+        let sub = &pass.subagent_passes[0];
+        assert_eq!(sub.subagent_strategy, SubagentStrategy::Replace);
+        let generic = prompt::build_subagent_prompt(
+            &bundle.profiles["docs"],
+            REFUTER_REVIEWER,
+            prompt::SubagentRole::Other,
+            Door::TwoWayDoor,
+            MINIMAL_SCHEMA,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sub.prompt, generic);
+        // The generic process text as it stood before the refuter pass existed.
+        let generic_process = "## Required process\n\
+             1. Inspect every candidate finding in the prior pass output against the real repository files using the available read-only tools. Never modify files.\n\
+             2. Refute and remove any candidate finding that is disproved by the real codebase or lacks exact file:line proof.\n\
+             3. Keep only upheld findings with exact file:line evidence, recompute Merge Risk (1-5) if findings changed, and write the final concise review.\n\n";
+        assert!(
+            sub.prompt.contains(generic_process) && !sub.prompt.contains("`line` unchanged"),
+            "a bundle subagent named `refuter` must get the generic process text:\n{}",
+            sub.prompt
+        );
+
+        let on = MarkdownProfile::new(bundle, MINIMAL_SCHEMA)
+            .unwrap()
+            .with_refuter(true);
+        let Err(PluginError::Config(message)) = on.pass(&route) else {
+            panic!("a subagent named `refuter` must clash with the refuter pass");
+        };
+        assert!(
+            message.contains("profile `docs`") && message.contains("`refuter`"),
+            "{message}"
         );
     }
 

@@ -222,7 +222,7 @@ plugins:
 
 ### Refuter pass (`settings.refuter`)
 
-The harness has an opt-in `refuter` pass that checks the findings of every review profile. After the passes of the review profile, one more model pass tries to disprove each finding against the code. The harness removes each finding that the pass does not uphold and logs each removal as a `finding_dropped` event. The pass shares the run budget of the review. It is off by default, and only the operator layer can turn it on. Repo config cannot set the key:
+The harness has an opt-in `refuter` pass that checks the findings of every review profile. After the passes of the review profile, one more model pass tries to disprove each finding against the code. The harness removes each finding that the pass does not uphold and logs each removal as a `finding_dropped` event. The pass shares the run-time deadline of the review and has its own `max-turns` limit. If it stops on a budget limit or a provider failure, the harness keeps the review and adds `refuter did not finish` to `not_checked`. It is off by default, and only the operator layer can turn it on. Repo config cannot set the key:
 
 ```yaml
 version: 1
