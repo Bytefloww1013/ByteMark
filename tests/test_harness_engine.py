@@ -723,7 +723,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
         self.assertEqual(validate_action_steps_against_review_list(self.action_doc), [])
 
         # Verify engine input default and conditional OpenCode vs harness gating.
-        self.assertEqual(self.action_doc["inputs"]["engine"]["default"], "opencode")
+        self.assertEqual(self.action_doc["inputs"]["engine"]["default"], "harness")
         steps_by_id = {s.get("id"): s for s in self.action_doc["runs"]["steps"] if s.get("id")}
         for oc_step in ("version", "cache", "install", "run"):
             self.assertIn("inputs.engine == 'opencode'", steps_by_id[oc_step]["if"])

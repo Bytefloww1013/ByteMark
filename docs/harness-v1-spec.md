@@ -407,7 +407,7 @@ The [#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomm
 - **When the binary cannot run, the job fails.** With no asset for the runner's OS and architecture, the error names the platform and points to `engine: opencode`. A SHA-256 mismatch, or a missing release or asset, fails the job with no fallback to OpenCode.
 - **Inputs for one engine.** Under `engine: harness`, each OpenCode-only input with a non-default value gets a warning in the job log and the step summary. `allow-unsandboxed-bash` is one of them. `allow-bash` applies to both engines, and so do the log inputs `upload-logs`, `log-retention-days` and `log-artifact-name`. The same rule applies in reverse to inputs that only the harness uses.
 - **Routing config.** Under `engine: harness` in `v2`, the Action's routing also reads its repo config from the base commit, so the routing and the harness read the same commit.
-- **The default flip.** The default flips to `harness` in its own major release as soon as the switch condition holds. If `v3.0.0`, the #14 flip of `repo-config-source`, has not shipped by then, the two ship together.
+- **The default flip.** The default flips to `harness` in its own major release as soon as the switch condition holds. If `v3.0.0`, the #14 flip of `repo-config-source`, has not shipped by then, the two ship together. The condition held on `harness-v0.2.2` ([the exit-test result](#the-harness-met-the-switch-condition-on-harness-v022)). [#218](https://github.com/Bytefloww1013/ByteMark/issues/218) changes the `engine` default in `action.yml` to `harness`, and the maintainer decides what else ships with it in `v3.0.0`.
 
 ### The replay-set exit test
 
@@ -448,6 +448,18 @@ A1's strict-pair recall is under 20%, so the low-baseline rule applies today, to
 | False findings over 75 runs | 4: 7 scored, minus 3 that trace to the replay setup | At most 4. 10% more than 4 is 4.4, which rounds to 4 |
 
 The replay set itself stays outside this public repo, because it names pull requests in private repos.
+
+#### The harness met the switch condition on `harness-v0.2.2`
+
+The [#70](https://github.com/Bytefloww1013/ByteMark/issues/70) rerun ran ByteMark `v2.1.4`, which pins `harness-v0.2.2`, with `engine: harness`. It used the A1 design: the same model, and the same 25 heads with 3 runs each. The judges scored the runs by the frozen A1 rules. The [#26 results comment](https://github.com/Bytefloww1013/ByteMark/issues/26#issuecomment-7884061883) of 2026-12-20 reports the result:
+
+| Measure | The harness needs | `harness-v0.2.2` result | Verdict |
+| --- | --- | --- | --- |
+| Strict-pair recall | At least 0.67 of 40 on average (1.7%) | 1.33 of 40 on average (3.3%) | Pass |
+| All-pair recall | At least 5.67 of 53 on average (10.7%) | 6.67 of 53 on average (12.6%) | Pass |
+| False findings over 75 runs | At most 4 | 0 | Pass |
+
+The result covers `harness-v0.2.2`, not later harness releases.
 
 ### Build details delegated to the review run
 

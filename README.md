@@ -152,20 +152,22 @@ Pass additional options directly under `with:` in your workflow (see [action.yml
 
 Use the `engine` input to choose which review engine runs:
 
-- `opencode` (the `v2` default): installs and runs OpenCode as before.
-- `harness` (opt-in): downloads the pinned `bytemark-review` binary named in `bytemark/harness-pin.json` from its exact `harness-vX.Y.Z` GitHub Release, verifies its SHA-256 digest before executing it, normalizes its result through the shared Merge Risk normalizer, and posts with the same review poster. The Action never builds the harness from source.
+- `harness` (default): downloads the pinned `bytemark-review` binary named in `bytemark/harness-pin.json` from its exact `harness-vX.Y.Z` GitHub Release, verifies its SHA-256 digest before executing it, normalizes its result through the shared Merge Risk normalizer, and posts with the same review poster. The Action never builds the harness from source.
+- `opencode`: installs and runs OpenCode. Before `v3.0.0`, `opencode` is the default.
+
+To keep OpenCode, set `engine: opencode`:
 
 ```yaml
 - uses: Bytefloww1013/ByteMark@v2
   with:
-    engine: harness
+    engine: opencode
 ```
 
-In `v3.0.0` the default changes to `harness`. A workflow that stays on `@v2` keeps OpenCode. To try the new default now, set `engine: harness`. To keep OpenCode after you move to `@v3`, set `engine: opencode`.
+Set `engine: opencode` if your runner is not Linux x64 or Linux arm64, because the harness fails the job on other platforms. Set it also if your workflow sets an OpenCode-only input such as `custom-prompt` or `opencode-config-file`. The harness ignores those inputs and warns about each one, as [Per-engine input warnings](#per-engine-input-warnings) describes.
 
 ### What the harness needs
 
-Check your workflow against this list before you set `engine: harness`. If your workflow does not meet one of these five needs, the job fails and posts no review:
+Check your workflow against this list before you move from `@v2`. If your workflow does not meet one of these five needs, the job fails and posts no review. Meet the need, or set `engine: opencode`:
 
 - **Runner:** Linux x64 or Linux arm64.
 - **Models:** Every model input names an `anthropic/` model, an `openai/` model, or an `opencode/` or `opencode-go/` model that the harness lists. Any other model, such as a `google/` or `openrouter/` model, fails every run, even if the run does not use that model's tier. The lists are in `harness/crates/plugins/opencode/src/lib.rs` and `harness/crates/plugins/opencode-go/src/lib.rs`, at the release tag that `bytemark/harness-pin.json` names. To use another OpenAI-compatible or Anthropic-compatible provider, set it up in an [operator config file](#operator-config-file-operator-config-file).
