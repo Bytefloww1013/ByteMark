@@ -1,0 +1,182 @@
+---
+description: ADR-0004 proposing the run-event schema that harness traces and converted OpenCode runs share, with trace levels, writer redaction and the file cap.
+---
+
+# Harness traces and converted OpenCode runs share one versioned run-event schema
+
+- Status: Proposed, 2026-12-20.
+- Decides: the event-schema ADR that the [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks for before a scorer reads the trace format, as part of [#203](https://github.com/Bytefloww1013/ByteMark/issues/203) for [#27](https://github.com/Bytefloww1013/ByteMark/issues/27).
+- Decision type: Type 1. A scorer that reads the trace makes the format a one-way door.
+- Deciders: the ByteMark maintainer; agent-drafted: yes.
+- Scope: the run events in `harness/crates/plugin-api/src/events.rs`, the `telemetry-log` observer in `harness/crates/plugins/telemetry-log/`, the `settings.telemetry-log` block of `review.yaml`, and the converter and scorer in `bytemark/run_trace.py`.
+- Supersedes: none.
+
+## Context and forces
+
+- The #21 decision fixed one versioned run-event schema for the event bus and a later trace file. It set the envelope, the events, the two levels, writer redaction, a file cap and the compatibility rule. It left the numbers to the spec and the format to this ADR.
+- The opt-in `telemetry-log` observer (#106, #134) already writes the bus events to a JSON Lines file. Before this ADR, it always subscribed at `full`, wrote each event unchanged and had no file cap.
+- #27 asks for traces that show whether a requested skill or tool ran, and that compare the harness with other review engines. The replay-set exit test (#70) needs traces to explain missed findings.
+- The trace holds untrusted text. Tool results quote repository files, and findings quote pull request text. The kernel removes only the secrets it holds.
+- OpenCode's `run --format json` writes its own event stream. The OpenCode path reads only its `step_start`, `text` and `error` events today.
+
+## Decision
+
+### Every line is one run event
+
+A trace is a JSON Lines file. Each line is one JSON object, and every object carries this envelope:
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | `1`. The rule below says when it changes. |
+| `run_id` | The run's id. A converted OpenCode run uses its `sessionID`. |
+| `seq` | The event's position in the run, from 1 with no gaps. |
+| `time` | RFC 3339 UTC with milliseconds, such as `2026-12-20T15:58:55.086Z`. |
+| `event` | The event name. |
+| `text_cut` | Present only when the text bound cut a field. It maps each cut field to the bytes cut. |
+
+The event fields follow the envelope on the same object. [Run telemetry](../run-telemetry.md) lists the fields of each event.
+
+### Two levels decide which text a trace holds
+
+At `summary`, a trace holds every event and every count, name, id and status. At `full`, it adds the free text that can quote code, pull request text or model output:
+
+| Event | Fields only at `full` |
+| --- | --- |
+| `tool_called` | `arguments` |
+| `tool_result` | `result` |
+| `finding_produced` | `summary`, `evidence` |
+| `finding_dropped` | `title` |
+| `run_finished` | `skills_applied` |
+
+This answers the #27 question of which fields belong in `summary`. The split follows what a scorer needs to count tokens, tools and findings. Every count stays at `summary`. Text that only a person reading one run needs moves to `full`. `finding_produced.title` stays at `summary`, so a scorer can match findings across runs by file, line and title.
+
+The operator picks the level with `settings.telemetry-log.level`. Unset means `full`, as before this ADR. Repo config may lower the level to `summary` and never raise it. At `summary`, `telemetry-log` subscribes at `summary`, so the kernel builds no `full` text for it.
+
+### The compatibility rule
+
+A consumer ignores event names and fields that it does not know. Adding an event or an optional field keeps `schema_version`. Renaming or removing an event or a field, or changing a field's type or meaning, bumps it. A consumer refuses a line with a `schema_version` it does not know.
+
+This ADR adds `run_finished.skills_applied` and the `trace_capped` event. Both are additions, so `schema_version` stays `1`.
+
+### The writer redacts again
+
+The kernel removes every secret value it holds before an observer sees an event. Before it writes a line, `telemetry-log` also replaces each secret in a known token shape with `[REDACTED]`:
+
+- GitHub tokens: `ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_` followed by 20 or more letters and digits, and `github_pat_`. These are the shapes that `collect-logs` matches.
+- AWS access key ids: `AKIA` or `ASIA` followed by 16 capitals or digits.
+- Google API keys: `AIza` followed by 35 letters, digits, `_` or `-`.
+- Slack tokens: `xoxa-`, `xoxb-`, `xoxo-`, `xoxp-`, `xoxr-` and `xoxs-` followed by 10 or more characters.
+- Provider API keys: `sk-` followed by 20 or more letters, digits, `_` or `-`.
+- The token after `Bearer `.
+- PEM private key blocks, from `-----BEGIN ... PRIVATE KEY-----` to the matching end line, or to the end of the text when the bound cut it.
+
+Each shape except the PEM block must start a word, so `my-sk-...` and `notghp_...` stay as they are. The converter applies the same list.
+
+This answers the #27 question of which secrets reach a trace that the kernel never held. They are keys that the reviewed repository holds, keys in pull request text, and keys that the model repeats. A tool reads the first group, and findings quote the other two. The list covers token shapes only. A password or a key with no fixed prefix still reaches a `full` trace.
+
+### `run_finished` records which loaded skills the model applied
+
+At `full`, `run_finished.skills_applied` holds one entry for each skill that a `skill_loaded` event loaded:
+
+| Field | Meaning |
+| --- | --- |
+| `skill` | The skill name, as `skill_loaded` gives it. |
+| `applied` | `true` when `evidence` is not empty. |
+| `evidence` | The `seq` of each event that names the skill, at most 8. |
+
+An event names a skill when its `tool_called.arguments`, or its `finding_produced` title, summary or evidence, holds the skill name as a whole word in any case. A letter, digit, `_` or `-` before or after the name breaks the match. So `blast-radius` is named in `skills/blast-radius/notes.md` and not in `blast-radius-2`.
+
+The writer fills the field from the events it received. The kernel never fills it, so it is absent on the bus, at `summary`, and when no skill loaded. The record shows that the model used or cited the skill. It does not show that the model followed every instruction in it, and it misses a name that the 4 KiB text bound cut.
+
+### The file cap keeps the whole trace bounded
+
+`settings.telemetry-log.max-file-bytes` caps the trace file. The default is 20 MiB, the size that `collect-logs` keeps of each log file, so a default trace uploads whole. The minimum is 64 KiB. Repo config may lower the cap and never raise it.
+
+When an event does not fit, the writer acts in this order:
+
+1. From that event on, it writes each event without its `full` text, as at `summary`.
+2. When the event does not fit even then, it drops the event.
+3. After `run_finished`, it writes one `trace_capped` line.
+
+Events other than `run_finished` stop 16 KiB before the cap. `run_finished` stops 512 bytes before it. So `run_finished` and the `trace_capped` line still fit after the trace fills. The `trace_capped` line holds:
+
+| Field | Meaning |
+| --- | --- |
+| `max_file_bytes` | The cap. |
+| `events_text_dropped` | The events written without their `full` text. |
+| `events_dropped` | The events left out. |
+
+Its `seq` follows the last written event, and its `time` repeats that event's time. A trace that the cap did not touch has no `trace_capped` line. Apart from `skills_applied` and the redaction above, it is the same file that `telemetry-log` wrote before this ADR.
+
+This answers the #27 question of which cap fits a review run. A model pass has at most 30 turns by default. A tool call at `full` adds at most about 8.5 KiB: 4 KiB of arguments, 4 KiB of result and two envelopes. So 20 MiB holds about 2,400 tool calls at the text bound, which is more than one review run makes, model moves included. This is arithmetic, not a measurement. How often the 4 KiB bound cuts useful evidence is not measured yet. `run_finished.text_fields_cut` and `text_bytes_cut` give the counts per run, and the #70 replay set is the place to sum them.
+
+### A converter maps OpenCode runs onto the schema
+
+`python3 -m bytemark.run_trace convert-opencode` reads the output of `opencode run --format json` and writes a trace. It runs outside the kernel, beside the scorer. Its mapping follows the OpenCode 2.4.5 source, the version that ByteMark pins.
+
+| OpenCode event | Run event | Mapping |
+| --- | --- | --- |
+| first event | `run_started` | `grants` is empty. |
+| `step_start` | `request_sent` | `request` and `turn` count the steps. `provider` is `opencode`. |
+| `step_finish` | `response_received` | Tokens as below. The converter copies `cost`. `duration_ms` runs from the matching `step_start`, by `messageID`. |
+| `tool_use`, completed | `tool_called`, then `tool_result` with `status: ok` | `call` is `part.id` (`callID` in OpenCode 1.x). `arguments` is `state.input` as JSON. `result` is `state.output`. `duration_ms` and `bytes` come from `state.time` and the output. |
+| `tool_use`, error | `tool_called`, then `tool_result` with `status: error` | `result` is `state.error`. |
+| `error` | `run_finished` with `status: failed` | `error` is the event's message. |
+| end of stream | `run_finished` | Token and cost totals, and the converter's text-cut totals. `status` is `ok` when no `error` event came. |
+
+OpenCode's `tokens.input` leaves out cache reads and writes, and its `tokens.output` leaves out reasoning. The run-event schema counts both inside the totals, so the converter adds them:
+
+| Run-event field | From `step_finish.tokens` |
+| --- | --- |
+| `input_tokens` | `input` + `cache.read` + `cache.write` |
+| `output_tokens` | `output` + `reasoning` |
+| `cached_input_tokens` | `cache.read` |
+| `cache_creation_input_tokens` | `cache.write` |
+| `reasoning_tokens` | `reasoning` |
+
+A field that OpenCode does not report stays absent, not zero:
+
+- `run_started`: `base_sha`, `head_sha` and `config_source`.
+- `plugin_loaded`, `skill_loaded`, `finding_produced` and `finding_dropped`: no OpenCode event carries them. OpenCode loads skills through its own `skill` tool, which the trace shows as a `tool_called` event.
+- `request_sent.model` and `response_received.model`: present only when the `--model` flag names the model. `wire_format`, `attempt` and `moved_to` stay absent.
+- `tool_result.refused_by` and `tool_result.bytes_cut`.
+- `run_finished`: `findings_kept`, `findings_dropped` and `skills_applied`.
+
+OpenCode writes 0 for a token count that the provider did not report, so a converted 0 can mean "not reported". The converter applies the writer's redaction list and the 4 KiB text bound to every text field. It keeps `arguments` and `result` only at `full`, and its default level is `summary`.
+
+`python3 -m bytemark.run_trace score` reads any trace and reports the same fields for each: `requests`, the five token counts, `cost`, `tool_calls`, `tools`, `tool_results`, `tool_result_bytes`, `status`, `trace_capped` and `truncated`. It sums tokens over the `response_received` events, so a trace that lost `run_finished` still scores.
+
+## Options considered
+
+- **A new `trace` plugin beside `telemetry-log`.** The #21 decision named the plugin `trace`. Two observers would write the same events to two files with two sets of settings. Extending `telemetry-log` keeps one opt-in path, one file name and the existing safety checks on the path. Chosen: extend `telemetry-log`.
+- **Default level `summary`.** That would be safer for a new user. It would also change what an existing operator's trace holds. #203 asks that the default trace stay unchanged. Chosen: `full` when unset.
+- **The kernel decides whether a skill was applied.** The kernel would then add policy to the bus for one observer. The writer already sees every event, so it derives the record at write time. Chosen: the writer.
+- **Drop whole events from the start of the file at the cap.** Then the file would have to be rewritten, and `run_started` would be lost. Writing forward and keeping a reserve for the end is simpler and keeps both ends. Chosen: write forward.
+- **Zero for a count OpenCode does not report.** A scorer could not tell "none" from "unknown". The #21 decision asks for absent. Chosen: absent.
+
+## Consequences
+
+- A scorer can compare a harness run with an OpenCode run on tokens and tool use without knowing which produced the trace.
+- An operator can keep a trace for every run at `summary` with little risk, and turn on `full` only for runs they need to read.
+- The trace format is now a contract. A change that renames or removes a field needs a new `schema_version`, and the scorer and converter must change with it.
+- The redaction list must stay the same in `telemetry-log` and in `bytemark/run_trace.py`. Both test suites hold the same cases.
+- `skills_applied` can say `false` for a skill the model followed without naming it. Read it as a lower bound.
+
+## Reversibility
+
+The settings keys and the two new fields are additions. Removing them later would be a schema change under the rule above, so they are hard to take back once a scorer reads them. The writer's cap and redaction are internal behavior. Their numbers can change without a schema change, as long as `trace_capped` keeps its fields.
+
+## Fitness functions
+
+- A trace at `summary` holds no tool arguments, tool results or finding text (`the_summary_level_trace_holds_no_tool_or_finding_text` in `harness/crates/bytemark-review/tests/telemetry.rs`).
+- A review gives the same findings with the trace off, at `summary` and at `full` (`findings_are_the_same_with_the_trace_off_at_summary_and_at_full`).
+- A trace never passes its cap and counts what it dropped (`the_trace_file_stays_within_its_cap_and_counts_what_it_dropped`, and `the_file_never_passes_its_cap` in the `telemetry-log` unit tests).
+- A secret that the kernel never held does not reach the trace file (`a_secret_the_kernel_never_held_is_redacted_in_the_trace_file`).
+- The scorer reports the same token and tool fields for a harness trace and a converted OpenCode run (`tests/test_run_trace.py`).
+
+## Revisit when
+
+- OpenCode changes its `run --format json` events, or ByteMark pins an OpenCode version other than 2.4.5.
+- A second engine needs a converter.
+- The #70 replay set shows that the 4 KiB bound often cuts the evidence a scorer needs.
+- ByteMark allows an observer from outside the binary, because that observer would read this schema too.
