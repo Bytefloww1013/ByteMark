@@ -57,7 +57,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
 ];
 
 /// The raw writers. The first argument of each is the path written.
-const WRITERS: [&str; 2] = ["fs::write(", "File::create("];
+const WRITERS: [&str; 3] = ["fs::write(", "File::create(", "File::create_new("];
 
 /// A raw write whose path later gets an executable mode, or a mode this scan cannot read.
 #[derive(Debug, PartialEq)]
@@ -68,42 +68,54 @@ struct Hit {
     mode_line: usize,
 }
 
-/// Every raw write in `source` whose path gets an executable mode before the next `fn`.
+/// Every raw write in `source` whose path gets an executable mode before the next `fn`. Text in
+/// comments and in string and character literals does not count.
 fn executable_writes(source: &str) -> Vec<Hit> {
+    // `code` gives the structure. Paths and modes are read from `source` at the same offsets.
+    let code = mask(source);
     let mut hits = Vec::new();
     for writer in WRITERS {
-        for (at, _) in source.match_indices(writer) {
-            if !token_starts(source, at) {
+        for (at, _) in code.match_indices(writer) {
+            if !token_starts(&code, at) {
                 continue;
             }
             let open = at + writer.len();
-            let args = call_args(source, open);
+            let args = call_args(&code, source, open);
             let Some(path) = args.first().map(|arg| normalize(arg)) else {
                 continue;
             };
-            let handle = (writer == "File::create(")
-                .then(|| bound_name(source, at))
-                .flatten();
-            let end = next_fn(source, open);
-            for (offset, _) in source[open..end].match_indices("set_permissions(") {
+            let handle = if writer == "fs::write(" {
+                None
+            } else {
+                bound_name(&code, at)
+            };
+            let function = enclosing_fn(&code, at);
+            let end = next_fn(&code, open);
+            for (offset, _) in code[open..end].match_indices("set_permissions(") {
                 let call = open + offset;
-                let args = call_args(source, call + "set_permissions(".len());
-                let mode = if source[..call].ends_with('.') {
-                    // `file.set_permissions(perms)` on the handle `File::create` returned.
-                    let receiver = trailing_ident(&source[..call - 1]);
+                if !token_starts(&code, call) {
+                    continue;
+                }
+                let args = call_args(&code, source, call + "set_permissions(".len());
+                let mode = if code[..call].ends_with('.') {
+                    // `file.set_permissions(perms)` on the handle that the writer returned.
+                    let receiver = trailing_ident(&code[..call - 1]);
                     match (&handle, args.first()) {
-                        (Some(handle), Some(mode)) if handle == receiver => mode,
+                        (Some(handle), Some(mode)) if handle == receiver => *mode,
                         _ => continue,
                     }
                 } else {
                     match args.as_slice() {
-                        [target, mode, ..] if normalize(target) == path => mode,
+                        [target, mode, ..] if normalize(target) == path => *mode,
                         _ => continue,
                     }
                 };
-                if mode_bits(mode, &source[open..call]).is_none_or(|bits| bits & 0o111 != 0) {
+                let window = &code[function.unwrap_or(0)..call];
+                if mode_bits(mode, window).is_none_or(|bits| bits & 0o111 != 0) {
                     hits.push(Hit {
-                        function: enclosing_fn(source, at),
+                        function: function
+                            .map(|start| fn_name(&code, start))
+                            .unwrap_or_default(),
                         writer: &writer[..writer.len() - 1],
                         write_line: line_of(source, at),
                         mode_line: line_of(source, call),
@@ -116,6 +128,122 @@ fn executable_writes(source: &str) -> Vec<Hit> {
     hits
 }
 
+/// A copy of `source` with the same byte offsets, in which comments and the text inside string
+/// and character literals are spaces. Line breaks stay, so line numbers do not change.
+fn mask(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let mut at = 0;
+    while at < source.len() {
+        let (open, text, close) = lexeme(source, at);
+        let rest = &source[at..];
+        code.push_str(&rest[..open]);
+        for c in rest[open..open + text].chars() {
+            if c == '\n' {
+                code.push('\n');
+            } else {
+                code.extend(std::iter::repeat_n(' ', c.len_utf8()));
+            }
+        }
+        code.push_str(&rest[open + text..open + text + close]);
+        at += open + text + close;
+    }
+    code
+}
+
+/// The lexeme at `at`, as byte counts: the delimiter that opens it, the text that `mask` blanks,
+/// and the delimiter that closes it. A comment is all text. Plain code is one character that
+/// opens nothing and holds no text.
+fn lexeme(source: &str, at: usize) -> (usize, usize, usize) {
+    let rest = &source[at..];
+    if rest.starts_with("//") {
+        return (0, rest.find('\n').unwrap_or(rest.len()), 0);
+    }
+    if rest.starts_with("/*") {
+        return (0, block_comment_len(rest), 0);
+    }
+    if let Some(hashes) = raw_string_hashes(source, at) {
+        let open = hashes + 2;
+        let close = format!("\"{}", "#".repeat(hashes));
+        return match rest[open..].find(&close) {
+            Some(text) => (open, text, close.len()),
+            None => (open, rest.len() - open, 0),
+        };
+    }
+    let c = rest.chars().next().unwrap();
+    if c == '"' {
+        let text = string_text_len(&rest[1..]);
+        return (1, text, usize::from(1 + text < rest.len()));
+    }
+    if c == '\''
+        && let Some(text) = char_text_len(&rest[1..])
+    {
+        return (1, text, 1);
+    }
+    (c.len_utf8(), 0, 0)
+}
+
+/// The length of the block comment that starts `text`, nested comments included.
+fn block_comment_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match &bytes[i..i + 2] {
+            b"/*" => {
+                depth += 1;
+                i += 2;
+            }
+            b"*/" => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    text.len()
+}
+
+/// The number of `#` in the raw string literal (`r"`, `r#"`, `br"`, `cr"`) whose `r` is at `at`.
+fn raw_string_hashes(source: &str, at: usize) -> Option<usize> {
+    let rest = source[at..].strip_prefix('r')?;
+    let prefixed = source[..at].ends_with(['b', 'c']) && token_starts(source, at - 1);
+    if !token_starts(source, at) && !prefixed {
+        return None;
+    }
+    let hashes = rest.len() - rest.trim_start_matches('#').len();
+    rest[hashes..].starts_with('"').then_some(hashes)
+}
+
+/// The length of a string literal's text, up to its closing `"`.
+fn string_text_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i,
+            _ => i += 1,
+        }
+    }
+    text.len()
+}
+
+/// The length of a character literal's text when `text` follows its opening `'`, or `None` for a
+/// lifetime or a label.
+fn char_text_len(text: &str) -> Option<usize> {
+    if let Some(escape) = text.strip_prefix('\\') {
+        // `'\n'`, `'\''`, `'\u{1F600}'`: the escaped character, then up to the closing `'`.
+        let escaped = escape.chars().next()?;
+        let close = escape[escaped.len_utf8()..].find('\'')?;
+        return (close <= 8).then_some(1 + escaped.len_utf8() + close);
+    }
+    let c = text.chars().next()?;
+    (c != '\'' && text[c.len_utf8()..].starts_with('\'')).then_some(c.len_utf8())
+}
+
 fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -125,44 +253,28 @@ fn token_starts(source: &str, at: usize) -> bool {
     !source[..at].ends_with(is_ident)
 }
 
-/// The top-level arguments of the call whose `(` ends just before `open`. Tracks brackets and
-/// plain string literals.
-fn call_args(source: &str, open: usize) -> Vec<String> {
+/// The top-level arguments of the call whose `(` ends just before `open`, as text of `source`.
+/// The brackets and commas come from `code`, so none inside a comment or literal counts.
+fn call_args<'a>(code: &str, source: &'a str, open: usize) -> Vec<&'a str> {
     let mut args = Vec::new();
-    let mut current = String::new();
+    let mut start = open;
     let mut depth = 0usize;
-    let mut chars = source[open..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                current.push(c);
-                while let Some(s) = chars.next() {
-                    current.push(s);
-                    if s == '\\' {
-                        if let Some(escaped) = chars.next() {
-                            current.push(escaped);
-                        }
-                    } else if s == '"' {
-                        break;
-                    }
-                }
-            }
-            '(' | '[' | '{' => {
-                depth += 1;
-                current.push(c);
-            }
-            ')' | ']' | '}' if depth > 0 => {
-                depth -= 1;
-                current.push(c);
-            }
-            ')' => {
-                if !current.trim().is_empty() {
-                    args.push(current);
+    for (offset, byte) in code.as_bytes()[open..].iter().enumerate() {
+        let i = open + offset;
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth > 0 => depth -= 1,
+            b')' => {
+                if !source[start..i].trim().is_empty() {
+                    args.push(&source[start..i]);
                 }
                 return args;
             }
-            ',' if depth == 0 => args.push(std::mem::take(&mut current)),
-            _ => current.push(c),
+            b',' if depth == 0 => {
+                args.push(&source[start..i]);
+                start = i + 1;
+            }
+            _ => {}
         }
     }
     args
@@ -174,9 +286,22 @@ fn normalize(arg: &str) -> String {
     compact.trim_start_matches('&').to_string()
 }
 
-/// The name in `let name =` or `let mut name =` that the expression at `at` is bound to.
-fn bound_name(source: &str, at: usize) -> Option<String> {
-    let statement = source[..at].rsplit([';', '{', '}']).next()?.trim();
+/// The name in `let name =` or `let mut name =` that the expression at `at` in `code` is bound
+/// to. Attributes such as `#[cfg(unix)]` may come before the `let`.
+fn bound_name(code: &str, at: usize) -> Option<String> {
+    let mut statement = code[..at].rsplit([';', '{', '}']).next()?.trim();
+    while let Some(attribute) = statement.strip_prefix("#[") {
+        let mut depth = 1;
+        let end = attribute.find(|c| {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        statement = attribute[end + 1..].trim_start();
+    }
     let rest = statement.strip_prefix("let ")?.trim_start();
     let rest = rest.strip_prefix("mut ").unwrap_or(rest);
     let name: String = rest.chars().take_while(|c| is_ident(*c)).collect();
@@ -193,55 +318,87 @@ fn trailing_ident(text: &str) -> &str {
     &text[start..]
 }
 
-/// The offsets of each `fn` keyword in `source`.
-fn fn_keywords(source: &str) -> impl Iterator<Item = usize> + '_ {
-    source
-        .match_indices("fn ")
+/// The offsets of each `fn` keyword in `code`.
+fn fn_keywords(code: &str) -> impl Iterator<Item = usize> + '_ {
+    code.match_indices("fn ")
         .map(|(at, _)| at)
-        .filter(|at| token_starts(source, *at))
+        .filter(|at| token_starts(code, *at))
 }
 
-/// Where the next function after `from` starts, or the end of `source`.
-fn next_fn(source: &str, from: usize) -> usize {
-    fn_keywords(source)
+/// Where the next function after `from` starts, or the end of `code`.
+fn next_fn(code: &str, from: usize) -> usize {
+    fn_keywords(code)
         .find(|at| *at >= from)
-        .unwrap_or(source.len())
+        .unwrap_or(code.len())
 }
 
-/// The name of the last function that starts before `at`.
-fn enclosing_fn(source: &str, at: usize) -> String {
-    let Some(start) = fn_keywords(source).take_while(|start| *start < at).last() else {
-        return String::new();
-    };
-    source[start + "fn ".len()..]
+/// The offset of the `fn` keyword of the last function that starts before `at`.
+fn enclosing_fn(code: &str, at: usize) -> Option<usize> {
+    fn_keywords(code).take_while(|start| *start < at).last()
+}
+
+/// The name of the function whose `fn` keyword is at `start`.
+fn fn_name(code: &str, start: usize) -> String {
+    code[start + "fn ".len()..]
         .chars()
         .take_while(|c| is_ident(*c))
         .collect()
 }
 
-/// The mode bits `expr` sets: the literal in `from_mode(..)`, or, for a `Permissions` variable,
-/// the literal in its last `.set_mode(..)` within `before`. `None` when no literal is found.
-fn mode_bits(expr: &str, before: &str) -> Option<u32> {
+/// The mode bits that `expr` sets. That is the literal in `from_mode(..)`, or, for a variable,
+/// the literal in its last `.set_mode(..)` in `window` when no `let` or `=` binds the variable
+/// again after it. `None` when no literal is found, and the caller counts that as executable.
+fn mode_bits(expr: &str, window: &str) -> Option<u32> {
     let expr = normalize(expr);
-    let literal_after = |text: &str, call: &str| -> Option<u32> {
-        let start = text.rfind(call)? + call.len();
-        let literal: String = text[start..]
-            .chars()
-            .take_while(|c| *c != ')')
-            .filter(|c| !c.is_whitespace() && *c != '_')
-            .collect();
-        match literal.strip_prefix("0o") {
-            Some(octal) => u32::from_str_radix(octal, 8).ok(),
-            None => literal.parse().ok(),
-        }
-    };
-    if expr.contains("from_mode(") {
-        literal_after(&expr, "from_mode(")
-    } else if !expr.is_empty() && expr.chars().all(is_ident) {
-        literal_after(before, &format!("{expr}.set_mode("))
-    } else {
-        None
+    if let Some(at) = expr.find("from_mode(") {
+        return mode_literal(&expr[at + "from_mode(".len()..]);
     }
+    if expr.is_empty() || !expr.chars().all(is_ident) {
+        return None;
+    }
+    let call = format!("{expr}.set_mode(");
+    let set = window
+        .rmatch_indices(&call)
+        .map(|(at, _)| at)
+        .find(|at| token_starts(window, *at))?;
+    let after = &window[set + call.len()..];
+    if binds_again(after, &expr) {
+        return None;
+    }
+    mode_literal(after)
+}
+
+/// The number written before the first `)` in `text`, in octal with `0o` or in decimal.
+fn mode_literal(text: &str) -> Option<u32> {
+    let literal: String = text
+        .chars()
+        .take_while(|c| *c != ')')
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect();
+    match literal.strip_prefix("0o") {
+        Some(octal) => u32::from_str_radix(octal, 8).ok(),
+        None => literal.parse().ok(),
+    }
+}
+
+/// True when `code` binds `name` with `let` or assigns it with `=`.
+fn binds_again(code: &str, name: &str) -> bool {
+    code.match_indices(name).any(|(at, _)| {
+        let end = at + name.len();
+        if !token_starts(code, at) || code[end..].starts_with(is_ident) {
+            return false;
+        }
+        let before = code[..at].trim_end();
+        let before = before
+            .strip_suffix("mut")
+            .filter(|rest| rest.ends_with(char::is_whitespace))
+            .map_or(before, str::trim_end);
+        let after = code[end..].trim_start();
+        let is_let = before.ends_with("let") && token_starts(before, before.len() - "let".len());
+        let assigns =
+            after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>");
+        is_let || assigns
+    })
 }
 
 fn line_of(source: &str, at: usize) -> usize {
@@ -346,80 +503,292 @@ fn a_raw_write_made_executable_is_found_at_both_lines() {
     );
 }
 
+/// Each case is (name, writer, source). The source gives the written file an executable mode on
+/// its second-to-last line.
 #[test]
 fn other_ways_to_set_an_executable_mode_are_found() {
     let cases = [
-        // A `Permissions` value changed with `set_mode`.
-        r##"fn set_mode_variable() {
+        (
+            "set_mode_variable",
+            "fs::write",
+            r##"fn set_mode_variable() {
             std::fs::write(path, "#!/bin/sh\n").unwrap();
             let mut perms = fs::metadata(path).unwrap().permissions();
             perms.set_mode(0o700);
             fs::set_permissions(path, perms).unwrap();
         }"##,
-        // The handle that `File::create` returned.
-        r##"fn file_create_handle() {
+        ),
+        (
+            "file_create_handle",
+            "File::create",
+            r##"fn file_create_handle() {
             let mut file = fs::File::create(&tool).unwrap();
             file.write_all(b"#!/bin/sh\n").unwrap();
             file.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
         }"##,
-        // `File::create` and the path.
-        r##"fn file_create_path() {
+        ),
+        (
+            "file_create_path",
+            "File::create",
+            r##"fn file_create_path() {
             File::create(&tool).unwrap().write_all(b"#!/bin/sh\n").unwrap();
             fs::set_permissions(&tool, Permissions::from_mode(0o750)).unwrap();
         }"##,
-        // A mode this scan cannot read counts as executable.
-        r##"fn mode_from_a_variable(mode: u32) {
+        ),
+        (
+            "mode_from_a_variable",
+            "fs::write",
+            r##"fn mode_from_a_variable(mode: u32) {
             fs::write(&git, "#!/bin/sh\n").unwrap();
             fs::set_permissions(&git, fs::Permissions::from_mode(mode)).unwrap();
         }"##,
+        ),
+        // Probe `file_create_new` in review r1.
+        (
+            "file_create_new",
+            "File::create_new",
+            r##"fn uses_create_new() {
+            let mut file = File::create_new(&tool).unwrap();
+            file.write_all(b"#!/bin/sh\n").unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+        // Probe `shadowed_perms` in review r1: a later `let` replaces the variable `set_mode` set.
+        (
+            "shadowed_perms",
+            "fs::write",
+            r##"fn reused_perms_name() {
+            let script = dir.join("run.sh");
+            fs::write(&script, "#!/bin/sh\n").unwrap();
+            let mut perms = fs::metadata(&data).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&data, perms).unwrap();
+            let perms = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }"##,
+        ),
+        // A later `=` replaces the variable `set_mode` set.
+        (
+            "reassigned_perms",
+            "fs::write",
+            r##"fn reassigned_perms() {
+            fs::write(&script, "#!/bin/sh\n").unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o644);
+            perms = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }"##,
+        ),
     ];
-    for case in cases {
+    for (name, writer, case) in cases {
         let hits = executable_writes(case);
-        assert_eq!(hits.len(), 1, "{case}");
-        assert_eq!(hits[0].mode_line, case.lines().count() - 1, "{case}");
+        assert_eq!(hits.len(), 1, "{name}: {hits:?}");
+        assert_eq!(hits[0].writer, writer, "{name}");
+        assert_eq!(hits[0].mode_line, case.lines().count() - 1, "{name}");
+    }
+}
+
+/// Each case is (name, function, source). A comment, a literal or an attribute sits where it
+/// once ended the search or hid the handle. The source gives the written file an executable mode
+/// on its second-to-last line.
+#[test]
+fn comments_literals_and_attributes_do_not_hide_an_executable_write() {
+    let cases = [
+        // Probe `fn_in_string` in review r1.
+        (
+            "fn_in_string",
+            "runs_script_with_fn_in_body",
+            r##"fn runs_script_with_fn_in_body() {
+            let script = dir.join("run.sh");
+            fs::write(&script, "#!/bin/sh\necho 'fn main() {}'\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+        // Probe `fn_in_comment` in review r1.
+        (
+            "fn_in_comment",
+            "runs_script_with_fn_in_comment",
+            r##"fn runs_script_with_fn_in_comment() {
+            let script = dir.join("run.sh");
+            fs::write(&script, "#!/bin/sh\necho ran\n").unwrap();
+            // Like fn write_executable does
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+        // Probe `corrupt_enclosing_fn` in review r1.
+        (
+            "corrupt_enclosing_fn",
+            "real_test",
+            r##"fn real_test() {
+            // see fn fake_name for context
+            let script = dir.join("run.sh");
+            fs::write(&script, "#!/bin/sh\necho ran\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+        // Probe `comment_above_file_create` in review r1.
+        (
+            "comment_above_file_create",
+            "file_create_comment_above",
+            r##"fn file_create_comment_above() {
+            let tool = dir.join("run.sh");
+            // Create the script file.
+            let mut file = File::create(&tool).unwrap();
+            file.write_all(b"#!/bin/sh\n").unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+        // Probe `inline_comment_prev_file_create` in review r1.
+        (
+            "inline_comment_prev_file_create",
+            "file_create_inline_comment",
+            r##"fn file_create_inline_comment() {
+            let tool = dir.join("run.sh"); // fixture script
+            let mut file = File::create(&tool).unwrap();
+            file.write_all(b"#!/bin/sh\n").unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+        (
+            "attribute_above_file_create",
+            "file_create_attribute",
+            r##"fn file_create_attribute() {
+            #[allow(unused_mut)]
+            let mut file = File::create(&tool).unwrap();
+            file.write_all(b"#!/bin/sh\n").unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+        // A raw string with quotes, brackets, commas and comment markers in the script.
+        (
+            "raw_string_script",
+            "writes_with_raw_string",
+            r##"fn writes_with_raw_string() {
+            fs::write(&script, r#"#!/bin/sh
+echo "a, (b" '{c' /* fn d
+"#).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+        // A `"` character literal and lifetimes.
+        (
+            "char_literal_quote",
+            "writes_after_char_quote",
+            r##"fn writes_after_char_quote<'a>(dir: &'a Path) {
+            let quote = '"';
+            fs::write(&script, format!("#!/bin/sh\necho {quote}\n")).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }"##,
+        ),
+    ];
+    for (name, function, case) in cases {
+        let hits = executable_writes(case);
+        assert_eq!(hits.len(), 1, "{name}: {hits:?}");
+        assert_eq!(hits[0].function, function, "{name}");
+        assert_eq!(hits[0].mode_line, case.lines().count() - 1, "{name}");
     }
 }
 
 #[test]
 fn data_writes_directory_modes_and_write_executable_pass() {
     let cases = [
-        // A data file with no mode change.
-        r#"fn data_file() {
+        (
+            "data_file",
+            r#"fn data_file() {
             fs::write(&answer, GOOD_ANSWER).unwrap();
         }"#,
-        // A data file made unreadable and then restored.
-        r#"fn data_file_modes() {
+        ),
+        (
+            "data_file_modes",
+            r#"fn data_file_modes() {
             fs::write(&reviewer, "---\napi: 1\n---\nBody.\n").unwrap();
             fs::set_permissions(&reviewer, fs::Permissions::from_mode(0o000)).unwrap();
             let _ = fs::set_permissions(&reviewer, fs::Permissions::from_mode(0o644));
         }"#,
-        // A non-executable mode through `set_mode`.
-        r#"fn data_file_set_mode() {
+        ),
+        (
+            "data_file_set_mode",
+            r#"fn data_file_set_mode() {
             fs::write(&secret, "token").unwrap();
             let mut perms = fs::metadata(&secret).unwrap().permissions();
             perms.set_mode(0o600);
             fs::set_permissions(&secret, perms).unwrap();
         }"#,
-        // A directory mode next to an unrelated data write.
-        r#"fn directory_mode() {
+        ),
+        (
+            "directory_mode",
+            r#"fn directory_mode() {
             fs::create_dir_all(&scan_dir).unwrap();
             fs::write(&scan_file, "{}\n").unwrap();
             fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o311)).unwrap();
         }"#,
-        // The helper this guard asks for.
-        r##"fn helper() {
+        ),
+        (
+            "write_executable",
+            r##"fn helper() {
             write_executable(&script, "#!/bin/sh\necho ran\n");
         }"##,
-        // The same name made executable in a later function.
-        r##"fn writes_data() {
+        ),
+        (
+            "same_name_in_a_later_fn",
+            r##"fn writes_data() {
             fs::write(&path, "data").unwrap();
         }
         fn other_test() {
             fs::create_dir_all(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }"##,
+        ),
+        // Probe `my_set_permissions` in review r1.
+        (
+            "my_set_permissions",
+            r#"fn calls_helper_named_set_permissions() {
+            fs::write(&data, "hello").unwrap();
+            my_set_permissions(&data, fs::Permissions::from_mode(0o755));
+        }"#,
+        ),
+        (
+            "pattern_in_a_comment",
+            r##"fn documents_the_race() {
+            // fs::write(&script, "#!/bin/sh\n") and then
+            // fs::set_permissions(&script, fs::Permissions::from_mode(0o755)) would race.
+            write_executable(&script, "#!/bin/sh\n");
+        }"##,
+        ),
+        (
+            "pattern_in_a_string",
+            r##"fn reviews_rust_code() {
+            let diff = "fs::write(&s, b)?;\nfs::set_permissions(&s, Permissions::from_mode(0o755))?;\n";
+            fs::write(&patch, diff).unwrap();
+        }"##,
+        ),
     ];
-    for case in cases {
-        assert_eq!(executable_writes(case), [], "{case}");
+    for (name, case) in cases {
+        assert_eq!(executable_writes(case), [], "{name}");
     }
+}
+
+#[test]
+fn mask_keeps_every_offset_and_line_break() {
+    let source = r##"fn a<'a>(x: &'a str) -> char {
+    // é fn b() {
+    /* outer /* inner */ fn c() */
+    let s = "fn d() \" é";
+    let r = r#"fn e() "quoted""#;
+    let q = '"';
+    '\''
+}
+"##;
+    let code = mask(source);
+    assert_eq!(code.len(), source.len());
+    let breaks =
+        |text: &str| -> Vec<usize> { text.match_indices('\n').map(|(at, _)| at).collect() };
+    assert_eq!(breaks(&code), breaks(source));
+    assert_eq!(fn_keywords(&code).collect::<Vec<_>>(), [0]);
+    assert!(
+        code.starts_with("fn a<'a>(x: &'a str) -> char {\n"),
+        "{code}"
+    );
+    assert!(code.contains("let q = ' ';"), "{code}");
+    assert!(code.contains("\n    '  '\n"), "{code}");
 }
