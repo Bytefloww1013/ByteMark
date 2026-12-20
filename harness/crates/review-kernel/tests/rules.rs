@@ -509,16 +509,24 @@ fn repo_paths_outside_repo_and_oversized_and_bounds_caps_are_enforced() {
 #[test]
 fn structural_block_exact_8kib_fit_passes_and_8193_bytes_fails_without_truncation() {
     let tmp = tempfile::tempdir().unwrap();
-    let op_dir = tmp.path();
+    // The rendered block repeats the absolute path of the rules file once per rule, so its size
+    // depends on the temporary root. Check the boundary from the root and from a subdirectory with
+    // a 64-byte name, so that a long `TMPDIR` cannot break the sizing below (issue #193).
+    let long_dir = tmp.path().join("d".repeat(64));
+    fs::create_dir(&long_dir).unwrap();
+    for op_dir in [tmp.path(), long_dir.as_path()] {
+        assert_exact_8kib_fit_passes_and_8193_bytes_fail(op_dir);
+    }
+}
 
-    // Build 10 checks with 700-byte bodies so we can dial the exact rendered byte count to 8192
-    // and 8193 bytes!
-    let make_rules_yaml = |last_len: usize| {
+fn assert_exact_8kib_fit_passes_and_8193_bytes_fail(op_dir: &Path) {
+    // Build 10 checks: nine bodies of `fixed_len` bytes and a last body of `last_len` bytes.
+    let make_rules_yaml = |fixed_len: usize, last_len: usize| {
         let mut s = String::from("api: 1\nchecks:\n");
         for i in 0..9 {
             s.push_str(&format!(
                 "  - id: r{i}\n    paths: [\"src/mod{i}/**\"]\n    check: \"{}\"\n",
-                "a".repeat(700)
+                "a".repeat(fixed_len)
             ));
         }
         s.push_str(&format!(
@@ -536,8 +544,8 @@ fn structural_block_exact_8kib_fit_passes_and_8193_bytes_fails_without_truncatio
     )
     .unwrap();
 
-    // Measure baseline rendered length with last_len = 1.
-    fs::write(&rules_path, make_rules_yaml(1)).unwrap();
+    // Measure the rendered length with 1-byte bodies. It includes the path of `fit.yaml` ten times.
+    fs::write(&rules_path, make_rules_yaml(1, 1)).unwrap();
     let cfg = config::read_operator(&Sources {
         operator_file: Some(op_path.clone()),
         ..Sources::default()
@@ -546,20 +554,28 @@ fn structural_block_exact_8kib_fit_passes_and_8193_bytes_fails_without_truncatio
     .operator
     .merge(&default_ids(), &ModelCatalog::empty(), None)
     .unwrap();
-    let base_loaded = cfg.read_rules_entries(None, None).unwrap();
+    // The loader enforces the cap, so this load fails only when ten rules with 1-byte checks
+    // already exceed it.
+    let base_loaded = cfg.read_rules_entries(None, None).unwrap_or_else(|e| {
+        panic!(
+            "ten 1-byte checks under {} exceed the cap: {e}",
+            op_dir.display()
+        )
+    });
     let base_len = render_structural_rules_block(&base_loaded.rules.structural)
         .unwrap()
         .unwrap()
         .len();
-    assert!(
-        base_len < MAX_STRUCTURAL_RULES_BLOCK_BYTES,
-        "base_len={base_len}"
-    );
-    let needed = MAX_STRUCTURAL_RULES_BLOCK_BYTES - base_len + 1;
-    assert!(needed <= MAX_CHECK_BYTES, "needed={needed}");
+
+    // Give the bodies the 10 bytes they hold now plus every byte left under the cap. The last body
+    // takes the remainder and must still have room for the 1-byte overflow below.
+    let body_bytes = MAX_STRUCTURAL_RULES_BLOCK_BYTES - base_len + 10;
+    let fixed_len = body_bytes / 10;
+    let last_len = body_bytes - 9 * fixed_len;
+    assert!(last_len < MAX_CHECK_BYTES, "last_len={last_len}");
 
     // Exact fit: 8192 bytes passes!
-    fs::write(&rules_path, make_rules_yaml(needed)).unwrap();
+    fs::write(&rules_path, make_rules_yaml(fixed_len, last_len)).unwrap();
     let exact_loaded = cfg.read_rules_entries(None, None).unwrap();
     let exact_block = render_structural_rules_block(&exact_loaded.rules.structural)
         .unwrap()
@@ -568,7 +584,7 @@ fn structural_block_exact_8kib_fit_passes_and_8193_bytes_fails_without_truncatio
     assert_eq!(exact_loaded.rules.structural.len(), 10);
 
     // Overflow by 1 byte (8193 bytes): fails at load with a named error, never truncates!
-    fs::write(&rules_path, make_rules_yaml(needed + 1)).unwrap();
+    fs::write(&rules_path, make_rules_yaml(fixed_len, last_len + 1)).unwrap();
     let err = cfg.read_rules_entries(None, None).unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("8193"), "{msg}");
