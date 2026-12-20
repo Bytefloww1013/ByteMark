@@ -509,57 +509,94 @@ fn repo_paths_outside_repo_and_oversized_and_bounds_caps_are_enforced() {
 #[test]
 fn structural_block_exact_8kib_fit_passes_and_8193_bytes_fails_without_truncation() {
     let tmp = tempfile::tempdir().unwrap();
-    // The rendered block repeats the absolute path of the rules file once per rule, so its size
-    // depends on the temporary root. Check the boundary from the root and from a subdirectory with
-    // a 64-byte name, so that a long `TMPDIR` cannot break the sizing below (issue #193).
+
+    // Repository layer: each rule renders the repo-relative path `fit.yaml`, so the block size does
+    // not depend on `TMPDIR`. This case checks the exact boundary at any `TMPDIR` length.
+    let repo_dir = tmp.path().join("repo");
+    git_fixture::init(&repo_dir);
+    git_fixture::commit(
+        &repo_dir,
+        &[(
+            "review.yaml",
+            Some("version: 1\nplugins:\n  load:\n    - rules: fit.yaml\n"),
+        )],
+        "load fit.yaml",
+    );
+    assert_exact_8kib_boundary(&repo_dir, |fixed_len, last_len| {
+        let yaml = ten_checks_yaml(fixed_len, last_len);
+        let sha = git_fixture::commit(&repo_dir, &[("fit.yaml", Some(&yaml))], "resize checks");
+        load_repo_rules(&repo_dir, &sha, &sha, None, PullRequest::default()).map(|(_, r)| r)
+    });
+
+    // Operator layer: each rule renders the absolute path of the rules file, so the block grows by
+    // ten bytes for each byte of that path. Run this case from the temporary root and from a
+    // subdirectory with a 64-byte name. Where ten 1-byte checks fit under the cap, check the exact
+    // boundary. The subdirectory makes that check fail under a short `TMPDIR` if the sizing assumes
+    // a short path (issue #193). Where ten 1-byte checks do not fit, the loader must refuse them
+    // with the cap error.
     let long_dir = tmp.path().join("d".repeat(64));
     fs::create_dir(&long_dir).unwrap();
     for op_dir in [tmp.path(), long_dir.as_path()] {
-        assert_exact_8kib_fit_passes_and_8193_bytes_fail(op_dir);
+        let rules_path = op_dir.join("fit.yaml");
+        let op_path = op_dir.join("operator.yaml");
+        fs::write(
+            &op_path,
+            "version: 1\nplugins:\n  load:\n    - rules: fit.yaml\n",
+        )
+        .unwrap();
+        let cfg = config::read_operator(&Sources {
+            operator_file: Some(op_path),
+            ..Sources::default()
+        })
+        .load_catalogs()
+        .operator
+        .merge(&default_ids(), &ModelCatalog::empty(), None)
+        .unwrap();
+        let load = |fixed_len: usize, last_len: usize| {
+            fs::write(&rules_path, ten_checks_yaml(fixed_len, last_len)).unwrap();
+            cfg.read_rules_entries(None, None)
+        };
+        match load(1, 1) {
+            Ok(_) => assert_exact_8kib_boundary(op_dir, load),
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(&format!("{MAX_STRUCTURAL_RULES_BLOCK_BYTES}-byte cap")),
+                    "{msg}"
+                );
+            }
+        }
     }
 }
 
-fn assert_exact_8kib_fit_passes_and_8193_bytes_fail(op_dir: &Path) {
-    // Build 10 checks: nine bodies of `fixed_len` bytes and a last body of `last_len` bytes.
-    let make_rules_yaml = |fixed_len: usize, last_len: usize| {
-        let mut s = String::from("api: 1\nchecks:\n");
-        for i in 0..9 {
-            s.push_str(&format!(
-                "  - id: r{i}\n    paths: [\"src/mod{i}/**\"]\n    check: \"{}\"\n",
-                "a".repeat(fixed_len)
-            ));
-        }
+/// Ten structural checks: nine bodies of `fixed_len` bytes and a last body of `last_len` bytes.
+fn ten_checks_yaml(fixed_len: usize, last_len: usize) -> String {
+    let mut s = String::from("api: 1\nchecks:\n");
+    for i in 0..9 {
         s.push_str(&format!(
-            "  - id: r9\n    paths: [\"src/mod9/**\"]\n    check: \"{}\"\n",
-            "b".repeat(last_len)
+            "  - id: r{i}\n    paths: [\"src/mod{i}/**\"]\n    check: \"{}\"\n",
+            "a".repeat(fixed_len)
         ));
-        s
-    };
+    }
+    s.push_str(&format!(
+        "  - id: r9\n    paths: [\"src/mod9/**\"]\n    check: \"{}\"\n",
+        "b".repeat(last_len)
+    ));
+    s
+}
 
-    let rules_path = op_dir.join("fit.yaml");
-    let op_path = op_dir.join("operator.yaml");
-    fs::write(
-        &op_path,
-        "version: 1\nplugins:\n  load:\n    - rules: fit.yaml\n",
-    )
-    .unwrap();
-
-    // Measure the rendered length with 1-byte bodies. It includes the path of `fit.yaml` ten times.
-    fs::write(&rules_path, make_rules_yaml(1, 1)).unwrap();
-    let cfg = config::read_operator(&Sources {
-        operator_file: Some(op_path.clone()),
-        ..Sources::default()
-    })
-    .load_catalogs()
-    .operator
-    .merge(&default_ids(), &ModelCatalog::empty(), None)
-    .unwrap();
-    // The loader enforces the cap, so this load fails only when ten rules with 1-byte checks
-    // already exceed it.
-    let base_loaded = cfg.read_rules_entries(None, None).unwrap_or_else(|e| {
+/// Checks that ten checks rendering exactly 8192 bytes load whole, and that one more byte fails
+/// with the cap error. `load(fixed_len, last_len)` loads `ten_checks_yaml(fixed_len, last_len)`
+/// from a rules file under `dir`.
+fn assert_exact_8kib_boundary(
+    dir: &Path,
+    load: impl Fn(usize, usize) -> Result<config::LoadedRulesResult, config::ConfigError>,
+) {
+    // Measure the rendered length with 1-byte bodies.
+    let base_loaded = load(1, 1).unwrap_or_else(|e| {
         panic!(
-            "ten 1-byte checks under {} exceed the cap: {e}",
-            op_dir.display()
+            "failed to load ten 1-byte checks under {}: {e}",
+            dir.display()
         )
     });
     let base_len = render_structural_rules_block(&base_loaded.rules.structural)
@@ -575,8 +612,7 @@ fn assert_exact_8kib_fit_passes_and_8193_bytes_fail(op_dir: &Path) {
     assert!(last_len < MAX_CHECK_BYTES, "last_len={last_len}");
 
     // Exact fit: 8192 bytes passes!
-    fs::write(&rules_path, make_rules_yaml(fixed_len, last_len)).unwrap();
-    let exact_loaded = cfg.read_rules_entries(None, None).unwrap();
+    let exact_loaded = load(fixed_len, last_len).unwrap();
     let exact_block = render_structural_rules_block(&exact_loaded.rules.structural)
         .unwrap()
         .unwrap();
@@ -584,8 +620,7 @@ fn assert_exact_8kib_fit_passes_and_8193_bytes_fail(op_dir: &Path) {
     assert_eq!(exact_loaded.rules.structural.len(), 10);
 
     // Overflow by 1 byte (8193 bytes): fails at load with a named error, never truncates!
-    fs::write(&rules_path, make_rules_yaml(fixed_len, last_len + 1)).unwrap();
-    let err = cfg.read_rules_entries(None, None).unwrap_err();
+    let err = load(fixed_len, last_len + 1).unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("8193"), "{msg}");
     assert!(
