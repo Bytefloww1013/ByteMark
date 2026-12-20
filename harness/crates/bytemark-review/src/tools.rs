@@ -32,6 +32,7 @@ pub struct BuiltInTool {
     feature = "git-blame",
     feature = "github-pr",
     feature = "shell",
+    feature = "outline",
 ))]
 const fn entry(
     id: &'static str,
@@ -82,6 +83,11 @@ pub const BUILT_IN_TOOLS: &[BuiltInTool] = &[
     #[cfg(feature = "shell")]
     entry(plugin_shell::ID, plugin_shell::EFFECTS, || {
         Box::new(plugin_shell::ShellTool::new())
+    }),
+    // Registered here, but off until the operator layer enables it (`OPT_IN_PLUGINS` in main.rs).
+    #[cfg(feature = "outline")]
+    entry(plugin_outline::ID, plugin_outline::EFFECTS, || {
+        Box::new(plugin_outline::OutlineTool::new())
     }),
 ];
 

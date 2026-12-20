@@ -245,6 +245,7 @@ This list holds every plugin that v1 builds. Each is built in. The `markdown` Pr
 | `Tool` | `github-pr` | Reads the PR summary/body, issue comments, review comments and check runs through the origin-bound GET-only `GitHubPrReader` handle | v1 scope |
 | `Tool` | `jq` | Queries JSON with `jaq`, with limits | v1 scope |
 | `Tool` | `shell` | Runs one command in the kernel's bwrap sandbox | [ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#amendment-2026-12-12-a-sandboxed-shell-tool) (added) |
+| `Tool` | `outline` | Opt-in. Lists the symbols of one head-tree file with kind, name and line range, parsed with tree-sitter for Go, JavaScript, Python, Rust, TypeScript and TSX (off by default) | [#204](https://github.com/Bytefloww1013/ByteMark/issues/204) |
 | `ContextPack` | `pr-context` | Adds diff stats, the merge base, PR labels and bounded PR body text (framed as untrusted data) within the 50 KiB default ContextPack output bound | v1 scope |
 | `Profile` | `markdown` | Reads the review profiles in `workflows/*.json`, the reviewers in `agents/*.md` and the skills in `skills/` | v1 scope and [ADR-0002 invariant 6](adr/0002-harness-repo-layout.md#decision) |
 | `Profile` | subagent runner | Runs a subagent reviewer such as `docs-refuter` | [#19](https://github.com/Bytefloww1013/ByteMark/issues/19#issuecomment-7608849831) made it Must, because the replay set holds the docs workflow (changed) |

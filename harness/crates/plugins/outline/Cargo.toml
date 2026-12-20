@@ -1,0 +1,31 @@
+[package]
+name = "plugin-outline"
+description = "The outline Tool: lists the symbols of one head-tree file, parsed with tree-sitter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# One feature per grammar, so a build can leave a grammar out. Keep `default` on one line: the
+# binary-size probe for #204 rewrites it to measure each grammar.
+default = ["go", "javascript", "python", "rust", "typescript"]
+go = ["dep:tree-sitter-go"]
+javascript = ["dep:tree-sitter-javascript"]
+python = ["dep:tree-sitter-python"]
+rust = ["dep:tree-sitter-rust"]
+# Also adds the TSX grammar.
+typescript = ["dep:tree-sitter-typescript"]
+
+[dependencies]
+plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+streaming-iterator.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }

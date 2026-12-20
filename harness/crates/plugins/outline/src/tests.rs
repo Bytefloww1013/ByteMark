@@ -1,0 +1,498 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use plugin_api::{RepoFiles, RepoListing, ToolStatus};
+
+use super::*;
+use crate::syntax::SymbolKind;
+
+struct MockRepo {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl RepoFiles for MockRepo {
+    fn base_sha(&self) -> &str {
+        "0000000000000000000000000000000000000001"
+    }
+
+    fn head_sha(&self) -> &str {
+        "0000000000000000000000000000000000000002"
+    }
+
+    fn list_tree(&self, _prefix: Option<&RepoPath>) -> Result<RepoListing, RepoReadError> {
+        Ok(RepoListing::new(Vec::new(), false))
+    }
+
+    fn read_file(&self, path: &RepoPath, cap: u64) -> Result<Option<Vec<u8>>, RepoReadError> {
+        if path.as_str() == "src/link.rs" {
+            return Err(RepoReadError::NotAFile("a symbolic link".into()));
+        }
+        match self.files.get(path.as_str()) {
+            Some(bytes) if bytes.len() as u64 > cap => Err(RepoReadError::TooLarge { cap }),
+            Some(bytes) => Ok(Some(bytes.clone())),
+            None => Ok(None),
+        }
+    }
+}
+
+fn ctx_with(bound: u64, files: &[(&str, &[u8])]) -> ToolCtx {
+    let files = files
+        .iter()
+        .map(|(path, bytes)| (path.to_string(), bytes.to_vec()))
+        .collect();
+    ToolCtx::new(bound).with_repo(Arc::new(MockRepo { files }))
+}
+
+fn args(path: &str) -> String {
+    serde_json::json!({ "path": path }).to_string()
+}
+
+/// (kind, name, start line, end line, depth) for each symbol.
+fn summary(language: &str, source: &str) -> Vec<(SymbolKind, String, usize, usize, usize)> {
+    let language = Language::all()
+        .find(|l| l.name() == language)
+        .expect("language compiled in");
+    let outline = syntax::outline(language, source.as_bytes()).unwrap();
+    assert!(
+        !outline.has_syntax_errors,
+        "{language:?} fixture has errors"
+    );
+    outline
+        .symbols
+        .into_iter()
+        .map(|s| (s.kind, s.name, s.start_line, s.end_line, s.depth))
+        .collect()
+}
+
+#[cfg(feature = "rust")]
+const RUST_FILE: &str = r#"pub const LIMIT: u32 = 3;
+
+pub struct Counter {
+    count: u32,
+}
+
+impl Counter {
+    pub fn new() -> Self {
+        Counter { count: 0 }
+    }
+}
+
+impl std::fmt::Display for Counter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.count)
+    }
+}
+
+pub trait Tick {
+    fn tick(&mut self);
+}
+
+mod inner {
+    pub fn helper() {}
+}
+"#;
+
+#[cfg(feature = "rust")]
+#[test]
+fn outlines_a_supported_file_with_kinds_names_and_line_ranges() {
+    let ctx = ctx_with(16_384, &[("src/lib.rs", RUST_FILE.as_bytes())]);
+    let output = run(&ctx, &args("src/lib.rs"));
+    assert_eq!(output.status, ToolStatus::Ok, "{}", output.text);
+    assert_eq!(
+        output.text,
+        "src/lib.rs (Rust): 10 symbols\n\
+         1-1 const LIMIT\n\
+         3-5 struct Counter\n\
+         7-11 impl Counter\n\
+         \x20 8-10 method new\n\
+         13-17 impl std::fmt::Display for Counter\n\
+         \x20 14-16 method fmt\n\
+         19-21 trait Tick\n\
+         \x20 20-20 method tick\n\
+         23-25 module inner\n\
+         \x20 24-24 function helper"
+    );
+
+    // The line numbers are the ones `read` shows: each start line holds the symbol's name.
+    let lines: Vec<&str> = RUST_FILE.lines().collect();
+    for (start, name) in [
+        (8, "fn new"),
+        (14, "fn fmt"),
+        (20, "fn tick"),
+        (24, "fn helper"),
+    ] {
+        assert!(
+            lines[start - 1].contains(name),
+            "line {start}: {}",
+            lines[start - 1]
+        );
+    }
+    assert_eq!(lines[10], "}", "impl Counter ends on line 11");
+}
+
+#[test]
+fn every_compiled_language_loads_its_grammar_and_query() {
+    let names: Vec<&str> = Language::all().map(Language::name).collect();
+    assert_eq!(
+        names,
+        [
+            #[cfg(feature = "go")]
+            "Go",
+            #[cfg(feature = "javascript")]
+            "JavaScript",
+            #[cfg(feature = "python")]
+            "Python",
+            #[cfg(feature = "rust")]
+            "Rust",
+            #[cfg(feature = "typescript")]
+            "TypeScript",
+            #[cfg(feature = "typescript")]
+            "TSX",
+        ]
+    );
+    for language in Language::all() {
+        let tree = syntax::parse(language, b"").unwrap();
+        let symbols = syntax::symbols(language, &tree, b"")
+            .unwrap_or_else(|err| panic!("{language:?}: {err}"));
+        assert!(symbols.is_empty(), "{language:?}");
+    }
+}
+
+#[cfg(feature = "python")]
+#[test]
+fn outlines_python_classes_methods_and_functions() {
+    let source = "\
+import os
+
+class Store:
+    def __init__(self):
+        self.items = []
+
+    @property
+    def size(self):
+        return len(self.items)
+
+def main():
+    def inner():
+        pass
+    return Store()
+";
+    use SymbolKind::*;
+    assert_eq!(
+        summary("Python", source),
+        [
+            (Class, "Store".into(), 3, 9, 0),
+            (Method, "__init__".into(), 4, 5, 1),
+            (Method, "size".into(), 8, 9, 1),
+            (Function, "main".into(), 11, 14, 0),
+            (Function, "inner".into(), 12, 13, 1),
+        ]
+    );
+}
+
+#[cfg(feature = "go")]
+#[test]
+fn outlines_go_types_methods_and_functions() {
+    let source = "\
+package server
+
+const Port = 8080
+
+type Server struct {
+\taddr string
+}
+
+type Handler interface {
+\tServe() error
+}
+
+type ID int
+
+func (s *Server) Start() error {
+\treturn nil
+}
+
+func New() *Server {
+\treturn &Server{}
+}
+";
+    use SymbolKind::*;
+    assert_eq!(
+        summary("Go", source),
+        [
+            (Const, "Port".into(), 3, 3, 0),
+            (Struct, "Server".into(), 5, 7, 0),
+            (Interface, "Handler".into(), 9, 11, 0),
+            (Type, "ID".into(), 13, 13, 0),
+            (Method, "(s *Server) Start".into(), 15, 17, 0),
+            (Function, "New".into(), 19, 21, 0),
+        ]
+    );
+}
+
+#[cfg(feature = "javascript")]
+#[test]
+fn outlines_javascript_classes_and_functions() {
+    let source = "\
+export class Cart {
+  add(item) {
+    this.items.push(item);
+  }
+  total = () => 0;
+}
+
+function checkout(cart) {
+  return cart.total();
+}
+
+const pay = async (amount) => {
+  return amount;
+};
+";
+    use SymbolKind::*;
+    assert_eq!(
+        summary("JavaScript", source),
+        [
+            (Class, "Cart".into(), 1, 6, 0),
+            (Method, "add".into(), 2, 4, 1),
+            (Method, "total".into(), 5, 5, 1),
+            (Function, "checkout".into(), 8, 10, 0),
+            (Function, "pay".into(), 12, 14, 0),
+        ]
+    );
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn outlines_typescript_and_tsx() {
+    let source = "\
+export interface Shape {
+  area(): number;
+}
+
+type Point = { x: number; y: number };
+
+enum Color {
+  Red,
+}
+
+namespace Geometry {
+  export class Circle implements Shape {
+    area(): number {
+      return 3;
+    }
+  }
+}
+
+export const render = (shape: Shape): string => `${shape.area()}`;
+";
+    use SymbolKind::*;
+    let expected = [
+        (Interface, "Shape".to_string(), 1, 3, 0),
+        (Method, "area".into(), 2, 2, 1),
+        (Type, "Point".into(), 5, 5, 0),
+        (Enum, "Color".into(), 7, 9, 0),
+        (Module, "Geometry".into(), 11, 17, 0),
+        (Class, "Circle".into(), 12, 16, 1),
+        (Method, "area".into(), 13, 15, 2),
+        (Function, "render".into(), 19, 19, 0),
+    ];
+    assert_eq!(summary("TypeScript", source), expected);
+
+    let tsx = "\
+export function App() {
+  return <div>hello</div>;
+}
+";
+    assert_eq!(summary("TSX", tsx), [(Function, "App".into(), 1, 3, 0)]);
+}
+
+#[test]
+fn picks_the_language_from_the_file_extension() {
+    let name = |path: &str| Language::for_path(path).map(Language::name);
+    #[cfg(feature = "rust")]
+    assert_eq!(name("src/main.rs"), Some("Rust"));
+    #[cfg(feature = "typescript")]
+    {
+        assert_eq!(name("web/App.TSX"), Some("TSX"));
+        assert_eq!(name("types/index.d.ts"), Some("TypeScript"));
+    }
+    #[cfg(feature = "python")]
+    assert_eq!(name("stubs/os.pyi"), Some("Python"));
+    assert_eq!(name("README.md"), None);
+    assert_eq!(name("Makefile"), None);
+    assert_eq!(name("src.rs/Makefile"), None);
+}
+
+#[test]
+fn returns_a_tool_error_for_an_unsupported_language() {
+    let ctx = ctx_with(
+        16_384,
+        &[("README.md", b"# Title\n"), ("Makefile", b"all:\n")],
+    );
+    for path in ["README.md", "Makefile"] {
+        let output = run(&ctx, &args(path));
+        assert_eq!(output.status, ToolStatus::Error, "{path}");
+        assert!(
+            output.text.starts_with(&format!(
+                "`outline` does not support the file type of `{path}`."
+            )),
+            "{}",
+            output.text
+        );
+        assert!(output.text.contains("Use `read` for other files."));
+        #[cfg(feature = "rust")]
+        assert!(output.text.contains("Rust (.rs)"), "{}", output.text);
+    }
+}
+
+#[cfg(feature = "rust")]
+#[test]
+fn keeps_whole_lines_inside_the_output_bound() {
+    let source: String = (1..=500)
+        .map(|i| format!("fn function_{i:03}() {{}}\n"))
+        .collect();
+    let ctx_for = |bound| ctx_with(bound, &[("src/many.rs", source.as_bytes())]);
+
+    let bound = 2_000;
+    let output = run(&ctx_for(bound), &args("src/many.rs"));
+    assert_eq!(output.status, ToolStatus::Ok);
+    assert!(output.text.len() <= bound as usize, "{}", output.text.len());
+    let lines: Vec<&str> = output.text.lines().collect();
+    assert_eq!(lines[0], "src/many.rs (Rust): 500 symbols");
+    let shown = lines.len() - 2;
+    for (i, line) in lines[1..=shown].iter().enumerate() {
+        let n = i + 1;
+        assert_eq!(*line, format!("{n}-{n} function function_{n:03}"));
+    }
+    let next = shown + 1;
+    assert_eq!(
+        lines[shown + 1],
+        format!(
+            "[showing {shown} of 500 symbols. The rest start at line {next} and do not fit the \
+             output bound. Use `read` with `offset` {next} to see them.]"
+        )
+    );
+    // The bound is nearly full: the cut leaves less room than one more line and the trailer.
+    assert!(shown > 10, "{shown}");
+    assert!(
+        output.text.len() > bound as usize - 200,
+        "{}",
+        output.text.len()
+    );
+
+    // A bound that holds every symbol shows them all, with no trailer.
+    let all = run(&ctx_for(1_000_000), &args("src/many.rs"));
+    assert_eq!(all.text.lines().count(), 501);
+    assert!(!all.text.contains("[showing"));
+
+    // A bound smaller than the header and the trailer still holds: the text is cut to fit.
+    for tiny in [0, 1, 20, 40] {
+        let output = run(&ctx_for(tiny), &args("src/many.rs"));
+        assert_eq!(output.status, ToolStatus::Ok);
+        assert!(
+            output.text.len() <= tiny as usize,
+            "{tiny}: {}",
+            output.text
+        );
+    }
+}
+
+#[cfg(feature = "rust")]
+#[test]
+fn marks_a_file_with_syntax_errors_and_keeps_the_symbols_it_found() {
+    let source = "fn good() {}\n\nfn broken( {\n\nstruct Kept;\n";
+    let ctx = ctx_with(16_384, &[("src/bad.rs", source.as_bytes())]);
+    let output = run(&ctx, &args("src/bad.rs"));
+    assert_eq!(output.status, ToolStatus::Ok);
+    let first = output.text.lines().next().unwrap();
+    assert!(
+        first.ends_with(". The file has syntax errors, so this list can miss symbols."),
+        "{}",
+        output.text
+    );
+    assert!(output.text.contains("1-1 function good"), "{}", output.text);
+}
+
+#[cfg(feature = "rust")]
+#[test]
+fn reports_no_symbols_long_names_and_read_errors() {
+    let long_type = format!("impl Wrapper<{}> {{}}\n", "A".repeat(200));
+    let big = vec![b'a'; (MAX_BLOB_BYTES + 1) as usize];
+    let ctx = ctx_with(
+        16_384,
+        &[
+            ("src/empty.rs", b"// nothing here\n"),
+            ("src/long.rs", long_type.as_bytes()),
+            ("src/bin.rs", b"fn a() {}\0\x01"),
+            ("src/big.rs", &big),
+        ],
+    );
+
+    let empty = run(&ctx, &args("src/empty.rs"));
+    assert_eq!(empty.status, ToolStatus::Ok);
+    assert_eq!(empty.text, "src/empty.rs (Rust): no symbols found");
+
+    let long = run(&ctx, &args("src/long.rs"));
+    let line = long.text.lines().nth(1).unwrap();
+    assert!(line.starts_with("1-1 impl Wrapper<AAA"), "{line}");
+    assert!(line.ends_with("..."), "{line}");
+    assert_eq!(line.len(), "1-1 impl ".len() + MAX_NAME_CHARS + "...".len());
+
+    let error = |raw: &str| {
+        let output = run(&ctx, raw);
+        assert_eq!(output.status, ToolStatus::Error, "{raw}");
+        output.text
+    };
+    assert_eq!(
+        error(&args("src/bin.rs")),
+        "`outline` cannot parse `src/bin.rs` because it is a binary file"
+    );
+    assert_eq!(
+        error(&args("src/missing.rs")),
+        "file `src/missing.rs` was not found in the PR head tree"
+    );
+    assert_eq!(
+        error(&args("src/link.rs")),
+        "cannot read `src/link.rs`: it is a symbolic link, not a regular file"
+    );
+    assert_eq!(
+        error(&args("src/big.rs")),
+        "cannot read `src/big.rs`: the file is larger than the 1048576-byte cap"
+    );
+    assert!(
+        error(r#"{"path":"src/a.rs","limit":3}"#).starts_with("invalid arguments for `outline`")
+    );
+    assert!(error(&args("../etc/passwd.rs")).starts_with("invalid `path`"));
+
+    let no_repo = run(&ToolCtx::new(16_384), &args("src/lib.rs"));
+    assert_eq!(no_repo.status, ToolStatus::Error);
+    assert_eq!(no_repo.text, "no repository is open for this review");
+}
+
+#[cfg(feature = "javascript")]
+#[test]
+fn deep_nesting_does_not_overflow_the_stack() {
+    let depth = 3_000;
+    let mut source = String::new();
+    for i in 0..depth {
+        source.push_str(&format!("function f{i}() {{\n"));
+    }
+    for _ in 0..depth {
+        source.push_str("}\n");
+    }
+    let language = Language::for_path("deep.js").unwrap();
+    let outline = syntax::outline(language, source.as_bytes()).unwrap();
+    assert_eq!(outline.symbols.len(), depth);
+    assert_eq!(outline.symbols.last().unwrap().depth, depth - 1);
+}
+
+#[test]
+fn declares_no_effects_and_lists_the_languages_in_its_description() {
+    let tool = OutlineTool::new();
+    assert!(tool.manifest().effects.is_empty());
+    let definition = tool.definition();
+    assert_eq!(definition.name, ID);
+    assert!(definition.description.contains(&supported_files()));
+    serde_json::from_str::<serde_json::Value>(&definition.parameters).unwrap();
+}
