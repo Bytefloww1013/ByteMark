@@ -546,6 +546,15 @@ fn parse_and_query_stop_at_their_deadline() {
         timed_out
     );
 
+    // A parse that is already running stops at its deadline. Without one, 1 MiB of `a?b:` takes
+    // about 10 s to parse in a release build.
+    let slow_parse: Vec<u8> = b"a?b:".iter().copied().cycle().take(1024 * 1024).collect();
+    let start = Instant::now();
+    let result = syntax::parse(rust, &slow_parse, start + Duration::from_millis(100));
+    let elapsed = start.elapsed();
+    assert_eq!(result.unwrap_err(), timed_out);
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
     // The query stops at its own deadline, long before it would finish.
     let tree = syntax::parse(rust, &source, no_deadline()).unwrap();
     let start = Instant::now();

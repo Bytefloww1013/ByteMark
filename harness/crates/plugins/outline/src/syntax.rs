@@ -280,7 +280,10 @@ impl fmt::Display for ParseError {
                 write!(f, "the {language} parser returned no syntax tree")
             }
             ParseError::TimedOut { language } => {
-                write!(f, "the {language} parser stopped at its deadline")
+                write!(
+                    f,
+                    "the {language} parse or symbol query passed its deadline"
+                )
             }
         }
     }
