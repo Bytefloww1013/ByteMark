@@ -12,7 +12,7 @@ This spec collects the decisions that make the **harness** build-ready. Each dec
 
 ## Problem statement
 
-The **ByteMark Action** reviews pull requests through OpenCode, a **review engine** that ByteMark does not own. On 2026-12-11 the maintainer [made the harness the goal](https://github.com/Bytefloww1013/ByteMark/issues/12#issuecomment-7639149967). The harness is the target review engine, and OpenCode is the interim review engine and the baseline. The first replay-set run ([#22](https://github.com/Bytefloww1013/ByteMark/issues/22#issuecomment-7641559768)) showed one cost of the interim engine. In 3 strict misses, OpenCode cut a long `git diff` output, and the cut hid the bug's code.
+In `v2`, the **ByteMark Action** reviews pull requests by default through OpenCode, a **review engine** that ByteMark does not own. On 2026-12-11 the maintainer [made the harness the goal](https://github.com/Bytefloww1013/ByteMark/issues/12#issuecomment-7639149967). The harness is the target review engine and the default from `v3.0.0`. OpenCode is the interim review engine and the baseline. The first replay-set run ([#22](https://github.com/Bytefloww1013/ByteMark/issues/22#issuecomment-7641559768)) showed one cost of the interim engine. In 3 strict misses, OpenCode cut a long `git diff` output, and the cut hid the bug's code.
 
 The decisions for the harness sit in about twenty issues and three ADRs. A build ticket that starts from those comments has to find which answer is current, which one an amendment replaced, and which open points a later comment settled. The build needs one document that says what v1 is, what each part must do and how each part is tested.
 

@@ -1,5 +1,5 @@
 name: ByteMark
-description: Label-routed OpenCode PR review with bundled skills, precomputed scans, Merge Risk (1-5) scoring, Blast Radius checks, and severity-driven re-reviews.
+description: Label-routed PR review on the harness (default) or OpenCode, with bundled skills, precomputed scans, Merge Risk (1-5) scoring, Blast Radius checks, and severity-driven re-reviews.
 branding:
   icon: check-circle
   color: green

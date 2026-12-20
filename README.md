@@ -2,7 +2,7 @@
 
 # ByteMark
 
-ByteMark is a self-contained GitHub Action powered by OpenCode. It reads provider API keys from GitHub Secrets, routes each pull request to a workflow of bundled skills and agents based on linked issue labels, runs deterministic scans before the model starts, computes a **Merge Risk (1 to 5)** score anchored by Blast Radius, and adjusts re-reviews based on prior review severity.
+ByteMark is a self-contained GitHub Action powered by the harness, its Rust review engine, or by OpenCode with `engine: opencode`. The harness is the default from `v3.0.0`, and OpenCode is the `v2` default. ByteMark reads provider API keys from GitHub Secrets, routes each pull request to a workflow of bundled skills and agents based on linked issue labels, runs deterministic scans before the model starts, computes a **Merge Risk (1 to 5)** score anchored by Blast Radius, and adjusts re-reviews based on prior review severity.
 
 ## What ByteMark includes
 
