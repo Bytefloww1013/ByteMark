@@ -199,7 +199,7 @@ const STEP_LIMIT: &str = "jq_child_error=jq filter exceeded the 250000-step eval
 const TIME_LIMIT: &str = "jq_child_error=jq filter exceeded the 2-second execution time limit";
 const STACK_LIMIT: &str = "jq_child_error=jq filter exceeded the evaluation stack limit";
 
-/// Tail calls that a `module` or `import` prefix lets past the static recursion check. Each
+/// Tail calls that a `module` prefix lets past the static recursion check. Each
 /// call binds its arguments to the caller's bindings, so the chain grows on the heap while the
 /// stack stays flat. Dropping a long chain overflowed the worker stack and aborted the process.
 const TAIL_CALL_SHAPES: &[&str] = &[
@@ -210,8 +210,6 @@ const TAIL_CALL_SHAPES: &[&str] = &[
     "module {}; def f(g): f([g]); f(.)",
     "module {}; def f(g): f(def h: g; h); f(.)",
     "module {}; def f(g; h): f(h; g|h); f(.; .)",
-    r#"import "foo" as $x; def f(g): f(g|g); f(.)"#,
-    r#"module {}; import "foo" as $x; def f(g): f(g|g); f(.)"#,
     "module {}; def @x: @x; @x",
 ];
 

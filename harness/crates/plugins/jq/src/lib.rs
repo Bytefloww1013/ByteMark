@@ -44,7 +44,7 @@ const BUDGET_HALT_CODE: i32 = 99;
 /// deepest filter that carries limit checks, a 2,047-stage pipe, returns on 40 MiB (24 MiB on
 /// main). `budget_exceeded` reports the stack limit at three quarters of this size.
 const JQ_WORKER_STACK_BYTES: usize = 128 * 1024 * 1024;
-/// Worker stack to keep free for each binding that recursion behind a `module` or `import`
+/// Worker stack to keep free for each binding that recursion behind a `module`
 /// prefix chains on the heap, because dropping the chain recurses once for each binding.
 /// Measured on a 128 MiB worker: the debug profile drops 1,016,608 bindings and overflows past
 /// that, which is 132 bytes each. The release profile takes at most 34 bytes each.
@@ -206,7 +206,7 @@ impl BudgetError {
 #[derive(Clone, Copy)]
 struct EvalBudget {
     steps: u64,
-    // Recursive calls behind a `module` or `import` prefix, and bindings still reserved.
+    // Recursive calls behind a `module` prefix, and bindings still reserved.
     recursive_calls: u64,
     recursive_bindings: usize,
     deadline: Instant,
@@ -295,7 +295,7 @@ fn trip_budget(err: BudgetError) -> BudgetError {
 // so `budget_exceeded` counts that stack as used.
 //
 // The limit checks add stack to each level of recursion, and the limit trips
-// before the stack is full. Non-tail recursion behind a `module` or `import`
+// before the stack is full. Non-tail recursion behind a `module`
 // prefix therefore stops at a lower depth than on main. Measured with
 // `module {}; def f: if . == 0 then 0 else (. - 1 | f) + 1 end; N | f`: the
 // release profile returns up to N = 23,387 (main: 61,226) and the debug
@@ -1307,7 +1307,6 @@ fn binding_scope() -> Fun<data::JustLut<BoundedVal>> {
 // expression can itself contain semicolons (for example, a local definition).
 struct ParsedFilter<'a> {
     prefix: &'a str,
-    imports: Vec<&'a str>,
     body: Term<&'a str>,
 }
 
@@ -1316,19 +1315,12 @@ fn parse_filter(src: &str) -> Option<ParsedFilter<'_>> {
     let tokens = Lexer::new(src).lex().ok()?;
     let mut rest = tokens.as_slice();
     let mut prefix = "";
-    let mut imports = vec![];
     while let Some(token) = rest.first() {
         let start = match token.0 {
             "module" if prefix.is_empty() => 1,
             "include" => 2,
-            "import" => {
-                // import "path" as name
-                let name = rest.get(3)?.0;
-                if name.starts_with('$') {
-                    imports.push(name);
-                }
-                4
-            }
+            // import "path" as name
+            "import" => 4,
             _ => break,
         };
         let end = (start..rest.len()).find(|&i| {
@@ -1340,11 +1332,7 @@ fn parse_filter(src: &str) -> Option<ParsedFilter<'_>> {
         rest = &rest[end + 1..];
     }
     let term = Parser::new(rest).parse(|p| p.term()).ok()?;
-    Some(ParsedFilter {
-        prefix,
-        imports,
-        body: term,
-    })
+    Some(ParsedFilter { prefix, body: term })
 }
 
 type Signature<'a> = (&'a str, usize);
@@ -1365,8 +1353,9 @@ struct Scope<'a> {
     definitions: HashMap<Signature<'a>, Definition>,
     // Variables, filter arguments and labels in scope.
     bindings: usize,
-    // The original recursion check skipped modules and imports.
-    // Keep their terminating results and enforce the limits at runtime.
+    // The original recursion check skipped modules and imports. Data imports are
+    // now rejected before evaluation, so only a `module` prefix reaches here: keep
+    // its terminating results and enforce the limits at runtime.
     module: bool,
     #[cfg(test)]
     skip_recursion_check: bool,
@@ -1624,11 +1613,8 @@ fn eval_jq_on_worker(
     redactor: Option<&dyn OutputRedactor>,
     #[cfg(test)] skip_recursion_check: bool,
 ) -> Result<String, String> {
-    let ParsedFilter {
-        prefix,
-        imports,
-        mut body,
-    } = parse_filter(filter_src).ok_or_else(|| "invalid jq filter (1 parse error)".to_string())?;
+    let ParsedFilter { prefix, mut body } =
+        parse_filter(filter_src).ok_or_else(|| "invalid jq filter (1 parse error)".to_string())?;
     let scope = Scope {
         module: !prefix.is_empty(),
         #[cfg(test)]
@@ -1689,10 +1675,14 @@ fn eval_jq_on_worker(
         let noun = if errs.len() == 1 { "error" } else { "errors" };
         format!("invalid jq filter ({} parse {noun})", errs.len())
     })?;
+    // No data file is ever loaded, so an imported `$name` never has a value. Bound
+    // as a global variable, a read made jaq panic; unbound, a read fails to compile
+    // with an unclear error. `load::import` passes each data import to the
+    // closure, which refuses it, so every data import gets this error instead.
+    if jaq_core::load::import(&modules, |_| Err(String::new())).is_err() {
+        return Err("jq data imports are not supported".to_string());
+    }
     let filter = Compiler::<_, data::JustLut<BoundedVal>>::default()
-        // Data imports belong to the main module. Preserve their visibility in
-        // the prelude body, including references in branches that never run.
-        .with_global_vars(imports)
         .with_funs(funs)
         .compile(modules)
         .map_err(|errs| {
@@ -2006,19 +1996,17 @@ mod tests {
         let time_limit = BudgetError::Time.message();
         // Under CPU load, the two slower filters can hit the wall-clock time limit before the step
         // limit. `indices` reaches the step limit fast enough to assert it strictly, and the 1 MB
-        // string case reaches only the time limit, so each limit has a strict case. The six
+        // string case reaches only the time limit, so each limit has a strict case. The five
         // fan-out filters charge no steps, so only the time limit can stop them.
         let fanout = ["(.,.)"; 40].join("|");
         let reduce = format!("reduce ({fanout}) as $x (0; .)");
         let last = format!("last({fanout})");
-        let imported = format!(r#"import "foo" as $x; {last}"#);
-        let module = format!("module {{}}; {imported}");
+        let module = format!("module {{}}; {last}");
         let pattern = format!(". as {{({last}):$x}} | $x");
         let object = format!("{{({last}):1}}");
         let cases = [
             (reduce.as_str(), time_limit.clone(), false),
             (last.as_str(), time_limit.clone(), false),
-            (imported.as_str(), time_limit.clone(), false),
             (module.as_str(), time_limit.clone(), false),
             (pattern.as_str(), time_limit.clone(), false),
             (object.as_str(), time_limit.clone(), false),
@@ -2189,10 +2177,7 @@ mod tests {
             (r#"def f: 1; def g: f; def f: 2; g"#, "1"),
             ("def f: def f: 6; f; f", "6"),
             ("def f: def g(f): f; g(7); f", "7"),
-            (r#"module def f: 1; f; import "foo" as $x; .a"#, "2"),
-            (r#"import "foo" as $x; import "bar" as $y; .a"#, "2"),
             (".a as $a | {$a}", r#"{"a":2}"#),
-            (r#"import "foo" as $x; if false then $x else 1 end"#, "1"),
             (
                 "module {}; def f: if . == 0 then . else (.-1 | f) + 1 end; 3|f",
                 "3",
@@ -2482,6 +2467,49 @@ mod tests {
         }
         let no_repo = run(&ToolCtx::new(16_384), r#"{"path":"a.json","filter":"."}"#);
         assert_eq!(no_repo.status, ToolStatus::Error);
+    }
+
+    #[test]
+    fn rejects_data_imports_and_keeps_module_import_errors() {
+        const DATA_IMPORT: &str = "jq data imports are not supported";
+        const MODULE_IMPORT: &str = "invalid jq filter (1 parse error)";
+        let ctx = mock_ctx();
+        let cases = [
+            // Reads the imported variable.
+            (r#"import "foo" as $x; $x"#, DATA_IMPORT),
+            // Imports data without reading it.
+            (
+                r#"import "foo" as $x; if false then $x else 1 end"#,
+                DATA_IMPORT,
+            ),
+            (r#"import "foo" as $x; import "bar" as $y; .a"#, DATA_IMPORT),
+            (r#"module def f: 1; f; import "foo" as $x; .a"#, DATA_IMPORT),
+            (r#"import "foo" as $x; def f(g): f(g|g); f(.)"#, DATA_IMPORT),
+            // Data imports with metadata or after `module`.
+            (r#"import "foo" as $x {a:1}; $x"#, DATA_IMPORT),
+            (r#"module {}; import "foo" as $x; $x"#, DATA_IMPORT),
+            // Module imports, which no reader can load, fail first.
+            (r#"include "foo"; ."#, MODULE_IMPORT),
+            (r#"import "foo" as foo; ."#, MODULE_IMPORT),
+            (
+                r#"import "foo" as $x; import "bar" as baz; ."#,
+                MODULE_IMPORT,
+            ),
+            (r#"include "foo"; import "bar" as $x; ."#, MODULE_IMPORT),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|&(filter, _)| {
+                let args = serde_json::json!({"path": "workflows/default.json", "filter": filter});
+                let out = run(&ctx, &args.to_string());
+                (filter, out.status, out.text)
+            })
+            .collect();
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|&(filter, text)| (filter, ToolStatus::Error, text.to_string()))
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     struct StubRedactor {
