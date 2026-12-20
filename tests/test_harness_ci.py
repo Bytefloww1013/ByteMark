@@ -33,6 +33,26 @@ RUN_IF = "steps.selector.outputs.run == 'true'"
 PR_TYPES = ["opened", "synchronize", "reopened", "edited"]
 SELECTOR_RUN = "python3 .github/scripts/harness_select.py"
 SELECTOR_ENV = {"PR_BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
+VERIFY = ROOT / "scripts" / "verify.sh"
+VERIFY_PYTHON_ONLY_RUN = "bash scripts/verify.sh --python-only"
+COMPILEALL = "python3 -m compileall -q bytemark scripts skills tests .github/scripts harness/scripts".split()
+LAYOUT = "python3 .github/scripts/check_layout.py".split()
+CRATE_GRAPH = "python3 harness/scripts/check_crate_graph.py --locked".split()
+UNITTEST = "python3 -m unittest discover -s tests -t .".split()
+CARGO_FMT = "cargo fmt --manifest-path harness/Cargo.toml --all --check".split()
+CARGO_CLIPPY = (
+    "cargo clippy --manifest-path harness/Cargo.toml --workspace --all-features --all-targets --locked -- -D warnings"
+).split()
+CARGO_TEST = "cargo test --manifest-path harness/Cargo.toml --workspace --all-features --locked".split()
+CARGO_TEST_NO_DEFAULT_FEATURES = (
+    "cargo test --manifest-path harness/Cargo.toml -p bytemark-review --no-default-features --locked"
+).split()
+# The harness job steps whose cargo commands verify.sh runs with the same flags.
+HARNESS_CARGO_STEPS = (
+    "Lint the harness",
+    "Test the harness on the fake provider",
+    "Test bytemark-review with no default features",
+)
 GIT_ENV = {
     **os.environ,
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -54,6 +74,30 @@ def sha(cwd: Path, rev: str = "HEAD") -> str:
 
 def load_workflow() -> dict[Any, Any]:
     return yaml.safe_load(CI.read_text(encoding="utf-8"))
+
+
+def run_verify(*flags: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    """Run scripts/verify.sh with stub python3 and cargo first on PATH; return its result and each stub call.
+
+    The stubs only record their arguments, so no real check runs. A real unit-test step would run this test again.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        log = tmp / "calls.jsonl"
+        for name in ("python3", "cargo"):
+            write_exec(
+                tmp / "bin" / name,
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['VERIFY_STUB_LOG'], 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps([os.path.basename(sys.argv[0]), *sys.argv[1:]]) + '\\n')\n",
+            )
+        env = {**os.environ, "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", "VERIFY_STUB_LOG": str(log)}
+        result = subprocess.run(
+            ["bash", str(VERIFY), *flags], env=env, capture_output=True, text=True, check=False, timeout=60
+        )
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    return result, calls
 
 
 def evaluate(condition: str, outputs: dict[str, dict[str, str]]) -> bool:
@@ -524,11 +568,32 @@ class WorkflowValueTests(unittest.TestCase):
     def test_verify_runs_the_layout_check_without_a_path_filter(self) -> None:
         verify = self.workflow["jobs"]["verify"]
         runs = [s.get("run", "") for s in verify["steps"]]
-        self.assertIn("python .github/scripts/check_layout.py", runs)
+        self.assertEqual(runs.count(VERIFY_PYTHON_ONLY_RUN), 1, runs)
         self.assertNotIn("if", verify)
         for step in verify["steps"]:
             self.assertNotIn("if", step)
             self.assertNotIn("continue-on-error", step)
+            run = str(step.get("run") or "")
+            if run != VERIFY_PYTHON_ONLY_RUN:
+                # verify.sh runs these, so a second copy in the job only repeats them.
+                self.assertNotIn("compileall", run)
+                self.assertNotIn("check_layout.py", run)
+        result, calls = run_verify(*VERIFY_PYTHON_ONLY_RUN.split()[2:])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls.count(LAYOUT), 1, calls)
+        self.assertEqual(calls.count(COMPILEALL), 1, calls)
+
+    def test_verify_sh_runs_the_harness_job_cargo_commands_with_the_same_flags(self) -> None:
+        steps = {step.get("name"): step for step in self.workflow["jobs"]["harness"]["steps"]}
+        expected = [
+            line.split()
+            for name in HARNESS_CARGO_STEPS
+            for line in steps[name]["run"].splitlines()
+            if line.strip()
+        ]
+        result, calls = run_verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call for call in calls if call[0] == "cargo"], expected)
 
     def test_trigger_filters_fail(self) -> None:
         cases = {
@@ -598,6 +663,57 @@ class WorkflowValueTests(unittest.TestCase):
         self.assertFalse(evaluate(RUN_IF, {}))
         with self.assertRaises(ValueError):
             evaluate("always()", {})
+
+
+class VerifyScriptTests(unittest.TestCase):
+    def test_each_mode_runs_its_checks_once(self) -> None:
+        contract = [["python3", f"scripts/verify/{p.name}"] for p in sorted((ROOT / "scripts" / "verify").glob("*.py"))]
+        every_mode = [*contract, COMPILEALL, LAYOUT, CRATE_GRAPH]
+        lint = [CARGO_FMT, CARGO_CLIPPY]
+        cases = {
+            (): [*every_mode, UNITTEST, *lint, CARGO_TEST, CARGO_TEST_NO_DEFAULT_FEATURES],
+            ("--python-only",): [*every_mode, UNITTEST],
+            ("--fast",): [*every_mode, *lint],
+            ("--fast", "--python-only"): every_mode,
+        }
+        for flags, expected in cases.items():
+            with self.subTest(flags=flags):
+                result, calls = run_verify(*flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, expected)
+
+    def test_help_names_the_ci_only_checks_and_no_hooks(self) -> None:
+        result = subprocess.run(
+            ["bash", str(VERIFY), "--help"], capture_output=True, text=True, check=False, timeout=10
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("hook", result.stdout.lower())
+        for text in ("--fast", "--python-only", "--no-default-features", "check_release_tag.py"):
+            self.assertIn(text, result.stdout)
+
+    def test_help_ci_facts_match_the_ci_workflow(self) -> None:
+        # Each fact the help states about CI, with the text that makes it true in ci.yml.
+        # A renamed job, env var or step then fails here instead of leaving the help stale.
+        result = subprocess.run(
+            ["bash", str(VERIFY), "--help"], capture_output=True, text=True, check=False, timeout=10
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        jobs = set(re.findall(r"^  ([a-z][a-z-]*):$", ci, flags=re.MULTILINE))
+        for job in ("verify", "harness", "live-opencode", "probe-rg"):
+            self.assertIn(job, result.stdout)
+            self.assertIn(job, jobs)
+        facts = {
+            "check_release_tag.py --mode all-tags": "check_release_tag.py --mode all-tags",
+            "BYTEMARK_REQUIRE_SANDBOX=1": 'BYTEMARK_REQUIRE_SANDBOX: "1"',
+            "tests.test_shell_sandbox": "tests.test_shell_sandbox",
+            "BYTEMARK_HARNESS_CARGO_TESTS=1": 'BYTEMARK_HARNESS_CARGO_TESTS: "1"',
+            "(1 passed)": "test result: ok. 1 passed",
+            "cargo tree": "cargo tree --manifest-path harness/Cargo.toml -p bytemark-review",
+        }
+        for help_text, ci_text in facts.items():
+            self.assertIn(help_text, result.stdout)
+            self.assertIn(ci_text, ci)
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
