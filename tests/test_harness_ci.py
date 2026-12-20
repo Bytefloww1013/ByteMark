@@ -691,6 +691,30 @@ class VerifyScriptTests(unittest.TestCase):
         for text in ("--fast", "--python-only", "--no-default-features", "check_release_tag.py"):
             self.assertIn(text, result.stdout)
 
+    def test_help_ci_facts_match_the_ci_workflow(self) -> None:
+        # Each fact the help states about CI, with the text that makes it true in ci.yml.
+        # A renamed job, env var or step then fails here instead of leaving the help stale.
+        result = subprocess.run(
+            ["bash", str(VERIFY), "--help"], capture_output=True, text=True, check=False, timeout=10
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        jobs = set(re.findall(r"^  ([a-z][a-z-]*):$", ci, flags=re.MULTILINE))
+        for job in ("verify", "harness", "live-opencode", "probe-rg"):
+            self.assertIn(job, result.stdout)
+            self.assertIn(job, jobs)
+        facts = {
+            "check_release_tag.py --mode all-tags": "check_release_tag.py --mode all-tags",
+            "BYTEMARK_REQUIRE_SANDBOX=1": 'BYTEMARK_REQUIRE_SANDBOX: "1"',
+            "tests.test_shell_sandbox": "tests.test_shell_sandbox",
+            "BYTEMARK_HARNESS_CARGO_TESTS=1": 'BYTEMARK_HARNESS_CARGO_TESTS: "1"',
+            "(1 passed)": "test result: ok. 1 passed",
+            "cargo tree": "cargo tree --manifest-path harness/Cargo.toml -p bytemark-review",
+        }
+        for help_text, ci_text in facts.items():
+            self.assertIn(help_text, result.stdout)
+            self.assertIn(ci_text, ci)
+
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
 class WorkflowTimeoutTests(unittest.TestCase):
