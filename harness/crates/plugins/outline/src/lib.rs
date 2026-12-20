@@ -1,5 +1,6 @@
 //! The `outline` Tool: lists the symbols of one file in the PR head tree, parsed with
-//! tree-sitter. The parser lives in [`syntax`], apart from the tool, so other tools can reuse it.
+//! tree-sitter. The parser lives in [`syntax`], apart from the tool. Another plugin cannot reuse
+//! it until ADR-0003 invariant 3, which lets a plugin crate depend only on `plugin-api`, changes.
 
 pub mod syntax;
 
@@ -7,9 +8,11 @@ use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
     ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
+use std::time::Duration;
+
 use serde::Deserialize;
 
-use crate::syntax::{Language, Outline, Symbol};
+use crate::syntax::{Language, Outline, ParseError, Symbol};
 
 pub const ID: &str = "outline";
 pub const EFFECTS: &[Effect] = &[];
@@ -17,6 +20,10 @@ pub const EFFECTS: &[Effect] = &[];
 /// The largest blob that `outline` loads from the repository object database: the same cap as
 /// `read` (1 MiB).
 pub const MAX_BLOB_BYTES: u64 = 1024 * 1024;
+
+/// How long `outline` may spend parsing and querying one file. Valid 1 MiB files take about
+/// 0.4 s in a release build. Some short pathological files take minutes without a limit.
+pub const PARSE_TIME_LIMIT: Duration = Duration::from_secs(2);
 
 /// Bytes checked for a NUL byte to detect binary content, as `read` does.
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
@@ -61,8 +68,10 @@ impl Tool for OutlineTool {
             ID,
             format!(
                 "List the symbols of one file in the PR head tree: the line range, kind and name of \
-                 each function, method, type and module, indented by nesting. Supported files: {}. \
-                 Use it to see a file's structure, then `read` the lines you need.",
+                 each function, method, type and module, indented by nesting. A range starts at \
+                 the definition keyword. Decorators, attributes and doc comments sit above it. \
+                 Supported files: {}. Use it to see a file's structure, then `read` the lines you \
+                 need.",
                 supported_files()
             ),
             r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository-relative file path"}},"required":["path"],"additionalProperties":false}"#,
@@ -138,8 +147,15 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         ));
     }
 
-    let outline = match syntax::outline(language, &bytes) {
+    let outline = match syntax::outline(language, &bytes, PARSE_TIME_LIMIT) {
         Ok(outline) => outline,
+        Err(ParseError::TimedOut { .. }) => {
+            return ToolOutput::error(format!(
+                "`outline` stopped after {} s because `{path}` takes too long to parse. Use \
+                 `read` to see the file.",
+                PARSE_TIME_LIMIT.as_secs()
+            ));
+        }
         Err(err) => return ToolOutput::error(format!("cannot outline `{path}`: {err}")),
     };
     let bound = usize::try_from(ctx.output_bound()).unwrap_or(usize::MAX);
@@ -151,16 +167,25 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
 fn render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) -> String {
     let symbols = &outline.symbols;
     let total = symbols.len();
-    let mut out = match total {
+    let mut header = match total {
         0 => format!("{path} ({}): no symbols found", language.name()),
         1 => format!("{path} ({}): 1 symbol", language.name()),
         n => format!("{path} ({}): {n} symbols", language.name()),
     };
     if outline.has_syntax_errors {
-        out.push_str(". The file has syntax errors, so this list can miss symbols.");
+        header.push_str(". The file has syntax errors, so this list can miss symbols.");
     }
-    for (index, symbol) in symbols.iter().enumerate() {
-        let line = symbol_line(symbol);
+    let lines: Vec<String> = symbols.iter().map(symbol_line).collect();
+    let full_len = header.len() + lines.iter().map(|line| 1 + line.len()).sum::<usize>();
+    let mut out = header;
+    if full_len <= bound {
+        for line in &lines {
+            out.push('\n');
+            out.push_str(line);
+        }
+        return out;
+    }
+    for (index, (symbol, line)) in symbols.iter().zip(&lines).enumerate() {
         let trailer_if_cut_after = symbols
             .get(index + 1)
             .map(|next| trailer(index + 1, total, next.start_line))
@@ -171,7 +196,7 @@ fn render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) 
             break;
         }
         out.push('\n');
-        out.push_str(&line);
+        out.push_str(line);
     }
     // Only a bound too small for the header and the trailer gets here; cut to fit.
     if out.len() > bound {

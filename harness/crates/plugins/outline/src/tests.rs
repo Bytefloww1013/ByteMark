@@ -1,9 +1,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use plugin_api::{RepoFiles, RepoListing, ToolStatus};
 
 use super::*;
+#[cfg(any(
+    feature = "go",
+    feature = "javascript",
+    feature = "python",
+    feature = "typescript"
+))]
 use crate::syntax::SymbolKind;
 
 struct MockRepo {
@@ -47,12 +54,33 @@ fn args(path: &str) -> String {
     serde_json::json!({ "path": path }).to_string()
 }
 
+/// A time limit that a test file never reaches, so that a slow test machine cannot fail a test
+/// that checks symbols.
+const NO_LIMIT: Duration = Duration::from_secs(3_600);
+
+fn no_deadline() -> Instant {
+    Instant::now() + NO_LIMIT
+}
+
+/// 256 KiB of `{`. The parse is quick, but without a deadline the Rust symbol query takes about
+/// 35 s in a release build.
+#[cfg(feature = "rust")]
+fn open_braces() -> Vec<u8> {
+    vec![b'{'; 256 * 1024]
+}
+
 /// (kind, name, start line, end line, depth) for each symbol.
+#[cfg(any(
+    feature = "go",
+    feature = "javascript",
+    feature = "python",
+    feature = "typescript"
+))]
 fn summary(language: &str, source: &str) -> Vec<(SymbolKind, String, usize, usize, usize)> {
     let language = Language::all()
         .find(|l| l.name() == language)
         .expect("language compiled in");
-    let outline = syntax::outline(language, source.as_bytes()).unwrap();
+    let outline = syntax::outline(language, source.as_bytes(), NO_LIMIT).unwrap();
     assert!(
         !outline.has_syntax_errors,
         "{language:?} fixture has errors"
@@ -133,26 +161,24 @@ fn outlines_a_supported_file_with_kinds_names_and_line_ranges() {
 #[test]
 fn every_compiled_language_loads_its_grammar_and_query() {
     let names: Vec<&str> = Language::all().map(Language::name).collect();
-    assert_eq!(
-        names,
-        [
-            #[cfg(feature = "go")]
-            "Go",
-            #[cfg(feature = "javascript")]
-            "JavaScript",
-            #[cfg(feature = "python")]
-            "Python",
-            #[cfg(feature = "rust")]
-            "Rust",
-            #[cfg(feature = "typescript")]
-            "TypeScript",
-            #[cfg(feature = "typescript")]
-            "TSX",
-        ]
-    );
+    let expected: &[&str] = &[
+        #[cfg(feature = "go")]
+        "Go",
+        #[cfg(feature = "javascript")]
+        "JavaScript",
+        #[cfg(feature = "python")]
+        "Python",
+        #[cfg(feature = "rust")]
+        "Rust",
+        #[cfg(feature = "typescript")]
+        "TypeScript",
+        #[cfg(feature = "typescript")]
+        "TSX",
+    ];
+    assert_eq!(names, expected);
     for language in Language::all() {
-        let tree = syntax::parse(language, b"").unwrap();
-        let symbols = syntax::symbols(language, &tree, b"")
+        let tree = syntax::parse(language, b"", no_deadline()).unwrap();
+        let symbols = syntax::symbols(language, &tree, b"", no_deadline())
             .unwrap_or_else(|err| panic!("{language:?}: {err}"));
         assert!(symbols.is_empty(), "{language:?}");
     }
@@ -386,6 +412,16 @@ fn keeps_whole_lines_inside_the_output_bound() {
     assert_eq!(all.text.lines().count(), 501);
     assert!(!all.text.contains("[showing"));
 
+    // A bound that the whole outline fits exactly, or with less room to spare than the trailer
+    // takes, still shows every symbol. One byte less cuts the list.
+    let full = all.text.len() as u64;
+    for fits in [full, full + 50] {
+        assert_eq!(run(&ctx_for(fits), &args("src/many.rs")).text, all.text);
+    }
+    let cut = run(&ctx_for(full - 1), &args("src/many.rs"));
+    assert!(cut.text.len() < all.text.len());
+    assert!(cut.text.contains("[showing"), "{}", cut.text);
+
     // A bound smaller than the header and the trailer still holds: the text is cut to fit.
     for tiny in [0, 1, 20, 40] {
         let output = run(&ctx_for(tiny), &args("src/many.rs"));
@@ -482,7 +518,7 @@ fn deep_nesting_does_not_overflow_the_stack() {
         source.push_str("}\n");
     }
     let language = Language::for_path("deep.js").unwrap();
-    let outline = syntax::outline(language, source.as_bytes()).unwrap();
+    let outline = syntax::outline(language, source.as_bytes(), NO_LIMIT).unwrap();
     assert_eq!(outline.symbols.len(), depth);
     assert_eq!(outline.symbols.last().unwrap().depth, depth - 1);
 }
@@ -495,4 +531,43 @@ fn declares_no_effects_and_lists_the_languages_in_its_description() {
     assert_eq!(definition.name, ID);
     assert!(definition.description.contains(&supported_files()));
     serde_json::from_str::<serde_json::Value>(&definition.parameters).unwrap();
+}
+
+#[cfg(feature = "rust")]
+#[test]
+fn parse_and_query_stop_at_their_deadline() {
+    let rust = Language::for_path("braces.rs").unwrap();
+    let source = open_braces();
+    let timed_out = ParseError::TimedOut { language: "Rust" };
+
+    // A deadline that has passed stops the parse.
+    assert_eq!(
+        syntax::parse(rust, &source, Instant::now()).unwrap_err(),
+        timed_out
+    );
+
+    // The query stops at its own deadline, long before it would finish.
+    let tree = syntax::parse(rust, &source, no_deadline()).unwrap();
+    let start = Instant::now();
+    let result = syntax::symbols(rust, &tree, &source, start + Duration::from_millis(100));
+    let elapsed = start.elapsed();
+    assert_eq!(result.unwrap_err(), timed_out);
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[cfg(feature = "rust")]
+#[test]
+fn returns_a_tool_error_when_a_file_takes_too_long_to_parse() {
+    let source = open_braces();
+    let ctx = ctx_with(50_000, &[("src/braces.rs", &source)]);
+    let start = Instant::now();
+    let output = run(&ctx, &args("src/braces.rs"));
+    let elapsed = start.elapsed();
+    assert_eq!(output.status, ToolStatus::Error, "{}", output.text);
+    assert_eq!(
+        output.text,
+        "`outline` stopped after 2 s because `src/braces.rs` takes too long to parse. Use `read` \
+         to see the file."
+    );
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 }

@@ -198,7 +198,9 @@ The default trace path is `<out-dir>/telemetry.jsonl`. It records skill loads, p
 
 ### Symbol outline (`outline`)
 
-The harness has an opt-in `outline` tool. It lists the symbols of one file in the PR head tree: the line range, kind and name of each function, method, type and module, parsed with tree-sitter. It parses Go, JavaScript, Python, Rust, TypeScript and TSX files. For any other file type, it returns a tool error that tells the model to use `read`. Its output stays inside the tool output bound. When the symbols do not fit, the output ends with a note that gives the line where the missing symbols start.
+The harness has an opt-in `outline` tool. It lists the symbols of one file in the PR head tree: the line range, kind and name of each function, method, type and module, parsed with tree-sitter. It parses Go, JavaScript, Python, Rust, TypeScript and TSX files. For any other file type, it returns a tool error that tells the model to use `read`. Its output stays inside the tool output bound. When the symbols do not fit, the output ends with a note that gives the line where the missing symbols start. If parsing and listing one file take longer than 2 seconds, the tool stops and returns a tool error that tells the model to use `read`.
+
+The tree-sitter grammars are C code. When `outline` is on, they parse files that the PR author controls, inside the review process, which holds the provider key and, for a PR review, the GitHub token. An operator who enables `outline` accepts that exposure.
 
 The tool is off by default, so `engine: harness` reviews do not change. Only the operator layer can turn it on. Enable it in the operator `review.yaml`. Repo config cannot enable it and may only disable it:
 
