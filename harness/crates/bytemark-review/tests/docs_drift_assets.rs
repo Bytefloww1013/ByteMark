@@ -136,6 +136,77 @@ fn docs_route_skips_docs_refuter_when_primary_has_zero_doc_findings() {
     assert_eq!(result["findings"].as_array().unwrap().len(), 0, "{result}");
 }
 
+/// #217: the harness runs `docs-refuter` as its own pass, so the reviewer pass must not tell the
+/// model to call a `docs-refuter` tool or to refute candidates itself. It must tell the model to
+/// keep each candidate with its `evidence` for that pass.
+#[test]
+fn docs_reviewer_pass_leaves_the_refuter_pass_to_the_harness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    write_route(&root);
+    let clean_answer = "## Summary\nClean.\n\n```opencode-review-result\n{\"merge_risk\": 1, \"max_severity\": \"none\", \"verdict\": \"CLEAN\", \"findings\": []}\n```\n";
+    let script = write_script(&root, vec![json!({"text": clean_answer})]);
+
+    let run = run_review(&root, &script, "reviewer-pass");
+    assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr);
+    let reqs = read_jsonl(&run.requests);
+    let primary = &reqs[0];
+    let system_prompt = primary["system_prompt"].as_str().unwrap();
+    let prompt = primary["prompt"].as_str().unwrap();
+    let skills = primary["skills"].as_array().unwrap();
+    assert!(
+        skills
+            .iter()
+            .any(|skill| skill["name"] == "docs-drift-review"),
+        "docs-drift-review must be active on the docs reviewer pass: {skills:?}"
+    );
+    let skill_text = skills
+        .iter()
+        .find(|skill| skill["name"] == "docs-drift-review")
+        .and_then(|skill| skill["text"].as_str())
+        .unwrap();
+
+    // Everything the model reads on the reviewer pass: the reviewer body, each skill, the prompt.
+    let mut sent = vec![system_prompt.to_string(), prompt.to_string()];
+    sent.extend(
+        skills
+            .iter()
+            .map(|skill| skill["text"].as_str().unwrap().to_string()),
+    );
+    let sent = sent.join("\n\n");
+    let lowered = sent.to_lowercase();
+    for forbidden in [
+        "delegat",
+        "`docs-refuter` subagent",
+        "second pass",
+        "references/refuter.md",
+    ] {
+        assert!(
+            !lowered.contains(forbidden),
+            "the reviewer pass must not tell the model to call `docs-refuter` or to refute candidates itself; found `{forbidden}`. If skills/docs-drift-review/SKILL.md or agents/docs-reviewer.md changed, update DOCS_DRIFT_HARNESS_REFUTER_TEXT in harness/crates/plugins/markdown/src/lib.rs:\n{sent}"
+        );
+    }
+
+    let keep = "Keep each candidate that survives `quote_check.py` as a finding with its `evidence` entries.";
+    assert!(
+        prompt.contains(keep),
+        "the reviewer prompt must tell the model to keep each candidate's evidence:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("the harness runs the independent `docs-refuter` pass after this review"),
+        "the reviewer prompt must say the harness runs the refuter pass:\n{prompt}"
+    );
+    assert!(
+        skill_text.contains(keep),
+        "the docs-drift-review skill text must carry the harness refuter step:\n{skill_text}"
+    );
+    assert!(
+        system_prompt
+            .contains("keep each surviving candidate as a finding with its `evidence` entries"),
+        "the docs-reviewer body must carry the harness refuter wording:\n{system_prompt}"
+    );
+}
+
 #[test]
 fn docs_route_loads_references_strips_rationale_and_keeps_non_doc_findings() {
     let tmp = tempfile::tempdir().unwrap();

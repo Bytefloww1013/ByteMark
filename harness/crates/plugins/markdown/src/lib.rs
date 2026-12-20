@@ -46,6 +46,33 @@ pub const FINDER_REFERENCE: &str = "finder";
 /// Companion reference file name that carries the refuter brief.
 pub const REFUTER_REFERENCE: &str = "refuter";
 
+/// Pairs of (bundled text, harness text) for the reviewer pass when `docs-drift-review` is active.
+/// The bundled text tells the reviewer to delegate candidates to a `docs-refuter` subagent or to
+/// refute them itself, which the OpenCode engine needs. The harness has no such tool. The kernel
+/// runs `docs-refuter` as its own pass after the reviewer pass (#217). The `docs_drift_assets`
+/// tests fail when the bundled files change and a pair stops matching.
+const DOCS_DRIFT_HARNESS_REFUTER_TEXT: [(&str, &str); 2] = [
+    // `skills/docs-drift-review/SKILL.md`, steps 5 and 6.
+    (
+        concat!(
+            "5. **Independent refuter pass.** If any candidates survived `quote_check.py`, delegate to the `docs-refuter` subagent (or run a clean second pass if subagent delegation is unavailable, and state that explicitly in the report). Give the refuter `<this-skill-dir>/references/refuter.md` and ONLY the kept `doc` and `code` quotes and file/line locations. Never pass the finder's `why` rationale.\n",
+            "   Drop every candidate the refuter disproves with another supported code path or valid reading.\n",
+            "\n",
+            "6. **Report only surviving drift.** Include the one-line summary (`docs-drift-review: <docs> docs checked, <raised> candidates, <quote_dropped> dropped by quote check, <refuted> refuted, <upheld> upheld`) and include every upheld item in the PR review findings with exact `file:line` citations.",
+        ),
+        concat!(
+            "5. **Independent refuter pass.** The harness runs the `docs-refuter` pass after this review. That pass sees only each candidate's location and `evidence` entries. Do not run a refuter pass yourself. Keep each candidate that survives `quote_check.py` as a finding with its `evidence` entries.\n",
+            "\n",
+            "6. **Report the kept candidates.** Include the one-line summary (`docs-drift-review: <docs> docs checked, <raised> candidates, <quote_dropped> dropped by quote check, <kept> kept for the refuter`). Include every kept candidate in the PR review findings with exact `file:line` citations. The harness removes each candidate that the refuter disproves.",
+        ),
+    ),
+    // `agents/docs-reviewer.md`.
+    (
+        "delegate surviving candidates to the `docs-refuter` subagent without passing your reasoning,",
+        "keep each surviving candidate as a finding with its `evidence` entries for the harness `docs-refuter` pass,",
+    ),
+];
+
 /// Upper bound in bytes when reading any bundled declarative file.
 pub const MAX_BUNDLE_FILE_BYTES: u64 = 128 * 1024;
 
@@ -696,7 +723,11 @@ impl Profile for MarkdownProfile {
         }
         let docs_drift_active = skill_names.iter().any(|name| name == DOCS_DRIFT_SKILL);
 
-        let mut system_prompt = system_prompt;
+        let mut system_prompt = if docs_drift_active {
+            harness_refuter_text(&system_prompt)
+        } else {
+            system_prompt
+        };
         if !self.structural_rules.is_empty() {
             // Fixed interpretation instructions only: zero rule data enters `system_prompt`.
             system_prompt.push_str(STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS);
@@ -1451,11 +1482,24 @@ fn resolve_skill_dir_placeholder(
         .replace("<this-skill-dir>", &dir)
 }
 
+/// Replaces each bundled `docs-refuter` delegation text with the harness text.
+fn harness_refuter_text(text: &str) -> String {
+    DOCS_DRIFT_HARNESS_REFUTER_TEXT
+        .iter()
+        .fold(text.to_string(), |text, (bundled, harness)| {
+            text.replace(bundled, harness)
+        })
+}
+
 fn render_skill_text(spec: &SkillSpec, skills_root: Option<&Path>) -> String {
-    let mut text = spec.body.clone();
-    let finder_only_references = spec.name == DOCS_DRIFT_SKILL;
+    let docs_drift = spec.name == DOCS_DRIFT_SKILL;
+    let mut text = if docs_drift {
+        harness_refuter_text(&spec.body)
+    } else {
+        spec.body.clone()
+    };
     for (name, reference) in &spec.references {
-        if name == REFUTER_REFERENCE || (finder_only_references && name != FINDER_REFERENCE) {
+        if name == REFUTER_REFERENCE || (docs_drift && name != FINDER_REFERENCE) {
             continue;
         }
         if !text.ends_with('\n') {

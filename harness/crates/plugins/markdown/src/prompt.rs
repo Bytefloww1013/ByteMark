@@ -430,7 +430,8 @@ pub(crate) fn build_review_prompt(
     prompt.push_str(&format!("- Active skills: {skills_list}\n"));
     if skill_names.iter().any(|name| name == DOCS_DRIFT_SKILL) {
         prompt.push_str(
-            "- Doc-drift candidates: put each finding's verbatim doc and code quotes in its `evidence` array as `path:line: quote` entries, doc entry first, then the code entry. Findings that are not doc-drift candidates carry no drift `evidence`.\n",
+            "- Doc-drift candidates: put each finding's verbatim doc and code quotes in its `evidence` array as `path:line: quote` entries, doc entry first, then the code entry. Findings that are not doc-drift candidates carry no drift `evidence`.\n\
+             - Refuter pass: the harness runs the independent `docs-refuter` pass after this review. Do not run a refuter pass yourself. Keep each candidate that survives `quote_check.py` as a finding with its `evidence` entries.\n",
         );
     }
     prompt.push('\n');
