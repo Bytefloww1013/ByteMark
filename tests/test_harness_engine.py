@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import http.server
@@ -761,6 +762,23 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
         for name, step in found:
             with self.subTest(step=name):
                 self.assertEqual((step.get("env") or {}).get("ENGINE"), "${{ inputs.engine }}")
+        # Every `engine_from_env` call is one command that reads `ENGINE`. A new call needs its step in
+        # `engine_readers`, with an `ENGINE: ${{ inputs.engine }}` line in `action.yml`.
+        calls: list[str] = []
+        for path in sorted((REPO_ROOT / "bytemark").rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+                if name == "engine_from_env":
+                    calls.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
+        self.assertEqual(
+            len(calls),
+            len(engine_readers),
+            f"`engine_from_env` is called at {calls}, but `engine_readers` lists {len(engine_readers)} commands. "
+            "Add the new command to `engine_readers` and give its action.yml step `ENGINE: ${{ inputs.engine }}`.",
+        )
 
     def test_harness_run_traced_pinned_asset_only_no_build(self) -> None:
         """Full FF-0002-5 happy path: exact pin downloaded once, verified stub launched once, all execs allowlisted."""
