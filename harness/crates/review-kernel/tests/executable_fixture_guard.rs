@@ -99,7 +99,8 @@ fn executable_writes(source: &str) -> Vec<Hit> {
                 let args = call_args(&code, source, call + "set_permissions(".len());
                 let mode = if code[..call].ends_with('.') {
                     // `file.set_permissions(perms)` on the handle that the writer returned.
-                    let receiver = trailing_ident(&code[..call - 1]);
+                    // rustfmt puts `.set_permissions(` on its own line after a long name.
+                    let receiver = trailing_ident(code[..call - 1].trim_end());
                     match (&handle, args.first()) {
                         (Some(handle), Some(mode)) if handle == receiver => *mode,
                         _ => continue,
@@ -499,6 +500,27 @@ fn a_raw_write_made_executable_is_found_at_both_lines() {
             writer: "fs::write",
             write_line: 5,
             mode_line: 13,
+        }]
+    );
+}
+
+/// The layout rustfmt gives a handle whose name is too long for one line.
+#[test]
+fn a_handle_whose_call_starts_its_own_line_is_found() {
+    let source = r##"fn long_handle_name() {
+    let mut script_file = File::create(&tool).unwrap();
+    script_file.write_all(b"#!/bin/sh\n").unwrap();
+    script_file
+        .set_permissions(fs::Permissions::from_mode(0o755))
+        .unwrap();
+}"##;
+    assert_eq!(
+        executable_writes(source),
+        [Hit {
+            function: "long_handle_name".to_string(),
+            writer: "File::create",
+            write_line: 2,
+            mode_line: 5,
         }]
     );
 }
