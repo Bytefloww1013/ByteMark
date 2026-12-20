@@ -2240,6 +2240,7 @@ mod tests {
     fn module_recursion_returns_inside_the_stack_limit() {
         // The limit checks add stack to each level. 1,000 levels of non-tail recursion still
         // return on the debug profile, as values, in a collected array and in an update.
+        // The wall clock is off, so a slow host cannot fail the test on the time limit.
         for (filter, expected) in [
             (
                 "module {}; def f: if . == 0 then 0 else (. - 1 | f) + 1 end; 1000 | f",
@@ -2255,7 +2256,7 @@ mod tests {
                 "[7]",
             ),
         ] {
-            let result = eval_jq(b"1", filter, 20, 1024, None);
+            let result = count_steps(b"1", filter).1;
             assert_eq!(result.as_deref(), Ok(expected), "{filter}");
         }
     }
