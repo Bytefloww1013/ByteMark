@@ -29,12 +29,12 @@ cargo test --manifest-path harness/Cargo.toml -p bytemark-review --no-default-fe
 
 The harness `grep` tool needs `rg` (ripgrep) on `PATH`, in a directory outside the repository.
 
-Two rules run only in CI:
+Some rules run only in CI. The fitness-function table in `docs/verification.md` lists every one, including these two:
 
 - A PR that adds a plugin crate and changes `harness/crates/review-kernel/` needs the `kernel-reviewed` label (FF-0003-9).
 - Release tags take only the shapes `vX.Y.Z`, the moving `vX` with X of 1 or more, and `harness-vX.Y.Z` (FF-0002-3).
 
-`python3 harness/scripts/release_harness.py --dry-run [--bump patch|minor|major | --version X.Y.Z] [--plugins <csv|default|none>] [--include-plugin <name>] [--exclude-plugin <name>]` plans or runs harness version bumps, `.github/workflows/harness-release.yml` dispatches, and pin-bump tracking; `--list-plugins` shows the selectable optional plugin features from `harness/crates/bytemark-review/Cargo.toml` (`default` includes all standard releasable plugins; `test-provider` and `test-support` stay strictly excluded from releases).
+Release automation: `python3 harness/scripts/release_harness.py --dry-run [--bump patch|minor|major | --version X.Y.Z] [--plugins <csv|default|none>] [--include-plugin <name>] [--exclude-plugin <name>]` plans or runs harness version bumps, `.github/workflows/harness-release.yml` dispatches, and pin-bump tracking; `--list-plugins` shows the selectable optional plugin features from `harness/crates/bytemark-review/Cargo.toml` (`default` includes all standard releasable plugins; `test-provider` and `test-support` stay strictly excluded from releases).
 
 ## Key references
 
