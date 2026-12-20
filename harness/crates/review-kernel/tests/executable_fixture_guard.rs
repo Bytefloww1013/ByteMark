@@ -7,7 +7,8 @@
 //!
 //! Like `head_read_boundary.rs`, it reads lines, not Rust syntax. A function runs from one `fn`
 //! line to the next, and comments do not count. Text in string literals does count, so the scan
-//! skips this file, whose unit tests hold the pattern it looks for.
+//! skips this file, whose unit tests hold the pattern it looks for. A `//` or `/*` inside a string
+//! still starts a comment.
 
 use std::fs;
 use std::path::{Path, PathBuf};
