@@ -407,7 +407,7 @@ The [#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomm
 - **When the binary cannot run, the job fails.** With no asset for the runner's OS and architecture, the error names the platform and points to `engine: opencode`. A SHA-256 mismatch, or a missing release or asset, fails the job with no fallback to OpenCode.
 - **Inputs for one engine.** Under `engine: harness`, each OpenCode-only input with a non-default value gets a warning in the job log and the step summary. `allow-unsandboxed-bash` is one of them. `allow-bash` applies to both engines, and so do the log inputs `upload-logs`, `log-retention-days` and `log-artifact-name`. The same rule applies in reverse to inputs that only the harness uses.
 - **Routing config.** Under `engine: harness` in `v2`, the Action's routing also reads its repo config from the base commit, so the routing and the harness read the same commit.
-- **The default flip.** The default flips to `harness` in its own major release as soon as the switch condition holds. If `v3.0.0`, the #14 flip of `repo-config-source`, has not shipped by then, the two ship together. The condition held on `harness-v0.2.2` ([the exit-test result](#the-harness-met-the-switch-condition-on-harness-v022)). [#218](https://github.com/Bytefloww1013/ByteMark/issues/218) changes the `engine` default in `action.yml` to `harness`, and the maintainer decides what else ships with it in `v3.0.0`.
+- **The default flip.** The default flips to `harness` in its own major release as soon as the switch condition holds. If `v3.0.0`, the #14 flip of `repo-config-source`, has not shipped by then, the two ship together. The condition held on `harness-v0.2.2` ([the exit-test result](#the-harness-met-the-switch-condition-on-harness-v022)), and a partial rerun on `harness-v0.2.3` kept it ([the rerun result](#a-partial-rerun-on-harness-v023-kept-the-switch-condition)). [#218](https://github.com/Bytefloww1013/ByteMark/issues/218) changes the `engine` default in `action.yml` to `harness`, and the maintainer decides what else ships with it in `v3.0.0`.
 
 ### The replay-set exit test
 
@@ -460,7 +460,20 @@ The [#70](https://github.com/Bytefloww1013/ByteMark/issues/70) rerun ran ByteMar
 | False findings over 75 runs | At most 4 | 0 verified false findings | Pass |
 | Findings | Not part of the condition | 67: 37 true, 0 false and 30 unverifiable | Not applicable |
 
-The result covers `harness-v0.2.2`, not later harness releases.
+This result covers `harness-v0.2.2` only. The next section covers a partial rerun on `harness-v0.2.3`.
+
+#### A partial rerun on `harness-v0.2.3` kept the switch condition
+
+`harness-v0.2.3` ships in ByteMark `v2.1.5` and carries the [#219](https://github.com/Bytefloww1013/ByteMark/issues/219) fix for [#217](https://github.com/Bytefloww1013/ByteMark/issues/217). The rerun covered 7 of the 25 heads: the heads where the docs-drift flow ran on `harness-v0.2.2`. It ran each head 3 times (21 runs) with the same model, tools, judge brief and scoring rules as the #70 rerun, and one judge scored the runs. The scores put the 7 new heads in place of the same heads in the `harness-v0.2.2` data, so the other 18 heads keep their `harness-v0.2.2` results. The [#218 rerun comment](https://github.com/Bytefloww1013/ByteMark/issues/218#issuecomment-7889581431) of 2026-12-20 reports the result:
+
+| Measure | The harness needs | Result with the 7 heads on `harness-v0.2.3` | Verdict |
+| --- | --- | --- | --- |
+| Strict-pair recall | At least 0.67 on average | 1.33 on average | Pass |
+| All-pair recall | At least 5.67 on average | 6.33 on average (6.67 on `harness-v0.2.2`) | Pass |
+| False findings | At most 4 | 0 | Pass |
+| Findings in the 21 runs | Not part of the condition | 17: 13 true and 4 unverifiable | Not applicable |
+
+On the same 21 runs, `harness-v0.2.3` made no `docs-refuter` tool calls and never said that it refuted candidates itself.
 
 ### Build details delegated to the review run
 
