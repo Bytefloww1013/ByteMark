@@ -1674,9 +1674,10 @@ fn eval_jq_on_worker(
         let noun = if errs.len() == 1 { "error" } else { "errors" };
         format!("invalid jq filter ({} parse {noun})", errs.len())
     })?;
-    // No data file is ever loaded, so `Ctx` has no value for an imported `$name`,
-    // and jaq panics when a filter reads one. `load::import` passes each data
-    // import to the closure, which refuses it.
+    // No data file is ever loaded, so an imported `$name` never has a value. Bound
+    // as a global variable, a read made jaq panic; unbound, a read fails to compile
+    // with an unclear error. `load::import` passes each data import to the
+    // closure, which refuses it, so every data import gets this error instead.
     if jaq_core::load::import(&modules, |_| Err(String::new())).is_err() {
         return Err("jq data imports are not supported".to_string());
     }
