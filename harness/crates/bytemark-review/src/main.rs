@@ -2293,6 +2293,7 @@ fn run(
     let markdown_profile =
         plugin_markdown::MarkdownProfile::new(bundle, plugin_schema::SCHEMA_TEXT)
             .and_then(|profile| profile.with_structural_rules(structural_rules.clone()))
+            .map(|profile| profile.with_refuter(config.refuter.value))
             .map_err(|e| invalid(format!("invalid profile: {e}")))?;
     setup.registry.push(Registered::new(
         Form::BuiltIn,

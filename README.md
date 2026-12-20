@@ -220,6 +220,18 @@ plugins:
     enable: [outline]
 ```
 
+### Refuter pass (`settings.refuter`)
+
+The harness has an opt-in `refuter` pass that checks the findings of every review profile. After the passes of the review profile, one more model pass tries to disprove each finding against the code. The harness removes each finding that the pass does not uphold and logs each removal as a `finding_dropped` event. The pass shares the run budget of the review. It is off by default, and only the operator layer can turn it on. Repo config cannot set the key:
+
+```yaml
+version: 1
+settings:
+  refuter: true
+```
+
+The pass applies only under `engine: harness`. See [The opt-in refuter pass](docs/harness-v1-spec.md#the-opt-in-refuter-pass) for what the pass receives and how the kernel combines its answer with the review.
+
 ### Per-engine input warnings
 
 Shared inputs (including `allow-bash`, `upload-logs`, `log-retention-days`, `log-artifact-name`, `timeout-minutes`, the model inputs, routing inputs, and posting inputs) apply to both engines.

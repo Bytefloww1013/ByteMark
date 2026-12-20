@@ -553,6 +553,14 @@ pub(crate) fn build_subagent_prompt(
              3. Return ONLY the candidates you uphold in `findings`, keeping each candidate's `id`, `file`, and `line`. Omit every refuted candidate. Never add findings outside the candidate list and never remove unrelated primary-pass findings; the harness combines your upheld candidates with the rest of the primary review.\n\
              4. Each upheld finding must still include the schema-required `severity`, `title`, and `summary` fields derived from the quoted contradiction. Write the final concise review and result block.\n\n",
         );
+    } else if subagent_name == crate::REFUTER_REVIEWER {
+        prompt.push_str(
+            "## Required process\n\
+             1. You receive the candidate findings of the earlier review pass below. Each candidate has its `id`, file and line location, severity, title and summary, and any `evidence` entries. Inspect each location in the real repository files using the available read-only tools. Never modify files.\n\
+             2. For every candidate, try to refute its claim: look for a guard, fallback, caller contract, type, default, test or other code path that makes the code correct, and check that the location holds the code the claim describes.\n\
+             3. Return ONLY the candidates you uphold in `findings`, and keep each candidate's `id`, `file`, and `line` unchanged. Omit every refuted candidate. Never add findings outside the candidate list. The harness removes each candidate that you omit and keeps the rest of the review.\n\
+             4. Each upheld finding must still include the schema-required `severity`, `title`, and `summary` fields. Write the final concise review and result block, and recompute Merge Risk (1-5) for the upheld findings.\n\n",
+        );
     } else {
         prompt.push_str(
             "## Required process\n\

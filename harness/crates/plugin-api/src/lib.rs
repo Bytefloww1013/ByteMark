@@ -825,6 +825,11 @@ pub enum SubagentStrategy {
     /// only. The prior review is kept, and candidate findings the subagent does not uphold by id
     /// and location are removed.
     RefuteCandidates(CandidateRule),
+    /// Like [`SubagentStrategy::RefuteCandidates`], but the subagent also receives each matching
+    /// finding's severity, title and summary, so it can refute a finding that carries no
+    /// evidence. The kernel emits a `finding_dropped` event for each finding it removes, under
+    /// the pass's reviewer name.
+    RefuteFindings(CandidateRule),
 }
 
 /// One review pass produced by a [`Profile`] plugin.

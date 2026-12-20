@@ -349,8 +349,9 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         evidence: Option<Vec<String>>,
     },
-    /// A finding was removed by a finding filter. The kernel emits this when the pass is accepted,
-    /// before any `finding_produced` event, so a dropped finding stays attributable.
+    /// A finding was removed by a finding filter or by the opt-in `refuter` pass. `filter` holds
+    /// the filter id, or `refuter`. The kernel emits this when the pass is accepted, before any
+    /// `finding_produced` event, so a dropped finding stays attributable.
     #[non_exhaustive]
     FindingDropped {
         filter: String,
@@ -383,7 +384,8 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         cost: Option<f64>,
         findings_kept: u64,
-        /// For each filter that dropped findings, how many it dropped.
+        /// For each filter that dropped findings, and for the `refuter` pass when it ran, how
+        /// many it dropped.
         findings_dropped: BTreeMap<String, u64>,
         /// How many event text fields the bound cut in this run, and the bytes it cut.
         text_fields_cut: u64,

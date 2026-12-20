@@ -442,7 +442,7 @@
     },
     "SettingsFile": {
       "additionalProperties": false,
-      "description": "Limits for the run and for each tool.",
+      "description": "Limits for the run and for each tool, and the opt-in `refuter` pass.",
       "properties": {
         "budget": {
           "anyOf": [
@@ -469,6 +469,10 @@
             "object",
             "null"
           ]
+        },
+        "refuter": {
+          "description": "Operator layer only: `true` runs the `refuter` pass after the passes of every review\nprofile. It removes each finding that it does not uphold. Default `false`. The key needs a\nvalue: `null` or no value at all is an error.",
+          "type": "boolean"
         },
         "shell": {
           "anyOf": [

@@ -93,6 +93,11 @@ impl Config {
             &self.output_bounds,
             |v| format!("{v} bytes"),
         );
+        line(
+            "settings.refuter",
+            self.refuter.value.to_string(),
+            &self.refuter.source,
+        );
         map(&mut line, "models.chains", &self.chains, |chain| {
             chain
                 .iter()
