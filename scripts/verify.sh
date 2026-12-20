@@ -22,8 +22,11 @@ These checks run only in CI (.github/workflows/ci.yml), not in this script:
     then runs harness/scripts/check_release_tag.py --mode all-tags on them.
   - The verify job's inline step that validates workflows/*.json, action.yml and the CI YAML.
   - The harness job's named cargo test runs for FF-0002-6 and the FF-0003 checks. The
-    workspace cargo tests run the same tests. The harness job sets BYTEMARK_REQUIRE_SANDBOX=1
-    for its bwrap runs. Set it here to make those tests fail instead of skip.
+    workspace cargo tests run the same tests. Each named step also checks that its test ran
+    (1 passed), so a renamed test cannot pass by running nothing.
+  - BYTEMARK_REQUIRE_SANDBOX=1, which the harness job sets for its bwrap runs and the
+    live-opencode job sets for tests.test_shell_sandbox. Set it here to make both fail
+    instead of skip.
   - The harness job's cargo tree checks of the default build.
   - The harness job's crate-edge and real-binary suites. Set BYTEMARK_HARNESS_CARGO_TESTS=1
     to add them to the Python unit tests.

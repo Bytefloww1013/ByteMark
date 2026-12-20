@@ -573,10 +573,11 @@ class WorkflowValueTests(unittest.TestCase):
         for step in verify["steps"]:
             self.assertNotIn("if", step)
             self.assertNotIn("continue-on-error", step)
-            if step.get("run") != VERIFY_PYTHON_ONLY_RUN:
+            run = str(step.get("run") or "")
+            if run != VERIFY_PYTHON_ONLY_RUN:
                 # verify.sh runs these, so a second copy in the job only repeats them.
-                self.assertNotIn("compileall", step.get("run", ""))
-                self.assertNotIn("check_layout.py", step.get("run", ""))
+                self.assertNotIn("compileall", run)
+                self.assertNotIn("check_layout.py", run)
         result, calls = run_verify(*VERIFY_PYTHON_ONLY_RUN.split()[2:])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls.count(LAYOUT), 1, calls)
