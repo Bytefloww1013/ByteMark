@@ -1,0 +1,348 @@
+"""Unit tests for bytemark.run_trace: the OpenCode converter, writer-side redaction and the scorer.
+
+`tests/fixtures/run_trace/harness-full.jsonl` is a real `bytemark-review` trace from a fake-provider
+run at the full level. `opencode-2.4.5.jsonl` is the same run in the shape that
+`opencode run --format json` 2.4.5 writes. To regenerate the harness fixture, build bytemark-review
+with `--features test-provider` and run it with `--telemetry-log` on the two-turn fake script that
+holds the token counts below (one `read` call, then the review).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+
+from bytemark import run_trace
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "run_trace"
+HARNESS_TRACE = FIXTURES / "harness-full.jsonl"
+OPENCODE_STREAM = FIXTURES / "opencode-2.4.5.jsonl"
+
+TOKEN_AND_TOOL_FIELDS = (
+    "requests",
+    *run_trace.TOKEN_FIELDS,
+    "tool_calls",
+    "tools",
+    "tool_results",
+)
+
+
+def opencode_events() -> list[dict[str, Any]]:
+    return run_trace.parse_opencode_stream(OPENCODE_STREAM.read_text(encoding="utf-8"))
+
+
+def step_finish(message: str, tokens: Any, ts: int = 2000, cost: Any = 0.5) -> dict[str, Any]:
+    part: dict[str, Any] = {"messageID": message, "type": "step-finish", "reason": "stop", "cost": cost}
+    if tokens is not None:
+        part["tokens"] = tokens
+    return {"type": "step_finish", "timestamp": ts, "sessionID": "ses_t", "part": part}
+
+
+def step_start(message: str, ts: int = 1000) -> dict[str, Any]:
+    return {"type": "step_start", "timestamp": ts, "sessionID": "ses_t", "part": {"messageID": message}}
+
+
+def tool_use(state: dict[str, Any], **part: Any) -> dict[str, Any]:
+    body = {"messageID": "m1", "type": "tool", "tool": "read", "id": "call_9", "state": state, **part}
+    return {"type": "tool_use", "timestamp": 1500, "sessionID": "ses_t", "part": body}
+
+
+def events_named(trace: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+    return [ev for ev in trace if ev["event"] == name]
+
+
+class TestOneScorerForBothRuns(unittest.TestCase):
+    def test_the_harness_fixture_is_a_real_harness_trace(self) -> None:
+        trace = run_trace.read_trace(HARNESS_TRACE.read_text(encoding="utf-8"))
+        self.assertEqual([ev["seq"] for ev in trace], list(range(1, len(trace) + 1)))
+        self.assertEqual(trace[0]["event"], "run_started")
+        self.assertEqual(trace[-1]["event"], "run_finished")
+        self.assertTrue(events_named(trace, "plugin_loaded"))
+        self.assertEqual({ev["provider"] for ev in events_named(trace, "request_sent")}, {"fake"})
+
+    def test_the_scorer_reports_the_same_token_and_tool_fields_for_each_run(self) -> None:
+        harness = run_trace.score(run_trace.read_trace(HARNESS_TRACE.read_text(encoding="utf-8")))
+        for level in run_trace.LEVELS:
+            with self.subTest(level=level):
+                converted = run_trace.score(run_trace.convert_opencode(opencode_events(), level=level))
+                self.assertEqual(harness.keys(), converted.keys())
+                for field in TOKEN_AND_TOOL_FIELDS:
+                    self.assertEqual(harness[field], converted[field], field)
+                self.assertEqual(harness["requests"], 2)
+                self.assertEqual(harness["input_tokens"], 450)
+                self.assertEqual(harness["tools"], {"read": 1})
+
+    def test_a_converted_trace_reads_back_as_a_trace(self) -> None:
+        trace = run_trace.convert_opencode(opencode_events(), level="full")
+        text = "".join(json.dumps(ev) + "\n" for ev in trace)
+        self.assertEqual(run_trace.read_trace(text), trace)
+        self.assertEqual([ev["seq"] for ev in trace], list(range(1, len(trace) + 1)))
+        self.assertEqual(
+            [ev["event"] for ev in trace],
+            [
+                "run_started",
+                "request_sent",
+                "tool_called",
+                "tool_result",
+                "response_received",
+                "request_sent",
+                "response_received",
+                "run_finished",
+            ],
+        )
+        self.assertEqual({ev["run_id"] for ev in trace}, {"ses_fixture01"})
+        self.assertEqual(trace[0]["time"], "2025-12-20T15:58:55.000Z")
+
+
+class TestConvertOpencode(unittest.TestCase):
+    def test_tokens_follow_the_harness_meaning(self) -> None:
+        tokens = {"input": 100, "output": 20, "reasoning": 5, "cache": {"read": 40, "write": 10}}
+        trace = run_trace.convert_opencode([step_start("m1"), step_finish("m1", tokens)])
+        (received,) = events_named(trace, "response_received")
+        self.assertEqual(received["input_tokens"], 150)
+        self.assertEqual(received["output_tokens"], 25)
+        self.assertEqual(received["cached_input_tokens"], 40)
+        self.assertEqual(received["cache_creation_input_tokens"], 10)
+        self.assertEqual(received["reasoning_tokens"], 5)
+        self.assertEqual(received["duration_ms"], 1000)
+        self.assertEqual(received["cost"], 0.5)
+
+    def test_a_count_opencode_left_out_stays_absent(self) -> None:
+        tokens = {"input": 7, "output": None, "cache": {"read": 2}}
+        trace = run_trace.convert_opencode([step_start("m1"), step_finish("m1", tokens)])
+        (received,) = events_named(trace, "response_received")
+        (finished,) = events_named(trace, "run_finished")
+        self.assertEqual(received["input_tokens"], 9)
+        self.assertEqual(received["cached_input_tokens"], 2)
+        for field in ("output_tokens", "reasoning_tokens", "cache_creation_input_tokens"):
+            self.assertNotIn(field, received)
+            self.assertNotIn(field, finished)
+        self.assertEqual(finished["input_tokens"], 9)
+        self.assertIsNone(run_trace.score(trace)["output_tokens"])
+
+    def test_fields_opencode_does_not_report_stay_absent(self) -> None:
+        trace = run_trace.convert_opencode([step_start("m1"), step_finish("m1", None, cost=None)])
+        (sent,) = events_named(trace, "request_sent")
+        (received,) = events_named(trace, "response_received")
+        (finished,) = events_named(trace, "run_finished")
+        self.assertNotIn("model", sent)
+        self.assertNotIn("wire_format", sent)
+        for field in (*run_trace.TOKEN_FIELDS, "cost", "attempt", "model"):
+            self.assertNotIn(field, received)
+        for field in (*run_trace.TOKEN_FIELDS, "cost", "findings_kept", "skills_applied"):
+            self.assertNotIn(field, finished)
+        score = run_trace.score(trace)
+        self.assertEqual(score["requests"], 1)
+        self.assertIsNone(score["input_tokens"])
+        self.assertIsNone(score["cost"])
+
+    def test_model_is_written_on_requests_and_responses_when_given(self) -> None:
+        trace = run_trace.convert_opencode([step_start("m1"), step_finish("m1", {})], model="opencode/m1")
+        self.assertEqual(events_named(trace, "request_sent")[0]["model"], "opencode/m1")
+        self.assertEqual(events_named(trace, "response_received")[0]["model"], "opencode/m1")
+
+    def test_the_summary_level_holds_no_tool_text(self) -> None:
+        summary = run_trace.convert_opencode(opencode_events())
+        full = run_trace.convert_opencode(opencode_events(), level="full")
+        self.assertNotIn("arguments", events_named(summary, "tool_called")[0])
+        self.assertNotIn("result", events_named(summary, "tool_result")[0])
+        self.assertEqual(events_named(full, "tool_called")[0]["arguments"], '{"filePath":"src/lib.rs"}')
+        self.assertIn("fn b() {}", events_named(full, "tool_result")[0]["result"])
+        self.assertEqual(events_named(summary, "tool_result")[0]["bytes"], 48)
+        self.assertNotIn("src/lib.rs", json.dumps(summary))
+
+    def test_an_unknown_level_is_refused(self) -> None:
+        with self.assertRaises(run_trace.TraceError):
+            run_trace.convert_opencode([], level="verbose")
+
+    def test_a_failed_tool_is_an_error_result(self) -> None:
+        state = {"status": "error", "input": {}, "error": "no such file", "time": {"start": 10, "end": 30}}
+        trace = run_trace.convert_opencode([tool_use(state)], level="full")
+        (called,) = events_named(trace, "tool_called")
+        (result,) = events_named(trace, "tool_result")
+        self.assertEqual(called["call"], "call_9")
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["result"], "no such file")
+        self.assertEqual(result["duration_ms"], 20)
+        self.assertEqual(result["bytes"], len("no such file"))
+        self.assertNotIn("bytes_cut", result)
+        self.assertNotIn("refused_by", result)
+
+    def test_the_call_id_comes_from_call_id_in_opencode_1(self) -> None:
+        state = {"status": "completed", "input": {}, "output": "ok"}
+        trace = run_trace.convert_opencode([tool_use(state, id="prt_7", callID="call_1x")])
+        self.assertEqual(events_named(trace, "tool_called")[0]["call"], "call_1x")
+
+    def test_an_unfinished_tool_is_skipped(self) -> None:
+        trace = run_trace.convert_opencode([tool_use({"status": "running", "input": {}})])
+        self.assertEqual(events_named(trace, "tool_called"), [])
+
+    def test_an_error_event_fails_the_run(self) -> None:
+        error = {"type": "error", "timestamp": 3000, "sessionID": "ses_t", "error": {"type": "x", "message": "boom"}}
+        (finished,) = events_named(run_trace.convert_opencode([step_start("m1"), error]), "run_finished")
+        self.assertEqual(finished["status"], "failed")
+        self.assertEqual(finished["error"], "boom")
+        clean = events_named(run_trace.convert_opencode([step_start("m1")]), "run_finished")[0]
+        self.assertEqual(clean["status"], "ok")
+        self.assertNotIn("error", clean)
+
+    def test_text_over_the_bound_is_cut_at_a_utf8_boundary_and_counted(self) -> None:
+        output = "é" * 3000  # 6000 bytes
+        trace = run_trace.convert_opencode([tool_use({"status": "completed", "input": {}, "output": output})], level="full")
+        (result,) = events_named(trace, "tool_result")
+        kept = result["result"].encode("utf-8")
+        self.assertEqual(len(kept), run_trace.TEXT_LIMIT_BYTES)
+        self.assertEqual(result["text_cut"], {"result": 6000 - run_trace.TEXT_LIMIT_BYTES})
+        self.assertEqual(result["bytes"], 6000)
+        (finished,) = events_named(trace, "run_finished")
+        self.assertEqual(finished["text_fields_cut"], 1)
+        self.assertEqual(finished["text_bytes_cut"], 6000 - run_trace.TEXT_LIMIT_BYTES)
+
+    def test_tool_text_is_redacted(self) -> None:
+        token = "ghp_" + "A1b2" * 9
+        state = {"status": "completed", "input": {"key": token}, "output": f"token={token}"}
+        trace = run_trace.convert_opencode([tool_use(state)], level="full")
+        self.assertNotIn(token, json.dumps(trace))
+        self.assertEqual(events_named(trace, "tool_result")[0]["result"], "token=[REDACTED]")
+
+    def test_a_stream_that_is_not_opencode_events_is_refused(self) -> None:
+        for text in ("not json", '{"type": "step_start"} [1]', '{"no_type": 1}'):
+            with self.subTest(text=text), self.assertRaises(run_trace.TraceError):
+                run_trace.parse_opencode_stream(text)
+
+
+class TestRedact(unittest.TestCase):
+    def test_token_shapes_are_redacted(self) -> None:
+        cases = {
+            "ghp_" + "a" * 36: "[REDACTED]",
+            "x gho_" + "B" * 20 + " y": "x [REDACTED] y",
+            "github_pat_" + "a_1" * 10: "[REDACTED]",
+            "AKIA" + "ABCDEFGHIJKLMNOP": "[REDACTED]",
+            "ASIA" + "0123456789ABCDEF.": "[REDACTED].",
+            "AIza" + "x" * 35: "[REDACTED]",
+            "xoxb-" + "1234567890-abc": "[REDACTED]",
+            "sk-" + "proj_" + "a" * 20: "[REDACTED]",
+            "Authorization: Bearer " + "abc.def-ghi_jkl~mno+pq/r=": "Authorization: Bearer [REDACTED]",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY----- after": "[REDACTED] after",
+            "-----BEGIN PRIVATE KEY-----\nMIIE cut by the bound": "[REDACTED]",
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text[:12]):
+                self.assertEqual(run_trace.redact(text), want)
+
+    def test_the_inputs_of_the_harness_writer_tests_give_the_same_result(self) -> None:
+        # The inputs and results of the telemetry-log redaction unit tests.
+        planted = [
+            "ghp_" + "A1" * 18,
+            "github_pat_" + "x9_" * 20,
+            "AKIA" + "Z7" * 8,
+            "AIza" + "k_-" * 11 + "ab",
+            "xoxb-" + "1234-abcd" * 3,
+            "sk-ant-api03-" + "q" * 40,
+        ]
+        pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----"
+        bearer = "Bearer " + "t0k." * 8
+        text = f"config: {' '.join(planted)} | {pem} | curl -H 'Authorization: {bearer}' | done"
+        self.assertEqual(
+            run_trace.redact(text),
+            "config: " + " ".join(["[REDACTED]"] * 6) + " | [REDACTED] | curl -H 'Authorization: Bearer [REDACTED]' | done",
+        )
+        for kept in (
+            "plain text with no secret",
+            "ghp_short123",
+            "a task-list-with-a-very-long-name-here",
+            "AKIAIOSFODNN7EXAMPL",
+            "notghp_ABCDEFGHIJKLMNOPQRSTUVWX",
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+            "Bearer short",
+            "github_pat_",
+            "ünïcode ghp_ and sk- stay",
+        ):
+            with self.subTest(kept=kept[:12]):
+                self.assertEqual(run_trace.redact(kept), kept)
+        self.assertEqual(run_trace.redact("key=AKIAIOSFODNN7EXAMPLE;"), "key=[REDACTED];")
+        self.assertEqual(run_trace.redact("é ghp_ABCDEFGHIJKLMNOPQRSTUVWX é"), "é [REDACTED] é")
+
+    def test_text_that_only_looks_like_a_token_is_kept(self) -> None:
+        for text in (
+            "ghp_" + "a" * 19,
+            "xghp_" + "a" * 36,
+            "my-sk-" + "a" * 30,
+            "AKIA" + "ABCDEFGHIJKLMNOPQ",
+            "AKIA" + "ABCDEFGHIJKLMNOPq",
+            "AIza" + "x" * 36,
+            "xoxz-" + "1" * 20,
+            "Bearer short",
+            "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----",
+            "skills/blast-radius/sk-notes.md",
+        ):
+            with self.subTest(text=text[:12]):
+                self.assertEqual(run_trace.redact(text), text)
+
+
+class TestReadTraceAndScore(unittest.TestCase):
+    def test_a_line_that_is_not_a_run_event_is_refused(self) -> None:
+        for text in ("{", '{"seq": 1}', "[1]", '{"event": "run_started", "schema_version": 2}'):
+            with self.subTest(text=text), self.assertRaises(run_trace.TraceError):
+                run_trace.read_trace(text)
+
+    def test_a_trace_collect_logs_cut_and_a_capped_trace_are_reported(self) -> None:
+        lines = [
+            '{"bytemark_log_truncated": true}',
+            '{"schema_version":1,"run_id":"r","seq":9,"time":"t","event":"tool_called","call":"c","tool":"grep"}',
+            '{"schema_version":1,"run_id":"r","seq":10,"time":"t","event":"some_future_event","x":1}',
+            '{"schema_version":1,"run_id":"r","seq":11,"time":"t","event":"run_finished","status":"ok",'
+            '"findings_kept":0,"findings_dropped":{},"text_fields_cut":0,"text_bytes_cut":0}',
+            '{"schema_version":1,"run_id":"r","seq":12,"time":"t","event":"trace_capped",'
+            '"max_file_bytes":65536,"events_text_dropped":3,"events_dropped":1}',
+        ]
+        score = run_trace.score(run_trace.read_trace("\n".join(lines) + "\n"))
+        self.assertTrue(score["truncated"])
+        self.assertEqual(score["trace_capped"], {"events_text_dropped": 3, "events_dropped": 1})
+        self.assertEqual(score["tools"], {"grep": 1})
+        self.assertEqual(score["status"], "ok")
+
+    def test_the_marker_counts_only_on_the_first_line(self) -> None:
+        with self.assertRaises(run_trace.TraceError):
+            run_trace.read_trace(HARNESS_TRACE.read_text(encoding="utf-8") + '{"bytemark_log_truncated": true}\n')
+
+
+class TestMain(unittest.TestCase):
+    def run_main(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = run_trace.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_convert_then_score(self) -> None:
+        code, out, _ = self.run_main("convert-opencode", "--model", "opencode/m1", str(OPENCODE_STREAM))
+        self.assertEqual(code, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            converted = Path(tmp) / "trace.jsonl"
+            converted.write_text(out, encoding="utf-8")
+            code, out, _ = self.run_main("score", str(HARNESS_TRACE), str(converted))
+        self.assertEqual(code, 0)
+        harness, opencode = (json.loads(line) for line in out.splitlines())
+        for field in TOKEN_AND_TOOL_FIELDS:
+            self.assertEqual(harness[field], opencode[field], field)
+        self.assertEqual(opencode["cost"], 0.00333)
+
+    def test_a_bad_input_exits_1_with_a_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.jsonl"
+            bad.write_text("not json\n", encoding="utf-8")
+            code, _, err = self.run_main("score", str(bad))
+            self.assertEqual(code, 1)
+            self.assertIn("line 1", err)
+            code, _, err = self.run_main("score", str(Path(tmp) / "missing.jsonl"))
+            self.assertEqual(code, 1)
+            self.assertIn("run_trace:", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
