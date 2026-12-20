@@ -4,7 +4,8 @@
 run at the full level. `opencode-2.4.5.jsonl` is the same run, written by hand in the shape that
 `opencode run --format json` 2.4.5 writes according to its source. `opencode-2.6.5-stub.jsonl` is
 real `opencode run --format json` 2.6.5 output from a run against `tests/stub_provider.py` that
-calls `read` once, with temporary paths replaced by `<tmp>`. To regenerate the harness fixture, build bytemark-review
+calls `read` once, with temporary paths replaced by `<tmp>`. In `opencode-2.6.5-stub-cache.jsonl` the
+stub also reports Anthropic cache counts (input 100, cache read 40, cache write 10, output 20). To regenerate the harness fixture, build bytemark-review
 with `--features test-provider` and run it with `--telemetry-log` on the two-turn fake script that
 holds the token counts below (one `read` call, then the review).
 """
@@ -25,6 +26,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "run_trace"
 HARNESS_TRACE = FIXTURES / "harness-full.jsonl"
 OPENCODE_STREAM = FIXTURES / "opencode-2.4.5.jsonl"
 OPENCODE_REAL_STREAM = FIXTURES / "opencode-2.6.5-stub.jsonl"
+OPENCODE_CACHE_STREAM = FIXTURES / "opencode-2.6.5-stub-cache.jsonl"
 
 TOKEN_AND_TOOL_FIELDS = (
     "requests",
@@ -134,6 +136,19 @@ class TestRealOpencodeStream(unittest.TestCase):
         score = run_trace.score(trace)
         self.assertEqual(score.keys(), harness.keys())
         self.assertEqual((score["requests"], score["tool_calls"], score["tools"]), (2, 1, {"read": 1}))
+
+
+    def test_real_opencode_input_leaves_out_the_cache_counts_that_the_converter_adds(self) -> None:
+        events = run_trace.parse_opencode_stream(OPENCODE_CACHE_STREAM.read_text(encoding="utf-8"))
+        raw = [ev["part"]["tokens"] for ev in events if ev["type"] == "step_finish"]
+        self.assertEqual(raw[0], {"input": 100, "output": 20, "reasoning": 0, "cache": {"read": 40, "write": 10}})
+        received = events_named(run_trace.convert_opencode(events), "response_received")
+        self.assertEqual(len(received), 2)
+        for ev in received:
+            self.assertEqual(ev["input_tokens"], 150)
+            self.assertEqual(ev["cached_input_tokens"], 40)
+            self.assertEqual(ev["cache_creation_input_tokens"], 10)
+            self.assertEqual(ev["output_tokens"], 20)
 
 
 class TestConvertOpencode(unittest.TestCase):
