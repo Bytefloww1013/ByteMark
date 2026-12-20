@@ -376,7 +376,7 @@ jobs:
             echo ""
             echo "## Action Release Version Rule"
             echo ""
-            echo 'While `opencode` is the default, this pin bump ships as a patch Action release; once `harness` is the default, follow the harness change: patch for fixes only, minor for features, and major for a breaking change.'
+            echo 'Follow the harness change: patch for fixes only, minor for features, and major for a breaking change.'
           } > "$RUNNER_TEMP/pr-body.md"
 
           gh pr create \

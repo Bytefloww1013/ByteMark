@@ -539,7 +539,8 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("gh pr create", runs)
         self.assertIn("## Compiled Plugins", runs)
         self.assertIn("$PLUGINS_SUMMARY", runs)
-        self.assertIn("While `opencode` is the default, this pin bump ships as a patch Action release", runs)
+        self.assertIn("Follow the harness change: patch for fixes only, minor for features, and major for a breaking change.", runs)
+        self.assertNotIn("While `opencode` is the default", runs)
 
 
 if __name__ == "__main__":
