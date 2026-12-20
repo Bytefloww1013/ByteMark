@@ -26,6 +26,7 @@ use crate::git::{ReadError, Repo, RepoPath};
 pub use catalog::PluginIds;
 pub use merge::{
     Config, GITHUB_TOKEN_ENVS, KindSets, RUNNER_TOKEN_ENVS, Retry, ShellSettings, Sourced,
+    TelemetryLogSettings,
 };
 pub use rules::{
     LoadedRulesResult, MAX_CHECK_BYTES, MAX_CHECKS_PER_FILE, MAX_FILTERS_PER_FILE, MAX_GLOB_BYTES,
@@ -33,7 +34,8 @@ pub use rules::{
 };
 pub use types::{
     Chain, Duration, EnvName, FilterSets, LoadEntry, ModelId, Origin, PluginId, PluginKind,
-    PluginSets, PluginsFile, ProviderEntry, RepoConfigSource, ReviewFile, ShellFile, Tier,
+    PluginSets, PluginsFile, ProviderEntry, RepoConfigSource, ReviewFile, ShellFile,
+    TelemetryLogFile, Tier, TraceLevel,
 };
 pub use yaml::{BUDGET_MAX_ALIASES, BUDGET_MAX_DEPTH, BUDGET_MAX_EVENTS, BUDGET_MAX_NODES};
 
@@ -59,6 +61,14 @@ pub const DEFAULT_SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Maximum time limit that a shell command may request (`600s`).
 pub const DEFAULT_SHELL_MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The default cap of the `telemetry-log` trace file (20 MiB). It equals the cap of the copy that
+/// `collect-logs` uploads, so that copy keeps the whole trace.
+pub const DEFAULT_TRACE_MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// The smallest `settings.telemetry-log.max-file-bytes` (64 KiB). It leaves room for the
+/// `run_finished` line and the drop count after the trace fills.
+pub const MIN_TRACE_MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// Where a value or a file came from.
 #[derive(Clone, Debug, PartialEq, Eq)]

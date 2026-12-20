@@ -1116,3 +1116,307 @@ fn explicit_telemetry_path_in_a_new_out_dir_is_created() {
     assert_eq!(lines.first().unwrap()["event"], "run_started");
     assert_eq!(lines.last().unwrap()["event"], "run_finished");
 }
+
+/// One review of a two-commit repository with a fake script, for the #203 trace settings.
+struct Review<'a> {
+    /// Files of the base commit, beside `src/lib.rs`.
+    base_files: Vec<(&'a str, String)>,
+    script: Value,
+    operator: Option<String>,
+    /// The repo `review.yaml` at the base commit.
+    repo_config: Option<&'a str>,
+}
+
+impl Review<'_> {
+    fn run(&self) -> Run {
+        let dir = scratch();
+        let repo = dir.join("repo");
+        git_fixture::init(&repo);
+        let mut files: Vec<(&str, Option<&str>)> = vec![("src/lib.rs", Some("fn a() {}\n"))];
+        files.extend(self.base_files.iter().map(|(p, t)| (*p, Some(t.as_str()))));
+        if let Some(repo_config) = self.repo_config {
+            files.push(("review.yaml", Some(repo_config)));
+        }
+        let base = git_fixture::commit(&repo, &files, "base");
+        let head = git_fixture::commit(
+            &repo,
+            &[("src/lib.rs", Some("fn a() {}\nfn b() {}\n"))],
+            "head",
+        );
+        let script = dir.join("script.json");
+        fs::write(&script, self.script.to_string()).unwrap();
+        let out_dir = dir.join("out");
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--out-dir")
+            .arg(&out_dir)
+            .args(["--provider", "fake", "--fake-script"])
+            .arg(&script)
+            .arg("--repo")
+            .arg(&repo)
+            .arg("--base")
+            .arg(&base)
+            .arg("--head")
+            .arg(&head)
+            .env_remove(KEY_ENV);
+        if let Some(operator) = &self.operator {
+            let path = dir.join("operator.yaml");
+            fs::write(&path, operator).unwrap();
+            cmd.arg("--operator-config").arg(path);
+        }
+        if self.repo_config.is_some() {
+            cmd.args(["--repo-config", "review.yaml"]);
+        }
+        let output = cmd.output().unwrap();
+        Run {
+            dir,
+            out_dir,
+            output,
+        }
+    }
+}
+
+/// `ENABLE` plus a `settings.telemetry-log` block.
+fn enable_with(settings: &str) -> String {
+    format!("{ENABLE}settings:\n  telemetry-log:\n{settings}")
+}
+
+/// A script that loads one skill, reads a file that names it, and reports one finding.
+fn skill_script() -> Value {
+    let block = json!({
+        "merge_risk": 2,
+        "max_severity": "low",
+        "findings": [{
+            "id": "F1",
+            "file": "src/lib.rs",
+            "line": 1,
+            "severity": "low",
+            "title": "A new function",
+            "summary": "The change adds b.",
+            "evidence": ["src/lib.rs:2 adds b"]
+        }]
+    });
+    json!({
+        "skills": [{"profile": "default", "name": "trace-check", "text": "Read the notes."}],
+        "turns": [
+            {
+                "tool_calls": [{
+                    "id": "c1",
+                    "tool": "read",
+                    "arguments": json!({"path": "trace-check/notes.md"}).to_string()
+                }],
+                "usage": {"input_tokens": 100, "output_tokens": 10}
+            },
+            {
+                "text": format!("## Summary\nOne.\n\n```opencode-review-result\n{block}\n```\n"),
+                "usage": {"input_tokens": 200, "output_tokens": 20}
+            }
+        ]
+    })
+}
+
+fn skill_review(operator: Option<String>) -> Review<'static> {
+    Review {
+        base_files: vec![("trace-check/notes.md", "Notes.\n".to_string())],
+        script: skill_script(),
+        operator,
+        repo_config: None,
+    }
+}
+
+#[test]
+fn the_summary_level_trace_holds_no_tool_or_finding_text() {
+    let run = skill_review(Some(enable_with("    level: summary\n"))).run();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert!(
+        run.stderr()
+            .contains("settings.telemetry-log.level: summary"),
+        "{}",
+        run.stderr()
+    );
+    let trace = run.trace(&telemetry_path(&run));
+    let find = |name: &str| trace.iter().find(|e| e["event"] == name).unwrap();
+    assert!(find("tool_called").get("arguments").is_none(), "{trace:?}");
+    assert!(find("tool_result").get("result").is_none(), "{trace:?}");
+    let finding = find("finding_produced");
+    assert_eq!(finding["title"], "A new function");
+    assert!(finding.get("summary").is_none() && finding.get("evidence").is_none());
+    assert!(find("run_finished").get("skills_applied").is_none());
+    for (i, event) in trace.iter().enumerate() {
+        assert_eq!(event["seq"], (i + 1) as u64, "{event}");
+    }
+}
+
+#[test]
+fn the_full_level_trace_records_that_a_loaded_skill_was_applied() {
+    for operator in [ENABLE.to_string(), enable_with("    level: full\n")] {
+        let run = skill_review(Some(operator)).run();
+        assert_eq!(run.code(), Some(0), "{}", run.stderr());
+        let trace = run.trace(&telemetry_path(&run));
+        let called = trace.iter().find(|e| e["event"] == "tool_called").unwrap();
+        assert_eq!(called["arguments"], r#"{"path":"trace-check/notes.md"}"#);
+        let finished = trace.last().unwrap();
+        assert_eq!(finished["event"], "run_finished");
+        assert_eq!(
+            finished["skills_applied"],
+            json!([{"skill": "trace-check", "applied": true, "evidence": [called["seq"]]}])
+        );
+    }
+}
+
+#[test]
+fn findings_are_the_same_with_the_trace_off_at_summary_and_at_full() {
+    let off = skill_review(None).run();
+    assert_eq!(off.code(), Some(0), "{}", off.stderr());
+    assert!(!telemetry_path(&off).exists());
+    let expected = off.outputs();
+    assert!(expected.iter().all(Option::is_some));
+    for level in ["summary", "full"] {
+        let run = skill_review(Some(enable_with(&format!("    level: {level}\n")))).run();
+        assert_eq!(run.code(), Some(0), "{}", run.stderr());
+        assert!(telemetry_path(&run).exists());
+        assert_eq!(run.outputs(), expected, "the outputs differ at {level}");
+    }
+}
+
+#[test]
+fn repo_config_may_lower_the_trace_level_and_cap_but_never_raise_them() {
+    let lower = Review {
+        repo_config: Some(
+            "version: 1\nsettings:\n  telemetry-log:\n    level: summary\n    max-file-bytes: 70000\n",
+        ),
+        ..skill_review(Some(ENABLE.to_string()))
+    }
+    .run();
+    assert_eq!(lower.code(), Some(0), "{}", lower.stderr());
+    let trace = lower.trace(&telemetry_path(&lower));
+    let called = trace.iter().find(|e| e["event"] == "tool_called").unwrap();
+    assert!(called.get("arguments").is_none(), "{called}");
+
+    for (repo, key) in [
+        (
+            "version: 1\nsettings:\n  telemetry-log:\n    level: full\n",
+            "settings.telemetry-log.level",
+        ),
+        (
+            "version: 1\nsettings:\n  telemetry-log:\n    max-file-bytes: 30000000\n",
+            "settings.telemetry-log.max-file-bytes",
+        ),
+    ] {
+        let raise = Review {
+            repo_config: Some(repo),
+            ..skill_review(Some(enable_with(
+                "    level: summary\n    max-file-bytes: 1000000\n",
+            )))
+        }
+        .run();
+        assert_ne!(raise.code(), Some(0), "{key} was raised by repo config");
+        let stderr = raise.stderr();
+        assert!(stderr.contains(key), "{stderr}");
+        assert!(stderr.contains("may only lower"), "{stderr}");
+        assert!(!telemetry_path(&raise).exists());
+    }
+}
+
+#[test]
+fn a_trace_file_cap_below_the_minimum_is_a_config_error() {
+    let run = skill_review(Some(enable_with("    max-file-bytes: 65535\n"))).run();
+    assert_ne!(run.code(), Some(0));
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains("settings.telemetry-log.max-file-bytes"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("at least 65536 bytes"), "{stderr}");
+}
+
+#[test]
+fn the_trace_file_stays_within_its_cap_and_counts_what_it_dropped() {
+    const CAP: u64 = 65536;
+    let calls: Vec<Value> = (0..40)
+        .map(|i| {
+            json!({
+                "id": format!("c{i}"),
+                "tool": "read",
+                "arguments": json!({"path": "big.txt"}).to_string()
+            })
+        })
+        .collect();
+    let script = json!({
+        "turns": [
+            {"tool_calls": calls, "usage": {"input_tokens": 100, "output_tokens": 10}},
+            {"text": ANSWER, "usage": {"input_tokens": 200, "output_tokens": 20}}
+        ]
+    });
+    let review = |operator: Option<String>| Review {
+        base_files: vec![("big.txt", "0123456789abcdef\n".repeat(400))],
+        script: script.clone(),
+        operator,
+        repo_config: None,
+    };
+    let run = review(Some(enable_with(&format!("    max-file-bytes: {CAP}\n")))).run();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let path = telemetry_path(&run);
+    let size = fs::metadata(&path).unwrap().len();
+    assert!(
+        size <= CAP,
+        "the trace is {size} bytes, over its {CAP}-byte cap"
+    );
+    let trace = run.trace(&path);
+    let capped = trace.last().unwrap();
+    assert_eq!(capped["event"], "trace_capped", "{capped}");
+    assert_eq!(capped["max_file_bytes"], CAP);
+    assert!(
+        capped["events_text_dropped"].as_u64().unwrap() > 0,
+        "{capped}"
+    );
+    let finished = &trace[trace.len() - 2];
+    assert_eq!(finished["event"], "run_finished");
+    assert_eq!(capped["seq"], finished["seq"].as_u64().unwrap() + 1);
+    let written = (trace.len() - 1) as u64;
+    assert_eq!(
+        capped["events_dropped"].as_u64().unwrap(),
+        finished["seq"].as_u64().unwrap() - written
+    );
+
+    // The cap changes the trace, never the review.
+    let off = review(None).run();
+    assert_eq!(off.code(), Some(0), "{}", off.stderr());
+    assert_eq!(run.outputs(), off.outputs());
+}
+
+#[test]
+fn a_secret_the_kernel_never_held_is_redacted_in_the_trace_file() {
+    // Built at run time, so the source holds no token-shaped literal.
+    let token = format!("ghp_{}", "Zq7".repeat(9));
+    let review = Review {
+        base_files: vec![("config.env", format!("TOKEN={token}\n"))],
+        script: json!({
+            "turns": [
+                {
+                    "tool_calls": [{
+                        "id": "c1",
+                        "tool": "read",
+                        "arguments": json!({"path": "config.env"}).to_string()
+                    }],
+                    "usage": {"input_tokens": 100, "output_tokens": 10}
+                },
+                {"text": ANSWER, "usage": {"input_tokens": 200, "output_tokens": 20}}
+            ]
+        }),
+        operator: Some(ENABLE.to_string()),
+        repo_config: None,
+    };
+    let run = review.run();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let text = fs::read_to_string(telemetry_path(&run)).unwrap();
+    assert!(!text.contains(&token), "the trace holds the token: {text}");
+    let trace = run.trace(&telemetry_path(&run));
+    let result = trace.iter().find(|e| e["event"] == "tool_result").unwrap();
+    assert!(
+        result["result"]
+            .as_str()
+            .unwrap()
+            .contains("TOKEN=[REDACTED]"),
+        "{result}"
+    );
+}

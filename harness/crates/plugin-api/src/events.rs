@@ -36,8 +36,8 @@ pub const EVENT_TEXT_LIMIT_BYTES: usize = 4096;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    /// Every event, without the text fields that only `full` carries: tool arguments and
-    /// results, and a finding's `summary` and `evidence`.
+    /// Every event, without the fields that only `full` carries: tool arguments and results, a
+    /// finding's `summary` and `evidence`, a dropped finding's `title`, and `skills_applied`.
     Summary,
     /// Every event with its text fields, after secret removal and bounds.
     Full,
@@ -395,7 +395,33 @@ pub enum Event {
         /// How many event text fields the bound cut in this run, and the bytes it cut.
         text_fields_cut: u64,
         text_bytes_cut: u64,
+        /// For each loaded skill, whether the run shows that the model applied it. Only a trace
+        /// writer at [`Level::Full`] fills it, from the events it received; the kernel never
+        /// does, so it is absent on the bus.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skills_applied: Option<Vec<SkillApplied>>,
     },
+}
+
+/// Whether the run shows that the model applied one loaded skill, and the events that show it.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SkillApplied {
+    pub skill: String,
+    /// True when `evidence` names at least one event.
+    pub applied: bool,
+    /// The `seq` of each event that names the skill, in order.
+    pub evidence: Vec<u64>,
+}
+
+impl SkillApplied {
+    pub fn new(skill: impl Into<String>, evidence: Vec<u64>) -> Self {
+        SkillApplied {
+            skill: skill.into(),
+            applied: !evidence.is_empty(),
+            evidence,
+        }
+    }
 }
 
 impl Event {
@@ -619,6 +645,7 @@ impl Event {
             findings_dropped,
             text_fields_cut: 0,
             text_bytes_cut: 0,
+            skills_applied: None,
         }
     }
 
@@ -793,8 +820,12 @@ impl Event {
                 findings_dropped,
                 text_fields_cut: _,
                 text_bytes_cut: _,
+                skills_applied,
             } => {
                 opt("error", error, f);
+                for (i, applied) in skills_applied.iter_mut().flatten().enumerate() {
+                    f(&format!("skills_applied.{i}.skill"), &mut applied.skill);
+                }
                 // Filter ids are map keys. They come from manifests, never from the model, so
                 // they are checked for secrets here and kept whole.
                 let keys: Vec<String> = findings_dropped.keys().cloned().collect();
@@ -823,6 +854,7 @@ impl Event {
                 *evidence = None;
             }
             Event::FindingDropped { title, .. } => *title = None,
+            Event::RunFinished { skills_applied, .. } => *skills_applied = None,
             _ => {}
         }
         event
