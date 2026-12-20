@@ -46,6 +46,33 @@ pub const FINDER_REFERENCE: &str = "finder";
 /// Companion reference file name that carries the refuter brief.
 pub const REFUTER_REFERENCE: &str = "refuter";
 
+/// Pairs of (bundled text, harness text) for the reviewer pass when `docs-drift-review` is active.
+/// The bundled text tells the reviewer to delegate candidates to a `docs-refuter` subagent or to
+/// refute them itself, which the OpenCode engine needs. The harness has no such tool. The kernel
+/// runs `docs-refuter` as its own pass after the reviewer pass (#217). The `docs_drift_assets`
+/// tests fail when the bundled files change and a pair stops matching.
+const DOCS_DRIFT_HARNESS_REFUTER_TEXT: &[(&str, &str)] = &[
+    // `skills/docs-drift-review/SKILL.md`, steps 5 and 6.
+    (
+        concat!(
+            "5. **Independent refuter pass.** If any candidates survived `quote_check.py`, delegate to the `docs-refuter` subagent (or run a clean second pass if subagent delegation is unavailable, and state that explicitly in the report). Give the refuter `<this-skill-dir>/references/refuter.md` and ONLY the kept `doc` and `code` quotes and file/line locations. Never pass the finder's `why` rationale.\n",
+            "   Drop every candidate the refuter disproves with another supported code path or valid reading.\n",
+            "\n",
+            "6. **Report only surviving drift.** Include the one-line summary (`docs-drift-review: <docs> docs checked, <raised> candidates, <quote_dropped> dropped by quote check, <refuted> refuted, <upheld> upheld`) and include every upheld item in the PR review findings with exact `file:line` citations.",
+        ),
+        concat!(
+            "5. **Independent refuter pass.** The harness runs the `docs-refuter` pass after this review. That pass sees only each candidate's `id`, location and `evidence` entries. Do not run a refuter pass yourself. Keep each candidate that survives `quote_check.py` as a finding with its `evidence` entries.\n",
+            "\n",
+            "6. **Report the kept candidates.** Include the one-line summary (`docs-drift-review: <docs> docs checked, <raised> candidates, <quote_dropped> dropped by quote check, <kept> kept for the refuter`). Include every kept candidate in the PR review findings with exact `file:line` citations. The harness removes each candidate that the refuter disproves.",
+        ),
+    ),
+    // `agents/docs-reviewer.md`.
+    (
+        "delegate surviving candidates to the `docs-refuter` subagent without passing your reasoning,",
+        "keep each surviving candidate as a finding with its `evidence` entries for the harness `docs-refuter` pass,",
+    ),
+];
+
 /// Upper bound in bytes when reading any bundled declarative file.
 pub const MAX_BUNDLE_FILE_BYTES: u64 = 128 * 1024;
 
@@ -696,7 +723,11 @@ impl Profile for MarkdownProfile {
         }
         let docs_drift_active = skill_names.iter().any(|name| name == DOCS_DRIFT_SKILL);
 
-        let mut system_prompt = system_prompt;
+        let mut system_prompt = if docs_drift_active {
+            harness_refuter_text(&system_prompt)
+        } else {
+            system_prompt
+        };
         if !self.structural_rules.is_empty() {
             // Fixed interpretation instructions only: zero rule data enters `system_prompt`.
             system_prompt.push_str(STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS);
@@ -1451,11 +1482,24 @@ fn resolve_skill_dir_placeholder(
         .replace("<this-skill-dir>", &dir)
 }
 
+/// Replaces each bundled `docs-refuter` delegation text with the harness text.
+fn harness_refuter_text(text: &str) -> String {
+    DOCS_DRIFT_HARNESS_REFUTER_TEXT
+        .iter()
+        .fold(text.to_string(), |text, (bundled, harness)| {
+            text.replace(bundled, harness)
+        })
+}
+
 fn render_skill_text(spec: &SkillSpec, skills_root: Option<&Path>) -> String {
-    let mut text = spec.body.clone();
-    let finder_only_references = spec.name == DOCS_DRIFT_SKILL;
+    let docs_drift = spec.name == DOCS_DRIFT_SKILL;
+    let mut text = if docs_drift {
+        harness_refuter_text(&spec.body)
+    } else {
+        spec.body.clone()
+    };
     for (name, reference) in &spec.references {
-        if name == REFUTER_REFERENCE || (finder_only_references && name != FINDER_REFERENCE) {
+        if name == REFUTER_REFERENCE || (docs_drift && name != FINDER_REFERENCE) {
             continue;
         }
         if !text.ends_with('\n') {
@@ -2187,6 +2231,47 @@ mod tests {
             routed.prompt.contains("- Doc-drift candidates:"),
             "docs-drift prompt guidance missing:\n{}",
             routed.prompt
+        );
+    }
+
+    #[test]
+    fn reviewer_body_keeps_its_docs_refuter_text_unless_docs_drift_review_is_active() {
+        // Line 12 of the bundled `agents/docs-reviewer.md`.
+        const BODY: &str = "Read the precomputed `docs-manifest.ndjson` scan result and run `quote_check.py` from the `docs-drift-review` skill, delegate surviving candidates to the `docs-refuter` subagent without passing your reasoning, compute Merge Risk (1-5), and end with the required `opencode-review-result` JSON block.\n";
+        let mut bundle = minimal_bundle_with_subagent();
+        bundle.reviewers.get_mut("docs-reviewer").unwrap().body = BODY.to_string();
+        {
+            let profile = bundle.profiles.get_mut("docs").unwrap();
+            profile.skills.clear();
+            profile.subagents.clear();
+        }
+        let plugin = MarkdownProfile::new(bundle, MINIMAL_SCHEMA).unwrap();
+
+        let inactive = plugin
+            .pass(&RouteInput::new("docs", Door::TwoWayDoor, "light"))
+            .unwrap();
+        assert_eq!(
+            inactive.system_prompt, BODY,
+            "without docs-drift-review no docs-refuter pass attaches, so the reviewer body must stay as bundled"
+        );
+
+        let active = plugin
+            .pass(
+                &RouteInput::new("docs", Door::TwoWayDoor, "light")
+                    .with_skills(vec![DOCS_DRIFT_SKILL.to_string()]),
+            )
+            .unwrap();
+        assert!(
+            !active.system_prompt.contains("delegate"),
+            "with docs-drift-review active the harness runs docs-refuter, so the body must not delegate:\n{}",
+            active.system_prompt
+        );
+        assert!(
+            active
+                .system_prompt
+                .contains("keep each surviving candidate as a finding with its `evidence` entries"),
+            "{}",
+            active.system_prompt
         );
     }
 
