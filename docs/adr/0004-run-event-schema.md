@@ -62,15 +62,23 @@ This ADR adds `run_finished.skills_applied` and the `trace_capped` event. Both a
 
 The kernel removes every secret value it holds before an observer sees an event. Before it writes a line, `telemetry-log` also replaces each secret in a known token shape with `[REDACTED]`:
 
-- GitHub tokens: `ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_` followed by 20 or more letters and digits, and `github_pat_`. These are the shapes that `collect-logs` matches.
-- AWS access key ids: `AKIA` or `ASIA` followed by 16 capitals or digits.
+- GitHub tokens: `ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_` followed by 20 or more letters and digits, and `github_pat_` followed by 22 or more letters, digits or `_`. `collect-logs` matches `github_pat_` with any one character after it, so the uploaded copy gets the broader check.
+- AWS access key ids: `AKIA` or `ASIA` followed by 16 capitals or digits, with no letter, digit, `_` or `-` right after.
 - Google API keys: `AIza` followed by 35 letters, digits, `_` or `-`.
 - Slack tokens: `xoxa-`, `xoxb-`, `xoxo-`, `xoxp-`, `xoxr-` and `xoxs-` followed by 10 or more characters.
 - Provider API keys: `sk-` followed by 20 or more letters, digits, `_` or `-`.
-- The token after `Bearer `.
+- The token after `Bearer `: 20 or more letters, digits, `.`, `_`, `~`, `+`, `/`, `=` or `-`.
 - PEM private key blocks, from `-----BEGIN ... PRIVATE KEY-----` to the matching end line, or to the end of the text when the bound cut it.
 
-Each shape except the PEM block must start a word, so `my-sk-...` and `notghp_...` stay as they are. The converter applies the same list.
+Each shape except the PEM block must start a word, so `my-sk-...` and `notghp_...` stay as they are. A token starts a word at the start of the text, after a character that cannot be part of a token, or right after a JSON escape. Tool arguments are JSON text, so a newline before a key reads `\n`, and the `n` must not hide the key. The writer counts `\n`, `\t`, `\r`, `\b`, `\f` and every `\uXXXX` as a word break when an odd number of backslashes starts it. So `\\n`, an escaped backslash and a letter `n`, is not a break.
+
+An `sk-` key or a `Bearer ` token made only of lowercase words of at most 16 letters, joined by single hyphens, is CSS or prose and stays: `sk-cube-grid-spinner-animation-large` and `Bearer authentication-schemes-are-described-in-the-spec` are two examples. A digit, a capital, another sign or a longer run makes it a token. Where a case could go either way, the writer redacts it.
+
+`tests/fixtures/run_trace/redaction-cases.json` holds the cases, each with its exact result, and the converter passes the same table as the writer.
+
+The kernel bounds each text field to 4 KiB before an observer sees it, so the writer cannot redact before that bound. A token that straddles the cut would reach the writer as a prefix too short for any shape. So in a field that a bound cut, a token that runs into the cut is redacted at any length. The field's `text_cut` entry marks the kernel's cut. For `tool_result.result`, `bytes - bytes_cut` marks the cut of the tool's own output bound. When `[REDACTED]` is longer than the part it replaces, the writer shortens the end of the field so the field stays within 4 KiB. The cap drops whole text fields after redaction, so it never cuts a secret. The converter owns its bound and redacts each field before it bounds it.
+
+One gap remains. When a tool's output bound cuts a token, the model sees the part before the cut and may repeat it in a later field. No cut marks that field, so a part shorter than its shape stays.
 
 This answers the #27 question of which secrets reach a trace that the kernel never held. They are keys that the reviewed repository holds, keys in pull request text, and keys that the model repeats. A tool reads the first group, and findings quote the other two. The list covers token shapes only. A password or a key with no fixed prefix still reaches a `full` trace.
 
@@ -97,6 +105,8 @@ When an event does not fit, the writer acts in this order:
 1. From that event on, it writes each event without its `full` text, as at `summary`. `run_finished` is the exception: it keeps `skills_applied` when it fits whole.
 2. When the event does not fit even then, it drops the event.
 3. After `run_finished`, it writes one `trace_capped` line.
+
+The writer only moves forward and never rewrites a line it wrote. When the first event that does not fit is too large even without its text, the writer goes straight to step 2. `events_text_dropped` is then 0 while `events_dropped` is not.
 
 Events other than `run_finished` stop 16 KiB before the cap. `run_finished` stops 512 bytes before it. So `run_finished` and the `trace_capped` line still fit after the trace fills. The `trace_capped` line holds:
 
@@ -159,8 +169,8 @@ OpenCode writes 0 for a token count that the provider did not report, so a conve
 - A scorer can compare a harness run with an OpenCode run on tokens and tool use without knowing which produced the trace.
 - An operator can keep a trace for every run at `summary` with little risk, and turn on `full` only for runs they need to read.
 - The trace format is now a contract. A change that renames or removes a field needs a new `schema_version`, and the scorer and converter must change with it.
-- The redaction list must stay the same in `telemetry-log` and in `bytemark/run_trace.py`. Both test suites hold the same cases.
-- `skills_applied` can say `false` for a skill the model followed without naming it. Read it as a lower bound.
+- The redaction rules must stay the same in `telemetry-log` and in `bytemark/run_trace.py`. Both test suites read the same case table.
+- `skills_applied` can be wrong in both directions. It says `false` for a skill that the model followed without naming it, or named only past the 4 KiB text bound. It says `true` when tool arguments or finding text name the skill in passing, for example in a path. Read it as evidence to check, not as a count of skills applied.
 
 ## Reversibility
 
@@ -172,6 +182,8 @@ The settings keys and the two new fields are additions. Removing them later woul
 - A review gives the same findings with the trace off, at `summary` and at `full` (`findings_are_the_same_with_the_trace_off_at_summary_and_at_full`).
 - A trace never passes its cap and counts what it dropped (`the_trace_file_stays_within_its_cap_and_counts_what_it_dropped`, and `the_file_never_passes_its_cap` in the `telemetry-log` unit tests).
 - A secret that the kernel never held does not reach the trace file (`a_secret_the_kernel_never_held_is_redacted_in_the_trace_file`).
+- The writer and the converter give the exact result of every row in `tests/fixtures/run_trace/redaction-cases.json` (`redaction_gives_every_result_in_the_shared_case_table` in the `telemetry-log` unit tests, `TestSharedRedactionCases` in `tests/test_run_trace.py`).
+- A token that the 4 KiB text bound cuts leaves no part of its body in the trace (`a_token_the_event_text_bound_cuts_leaves_no_part_of_its_body_in_the_trace`, and `test_a_token_across_the_text_bound_is_redacted_before_the_cut` for the converter).
 - The scorer reports the same token and tool fields for a harness trace and a converted OpenCode run (`tests/test_run_trace.py`).
 
 ## Revisit when
