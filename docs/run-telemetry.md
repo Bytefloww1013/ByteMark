@@ -48,14 +48,14 @@ Each line is one `RunEvent` from the harness event schema, serialized as a JSON 
 | `tool_called` | Call id, tool name, and bounded `arguments` |
 | `tool_result` | Call id, status, guard `refused_by`, duration, whole-result `bytes`, cut bytes (`bytes_cut`), and bounded `result` |
 | `finding_produced` | Finding id, file, line range, severity, confidence, title, and bounded summary and evidence. The kernel emits this for each finding that survives every filter. |
-| `finding_dropped` | Filter id, finding id, file, line, severity, and bounded title. The kernel emits this for each finding a filter removes from the accepted pass. |
-| `run_finished` | Status, optional error, token totals (`input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens`), cost total, findings kept/dropped by filter, and text-cut totals. Totals the run did not report are absent. |
+| `finding_dropped` | `filter`, finding id, file, line, severity, and bounded title. The kernel emits this for each finding a filter removes from the accepted pass, and for each finding the opt-in refuter pass refutes. `filter` holds the filter id, or the reviewer name `refuter` for a refuter drop. |
+| `run_finished` | Status, optional error, token totals (`input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens`), cost total, findings kept, findings dropped by each filter and by the refuter pass (key `refuter`), and text-cut totals. Totals the run did not report are absent. |
 
 The cache counts `cached_input_tokens` and `cache_creation_input_tokens` are already included in `input_tokens`. Where a provider reports reasoning tokens as part of its output count, `reasoning_tokens` are already included in `output_tokens`. Do not add these counts together.
 
 The kernel event bus removes every secret value it holds and bounds each text field to 4 KiB at a UTF-8 boundary **before** handing the event to the observer. The observer serializes the event unchanged, so held credentials never enter the trace file; each match becomes `[REDACTED]`. The trace has the same redaction and text bounds as the event bus and any `full` observer.
 
-When any finding filter removes findings, the kernel writes one summary line to stderr (`harness.err` under the Action), for example `bytemark-review: findings dropped: in-diff=2`. The `usage-log` observer writes the same token counts on its per-request lines and omits counts the provider does not report. `attempt-summary.md` shows `cached_input_tokens`, `cache_creation_input_tokens`, and `reasoning_tokens` when the provider reports them.
+When any finding filter or the refuter pass removes findings, the kernel writes one summary line to stderr (`harness.err` under the Action), for example `bytemark-review: findings dropped: in-diff=2, refuter=1`. The `usage-log` observer writes the same token counts on its per-request lines and omits counts the provider does not report. `attempt-summary.md` shows `cached_input_tokens`, `cache_creation_input_tokens`, and `reasoning_tokens` when the provider reports them.
 
 ## Size and privacy trade-offs
 

@@ -8,6 +8,11 @@
 //! or an added optional field keeps [`EVENT_SCHEMA_VERSION`]. A rename, a removal, or a change of
 //! a field's type or meaning bumps it. An optional field that the run cannot fill stays absent,
 //! never zero or empty.
+//!
+//! `finding_dropped.filter` and the keys of `run_finished.findings_dropped` name what removed a
+//! finding: a filter id, or the reviewer name of a refuting subagent pass such as `refuter`. A
+//! new value there is additive and keeps the version, so a consumer must not assume that every
+//! value is a filter plugin id.
 
 use std::collections::BTreeMap;
 

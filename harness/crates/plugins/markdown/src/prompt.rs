@@ -510,9 +510,10 @@ pub(crate) fn build_review_prompt(
     Ok(prompt)
 }
 
-/// Which `## Required process` text a subagent pass gets. The caller sets it from what built
-/// the pass, never from the subagent's name, so a bundle subagent cannot take a harness role by
-/// its name alone.
+/// Which `## Required process` text a subagent pass gets. `Refuter` is set only by
+/// `MarkdownProfile::refuter_pass`, never from a name, so a bundle subagent named `refuter`
+/// cannot take that role. `DocsRefuter` is still chosen by the bundled reviewer name
+/// `docs-refuter`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubagentRole {
     /// The bundled `docs-refuter` reviewer of the `docs-drift-review` skill.

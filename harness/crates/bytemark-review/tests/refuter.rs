@@ -362,6 +362,9 @@ fn refuter_removes_and_logs_a_refuted_finding_and_keeps_an_upheld_one() {
     let prompt = refuter["prompt"].as_str().unwrap();
     for expected in [
         "- Subagent: refuter",
+        // The kernel keeps every candidate when the answer has no `findings` key, so the prompt
+        // must tell the model how to refute them all.
+        "If you refute every candidate, return `\"findings\": []`, because a result block without `findings` keeps them all.",
         "\"id\":\"F1\"",
         "\"id\":\"F2\"",
         "\"file\":\"src/b.rs\"",

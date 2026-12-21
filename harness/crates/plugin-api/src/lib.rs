@@ -827,8 +827,20 @@ pub enum SubagentStrategy {
     RefuteCandidates(CandidateRule),
     /// Like [`SubagentStrategy::RefuteCandidates`], but the subagent also receives each matching
     /// finding's severity, title and summary, so it can refute a finding that carries no
-    /// evidence. The kernel emits a `finding_dropped` event for each finding it removes, under
-    /// the pass's reviewer name.
+    /// evidence. The kernel redacts secrets in each title, summary and evidence item, then cuts
+    /// it to a fixed number of characters. It emits a `finding_dropped` event for each finding
+    /// it removes, under the pass's reviewer name.
+    ///
+    /// The kernel combines the result differently from `RefuteCandidates` in four ways:
+    /// - An answer with no `findings` key keeps every finding. `"findings": []` refutes them all.
+    /// - When the pass refutes at least one finding, `merge_risk` becomes the lower of the prior
+    ///   value and the pass's value. Otherwise it stays at the prior value.
+    /// - A pass that stops on a budget limit, or that gives no valid answer, keeps the prior
+    ///   review and adds `<reviewer> did not finish (budget)` or `(no valid answer)` to
+    ///   `not_checked`. After the run deadline the run fails instead.
+    /// - When the candidates are over the kernel's 50 KiB payload limit after the cuts, the pass
+    ///   is not sent. The prior review stays, with `<reviewer> did not finish (candidates too
+    ///   large)` in `not_checked`.
     RefuteFindings(CandidateRule),
 }
 
