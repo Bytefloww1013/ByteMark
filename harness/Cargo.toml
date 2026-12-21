@@ -72,5 +72,5 @@ tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
-# Synchronous HTTPS client for review-kernel only (never in review-core or plugin crates).
+# Synchronous HTTPS client for review-kernel only (never in review-core, plugin crates or shared leaf crates).
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
