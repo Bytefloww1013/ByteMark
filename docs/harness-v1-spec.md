@@ -515,7 +515,7 @@ The prior art in this repo is the Action's shell sandbox tests, its live OpenCod
 ## Out of scope
 
 - Writing v1 itself. That is [#26](https://github.com/Bytefloww1013/ByteMark/issues/26).
-- The plugins marked Later in the v1 scope: `models-dev`, `code-graph`, `spin-loop`, `refuter` and `trace`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans tracing, the code graph and the other post-v1 plugins.
+- The plugins marked Later in the v1 scope: `models-dev`, `code-graph`, `spin-loop` and `trace`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans tracing, the code graph and the other post-v1 plugins.
 - Three plugins that the plan named and that are now declined: `test-run` ([#210](https://github.com/Bytefloww1013/ByteMark/issues/210#issuecomment-7927272281)), `bytemark-scans` ([#211](https://github.com/Bytefloww1013/ByteMark/issues/211#issuecomment-7927272256)) and `github-review` ([#212](https://github.com/Bytefloww1013/ByteMark/issues/212#issuecomment-7927272215)). Each issue says why, and what would reopen it.
 - The process plugin form, the WASM form, and any `exec` or `net` grant ([#13 amendment](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748)).
 - A pre-loop test step. The model runs tests through the sandboxed shell instead.
