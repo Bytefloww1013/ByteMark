@@ -169,7 +169,7 @@ To keep OpenCode, set `engine: opencode`:
 Set `engine: opencode` in these cases:
 
 - Your runner is not Linux x64 or Linux arm64. The harness fails the job on other platforms.
-- Your runner has no `rg` on `PATH`, and ByteMark cannot install ripgrep with `apt-get`, which needs root or passwordless sudo.
+- Your runner has no `rg` on `PATH`, and ByteMark cannot install ripgrep with `apt-get`. It installs only as root, or on a GitHub-hosted runner with passwordless `sudo`.
 - Your workflow sets an OpenCode-only input such as `custom-prompt` or `opencode-config-file`. The harness ignores those inputs and warns about each one, as [Per-engine input warnings](#per-engine-input-warnings) describes.
 
 ### What the harness needs
@@ -368,6 +368,20 @@ To move off the deprecated values, update each step that reads `review-mode`. Th
 - Replace `steps.bytemark.outputs.review-mode == 'skip-same-sha'` with `steps.bytemark.outputs.skip-code == 'same-sha'`.
 - To detect any skip, test `steps.bytemark.outputs.skipped == 'true'` instead of `startsWith(steps.bytemark.outputs.review-mode, 'skip')`.
 - Comparisons with an active mode, such as `review-mode == 'quick-rereview'`, keep working in `v3.0.0`.
+
+## Upgrading from v2
+
+Change your workflow pin from `Bytefloww1013/ByteMark@v2` to `Bytefloww1013/ByteMark@v3`. A workflow that stays on `@v2` keeps its behavior. `v3.0.0` has breaking changes, so read this section before you change the pin.
+
+### The harness is the default engine
+
+`v3.0.0` changes the default of `engine` from `opencode` to `harness`. A workflow that does not set `engine` now runs the harness instead of OpenCode. Check these points first:
+
+- **Runner.** The harness runs on Linux x64 and Linux arm64. On any other platform the job fails.
+- **ripgrep.** The harness needs `rg`. GitHub-hosted Linux runners need no change, because ByteMark installs it there. On a self-hosted runner, install `rg` yourself, unless the job runs as root and has `apt-get`. Without `rg`, the job fails.
+- **Inputs.** The harness ignores the OpenCode-only inputs, such as `custom-prompt` and `opencode-config-file`, and warns about each one. [Per-engine input warnings](#per-engine-input-warnings) lists them.
+
+To keep OpenCode, set `engine: opencode`. [Review engines](#review-engines-opencode-and-harness) shows the setting.
 
 ## Local verification
 
