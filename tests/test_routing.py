@@ -756,7 +756,13 @@ print(json.dumps(reviews))
                 ev,
                 str(REPO_ROOT),
                 str(tmp),
-                env={**base_env, "EXTRA_SKILLS": "extra-a, extra-b", "AGENT_OVERRIDE": "my-agent"},
+                # The temp folder is not a git repo, so only the checkout copy (`head`) can be read.
+                env={
+                    **base_env,
+                    "REPO_CONFIG_SOURCE": "head",
+                    "EXTRA_SKILLS": "extra-a, extra-b",
+                    "AGENT_OVERRIDE": "my-agent",
+                },
             )
             self.assertEqual(out_ov["agent"], "my-agent")
             self.assertIn("custom-skill", out_ov["skills"])
@@ -962,38 +968,48 @@ class TestRepoConfigSource(unittest.TestCase):
         self.assertTrue(all(line.startswith("::warning::") for line in lines), stderr)
         return lines
 
-    def test_empty_or_unset_input_is_the_implicit_head_default(self) -> None:
-        self.assertEqual(route.repo_config_source_from_env({}), ("head", False))
-        self.assertEqual(route.repo_config_source_from_env({"REPO_CONFIG_SOURCE": ""}), ("head", False))
-        self.assertEqual(route.repo_config_source_from_env({"REPO_CONFIG_SOURCE": "head"}), ("head", True))
-        self.assertEqual(route.repo_config_source_from_env({"REPO_CONFIG_SOURCE": "base"}), ("base", True))
+    def test_empty_or_unset_input_is_the_base_default(self) -> None:
+        self.assertEqual(route.DEFAULT_REPO_CONFIG_SOURCE, "base")
+        self.assertEqual(route.repo_config_source_from_env({}), "base")
+        self.assertEqual(route.repo_config_source_from_env({"REPO_CONFIG_SOURCE": ""}), "base")
+        self.assertEqual(route.repo_config_source_from_env({"REPO_CONFIG_SOURCE": "head"}), "head")
+        self.assertEqual(route.repo_config_source_from_env({"REPO_CONFIG_SOURCE": "base"}), "base")
 
-    def test_base_reads_the_base_commit_config_without_warnings(self) -> None:
+    def test_default_and_base_read_the_base_commit_config_without_warnings(self) -> None:
         repo, base_sha = self._repo(json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
-        out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="base")
-        self._assert_config(out, "base")
-        self.assertEqual(err, "")
+        for extra in ({}, {"REPO_CONFIG_SOURCE": ""}, {"REPO_CONFIG_SOURCE": "base"}):
+            with self.subTest(extra=extra):
+                out, err = self._route(repo, self._event(base_sha), **extra)
+                self._assert_config(out, "base")
+                self.assertEqual(err, "")
+
+    def test_default_with_no_config_at_the_base_commit_prints_nothing(self) -> None:
+        for name, head_text in (("adds", json.dumps(HEAD_CFG)), ("none", None)):
+            repo, base_sha = self._repo(None, head_text, name=f"no-base-cfg-{name}")
+            for extra in ({}, {"REPO_CONFIG_SOURCE": ""}, {"REPO_CONFIG_SOURCE": "base"}):
+                with self.subTest(head=name, extra=extra):
+                    out, err = self._route(repo, self._event(base_sha), **extra)
+                    self._assert_config(out, "none")
+                    self.assertEqual(err, "")
 
     def test_head_reads_the_pr_head_config_for_a_trusted_same_repo_author(self) -> None:
         repo, base_sha = self._repo(json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
-        for value in ("", "head"):
-            with self.subTest(value=value):
-                out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE=value)
-                self._assert_config(out, "head")
-                self.assertEqual(len(self._warning_lines(err)), 1, err)
+        out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="head")
+        self._assert_config(out, "head")
+        self.assertEqual(len(self._warning_lines(err)), 1, err)
 
-    def test_untrusted_author_under_head_gets_base_config_with_one_warning(self) -> None:
+    def test_untrusted_author_gets_base_config_and_a_warning_only_under_head(self) -> None:
         repo, base_sha = self._repo(json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
         event = self._event(base_sha, assoc="CONTRIBUTOR")
-        for value in ("", "head"):
-            with self.subTest(value=value):
-                out, err = self._route(repo, event, REPO_CONFIG_SOURCE=value, ALLOW_UNTRUSTED="true")
-                self._assert_config(out, "base")
-                lines = self._warning_lines(err)
-                self.assertEqual(len(lines), 1, err)
-                self.assertIn("not trusted (author association CONTRIBUTOR)", lines[0])
-                self.assertIn("reads repo config from the base commit", lines[0])
-                self.assertNotIn("v3.0.0", err)
+        out, err = self._route(repo, event, REPO_CONFIG_SOURCE="head", ALLOW_UNTRUSTED="true")
+        self._assert_config(out, "base")
+        lines = self._warning_lines(err)
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn("not trusted (author association CONTRIBUTOR)", lines[0])
+        self.assertIn("reads repo config from the base commit", lines[0])
+        out, err = self._route(repo, event, ALLOW_UNTRUSTED="true")
+        self._assert_config(out, "base")
+        self.assertEqual(err, "")
 
     def test_fork_or_untrusted_under_head_chooses_base_with_a_reason(self) -> None:
         common_args = {"engine": "opencode", "config_source": "head", "base_sha_override": False}
@@ -1068,29 +1084,20 @@ class TestRepoConfigSource(unittest.TestCase):
         repo, base_sha = self._repo(json.dumps(BASE_CFG), json.dumps(head_cfg))
         event = self._event(base_sha)
 
-        out, err = self._route(repo, event)
-        self._assert_config(out, "head")
-        lines = self._warning_lines(err)
-        self.assertEqual(len(lines), 1, err)
-        self.assertIn("these top-level keys differ from the base commit: 'notes', 'workflows'.", lines[0])
-        self.assertIn("In v3.0.0 the default of 'repo-config-source' changes from 'head' to 'base'.", lines[0])
-        self.assertIn("set 'repo-config-source: head'", lines[0])
-        self.assertIn("set 'repo-config-source: base'", lines[0])
-        for value in ("head-secret-value", "head-only-skill", "base-only-skill"):
-            self.assertNotIn(value, err)
-
         out, err = self._route(repo, event, REPO_CONFIG_SOURCE="head")
         self._assert_config(out, "head")
         lines = self._warning_lines(err)
         self.assertEqual(len(lines), 1, err)
         self.assertIn("because 'repo-config-source' is 'head'", lines[0])
-        self.assertIn("'notes', 'workflows'", lines[0])
+        self.assertIn("these top-level keys differ from the base commit: 'notes', 'workflows'.", lines[0])
         self.assertIn("set 'repo-config-source: base'", lines[0])
         self.assertNotIn("v3.0.0", lines[0])
+        for value in ("head-secret-value", "head-only-skill", "base-only-skill"):
+            self.assertNotIn(value, err)
 
     def test_notice_counts_a_config_missing_at_the_base_commit(self) -> None:
         repo, base_sha = self._repo(None, json.dumps(HEAD_CFG))
-        out, err = self._route(repo, self._event(base_sha))
+        out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="head")
         self._assert_config(out, "head")
         lines = self._warning_lines(err)
         self.assertEqual(len(lines), 1, err)
@@ -1098,20 +1105,19 @@ class TestRepoConfigSource(unittest.TestCase):
 
     def test_notice_says_the_pr_head_has_no_config_when_the_pr_deletes_it(self) -> None:
         repo, base_sha = self._repo(json.dumps(BASE_CFG), None)
-        for extra, explicit in (({}, False), ({"REPO_CONFIG_SOURCE": "head"}, True)):
-            with self.subTest(explicit=explicit):
-                out, err = self._route(repo, self._event(base_sha), **extra)
-                self._assert_config(out, "none")
-                lines = self._warning_lines(err)
-                self.assertEqual(len(lines), 1, err)
-                self.assertIn(
-                    "found no usable repo config '.github/bytemark.json' in the PR head and routed without one.",
-                    lines[0],
-                )
-                self.assertIn("The base commit's copy sets these top-level keys: 'workflows'.", lines[0])
-                self.assertNotIn("read repo config", lines[0])
-                self.assertNotIn("base-only-skill", lines[0])
-                self.assertEqual("v3.0.0" in lines[0], not explicit)
+        out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="head")
+        self._assert_config(out, "none")
+        lines = self._warning_lines(err)
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn(
+            "found no usable repo config '.github/bytemark.json' in the PR head and routed without one.",
+            lines[0],
+        )
+        self.assertIn("The base commit's copy sets these top-level keys: 'workflows'.", lines[0])
+        self.assertIn("set 'repo-config-source: base'", lines[0])
+        self.assertNotIn("read repo config", lines[0])
+        self.assertNotIn("base-only-skill", lines[0])
+        self.assertNotIn("v3.0.0", lines[0])
 
     def test_no_notice_when_head_and_base_configs_match(self) -> None:
         # Same JSON with different formatting and key order is the same config.
@@ -1120,14 +1126,14 @@ class TestRepoConfigSource(unittest.TestCase):
         for name, base, head in (("same", base_text, json.dumps(reordered)), ("none", None, None)):
             with self.subTest(name=name):
                 repo, base_sha = self._repo(base, head, name=name)
-                out, err = self._route(repo, self._event(base_sha))
+                out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="head")
                 self.assertEqual(err, "")
                 self._assert_config(out, "head" if base is not None else "none")
 
     def test_unreadable_base_commit_or_config_prints_nothing(self) -> None:
         repo, _ = self._repo(json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
         # The base commit is not in the checkout, as in a shallow clone.
-        out, err = self._route(repo, self._event("0123456789abcdef" * 2 + "01234567"))
+        out, err = self._route(repo, self._event("0123456789abcdef" * 2 + "01234567"), REPO_CONFIG_SOURCE="head")
         self._assert_config(out, "head")
         self.assertEqual(err, "")
         # No base SHA at all, and no git checkout.
@@ -1135,7 +1141,7 @@ class TestRepoConfigSource(unittest.TestCase):
         plain.mkdir()
         (plain / ".github").mkdir()
         (plain / ".github" / "bytemark.json").write_text(json.dumps(HEAD_CFG), encoding="utf-8")
-        out, err = self._route(plain, self._event(""))
+        out, err = self._route(plain, self._event(""), REPO_CONFIG_SOURCE="head")
         self._assert_config(out, "head")
         self.assertEqual(err, "")
 
@@ -1143,16 +1149,17 @@ class TestRepoConfigSource(unittest.TestCase):
         for name, base_text in (("invalid", "{not json"), ("array", "[1, 2]")):
             with self.subTest(name=name):
                 repo, base_sha = self._repo(base_text, json.dumps(HEAD_CFG), name=name)
-                out, err = self._route(repo, self._event(base_sha))
+                out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="head")
                 self._assert_config(out, "head")
                 self.assertEqual(err, "")
 
     def test_deeply_nested_config_is_one_parse_warning_not_a_crash(self) -> None:
         deep = "[" * 100000
         cases = (
+            ("default", deep, json.dumps(HEAD_CFG), {}),
             ("base", deep, json.dumps(HEAD_CFG), {"REPO_CONFIG_SOURCE": "base"}),
             ("harness", deep, json.dumps(HEAD_CFG), {"ENGINE": "harness"}),
-            ("head", json.dumps(BASE_CFG), deep, {}),
+            ("head", json.dumps(BASE_CFG), deep, {"REPO_CONFIG_SOURCE": "head"}),
         )
         for name, base_text, head_text, extra in cases:
             with self.subTest(name=name):
@@ -1175,7 +1182,7 @@ class TestRepoConfigSource(unittest.TestCase):
         for name, head_text, warns in (("invalid", "{not json", True), ("array", "[1, 2]", False)):
             with self.subTest(name=name):
                 repo, base_sha = self._repo(json.dumps(BASE_CFG), head_text, name=f"head-{name}")
-                out, err = self._route(repo, self._event(base_sha))
+                out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="head")
                 self._assert_config(out, "none")
                 if warns:
                     lines = self._warning_lines(err)
@@ -1194,7 +1201,7 @@ class TestRepoConfigSource(unittest.TestCase):
         cfg = repo / ".github" / "bytemark.json"
         cfg.unlink()
         os.symlink(self.tmp / "outside.json", cfg)
-        out, err = self._route(repo, self._event(base_sha))
+        out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="head")
         self._assert_config(out, "none")
         self.assertNotIn("outside-only-skill", out["skills"])
         for leaked in ("outside-only-skill", "outside-secret-key", "outside-secret-value"):
@@ -1227,17 +1234,19 @@ class TestRepoConfigSource(unittest.TestCase):
         _git(repo, "commit", "-q", "-m", "feat: head")
         event = self._event(base_sha)
 
-        out, err = self._route(repo, event)
+        out, err = self._route(repo, event, REPO_CONFIG_SOURCE="head")
         self._assert_config(out, "head")
         self.assertEqual(err, "")
 
-        out, err = self._route(repo, event, REPO_CONFIG_SOURCE="base")
-        self._assert_config(out, "none")
-        self.assertNotIn("symlink-target-skill", out["skills"])
-        lines = self._warning_lines(err)
-        self.assertEqual(len(lines), 1, err)
-        self.assertIn("Refusing non-regular repo config '.github/bytemark.json' (mode 120000)", lines[0])
-        self.assertNotIn("symlink-target-key", err)
+        for extra in ({}, {"REPO_CONFIG_SOURCE": "base"}):
+            with self.subTest(extra=extra):
+                out, err = self._route(repo, event, **extra)
+                self._assert_config(out, "none")
+                self.assertNotIn("symlink-target-skill", out["skills"])
+                lines = self._warning_lines(err)
+                self.assertEqual(len(lines), 1, err)
+                self.assertIn("Refusing non-regular repo config '.github/bytemark.json' (mode 120000)", lines[0])
+                self.assertNotIn("symlink-target-key", err)
 
     def test_crafted_key_names_are_bounded_and_sanitised(self) -> None:
         crafted = {
@@ -1248,7 +1257,7 @@ class TestRepoConfigSource(unittest.TestCase):
         }
         crafted.update({f"z{i:02d}": i for i in range(15)})
         repo, base_sha = self._repo(json.dumps(HEAD_CFG), json.dumps({**HEAD_CFG, **crafted}))
-        out, err = self._route(repo, self._event(base_sha))
+        out, err = self._route(repo, self._event(base_sha), REPO_CONFIG_SOURCE="head")
         self._assert_config(out, "head")
         lines = err.splitlines()
         self.assertEqual(len(lines), 1, err)
@@ -1284,6 +1293,132 @@ class TestRepoConfigSource(unittest.TestCase):
         self._assert_config(out, "base")
         self.assertEqual(out["base_sha"], base_sha)
         self.assertEqual(err, "")
+
+    def _shallow_checkout(self, name: str, base_text: str | None, head_text: str | None) -> tuple[Path, str]:
+        """Make a pull request checkout the way actions/checkout does with its default `fetch-depth: 1`.
+
+        An origin repo gets the base commit, a PR branch and its merge commit at `refs/pull/1/merge`. The
+        checkout fetches only that merge commit with `--depth=1`, so the base commit is not in it.
+        """
+        origin = self.tmp / f"{name}-origin"
+        origin.mkdir()
+        _git(origin, "init", "-q", "-b", "main")
+        _git(origin, "config", "user.email", "route@example.invalid")
+        _git(origin, "config", "user.name", "Route")
+        cfg = origin / ".github" / "bytemark.json"
+        cfg.parent.mkdir()
+        (origin / "src.py").write_text("print('base')\n", encoding="utf-8")
+        if base_text is not None:
+            cfg.write_text(base_text, encoding="utf-8")
+        _git(origin, "add", "-A")
+        _git(origin, "commit", "-q", "-m", "chore: base")
+        base_sha = _git(origin, "rev-parse", "HEAD")
+        _git(origin, "checkout", "-q", "-b", "feat")
+        (origin / "src.py").write_text("print('head')\n", encoding="utf-8")
+        if head_text is None:
+            cfg.unlink(missing_ok=True)
+        else:
+            cfg.write_text(head_text, encoding="utf-8")
+        _git(origin, "add", "-A")
+        _git(origin, "commit", "-q", "-m", "feat: head")
+        _git(origin, "checkout", "-q", "main")
+        _git(origin, "merge", "-q", "--no-ff", "-m", "merge", "feat")
+        _git(origin, "update-ref", "refs/pull/1/merge", "HEAD")
+        merge_sha = _git(origin, "rev-parse", "HEAD")
+        work = self.tmp / f"{name}-work"
+        work.mkdir()
+        _git(work, "init", "-q")
+        _git(work, "remote", "add", "origin", origin.as_uri())
+        _git(work, "-c", "protocol.version=2", "fetch", "--no-tags", "--prune", "--no-recurse-submodules",
+             "--depth=1", "origin", f"+{merge_sha}:refs/remotes/pull/1/merge")
+        _git(work, "checkout", "-q", "--force", "refs/remotes/pull/1/merge")
+        self.assertFalse(self._has_commit(work, base_sha))
+        return work, base_sha
+
+    def _has_commit(self, repo: Path, sha: str) -> bool:
+        proc = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True)
+        return proc.returncode == 0
+
+    def _route_main(self, repo: Path, event: str, **extra: str) -> tuple[int, dict[str, Any], str]:
+        """Run `route.main` as the route step does; return its exit code, the route file and stderr."""
+        out_file = self.tmp / "route-main.json"
+        out_file.unlink(missing_ok=True)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "GITHUB_EVENT_PATH": event,
+            "ACTION_PATH": str(REPO_ROOT),
+            "REPO_ROOT": str(repo),
+            "ROUTE_OUTPUT_FILE": str(out_file),
+            "GITHUB_OUTPUT": str(self.tmp / "gh-out.txt"),
+            "GITHUB_STEP_SUMMARY": str(self.summary_path),
+            "OA_PRIOR_REVIEWS_FILE": str(self.tmp / "prior.json"),
+            "OA_LINKED_ISSUES_FILE": str(self.tmp / "issues.json"),
+            "OPENCODE_API_KEY": "oc-key",
+            "RUNNER_TEMP": str(self.tmp / "runner"),
+            **extra,
+        }
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = route.main(env)
+        data = json.loads(out_file.read_text(encoding="utf-8")) if out_file.exists() else {}
+        # The docs-manifest scan has no base branch to diff against in these checkouts and warns on its own;
+        # these tests check only the repo config warnings.
+        kept = [line for line in err.getvalue().splitlines(keepends=True)
+                if not line.startswith("::warning::docs-manifest scan")]
+        return code, data, "".join(kept)
+
+    def test_shallow_checkout_warns_with_the_fix_and_uses_no_repo_config(self) -> None:
+        work, base_sha = self._shallow_checkout("shallow", json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
+        for extra in ({}, {"REPO_CONFIG_SOURCE": "base"}):
+            with self.subTest(extra=extra):
+                code, data, err = self._route_main(work, self._event(base_sha), **extra)
+                self.assertEqual(code, 0, err)
+                self._assert_config(data, "none")
+                lines = self._warning_lines(err)
+                self.assertEqual(len(lines), 1, err)
+                self.assertIn(f"Base commit '{base_sha}' is not in this checkout.", lines[0])
+                self.assertIn("ByteMark uses no repo config for this run.", lines[0])
+                self.assertIn("set 'fetch-depth: 0' on the actions/checkout step", lines[0])
+                self.assertFalse(self._has_commit(work, base_sha), "route must not fetch the base commit")
+
+    def test_shallow_checkout_without_repo_config_prints_nothing(self) -> None:
+        work, base_sha = self._shallow_checkout("shallow-none", None, None)
+        code, data, err = self._route_main(work, self._event(base_sha))
+        self.assertEqual(code, 0, err)
+        self._assert_config(data, "none")
+        self.assertEqual(err, "")
+
+    def test_missing_git_checkout_warns_with_the_fix_only_when_the_checkout_has_the_file(self) -> None:
+        plain = self.tmp / "plain"
+        (plain / ".github").mkdir(parents=True)
+        out, err = self._route(plain, self._event(""))
+        self._assert_config(out, "none")
+        self.assertEqual(err, "")
+        (plain / ".github" / "bytemark.json").write_text(json.dumps(HEAD_CFG), encoding="utf-8")
+        out, err = self._route(plain, self._event(""))
+        self._assert_config(out, "none")
+        lines = self._warning_lines(err)
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn("The base commit SHA or the git repository is unavailable", lines[0])
+        self.assertIn("ByteMark uses no repo config for this run.", lines[0])
+        self.assertIn("set 'fetch-depth: 0' on the actions/checkout step", lines[0])
+
+    def test_harness_and_base_sha_override_keep_the_v2_missing_base_warning(self) -> None:
+        work, base_sha = self._shallow_checkout("shallow-v2", None, None)
+        missing = "0123456789abcdef" * 2 + "01234567"
+        for name, event_sha, extra in (
+            ("harness", base_sha, {"ENGINE": "harness"}),
+            ("override", "", {"REPO_CONFIG_BASE_SHA": missing}),
+        ):
+            with self.subTest(name=name):
+                expected = base_sha if name == "harness" else missing
+                code, data, err = self._route_main(work, self._event(event_sha), **extra)
+                self.assertEqual(code, 0, err)
+                self._assert_config(data, "none")
+                self.assertEqual(
+                    err,
+                    f"::warning::Base commit '{expected}' is not available in git; skipping repo workflow config.\n",
+                )
 
 
 if __name__ == "__main__":

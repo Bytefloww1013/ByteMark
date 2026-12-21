@@ -1886,7 +1886,11 @@ class TestBaseCommitRouting(unittest.TestCase):
             self.assertEqual(harness_route["pr_author"], "trusted")
             self.assertEqual(harness_route["pr_from"], "same-repo")
 
-            opencode_route = route.route_pr(str(event_file), str(REPO_ROOT), str(repo), env={**common_env, "ENGINE": "opencode"})
+            # From v3.0.0 opencode reads the base commit by default too; `head` is the opt-in that reads the checkout.
+            opencode_route = route.route_pr(
+                str(event_file), str(REPO_ROOT), str(repo),
+                env={**common_env, "ENGINE": "opencode", "REPO_CONFIG_SOURCE": "head"},
+            )
             self.assertIn("head-only-skill", opencode_route["skills"])
             self.assertNotIn("base-only-skill", opencode_route["skills"])
 
