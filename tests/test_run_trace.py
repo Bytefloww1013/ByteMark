@@ -411,6 +411,28 @@ class TestReadTraceAndScore(unittest.TestCase):
         self.assertEqual(score["tools"], {"grep": 1})
         self.assertEqual(score["status"], "ok")
 
+    def test_a_capped_trace_takes_its_token_totals_from_run_finished(self) -> None:
+        def line(seq: int, event: str, **fields: Any) -> str:
+            return json.dumps({"schema_version": 1, "run_id": "r", "seq": seq, "time": "t", "event": event, **fields})
+
+        # The cap dropped the first response; `run_finished` still carries the run's totals.
+        kept = line(5, "response_received", request=2, input_tokens=40, output_tokens=4, cost=0.25)
+        finished = {"status": "ok", "findings_kept": 0, "findings_dropped": {}, "text_fields_cut": 0}
+        totals = {"input_tokens": 140, "output_tokens": 14, "cost": 0.75}
+        capped = line(9, "trace_capped", max_file_bytes=65536, events_text_dropped=0, events_dropped=1)
+        with_totals = [kept, line(8, "run_finished", **finished, **totals), capped]
+        score = run_trace.score(run_trace.read_trace("\n".join(with_totals) + "\n"))
+        self.assertEqual((score["input_tokens"], score["output_tokens"], score["cost"]), (140, 14, 0.75))
+        self.assertIsNone(score["cached_input_tokens"])
+        # Without totals in `run_finished`, a capped trace reports none rather than a low sum.
+        without = [kept, line(8, "run_finished", **finished), capped]
+        score = run_trace.score(run_trace.read_trace("\n".join(without) + "\n"))
+        self.assertEqual((score["input_tokens"], score["output_tokens"], score["cost"]), (None, None, None))
+        # An uncapped trace sums its responses, as before.
+        uncapped = [kept, line(8, "run_finished", **finished, **totals)]
+        score = run_trace.score(run_trace.read_trace("\n".join(uncapped) + "\n"))
+        self.assertEqual((score["input_tokens"], score["output_tokens"], score["cost"]), (40, 4, 0.25))
+
     def test_the_marker_counts_only_on_the_first_line(self) -> None:
         with self.assertRaises(run_trace.TraceError):
             run_trace.read_trace(HARNESS_TRACE.read_text(encoding="utf-8") + '{"bytemark_log_truncated": true}\n')

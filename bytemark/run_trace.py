@@ -410,7 +410,10 @@ def score(events: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Count the token and tool fields of one run trace.
 
     Token counts sum the `response_received` events, and stay `None` when no response reported
-    the count. Unknown events and fields are ignored, as the event schema's compatibility rule asks.
+    the count. A capped trace (one with a `trace_capped` line) may have dropped response events, so
+    its token counts and cost come from `run_finished` instead, and stay `None` when that event does
+    not carry them. Unknown events and fields are ignored, as the event schema's compatibility rule
+    asks.
     """
     requests = 0
     tokens: dict[str, int | None] = dict.fromkeys(TOKEN_FIELDS)
@@ -419,6 +422,7 @@ def score(events: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     results: dict[str, int] = dict.fromkeys(TOOL_STATUSES, 0)
     result_bytes = 0
     status: str | None = None
+    finished: Mapping[str, Any] = {}
     capped: dict[str, int] | None = None
     truncated = False
     for ev in events:
@@ -442,11 +446,15 @@ def score(events: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                 result_bytes += ev["bytes"]
         elif name == "run_finished":
             status = ev.get("status") if isinstance(ev.get("status"), str) else None
+            finished = ev
         elif name == "trace_capped":
             capped = {
                 key: ev[key] if _is_count(ev.get(key)) else 0
                 for key in ("events_text_dropped", "events_dropped")
             }
+    if capped is not None:
+        tokens = {key: finished[key] if _is_count(finished.get(key)) else None for key in TOKEN_FIELDS}
+        cost = _number(finished.get("cost"))
     return {
         "requests": requests,
         **tokens,
