@@ -1,12 +1,12 @@
 name: Action tag check
 
-# Runs after a `v2` or `v2.*` tag is pushed and reports a tag whose action.yml
-# defaults `engine` to `harness`. The tag exists before this job starts, so the
+# Runs after a tag that is `v2` or starts with `v2.` is pushed, and reports a tag whose
+# action.yml does not default `engine` to `opencode`. The tag exists before this job starts, so the
 # job cannot block it. The docstring of harness/scripts/check_release_tag.py says
 # what to do when it fails.
 on:
   push:
-    tags: ["v2", "v2.*"]
+    tags: ["v2", "v2.**"]
 
 permissions:
   contents: read

@@ -8,11 +8,11 @@ ADR-0002 invariant 3 allows exactly three tag shapes in this repository:
 ADR-0002 invariant 4 requires every harness release to publish with --latest=false
 and never hold the GitHub "Latest" release mark.
 
-The v2 engine check (--mode v2-engine) fails a `v2` or `v2.*` tag whose action.yml
-sets the `engine` default to `harness`. The harness becomes the default in v3.0.0,
-so a `v2` tag must keep `opencode`. Other tags pass without a read of action.yml.
-.github/workflows/action-tag-check.yml runs the check when a `v2` or `v2.*` tag is
-pushed. That run starts after the tag exists, so it reports the mistake and cannot
+The v2 engine check (--mode v2-engine) fails a tag that is `v2` or starts with `v2.`
+when its action.yml sets the `engine` default to anything but exactly `opencode`. The
+harness becomes the default in v3.0.0, so a `v2` tag must keep `opencode`. Other tags
+pass without a read of action.yml. .github/workflows/action-tag-check.yml runs the
+check when such a `v2` tag is pushed. That run starts after the tag exists, so it reports the mistake and cannot
 block the tag. GitHub reads the workflow from the tagged commit, so the check runs
 only for tags on commits that contain the workflow file.
 When the check fails:
@@ -37,7 +37,7 @@ from typing import Any
 HARNESS_TAG_RE = re.compile(r"harness-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 ACTION_SEMVER_TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 ACTION_MAJOR_TAG_RE = re.compile(r"v[1-9][0-9]*")
-V3_DEFAULT_ENGINE = "harness"
+V2_DEFAULT_ENGINE = "opencode"
 WORKSPACE_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"\s*(?:#.*)?$')
 
 
@@ -115,12 +115,12 @@ def check_action_tag(tag: str) -> list[str]:
 
 
 def is_v2_action_tag(tag: str) -> bool:
-    """Match the tags that the v2 engine workflow filters on: `v2` and `v2.*`."""
+    """Match the tags that the v2 engine workflow filters on: `v2` and `v2.**`."""
     return tag == "v2" or tag.startswith("v2.")
 
 
 def read_engine_default(action_yml: Path) -> str:
-    """Return the `default` of the `engine` input in action.yml, parsed as YAML."""
+    """Return the `default` of the `engine` input in action.yml, exactly as written."""
     try:
         import yaml  # Only this check needs PyYAML; the other modes use the standard library alone.
     except ImportError as exc:
@@ -139,18 +139,21 @@ def read_engine_default(action_yml: Path) -> str:
             f"{action_yml} has no string `default` for the `engine` input, "
             "so the v2 engine check cannot tell which engine the tag ships"
         )
-    return default.strip()
+    return default
 
 
 def check_v2_engine_default(tag: str, action_yml: Path) -> tuple[list[str], str | None]:
-    """Return (violations, engine default); the default is None for a tag that is not `v2` or `v2.*`."""
+    """Return (violations, engine default); the default is None for a tag outside `v2` and `v2.**`."""
+    if not tag.strip() or tag.startswith("refs/"):
+        # Neither can be a tag name here, and a skip would report success for a tag nobody checked.
+        raise CheckInputError(f"--tag needs a short tag name such as `v2.1.6`, not {tag!r}")
     if not is_v2_action_tag(tag):
         return [], None
     default = read_engine_default(action_yml)
-    if default == V3_DEFAULT_ENGINE:
+    if default != V2_DEFAULT_ENGINE:
         return [
             f"v2 engine check: tag {tag!r} ships {action_yml} with `engine` default {default!r}. "
-            "The harness default belongs to v3.0.0; a v2 tag must keep `opencode`. "
+            "The harness default belongs to v3.0.0; a v2 tag must keep exactly `opencode`. "
             "See the steps in the docstring of harness/scripts/check_release_tag.py."
         ], default
     return [], default
@@ -477,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "v2-engine":
         if engine_default is None:
-            print(f"v2 engine check skipped: {args.tag!r} is not a `v2` or `v2.*` tag.")
+            print(f"v2 engine check skipped: {args.tag!r} is not `v2` and does not start with `v2.`.")
         else:
             print(f"v2 engine check pass: tag {args.tag!r} keeps `engine` default {engine_default!r}.")
     elif args.mode == "all-tags":

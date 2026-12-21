@@ -557,7 +557,7 @@ def write_action_yml(directory: Path, engine_default: str | None) -> Path:
 
 
 class V2EngineModeTests(unittest.TestCase):
-    """A `v2` or `v2.*` tag must keep `opencode` as the `engine` default; v3.0.0 makes it `harness`."""
+    """A tag that is `v2` or starts with `v2.` must keep `opencode` as the `engine` default; v3.0.0 makes it `harness`."""
 
     def run_check(self, tag: str, engine_default: str | None) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as td:
@@ -565,7 +565,7 @@ class V2EngineModeTests(unittest.TestCase):
             return run_cli("--mode", "v2-engine", "--tag", tag, "--action-yml", str(action_yml))
 
     def test_v2_tag_with_harness_default_fails(self) -> None:
-        for tag in ("v2", "v2.1.6", "v2.2.0"):
+        for tag in ("v2", "v2.1.6", "v2.2.0", "v2.1/rc"):
             with self.subTest(tag=tag):
                 proc = self.run_check(tag, "harness")
                 self.assertEqual(proc.returncode, 1, proc.stdout)
@@ -578,6 +578,20 @@ class V2EngineModeTests(unittest.TestCase):
                 proc = self.run_check(tag, "opencode")
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("v2 engine check pass", proc.stdout)
+
+    def test_v2_tag_with_any_default_but_exact_opencode_fails(self) -> None:
+        for default in ("Harness", "HARNESS", " harness ", "Opencode", " opencode ", "foo"):
+            with self.subTest(default=default):
+                proc = self.run_check("v2.1.6", default)
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn(f"`engine` default {default!r}", proc.stderr)
+
+    def test_empty_tag_and_full_ref_are_input_errors(self) -> None:
+        for tag in ("", " ", "refs/tags/v2", "refs/tags/v2.1.6"):
+            with self.subTest(tag=tag):
+                proc = self.run_check(tag, "harness")
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertIn("needs a short tag name", proc.stderr)
 
     def test_v3_tag_with_harness_default_passes(self) -> None:
         for tag in ("v3.0.0", "v3"):
@@ -612,7 +626,7 @@ class V2EngineModeTests(unittest.TestCase):
 
         doc = yaml.safe_load(ACTION_TAG_WORKFLOW.read_text(encoding="utf-8"))
         triggers = doc.get("on", doc.get(True))  # PyYAML reads the bare key `on` as True.
-        self.assertEqual(triggers, {"push": {"tags": ["v2", "v2.*"]}})
+        self.assertEqual(triggers, {"push": {"tags": ["v2", "v2.**"]}})
         self.assertEqual(doc["permissions"], {"contents": "read"})
         (job,) = doc["jobs"].values()
         uses = [step["uses"] for step in job["steps"] if "uses" in step]
