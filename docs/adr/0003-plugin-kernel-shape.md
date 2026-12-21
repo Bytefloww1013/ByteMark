@@ -85,7 +85,7 @@ Identity: tokens have one owner, the kernel's secret store, and plugins get orig
 - The kernel's sandbox service hides bwrap: the namespaces, the mounts, the protected paths and the environment list. The `shell` Tool knows none of these, so a different sandbox changes only the service.
 - Each `Provider` hides one wire format. Each `Catalog` hides one vendor's endpoints and model quirks.
 - Each `Tool` hides its library (`gix`, `grep-searcher`, `jaq`, `tree-sitter`).
-- `github-review` (a `Sink`) hides the GitHub API and its posting fallbacks.
+- No harness crate posts to GitHub. The Action's `bytemark/post_review.py` hides the GitHub API and its posting fallbacks. The planned `github-review` `Sink` was [declined](https://github.com/Bytefloww1013/ByteMark/issues/212#issuecomment-7927272215).
 - The config loader hides the YAML library, which is a volatile choice ([`notes/facts.md`](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/notes/facts.md#L24) A1).
 
 ## Dependency direction
