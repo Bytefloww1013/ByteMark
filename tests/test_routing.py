@@ -250,8 +250,12 @@ class TestRoutingPortedScenarios(unittest.TestCase):
                 self.assertEqual(data["skip_code"], code)
                 self.assertEqual(data["review_mode"], "")
                 seen_codes.add(outputs["skip-code"])
+                # Without its entry in SKIP_CODES, the same skip stops the route step.
+                with mock.patch.object(route, "SKIP_CODES", route.SKIP_CODES - {code}):
+                    with self.assertRaises(KeyError):
+                        self._run_cli(ev, {**env, **extra_env})
         # A code in SKIP_CODES that no skip path produces fails here.
-        self.assertEqual(seen_codes, set(route.SKIP_CODES))
+        self.assertEqual(seen_codes, route.SKIP_CODES)
 
     def test_06_rereview_modes(self) -> None:
         env = self._base_env(OPENCODE_API_KEY="oc-key")
@@ -327,7 +331,7 @@ class TestSkipCodeContract(unittest.TestCase):
         return set(re.findall(r'"([^"\s]+)"', text))
 
     def test_action_yml_lists_every_skip_code(self) -> None:
-        self.assertEqual(self._quoted(self._action_output("skip-code")) - {"false"}, set(route.SKIP_CODES))
+        self.assertEqual(self._quoted(self._action_output("skip-code")) - {"false"}, route.SKIP_CODES)
 
     def test_action_yml_lists_only_the_active_review_modes(self) -> None:
         review_mode = self._action_output("review-mode")
@@ -336,14 +340,7 @@ class TestSkipCodeContract(unittest.TestCase):
         self.assertIn('Empty when skipped is "true".', review_mode)
 
     def test_v2_review_mode_map_covers_every_skip_code(self) -> None:
-        self.assertEqual(set(self.V2_REVIEW_MODE_BY_SKIP_CODE), set(route.SKIP_CODES))
-
-    def test_unknown_skip_code_fails_loudly(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ev = _make_event(Path(td) / "ev.json", "feat: change", draft=True)
-            with mock.patch.object(route, "check_skip", return_value=("locked", "locked PR")):
-                with self.assertRaises(KeyError):
-                    route.route_pr(ev, str(REPO_ROOT), td, env={"PATH": os.environ.get("PATH", "")})
+        self.assertEqual(set(self.V2_REVIEW_MODE_BY_SKIP_CODE), route.SKIP_CODES)
 
     def test_readme_maps_each_v2_review_mode_to_its_skip_code(self) -> None:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

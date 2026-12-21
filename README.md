@@ -347,11 +347,11 @@ Callers on the moving `@v2` tag get these changes without editing their workflow
 
 ### `review-mode` is empty when ByteMark skips a PR
 
-`v3.0.0` removes the skip values `skip`, `skip-same-sha`, and `skip-clean` from the `review-mode` output. When `skipped` is `"true"`, `review-mode` is now empty, and so is the `review_mode` field in the route file. `review-mode` holds only an active review mode: `initial`, `full-rereview`, `delta-rereview`, or `quick-rereview`.
+`v3.0.0` removes the skip values `skip`, `skip-same-sha`, and `skip-clean` from the `review-mode` output. When `skipped` is `"true"`, `review-mode` is now empty. `review-mode` holds only an active review mode: `initial`, `full-rereview`, `delta-rereview`, or `quick-rereview`.
 
 This affects a workflow that compares `review-mode` with a skip value. That comparison now gives the same result for every PR. For example, `review-mode != 'skip'` is always true. Comparisons with an active mode, such as `review-mode == 'quick-rereview'`, keep working.
 
-Read `skip-code` instead, which v2 already sets. This table gives the code for each removed value:
+Read `skip-code` instead. It is empty when `skipped` is `"false"`. The `v2` releases after `v2.1.5` set it too, so on one of those you can change your workflow before you upgrade. This table gives the code for each removed value:
 
 | v2 `review-mode` value | Why ByteMark skipped the PR | `skip-code` | `skip-reason` (example) |
 | --- | --- | --- | --- |

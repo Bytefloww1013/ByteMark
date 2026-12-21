@@ -15,7 +15,7 @@ from bytemark import common, harness, scans
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 # Every skip code that the skip-code output can hold. action.yml and the README list the same codes.
-SKIP_CODES: tuple[str, ...] = ("draft", "fork", "bot", "untrusted-author", "same-sha", "clean-rereview")
+SKIP_CODES = frozenset({"draft", "fork", "bot", "untrusted-author", "same-sha", "clean-rereview"})
 VALID_REPO_CONFIG_SOURCES: tuple[str, ...] = ("head", "base")
 # The `repo-config-source` input is empty unless the caller sets it, so route can tell the default from an explicit value.
 DEFAULT_REPO_CONFIG_SOURCE = "head"
