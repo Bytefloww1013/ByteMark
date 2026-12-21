@@ -36,6 +36,10 @@ Some rules run only in CI. The fitness-function table in `docs/verification.md` 
 
 Release automation: `python3 harness/scripts/release_harness.py --dry-run [--bump patch|minor|major | --version X.Y.Z] [--plugins <csv|default|none>] [--include-plugin <name>] [--exclude-plugin <name>]` plans or runs harness version bumps, `.github/workflows/harness-release.yml` dispatches, and pin-bump tracking; `--list-plugins` shows the selectable optional plugin features from `harness/crates/bytemark-review/Cargo.toml` (`default` includes all standard releasable plugins; `test-provider` and `test-support` stay strictly excluded from releases).
 
+## CodeGraph
+
+When `.codegraph/` exists at the repo root, use the `codegraph_explore` MCP tool (or `codegraph explore "<query>"` via shell) before `rg`/grep or reading files to locate symbols, trace call paths, check callers/blast radius, or read line-numbered symbol/file source. Fall back to direct file reads for non-indexed files (Markdown, JSON, YAML) and `rg` for literal text strings.
+
 ## Key references
 
 - `GLOSSARY.md` — Read before writing docs, prompts, or user-facing strings; use canonical ByteMark terms and avoid listed synonyms.
