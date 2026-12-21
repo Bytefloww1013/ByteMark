@@ -116,6 +116,7 @@ def check(metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
                 out.append((dep["pkg"], bool(kinds) and all(k == "dev" for k in kinds)))
             edges[node["id"]] = out
         names = {pid: packages[pid]["name"] for pid in packages}
+        by_name = {names[pid]: pid for pid in members}
         manifests = {pid: Path(packages[pid]["manifest_path"]) for pid in packages}
         # Cargo gives a registry or git crate a source, and a workspace member or path crate none.
         local = {pid for pid in packages if packages[pid]["source"] is None}
@@ -126,7 +127,6 @@ def check(metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
     shared_dir = root / "crates" / "shared"
     plugins = {pid for pid in packages if _below(manifests[pid], plugins_dir)}
     leaves = {pid for pid in packages if _below(manifests[pid], shared_dir)}
-    by_name = {names[pid]: pid for pid in members}
     if KERNEL not in by_name or CORE not in by_name or API not in by_name:
         raise GraphError(f"the workspace has no `{KERNEL}`, no `{CORE}` or no `{API}` crate")
     if not plugins:

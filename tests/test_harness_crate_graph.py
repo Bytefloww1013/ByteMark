@@ -424,6 +424,10 @@ class SyntheticGraphTests(unittest.TestCase):
         del no_source["packages"][0]["source"]
         with self.assertRaises(graph.GraphError):
             graph.check(no_source)
+        unknown_member = metadata(CLEAN)
+        unknown_member["workspace_members"].append("not-in-packages")
+        with self.assertRaises(graph.GraphError):
+            graph.check(unknown_member)
 
     def test_cargo_failure_exits_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
