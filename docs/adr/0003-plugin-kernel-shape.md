@@ -46,7 +46,7 @@ The harness has a kernel and plugins. These invariants hold:
 The resolution of #13 listed two more v1 grants. Under the maintainer's delegation, the 2026-12-12 review run moved both past v1 by an [amendment to #13](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748):
 
 - **`exec` and `net` for an operator-enabled process plugin.** Invariant 5 states what the later process form needs.
-- **`exec` for a token-free pre-loop test step.** A later test step needs an operator `exec` grant and a separate job, or an independently verified equivalent boundary, as section 3 of the [recommendation on #17](https://github.com/Bytefloww1013/ByteMark/issues/17#issuecomment-7632931432) proposes. A `ContextPack` stays its intended extension point. Until that step ships, the model can run tests itself through the sandboxed `shell` Tool. The shell is not this test step and needs no grant, because it relaxes no safety rule.
+- **`exec` for a token-free pre-loop test step.** The step was [declined on 2026-12-21](https://github.com/Bytefloww1013/ByteMark/issues/210#issuecomment-7927272281). If #210 reopens, the step needs an operator `exec` grant and a separate job, or an independently verified equivalent boundary, as section 3 of the [recommendation on #17](https://github.com/Bytefloww1013/ByteMark/issues/17#issuecomment-7632931432) proposes. Its extension point would be a `ContextPack`. The model runs tests itself through the sandboxed `shell` Tool. The shell is not this test step and needs no grant, because it relaxes no safety rule.
 
 ## Options considered
 
@@ -85,7 +85,7 @@ Identity: tokens have one owner, the kernel's secret store, and plugins get orig
 - The kernel's sandbox service hides bwrap: the namespaces, the mounts, the protected paths and the environment list. The `shell` Tool knows none of these, so a different sandbox changes only the service.
 - Each `Provider` hides one wire format. Each `Catalog` hides one vendor's endpoints and model quirks.
 - Each `Tool` hides its library (`gix`, `grep-searcher`, `jaq`, `tree-sitter`).
-- `github-review` (a `Sink`) hides the GitHub API and its posting fallbacks.
+- No harness crate posts to GitHub. The Action's `bytemark/post_review.py` hides the GitHub API and its posting fallbacks. The planned `github-review` `Sink` was [declined](https://github.com/Bytefloww1013/ByteMark/issues/212#issuecomment-7927272215).
 - The config loader hides the YAML library, which is a volatile choice ([`notes/facts.md`](https://github.com/Bytefloww1013/ByteMark/blob/ffad906bbebe043cc078d177654c167b9e6ebad3/research/harness-design/design/notes/facts.md#L24) A1).
 
 ## Dependency direction
