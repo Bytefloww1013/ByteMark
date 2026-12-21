@@ -58,13 +58,15 @@ A consumer ignores event names and fields that it does not know. Adding an event
 
 This ADR adds `run_finished.skills_applied` and the `trace_capped` event. Both are additions, so `schema_version` stays `1`. Only the trace writer adds them, when it encodes a line. The plugin-api types and the event bus never carry them, so no observer sees them.
 
+A new value in a field that names something is an addition too. The opt-in `refuter` pass (#207) writes `finding_dropped` with `filter` set to `refuter`, the name of the pass and not a filter id. It also counts its drops under the key `refuter` in `run_finished.findings_dropped`. On 2026-12-21 the maintainer decided that this change keeps `schema_version` at `1`. A consumer must not assume that every `filter` value is a filter plugin id.
+
 A capped trace can have gaps in `seq`, where the cap dropped events, and events at `full` without their `full` text. A consumer must not expect `seq` to run without a gap, or a `full` field on every event of a `full` trace.
 
 ### The writer redacts again
 
 The kernel removes every secret value it holds before an observer sees an event. Before it writes a line, `telemetry-log` also replaces each secret in a known token shape with `[REDACTED]`:
 
-- GitHub tokens: `ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_` followed by 20 or more letters and digits, and `github_pat_` followed by 22 or more letters, digits or `_`. `collect-logs` matches `github_pat_` with any one character after it, so the uploaded copy gets the broader check.
+- GitHub tokens: `ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_` followed by 20 or more letters and digits, and `github_pat_` followed by 22 or more letters, digits or `_`. `collect-logs` matches `github_pat_` with any one character after it, so the uploaded copy gets the broader check. Issue #233 tracks one set of token rules for both.
 - AWS access key ids: `AKIA` or `ASIA` followed by 16 capitals or digits, with no letter, digit, `_` or `-` right after.
 - Google API keys: `AIza` followed by 35 letters, digits, `_` or `-`.
 - Slack tokens: `xoxa-`, `xoxb-`, `xoxo-`, `xoxp-`, `xoxr-` and `xoxs-` followed by 10 or more characters.
@@ -191,6 +193,7 @@ The settings keys and the two new fields are additions. Removing them later woul
 - A token that a lowered tool output bound cuts, after a secret the kernel held, leaves no part of its body in the trace (`a_token_a_lowered_output_bound_cuts_after_a_held_secret_leaves_no_part_of_its_body`).
 - A field that the writer or the converter shortens keeps every `[REDACTED]` marker whole (`shorten_never_splits_a_marker_or_a_character` in the `telemetry-log` unit tests, `test_bound_never_splits_a_marker_or_a_character` in `tests/test_run_trace.py`).
 - The scorer reads a trace that the writer just wrote, capped and uncapped, and takes a capped trace's token totals from `run_finished` (`the_python_scorer_reads_a_trace_this_writer_just_wrote`).
+- A run with the `refuter` pass on redacts the refuter's events at `full`, keeps their text out at `summary`, and scores every request, the refuter's included (`a_refuter_run_is_redacted_at_full_has_no_refuter_text_at_summary_and_scores_every_request`).
 
 ## Revisit when
 
