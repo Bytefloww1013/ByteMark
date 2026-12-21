@@ -644,10 +644,11 @@ class TestActionWiring(unittest.TestCase):
             statuses = [json.loads(line) for line in logs["statuses"].read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual([s["state"] for s in statuses], ["pending", "success"])
 
-            # Every action output is populated (skip-reason is legitimately empty on non-skip)
+            # Every action output is populated (skip-code and skip-reason are legitimately empty on non-skip)
             outs1 = res1["action_outputs"]
             self.assertEqual(set(outs1.keys()), set(self.action_doc["outputs"].keys()))
             self.assertEqual(outs1["skipped"], "false")
+            self.assertEqual(outs1["skip-code"], "")
             self.assertEqual(outs1["workflow"], "feature")
             self.assertEqual(outs1["door"], "two-way-door")
             self.assertEqual(outs1["review-mode"], "initial")
@@ -772,7 +773,9 @@ class TestActionWiring(unittest.TestCase):
             self.assertEqual(res3["job_status"], "success")
             self.assertEqual(res3["executed"], ["python-check", "route"])
             self.assertEqual(res3["action_outputs"]["skipped"], "true")
+            self.assertEqual(res3["action_outputs"]["skip-code"], "draft")
             self.assertEqual(res3["action_outputs"]["skip-reason"], "draft PR")
+            self.assertEqual(res3["action_outputs"]["review-mode"], "skip")
             self.assertFalse(logs["reviews"].exists())
             self.assertFalse(logs["statuses"].exists())
 

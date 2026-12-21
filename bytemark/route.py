@@ -227,27 +227,27 @@ def fetch_prior_bodies(
     return trusted_bodies
 
 
-def check_skip_reason(
+def check_skip(
     event: Mapping[str, Any],
     review_drafts: bool = False,
     allow_untrusted: bool = False,
     allow_bots: bool = False,
-) -> str:
-    """Return a non-empty skip reason if the PR should be skipped for trust or draft reasons."""
+) -> tuple[str, str]:
+    """Return (skip code, skip reason) if the PR should be skipped for trust or draft reasons, else ("", "")."""
     pr = event.get("pull_request") or {}
     base_repo = (event.get("repository") or {}).get("full_name") or ""
     head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or ""
 
     if pr.get("draft") is True and not review_drafts:
-        return "draft PR"
+        return "draft", "draft PR"
     if not head_repo or head_repo != base_repo:
-        return "PR from a fork: GitHub Actions withholds secrets and untrusted fork code is not executed"
+        return "fork", "PR from a fork: GitHub Actions withholds secrets and untrusted fork code is not executed"
     if ((pr.get("user") or {}).get("type") or "") == "Bot" and not allow_bots:
-        return "PR opened by a bot"
+        return "bot", "PR opened by a bot"
     assoc = str(pr.get("author_association") or "")
     if not allow_untrusted and assoc not in TRUSTED_ASSOCIATIONS:
-        return f"author association {assoc or 'NONE'} is not trusted"
-    return ""
+        return "untrusted-author", f"author association {assoc or 'NONE'} is not trusted"
+    return "", ""
 
 
 def build_model_chain(
@@ -665,15 +665,16 @@ def route_pr(
     config_source, config_source_explicit = repo_config_source_from_env(source)
     event = common.read_json_file(event_file)
 
-    skip_reason = check_skip_reason(
+    skip_code, skip_reason = check_skip(
         event,
         review_drafts=common.env_bool(source, "REVIEW_DRAFTS", False),
         allow_untrusted=common.env_bool(source, "ALLOW_UNTRUSTED", False),
         allow_bots=common.env_bool(source, "ALLOW_BOTS", False),
     )
-    if skip_reason:
+    if skip_code:
         return {
             "skip": True,
+            "skip_code": skip_code,
             "skip_reason": skip_reason,
             "door": "unspecified",
             "primary_workflow": "none",
@@ -847,17 +848,20 @@ def route_pr(
 
         if prior_sha == pr_head_sha and not force_rereview:
             review_mode = "skip-same-sha"
+            skip_code = "same-sha"
+            skip_reason = f"HEAD {pr_head_sha[:7]} was already reviewed"
         elif door == "one-way-door" or prior_risk >= 4 or prior_sev in ("high", "critical"):
             review_mode = "full-rereview"
         elif prior_risk == 3 or prior_sev == "medium":
             review_mode = "delta-rereview"
+        elif skip_clean:
+            review_mode = "skip-clean"
+            skip_code = "clean-rereview"
+            skip_reason = "prior review was low risk and skip-clean-rereview is enabled"
         else:
-            if skip_clean:
-                review_mode = "skip-clean"
-            else:
-                review_mode = "quick-rereview"
-                if effective_tier == "default" and not large_diff:
-                    effective_tier = "light"
+            review_mode = "quick-rereview"
+            if effective_tier == "default" and not large_diff:
+                effective_tier = "light"
 
     model_chain = build_model_chain(
         effective_tier,
@@ -872,15 +876,6 @@ def route_pr(
         last_fallback=common.env_str(source, "LAST_FALLBACK_MODEL", "opencode/deepseek-v4.1-flash-free#max"),
         env=source,
     )
-
-    skip_final = False
-    skip_final_reason = ""
-    if review_mode == "skip-same-sha":
-        skip_final = True
-        skip_final_reason = f"HEAD {pr_head_sha[:7]} was already reviewed"
-    elif review_mode == "skip-clean":
-        skip_final = True
-        skip_final_reason = "prior review was low risk and skip-clean-rereview is enabled"
 
     scans_dir = common.env_str(source, "SCANS_DIR")
     if not scans_dir:
@@ -897,7 +892,7 @@ def route_pr(
             )
             scans_dir = ""
 
-    if not skip_final and primary_wf != "docs" and "docs-drift-review" not in skills_set:
+    if not skip_code and primary_wf != "docs" and "docs-drift-review" not in skills_set:
         if not scans_dir:
             if os.path.exists(os.path.join(repo_root, ".git")):
                 common.warn(
@@ -953,8 +948,9 @@ def route_pr(
     skills = sorted(skills_set)
 
     return {
-        "skip": skip_final,
-        "skip_reason": skip_final_reason,
+        "skip": bool(skip_code),
+        "skip_code": skip_code,
+        "skip_reason": skip_reason,
         "repository": repo,
         "pr_number": pr_number,
         "pr_title": pr_title,
@@ -1027,6 +1023,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
 
     common.set_output("route-file", out_file, env=source)
     common.set_output("skip", "true" if route["skip"] else "false", env=source)
+    common.set_output("skip-code", str(route["skip_code"]), env=source)
     common.set_output("skip-reason", str(route["skip_reason"]), env=source)
     common.set_output("workflow", str(route["primary_workflow"]), env=source)
     common.set_output("door", str(route["door"]), env=source)
