@@ -202,6 +202,102 @@
       "note": "The token follows a JSON \\u escape."
     },
     {
+      "id": "gho-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{gho}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "gho-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{gho}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "gho-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{gho}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "gho-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{gho}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "gho-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{gho}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "gho-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{gho}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "ghs-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{ghs}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "ghs-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{ghs}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "ghs-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{ghs}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "ghs-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{ghs}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "ghs-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{ghs}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "ghs-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{ghs}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
       "id": "github-pat-after-escaped-n",
       "kind": "redact",
       "text": "{\"note\":\"line\\n{{github_pat}} end\"}",
@@ -293,6 +389,54 @@
       "id": "akia-after-escaped-u00e9",
       "kind": "redact",
       "text": "{\"note\":\"line\\u00e9{{akia}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "asia-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{asia}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "asia-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{asia}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "asia-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{asia}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "asia-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{asia}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "asia-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{asia}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "asia-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{asia}} end\"}",
       "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
       "escape": true,
       "note": "The token follows a JSON \\u escape."
@@ -442,6 +586,54 @@
       "note": "The token follows a JSON \\u escape."
     },
     {
+      "id": "sk-proj-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{sk_proj}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "sk-proj-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{sk_proj}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "sk-proj-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{sk_proj}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "sk-proj-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{sk_proj}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "sk-proj-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{sk_proj}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "sk-proj-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{sk_proj}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
       "id": "bearer-after-escaped-n",
       "kind": "redact",
       "text": "{\"header\":\"x\\nBearer {{bearer}}\"}",
@@ -490,9 +682,79 @@
       "note": "The token follows a JSON \\u escape."
     },
     {
+      "id": "pem-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"key\":\"x\\n{{ssh_begin}}\\n{{pem_body}}\\n{{pem_body}}\\n{{ssh_end}}\\n\",\"id\":1}",
+      "want": "{\"key\":\"x\\n[REDACTED]\\n\",\"id\":1}",
+      "escape": true,
+      "note": "The block follows a JSON-escaped newline, and escaped newlines join its lines up to the END line."
+    },
+    {
+      "id": "pem-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"key\":\"x\\t{{ssh_begin}}\\n{{pem_body}}\\n{{pem_body}}\\n{{ssh_end}}\\n\",\"id\":1}",
+      "want": "{\"key\":\"x\\t[REDACTED]\\n\",\"id\":1}",
+      "escape": true,
+      "note": "The block follows a JSON-escaped tab, and escaped newlines join its lines up to the END line."
+    },
+    {
+      "id": "pem-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"key\":\"x\\r{{ssh_begin}}\\n{{pem_body}}\\n{{pem_body}}\\n{{ssh_end}}\\n\",\"id\":1}",
+      "want": "{\"key\":\"x\\r[REDACTED]\\n\",\"id\":1}",
+      "escape": true,
+      "note": "The block follows a JSON-escaped carriage return, and escaped newlines join its lines up to the END line."
+    },
+    {
+      "id": "pem-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"key\":\"x\\b{{ssh_begin}}\\n{{pem_body}}\\n{{pem_body}}\\n{{ssh_end}}\\n\",\"id\":1}",
+      "want": "{\"key\":\"x\\b[REDACTED]\\n\",\"id\":1}",
+      "escape": true,
+      "note": "The block follows a JSON-escaped backspace, and escaped newlines join its lines up to the END line."
+    },
+    {
+      "id": "pem-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"key\":\"x\\f{{ssh_begin}}\\n{{pem_body}}\\n{{pem_body}}\\n{{ssh_end}}\\n\",\"id\":1}",
+      "want": "{\"key\":\"x\\f[REDACTED]\\n\",\"id\":1}",
+      "escape": true,
+      "note": "The block follows a JSON-escaped form feed, and escaped newlines join its lines up to the END line."
+    },
+    {
+      "id": "pem-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"key\":\"x\\u00e9{{ssh_begin}}\\n{{pem_body}}\\n{{pem_body}}\\n{{ssh_end}}\\n\",\"id\":1}",
+      "want": "{\"key\":\"x\\u00e9[REDACTED]\\n\",\"id\":1}",
+      "escape": true,
+      "note": "The block follows a JSON \\u escape, and escaped newlines join its lines up to the END line."
+    },
+    {
+      "id": "pem-after-literal-backslash-n",
+      "kind": "redact",
+      "text": "{\"key\":\"x\\\\n{{ssh_begin}}\\n{{pem_body}}\\n{{pem_body}}\\n{{ssh_end}}\",\"id\":1}",
+      "want": "{\"key\":\"x\\\\n[REDACTED]\",\"id\":1}",
+      "escape": true,
+      "note": "A private key block needs no word start, so it is redacted after any text."
+    },
+    {
       "id": "ghp-after-literal-backslash-n",
       "kind": "keep",
       "text": "{\"note\":\"line\\\\n{{ghp}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "gho-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{gho}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "ghs-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{ghs}} end\"}",
       "escape": true,
       "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
     },
@@ -507,6 +769,13 @@
       "id": "akia-after-literal-backslash-n",
       "kind": "keep",
       "text": "{\"note\":\"line\\\\n{{akia}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "asia-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{asia}} end\"}",
       "escape": true,
       "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
     },
@@ -528,6 +797,13 @@
       "id": "sk-after-literal-backslash-n",
       "kind": "keep",
       "text": "{\"note\":\"line\\\\n{{sk}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "sk-proj-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{sk_proj}} end\"}",
       "escape": true,
       "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
     },
