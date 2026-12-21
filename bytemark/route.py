@@ -14,6 +14,15 @@ from typing import Any
 from bytemark import common, harness, scans
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+# Every skip code, with the deprecated review-mode value that v2 still sets for it. v3.0.0 removes those values.
+SKIP_CODES: Mapping[str, str] = {
+    "draft": "skip",
+    "fork": "skip",
+    "bot": "skip",
+    "untrusted-author": "skip",
+    "same-sha": "skip-same-sha",
+    "clean-rereview": "skip-clean",
+}
 VALID_REPO_CONFIG_SOURCES: tuple[str, ...] = ("head", "base")
 # The `repo-config-source` input is empty unless the caller sets it, so route can tell the default from an explicit value.
 DEFAULT_REPO_CONFIG_SOURCE = "head"
@@ -683,7 +692,7 @@ def route_pr(
             "skills": [],
             "model_tier": "none",
             "model_chain": [],
-            "review_mode": "skip",
+            "review_mode": SKIP_CODES[skip_code],
             "prior_state": None,
         }
 
@@ -847,7 +856,6 @@ def route_pr(
         skip_clean = common.env_bool(source, "SKIP_CLEAN_REREVIEW", False)
 
         if prior_sha == pr_head_sha and not force_rereview:
-            review_mode = "skip-same-sha"
             skip_code = "same-sha"
             skip_reason = f"HEAD {pr_head_sha[:7]} was already reviewed"
         elif door == "one-way-door" or prior_risk >= 4 or prior_sev in ("high", "critical"):
@@ -855,13 +863,14 @@ def route_pr(
         elif prior_risk == 3 or prior_sev == "medium":
             review_mode = "delta-rereview"
         elif skip_clean:
-            review_mode = "skip-clean"
             skip_code = "clean-rereview"
             skip_reason = "prior review was low risk and skip-clean-rereview is enabled"
         else:
             review_mode = "quick-rereview"
             if effective_tier == "default" and not large_diff:
                 effective_tier = "light"
+        if skip_code:
+            review_mode = SKIP_CODES[skip_code]
 
     model_chain = build_model_chain(
         effective_tier,

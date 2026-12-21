@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import io
 import json
 import os
@@ -19,16 +18,6 @@ from bytemark import route, scans
 from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-# Each skip code and the deprecated review-mode value that v2 still sets for it (removed in v3.0.0).
-SKIP_CODE_TO_REVIEW_MODE = {
-    "draft": "skip",
-    "fork": "skip",
-    "bot": "skip",
-    "untrusted-author": "skip",
-    "same-sha": "skip-same-sha",
-    "clean-rereview": "skip-clean",
-}
 
 
 def _make_event(
@@ -310,52 +299,38 @@ class TestRoutingPortedScenarios(unittest.TestCase):
 
 
 class TestSkipCodeContract(unittest.TestCase):
-    """The skip codes route.py sets are the ones action.yml and the README document."""
+    """action.yml and the README document the codes in route.SKIP_CODES, which route.py looks up on every skip."""
 
     @staticmethod
-    def _route_codes() -> set[str]:
-        tree = ast.parse((REPO_ROOT / "bytemark" / "route.py").read_text(encoding="utf-8"))
-        codes: set[str] = set()
-        for node in ast.walk(tree):
-            # skip_code = "same-sha"
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
-                if any(isinstance(t, ast.Name) and t.id == "skip_code" for t in node.targets):
-                    codes.add(node.value.value)
-            # return "draft", "draft PR" inside check_skip
-            if isinstance(node, ast.FunctionDef) and node.name == "check_skip":
-                for ret in ast.walk(node):
-                    if isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple):
-                        first = ret.value.elts[0]
-                        if isinstance(first, ast.Constant):
-                            codes.add(first.value)
-        codes.discard("")
-        return codes
+    def _action_output(name: str) -> str:
+        """The action.yml text of one output, up to the next output."""
+        outputs = (REPO_ROOT / "action.yml").read_text(encoding="utf-8").split("\noutputs:\n", 1)[1]
+        return re.split(r"\n  [a-z]", outputs.split(f"  {name}:\n", 1)[1], maxsplit=1)[0]
 
-    def test_route_sets_every_documented_skip_code(self) -> None:
-        self.assertEqual(self._route_codes(), set(SKIP_CODE_TO_REVIEW_MODE))
+    @staticmethod
+    def _quoted(text: str) -> set[str]:
+        return set(re.findall(r'"([^"\s]+)"', text))
 
-    def test_action_yml_lists_every_skip_code_and_deprecated_review_mode(self) -> None:
-        action = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
-        block = action.split("\n  skip-code:\n", 1)[1].split("\n  skip-reason:\n", 1)[0]
-        self.assertEqual(set(re.findall(r'"([a-z-]+)"', block)) - {"false"}, set(SKIP_CODE_TO_REVIEW_MODE))
+    def test_action_yml_lists_every_skip_code(self) -> None:
+        self.assertEqual(self._quoted(self._action_output("skip-code")) - {"false"}, set(route.SKIP_CODES))
 
-        review_mode = action.split("\n  review-mode:\n", 1)[1].split("\n  merge-risk:\n", 1)[0]
-        quoted = set(re.findall(r'"([a-z-]+)"', review_mode))
+    def test_action_yml_lists_every_review_mode_and_marks_the_skip_values_deprecated(self) -> None:
+        review_mode = self._action_output("review-mode")
         active_modes = {"initial", "full-rereview", "delta-rereview", "quick-rereview"}
-        self.assertEqual(
-            quoted - {"true"},
-            active_modes | set(SKIP_CODE_TO_REVIEW_MODE) | set(SKIP_CODE_TO_REVIEW_MODE.values()),
-        )
+        self.assertEqual(self._quoted(review_mode) - {"true"}, active_modes | set(route.SKIP_CODES.values()))
         self.assertIn("deprecated", review_mode)
         self.assertIn("v3.0.0", review_mode)
         self.assertIn("skip-code", review_mode)
 
     def test_readme_maps_each_deprecated_review_mode_to_its_skip_code(self) -> None:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        rows = [line.split("|") for line in readme.splitlines() if re.match(r"\| `skip", line)]
+        _, found, rest = readme.partition("\n| Deprecated `review-mode` value |")
+        self.assertTrue(found, "the README has no upgrade table for the deprecated review-mode values")
+        # The first two lines are the rest of the header row and the separator row.
+        rows = [line.split("|") for line in rest.split("\n\n", 1)[0].splitlines()[2:]]
         mapping = {row[3].strip().strip("`"): row[1].strip().strip("`") for row in rows}
         self.assertEqual(len(rows), len(mapping), "a skip code appears in more than one README row")
-        self.assertEqual(mapping, SKIP_CODE_TO_REVIEW_MODE)
+        self.assertEqual(mapping, dict(route.SKIP_CODES))
 
 
 class TestRoutingFixesAndEdgeCases(unittest.TestCase):

@@ -306,7 +306,7 @@ Callers on the moving `@v2` tag get these changes without editing their workflow
 
 ## Upgrading within v2: read `skip-code` instead of skip values in `review-mode`
 
-The `skip-code` output gives a fixed code for each reason ByteMark skips a PR. It is empty when `skipped` is `"false"`. The route file carries the same code in its `skip_code` field. `skip-reason` stays text for people to read. Some reasons contain a commit SHA or an author association, so match on `skip-code` instead.
+The `skip-code` output gives a fixed code for each reason ByteMark skips a PR. It is empty when `skipped` is `"false"`. `skip-reason` stays text for people to read. Some reasons contain a commit SHA or an author association, so match on `skip-code` instead.
 
 The skip values in `review-mode` are deprecated. v2 keeps them unchanged, and `v3.0.0` removes them. After that, `review-mode` holds only an active review mode: `initial`, `full-rereview`, `delta-rereview`, or `quick-rereview`. ByteMark logs no warning when a workflow reads a deprecated value, because the Action cannot tell which outputs a workflow reads.
 

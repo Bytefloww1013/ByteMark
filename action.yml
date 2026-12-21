@@ -227,7 +227,7 @@ outputs:
     description: Door classification ("one-way-door", "two-way-door", or "unspecified").
     value: ${{ steps.route.outputs.door }}
   review-mode:
-    description: Review mode selected ("initial", "full-rereview", "delta-rereview", or "quick-rereview"). When skipped is "true", it holds a deprecated skip value ("skip", "skip-same-sha", or "skip-clean") that v3.0.0 removes. Read skip-code instead. It gives "draft", "fork", "bot", or "untrusted-author" for "skip", "same-sha" for "skip-same-sha", and "clean-rereview" for "skip-clean".
+    description: Review mode selected ("initial", "full-rereview", "delta-rereview", or "quick-rereview"). When skipped is "true", it holds a deprecated skip value ("skip", "skip-same-sha", or "skip-clean") that v3.0.0 removes. Read skip-code instead. The README lists the skip-code for each deprecated value.
     value: ${{ steps.route.outputs.review-mode }}
   merge-risk:
     description: Final Merge Risk score (1-5).
