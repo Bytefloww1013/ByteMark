@@ -887,8 +887,9 @@ const REQUIRED: &[(PluginKind, &str)] = &[
 
 /// Built-in plugins that are registered in the catalog yet off until explicitly enabled (or
 /// required). The telemetry observer is the first: normal reviews pay no formatting or disk cost.
-/// The `outline` tool stays off so `engine: harness` output does not change until the maintainer
-/// turns it on by default (#204).
+/// The `outline` tool stays off by default until it runs in a process without the provider key
+/// and the GitHub token, because its C grammars parse files the PR author controls (#209,
+/// ADR-0003 invariant 5).
 const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[
     #[cfg(feature = "telemetry-log")]
     (PluginKind::Observers, plugin_telemetry_log::ID),

@@ -8,8 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# One feature per grammar, so a build can leave a grammar out. Keep `default` on one line: the
-# binary-size probe for #204 rewrites it to measure each grammar.
+# One feature per grammar, so a build can leave a grammar out.
 default = ["go", "javascript", "python", "rust", "typescript"]
 go = ["dep:tree-sitter-go"]
 javascript = ["dep:tree-sitter-javascript"]

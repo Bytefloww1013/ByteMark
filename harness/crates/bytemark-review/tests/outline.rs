@@ -1,5 +1,6 @@
 //! Runs the real `bytemark-review` binary with the opt-in `outline` tool (#204): off by default,
-//! on when the operator layer enables it, inside its output bound, and refused in repo config.
+//! on when the operator layer enables it, inside its output bound, refused in repo config, and
+//! numbering lines as `read` numbers them.
 
 #![cfg(unix)]
 
@@ -81,17 +82,27 @@ fn repo(root: &Path, base_files: &[(&str, Option<&str>)]) -> Repo {
 }
 
 fn run(root: &Path, name: &str, repo: &Repo, operator_yaml: Option<&str>) -> Run {
+    let calls = vec![
+        json!({"id": "c-lib", "tool": "outline", "arguments": r#"{"path":"src/lib.rs"}"#}),
+        json!({"id": "c-readme", "tool": "outline", "arguments": r#"{"path":"README.md"}"#}),
+        json!({"id": "c-many", "tool": "outline", "arguments": r#"{"path":"src/many.rs"}"#}),
+    ];
+    run_calls(root, name, repo, operator_yaml, calls)
+}
+
+/// Runs a review whose model makes `calls` in one turn, then answers.
+fn run_calls(
+    root: &Path,
+    name: &str,
+    repo: &Repo,
+    operator_yaml: Option<&str>,
+    calls: Vec<Value>,
+) -> Run {
     let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
     let script = json!({
         "turns": [
-            {
-                "tool_calls": [
-                    {"id": "c-lib", "tool": "outline", "arguments": r#"{"path":"src/lib.rs"}"#},
-                    {"id": "c-readme", "tool": "outline", "arguments": r#"{"path":"README.md"}"#},
-                    {"id": "c-many", "tool": "outline", "arguments": r#"{"path":"src/many.rs"}"#}
-                ]
-            },
+            {"tool_calls": calls},
             {"text": FINAL_ANSWER}
         ]
     });
@@ -136,7 +147,10 @@ fn outline_is_off_by_default_and_lists_symbols_once_the_operator_enables_it() {
         "{}",
         default.stderr()
     );
-    assert!(!default.loaded("outline"));
+    assert!(
+        !default.loaded("outline"),
+        "outline stays off by default until it runs in a process without credentials (#209)"
+    );
     let off = default.result("c-lib");
     assert_eq!(off["status"], "error");
     assert_eq!(
@@ -233,4 +247,95 @@ fn repo_config_cannot_enable_outline() {
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("plugins.tools.enable[0]"), "{stderr}");
     assert!(stderr.contains("only the operator layer"), "{stderr}");
+}
+
+/// `outline` counts lines with tree-sitter and `read` with `str::lines`. A model passes the start
+/// line from `outline` to `read` as `offset`, so the line `read` returns there must hold the
+/// symbol, in a CRLF file and in files with no final newline.
+#[test]
+fn read_at_a_start_line_from_outline_shows_the_symbol() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let files = [
+        (
+            "src/crlf.rs",
+            "//! Doc.\r\n\r\npub struct Point;\r\n\r\nimpl Point {\r\n    pub fn new() -> Self {\r\n        \
+             Point\r\n    }\r\n}\r\n\r\nmod tests {\r\n    fn check() {}\r\n}\r\n",
+        ),
+        (
+            "src/no_final_newline.py",
+            "class Shape:\n    def area(self):\n        return 0\n\ndef helper():\n    pass",
+        ),
+        (
+            "src/crlf_no_final_newline.js",
+            "class A {\r\n  m() {}\r\n}\r\n\r\nfunction f() {}",
+        ),
+    ];
+    let dir = root.join("repo");
+    init(&dir);
+    let base = commit(&dir, &[("README.md", Some("# Title\n"))], "base");
+    let head = commit(&dir, &files.map(|(path, text)| (path, Some(text))), "head");
+    let repo = Repo { dir, base, head };
+
+    let outline_calls = files
+        .iter()
+        .enumerate()
+        .map(|(i, (path, _))| {
+            let arguments = json!({ "path": path }).to_string();
+            json!({"id": format!("o{i}"), "tool": "outline", "arguments": arguments})
+        })
+        .collect();
+    let outlined = run_calls(
+        &root,
+        "outline",
+        &repo,
+        Some(OPERATOR_ENABLE),
+        outline_calls,
+    );
+    assert_eq!(
+        outlined.output.status.code(),
+        Some(0),
+        "{}",
+        outlined.stderr()
+    );
+
+    // Each symbol line is `<indent><start>-<end> <kind> <name>`.
+    let mut read_calls = Vec::new();
+    let mut expected = Vec::new();
+    for (i, (path, _)) in files.iter().enumerate() {
+        let result = outlined.result(&format!("o{i}"));
+        assert_eq!(result["status"], "ok", "{result}");
+        for line in result["result"].as_str().unwrap().lines().skip(1) {
+            let mut fields = line.trim_start().splitn(3, ' ');
+            let range = fields.next().unwrap();
+            let name = fields.nth(1).unwrap().to_string();
+            let start: usize = range.split('-').next().unwrap().parse().unwrap();
+            let id = format!("r{}", read_calls.len());
+            let arguments = json!({ "path": path, "offset": start, "limit": 1 }).to_string();
+            read_calls.push(json!({"id": id, "tool": "read", "arguments": arguments}));
+            expected.push((id, *path, start, name));
+        }
+    }
+    let names: Vec<&str> = expected
+        .iter()
+        .map(|(_, _, _, name)| name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Point", "Point", "new", "tests", "check", "Shape", "area", "helper", "A", "m", "f"
+        ]
+    );
+
+    let read = run_calls(&root, "read", &repo, Some(OPERATOR_ENABLE), read_calls);
+    assert_eq!(read.output.status.code(), Some(0), "{}", read.stderr());
+    for (id, path, start, name) in &expected {
+        let result = read.result(id);
+        assert_eq!(result["status"], "ok", "{result}");
+        let first = result["result"].as_str().unwrap().lines().next().unwrap();
+        assert!(
+            first.starts_with(&format!("{start}: ")) && first.contains(name.as_str()),
+            "{path}: line {start} should hold `{name}`, but `read` returned {first:?}"
+        );
+    }
 }

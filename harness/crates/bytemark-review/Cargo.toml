@@ -108,7 +108,7 @@ required-features = ["test-provider"]
 
 [[test]]
 name = "outline"
-required-features = ["test-provider", "outline"]
+required-features = ["test-provider", "outline", "read"]
 
 [[test]]
 name = "tools"

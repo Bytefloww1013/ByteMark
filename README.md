@@ -202,7 +202,7 @@ The harness has an opt-in `outline` tool. It lists the symbols of one file in th
 
 The tree-sitter grammars are C code. When `outline` is on, they parse files that the PR author controls, inside the review process, which holds the provider key and, for a PR review, the GitHub token. An operator who enables `outline` accepts that exposure.
 
-The tool is off by default, so `engine: harness` reviews do not change. Only the operator layer can turn it on. Enable it in the operator `review.yaml`. Repo config cannot enable it and may only disable it:
+The tool stays off by default until it runs in a process without the provider key and the GitHub token, because its C grammars parse files the PR author controls ([#209](https://github.com/Bytefloww1013/ByteMark/issues/209), [ADR-0003](docs/adr/0003-plugin-kernel-shape.md#decision) invariant 5). Only the operator layer can turn it on. Enable it in the operator `review.yaml`. Repo config cannot enable it and may only disable it:
 
 ```yaml
 version: 1
