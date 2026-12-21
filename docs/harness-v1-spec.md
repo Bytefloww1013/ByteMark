@@ -443,7 +443,7 @@ v1 has no override for those names. Each granted name logs the grant warning. Th
 
 Delegated to the review run on 2026-12-12 by ADR-0003's shell amendment (last bullet of *What the shell means for a review*). The reasons:
 
-- In v1 the sandbox is the place where the harness passes an environment to PR code. The process form and the pre-loop test step are deferred.
+- In v1 the sandbox is the place where the harness passes an environment to PR code. The process form is deferred, and the pre-loop test step is [declined](https://github.com/Bytefloww1013/ByteMark/issues/210#issuecomment-7927272281).
 - Tests often need variables that trusted setup steps set. The #48 sketch's own example grants `RUST_LOG`.
 - The grant is operator-only, named and logged with a warning. That is the mechanism that [ADR-0001](adr/0001-safe-by-default-operator-opt-in.md) and ADR-0003 invariant 1 set.
 - Refusing secret names keeps FF-0003-10 true as written. A dummy provider key is a bound credential and matches the secret-name rule, so no grant can put it in the sandbox.
