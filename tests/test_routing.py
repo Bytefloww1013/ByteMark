@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -1279,6 +1280,8 @@ class TestRepoConfigSource(unittest.TestCase):
             ({"REPO_CONFIG_SOURCE": "base"}, "OWNER"),
             ({"ALLOW_UNTRUSTED": "true"}, "CONTRIBUTOR"),
             ({"ENGINE": "harness", "REPO_CONFIG_SOURCE": "head"}, "OWNER"),
+            ({"REPO_CONFIG_SOURCE": "head"}, "OWNER"),
+            ({"REPO_CONFIG_SOURCE": "head", "ALLOW_UNTRUSTED": "true"}, "CONTRIBUTOR"),
         )
         for extra, assoc in cases:
             with self.subTest(extra=extra, assoc=assoc):
@@ -1286,6 +1289,13 @@ class TestRepoConfigSource(unittest.TestCase):
                 self._assert_config(out, "none")
                 self.assertEqual(err, "")
                 self.assertEqual(self._summary(), "")
+        work, shallow_sha = self._shallow_checkout("off-shallow", json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
+        for extra in ({}, {"ENGINE": "harness"}):
+            with self.subTest(shallow=True, extra=extra):
+                code, data, err = self._route_main(work, self._event(shallow_sha), ALLOW_REPO_CONFIG="false", **extra)
+                self.assertEqual(code, 0, err)
+                self._assert_config(data, "none")
+                self.assertEqual(err, "")
 
     def test_repo_config_base_sha_override_still_reads_the_base_commit(self) -> None:
         repo, base_sha = self._repo(json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
@@ -1369,7 +1379,7 @@ class TestRepoConfigSource(unittest.TestCase):
 
     def test_shallow_checkout_warns_with_the_fix_and_uses_no_repo_config(self) -> None:
         work, base_sha = self._shallow_checkout("shallow", json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
-        for extra in ({}, {"REPO_CONFIG_SOURCE": "base"}):
+        for extra in ({}, {"REPO_CONFIG_SOURCE": "base"}, {"ENGINE": "harness"}):
             with self.subTest(extra=extra):
                 code, data, err = self._route_main(work, self._event(base_sha), **extra)
                 self.assertEqual(code, 0, err)
@@ -1383,10 +1393,12 @@ class TestRepoConfigSource(unittest.TestCase):
 
     def test_shallow_checkout_without_repo_config_prints_nothing(self) -> None:
         work, base_sha = self._shallow_checkout("shallow-none", None, None)
-        code, data, err = self._route_main(work, self._event(base_sha))
-        self.assertEqual(code, 0, err)
-        self._assert_config(data, "none")
-        self.assertEqual(err, "")
+        for extra in ({}, {"ENGINE": "harness"}):
+            with self.subTest(extra=extra):
+                code, data, err = self._route_main(work, self._event(base_sha), **extra)
+                self.assertEqual(code, 0, err)
+                self._assert_config(data, "none")
+                self.assertEqual(err, "")
 
     def test_missing_git_checkout_warns_with_the_fix_only_when_the_checkout_has_the_file(self) -> None:
         plain = self.tmp / "plain"
@@ -1403,23 +1415,68 @@ class TestRepoConfigSource(unittest.TestCase):
         self.assertIn("ByteMark uses no repo config for this run.", lines[0])
         self.assertIn("set 'fetch-depth: 0' on the actions/checkout step", lines[0])
 
-    def test_harness_and_base_sha_override_keep_the_v2_missing_base_warning(self) -> None:
-        work, base_sha = self._shallow_checkout("shallow-v2", None, None)
+    def test_base_sha_override_keeps_the_older_missing_base_warning(self) -> None:
+        work, _ = self._shallow_checkout("shallow-override", None, None)
         missing = "0123456789abcdef" * 2 + "01234567"
-        for name, event_sha, extra in (
-            ("harness", base_sha, {"ENGINE": "harness"}),
-            ("override", "", {"REPO_CONFIG_BASE_SHA": missing}),
-        ):
-            with self.subTest(name=name):
-                expected = base_sha if name == "harness" else missing
-                code, data, err = self._route_main(work, self._event(event_sha), **extra)
+        for extra in ({}, {"ENGINE": "harness"}):
+            with self.subTest(extra=extra):
+                code, data, err = self._route_main(work, self._event(""), REPO_CONFIG_BASE_SHA=missing, **extra)
                 self.assertEqual(code, 0, err)
                 self._assert_config(data, "none")
                 self.assertEqual(
                     err,
-                    f"::warning::Base commit '{expected}' is not available in git; skipping repo workflow config.\n",
+                    f"::warning::Base commit '{missing}' is not available in git; skipping repo workflow config.\n",
                 )
 
+    def test_shallow_checkout_finds_the_config_under_an_equivalent_path(self) -> None:
+        work, base_sha = self._shallow_checkout("shallow-paths", json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
+        for rel in ("./.github/bytemark.json", ".github\\bytemark.json"):
+            with self.subTest(path=rel):
+                code, data, err = self._route_main(work, self._event(base_sha), REPO_CONFIG_PATH=rel)
+                self.assertEqual(code, 0, err)
+                self._assert_config(data, "none")
+                lines = self._warning_lines(err)
+                self.assertEqual(len(lines), 1, err)
+                self.assertIn("set 'fetch-depth: 0' on the actions/checkout step", lines[0])
+        # The git read refuses an empty path segment as it does on a full checkout, before any missing-base check.
+        code, data, err = self._route_main(work, self._event(base_sha), REPO_CONFIG_PATH=".github//bytemark.json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "::warning::Ignoring invalid repo-config-path '.github//bytemark.json'.\n")
+
+    def test_shallow_checkout_does_not_look_through_a_parent_symlink_out_of_the_repo(self) -> None:
+        work, base_sha = self._shallow_checkout("shallow-escape", None, None)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "bytemark.json").write_text(json.dumps(HEAD_CFG), encoding="utf-8")
+        shutil.rmtree(work / ".github", ignore_errors=True)
+        (work / ".github").symlink_to(outside, target_is_directory=True)
+        code, data, err = self._route_main(work, self._event(base_sha))
+        self.assertEqual(code, 0, err)
+        self._assert_config(data, "none")
+        self.assertEqual(err, "")
+
+    def test_missing_base_warning_follows_a_notice_that_named_the_base_copy(self) -> None:
+        work, base_sha = self._shallow_checkout("shallow-announced", None, None)
+        cases = (
+            ("untrusted head", "CONTRIBUTOR", {"REPO_CONFIG_SOURCE": "head", "ALLOW_UNTRUSTED": "true"},
+             "so ByteMark reads repo config from the base commit."),
+            ("harness head", "OWNER", {"REPO_CONFIG_SOURCE": "head", "ENGINE": "harness"},
+             "has no effect when engine is 'harness'"),
+        )
+        for name, assoc, extra, notice in cases:
+            with self.subTest(case=name):
+                code, data, err = self._route_main(work, self._event(base_sha, assoc=assoc), **extra)
+                self.assertEqual(code, 0, err)
+                self._assert_config(data, "none")
+                lines = self._warning_lines(err)
+                self.assertEqual(len(lines), 2, err)
+                self.assertIn(notice, lines[0])
+                self.assertIn(f"Base commit '{base_sha}' is not in this checkout.", lines[1])
+                self.assertIn("set 'fetch-depth: 0' on the actions/checkout step", lines[1])
+
+    def test_readme_has_one_upgrading_from_v2_heading(self) -> None:
+        lines = (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines.count("## Upgrading from v2"), 1)
 
 if __name__ == "__main__":
     unittest.main()

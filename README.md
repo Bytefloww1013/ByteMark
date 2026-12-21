@@ -135,14 +135,14 @@ Add an optional `.github/bytemark.json` in a target repository to extend or over
 
 ByteMark reads this file, or the file that `repo-config-path` names, from the commit that the `repo-config-source` input selects:
 
-- `base` (the default): ByteMark reads the pull request's base commit, so a pull request that edits the file is routed with the copy it merges into. The checkout must contain the base commit, as `fetch-depth: 0` in the quick start does. With the `actions/checkout` default of `fetch-depth: 1`, the checkout lacks the base commit, and ByteMark uses no repo config for the run. Under `engine: opencode` it prints a warning that says to set `fetch-depth: 0`, and prints nothing when the checkout has no file at that path either.
+- `base` (the default): ByteMark reads the pull request's base commit, so a pull request that edits the file is routed with the copy it merges into. The checkout must contain the base commit, as `fetch-depth: 0` in the quick start does. With the `actions/checkout` default of `fetch-depth: 1`, the checkout lacks the base commit, and ByteMark uses no repo config for the run. It prints a warning that says to set `fetch-depth: 0`, and prints nothing when the checkout has no file at that path either.
 - `head`: ByteMark reads the checked-out pull request, but only for a trusted author on a same-repo pull request. Any other pull request gets the base commit's copy and a warning in the job log. ByteMark always skips fork pull requests, and it reviews an untrusted author only under `allow-untrusted: true`, so the rule changes behavior only for that opt-in.
 
 Under `head`, when the head copy and the base commit's copy differ, ByteMark prints one warning that names the top-level keys that differ, never their values. If the checkout does not contain the base commit, ByteMark skips the comparison and prints nothing.
 
 Reading repo config from the base commit does not protect the workflow file. GitHub runs a `pull_request` workflow from the copy of the workflow file in the pull request's merge commit, so a same-repo author with write access can change the ByteMark step, `repo-config-source` included, in the pull request itself. To make such an edit need review before it merges, list `.github/workflows/` in CODEOWNERS and turn on the ruleset rule that requires review from code owners. That rule gates the merge, and the pull request's own run already uses its edited workflow file. In a private or internal repository, a push ruleset that restricts the `.github/workflows/**/*` path blocks the push itself.
 
-This input has no effect under `engine: harness`. There ByteMark reads `repo-config-path` from the base commit, and it warns in the job log and the step summary when you set `repo-config-source: head`. When the checkout lacks the base commit, ByteMark warns there that it skips repo config, without the `fetch-depth: 0` hint, even when the repository has no config file. The Action does not pass this input to the harness, whose own `repo-config-source` key is set in the file that `operator-config-file` names. A value other than `head`, `base`, or empty fails the route step. With `allow-repo-config: false`, ByteMark reads no repo config and prints none of these warnings.
+This input has no effect under `engine: harness`. There ByteMark reads `repo-config-path` from the base commit, and it warns in the job log and the step summary when you set `repo-config-source: head`. The Action does not pass this input to the harness, whose own `repo-config-source` key is set in the file that `operator-config-file` names. A value other than `head`, `base`, or empty fails the route step. With `allow-repo-config: false`, ByteMark reads no repo config and prints none of these warnings.
 
 Pass additional options directly under `with:` in your workflow (see [action.yml](action.yml) for the complete input list):
 
@@ -388,7 +388,7 @@ These examples use `bytemark` as the `id` of the ByteMark step:
 - **Repositories that rely on a pull request's own config edits.** A pull request that changes the file is routed with the copy it merges into, not with its own edits.
 - **Repositories with repo config and a shallow checkout.** The `actions/checkout` default of `fetch-depth: 1` leaves out the base commit. ByteMark then uses no repo config and prints a warning on each run.
 
-To fix a shallow checkout, set `fetch-depth: 0` on the `actions/checkout` step, as the quick start does. To keep the `v2` behavior, set `repo-config-source: head`. Under `engine: harness` nothing changes: ByteMark already read the base commit there.
+To fix a shallow checkout, set `fetch-depth: 0` on the `actions/checkout` step, as the quick start does. `repo-config-source: head` works only under `engine: opencode` and has no effect under `engine: harness`, so keeping the `v2` behavior takes both `engine: opencode` and `repo-config-source: head`. A workflow that already set `engine: harness` read the base commit in `v2` as well, and its repo config source does not change.
 
 ## Local verification
 

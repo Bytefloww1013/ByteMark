@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -371,12 +372,14 @@ def _read_repo_config_from_commit(
     source: Mapping[str, str],
     *,
     guide_missing_base: bool = False,
+    base_announced: bool = False,
 ) -> dict[str, Any] | None:
     """Read repo config from `base_sha` for routing, warning about every failure except a missing file.
 
     With `guide_missing_base`, a checkout without the base commit (a shallow `actions/checkout`) gets a warning
     that says how to fix it. That warning is left out when the checkout has nothing at `rel_cfg` either, so a repo
-    without repo config prints nothing.
+    without repo config prints nothing. `base_announced` means an earlier warning already said ByteMark reads the
+    base commit's copy, so the warning always prints and the log does not claim a read that never happened.
     """
     try:
         return _load_repo_config_at_commit(repo_root, base_sha, rel_cfg, source)
@@ -384,7 +387,7 @@ def _read_repo_config_from_commit(
         if exc.kind == "not_found":
             return None
         if guide_missing_base and exc.kind in ("unavailable", "unverified_commit"):
-            if os.path.lexists(os.path.join(repo_root, rel_cfg)):
+            if base_announced or _checkout_has_path(repo_root, rel_cfg):
                 common.warn(_missing_base_warning(exc.kind, base_sha, rel_cfg))
             return None
         if exc.kind == "invalid_path":
@@ -406,6 +409,20 @@ def _read_repo_config_from_commit(
     except _RepoConfigParseError as exc:
         common.warn(f"Could not parse repo workflow config '{exc.location}': {exc.cause}")
         return None
+
+
+def _checkout_has_path(repo_root: str, rel_cfg: str) -> bool:
+    """Say whether the checkout has anything at `rel_cfg`, a dangling symlink included, inside `repo_root`.
+
+    The path is normalized as the git read normalizes it. A parent directory that resolves outside the repo
+    counts as absent, so the check never looks outside `repo_root`.
+    """
+    posix = common.sanitize_git_rel_path(rel_cfg)
+    if not posix:
+        return False
+    parent, name = posixpath.split(posix)
+    parent_real = common.resolve_in_repo(repo_root, parent) if parent else os.path.realpath(repo_root)
+    return bool(parent_real) and os.path.lexists(os.path.join(parent_real, name))
 
 
 def _missing_base_warning(kind: str, base_sha: str, rel_cfg: str) -> str:
@@ -776,13 +793,14 @@ def route_pr(
         if side_warning:
             common.warn(side_warning)
         if side == "base":
-            # The harness and the REPO_CONFIG_BASE_SHA override keep their v2 warnings unchanged.
+            # Only the undocumented REPO_CONFIG_BASE_SHA override keeps the older missing-base warning.
             repo_override_data = _read_repo_config_from_commit(
                 repo_root,
                 pr_base_sha,
                 rel_cfg,
                 source,
-                guide_missing_base=engine != "harness" and not base_sha_override,
+                guide_missing_base=not base_sha_override,
+                base_announced=bool(side_warning or ignored_warning),
             )
         else:
             resolved_cfg = common.resolve_in_repo(repo_root, rel_cfg)
