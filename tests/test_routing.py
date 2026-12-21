@@ -1035,6 +1035,22 @@ class TestRepoConfigSource(unittest.TestCase):
                 self._assert_config(out, "head")
                 self.assertEqual(err, "")
 
+    def test_deeply_nested_config_is_one_parse_warning_not_a_crash(self) -> None:
+        deep = "[" * 100000
+        cases = (
+            ("base", deep, json.dumps(HEAD_CFG), {"REPO_CONFIG_SOURCE": "base"}),
+            ("harness", deep, json.dumps(HEAD_CFG), {"ENGINE": "harness"}),
+            ("head", json.dumps(BASE_CFG), deep, {}),
+        )
+        for name, base_text, head_text, extra in cases:
+            with self.subTest(name=name):
+                repo, base_sha = self._repo(base_text, head_text, name=name)
+                out, err = self._route(repo, self._event(base_sha), **extra)
+                self._assert_config(out, "none")
+                lines = self._warning_lines(err)
+                self.assertEqual(len(lines), 1, err)
+                self.assertIn("Could not parse repo workflow config", lines[0])
+
     def test_crafted_key_names_are_bounded_and_sanitised(self) -> None:
         crafted = {
             "evil\n::error::pwned": 1,

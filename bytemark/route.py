@@ -320,22 +320,51 @@ def _resolve_base_sha(
     return ""
 
 
+class _RepoConfigParseError(ValueError):
+    """The repo config blob at `location` (commit:path) is not valid JSON, or nests too deeply to parse."""
+
+    def __init__(self, location: str, cause: Exception) -> None:
+        super().__init__(f"{location}: {cause}")
+        self.location = location
+        self.cause = cause
+
+
+def _load_repo_config_at_commit(
+    repo_root: str,
+    commit: str,
+    rel_cfg: str,
+    source: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Read and parse repo config JSON from `commit` via git, rejecting symlinks and never reading the disk.
+
+    Returns the object, or None when the file holds valid JSON of another type. Raises common.GitBlobError when git
+    gives no regular file (kind 'not_found' when the commit has none), and _RepoConfigParseError when the blob does
+    not parse, including JSON nested too deeply for the parser.
+    """
+    blob = common.read_git_regular_blob(
+        repo_root,
+        commit,
+        rel_cfg,
+        max_bytes=None,
+        require_commit_oid=False,
+        env=source,
+    )
+    try:
+        parsed = json.loads(blob.data.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError) as exc:
+        raise _RepoConfigParseError(f"{blob.commit_oid}:{blob.path}", exc) from exc
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _read_repo_config_from_commit(
     repo_root: str,
     base_sha: str,
     rel_cfg: str,
     source: Mapping[str, str],
 ) -> dict[str, Any] | None:
-    """Read repo JSON config strictly from `base_sha` via git, rejecting symlinks and never falling back to disk."""
+    """Read repo config from `base_sha` for routing, warning about every failure except a missing file."""
     try:
-        blob = common.read_git_regular_blob(
-            repo_root,
-            base_sha,
-            rel_cfg,
-            max_bytes=None,
-            require_commit_oid=False,
-            env=source,
-        )
+        return _load_repo_config_at_commit(repo_root, base_sha, rel_cfg, source)
     except common.GitBlobError as exc:
         if exc.kind == "not_found":
             return None
@@ -355,12 +384,9 @@ def _read_repo_config_from_commit(
         else:
             common.warn(f"Could not read repo config '{rel_cfg}' at base commit '{base_sha}': {exc}")
         return None
-    try:
-        parsed = json.loads(blob.data.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError as exc:
-        common.warn(f"Could not parse repo workflow config '{blob.commit_oid}:{blob.path}': {exc}")
+    except _RepoConfigParseError as exc:
+        common.warn(f"Could not parse repo workflow config '{exc.location}': {exc.cause}")
         return None
-    return parsed if isinstance(parsed, dict) else None
 
 
 def repo_config_source_from_env(env: Mapping[str, str]) -> tuple[str, bool]:
@@ -476,21 +502,11 @@ def _read_base_config_for_compare(
 ) -> dict[str, Any] | None:
     """Parse the base commit's repo config without warnings: {} when absent, None when unreadable or not an object."""
     try:
-        blob = common.read_git_regular_blob(
-            repo_root,
-            base_sha,
-            rel_cfg,
-            max_bytes=None,
-            require_commit_oid=False,
-            env=source,
-        )
+        return _load_repo_config_at_commit(repo_root, base_sha, rel_cfg, source)
     except common.GitBlobError as exc:  # quiet-ok: an unreadable base commit skips the comparison silently
         return {} if exc.kind == "not_found" else None
-    try:
-        parsed = json.loads(blob.data.decode("utf-8", errors="replace"))
-    except (ValueError, RecursionError):  # quiet-ok: an unparsable base config skips the comparison silently
+    except _RepoConfigParseError:  # quiet-ok: an unparsable base config skips the comparison silently
         return None
-    return parsed if isinstance(parsed, dict) else None
 
 
 def head_config_notice(
@@ -536,7 +552,7 @@ def load_workflows(
     if override_data is None and repo_override_file and os.path.isfile(repo_override_file):
         try:
             override_data = common.read_json_file(repo_override_file)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, RecursionError) as exc:
             common.warn(f"Could not parse repo workflow config '{repo_override_file}': {exc}")
             return bundled
 
