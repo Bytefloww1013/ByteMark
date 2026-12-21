@@ -1068,6 +1068,14 @@ class TestRepoConfigSource(unittest.TestCase):
                 self.assertEqual(len(lines), 1, err)
                 self.assertIn("Could not parse repo workflow config", lines[0])
 
+    def test_value_too_deep_to_compare_counts_as_different(self) -> None:
+        deep: list[Any] = []
+        for _ in range(100000):
+            deep = [deep]
+        same = {"agents": 1}
+        self.assertEqual(route.differing_top_level_keys({**same, "deep": deep}, {**same, "deep": 1}), ["deep"])
+        self.assertEqual(route.differing_top_level_keys({**same, "deep": deep}, same), ["deep"])
+
     def test_head_config_that_does_not_parse_or_is_not_an_object(self) -> None:
         for name, head_text, warns in (("invalid", "{not json", True), ("array", "[1, 2]", False)):
             with self.subTest(name=name):

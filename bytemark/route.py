@@ -448,7 +448,12 @@ def differing_top_level_keys(head: Mapping[str, Any], base: Mapping[str, Any]) -
     """Return the sorted top-level keys whose JSON values differ, counting a key missing on one side."""
 
     def canonical(value: Any) -> Any:
-        return value if value is _MISSING else json.dumps(value, sort_keys=True)
+        if value is _MISSING:
+            return value
+        try:
+            return json.dumps(value, sort_keys=True)
+        except RecursionError:  # quiet-ok: json.loads parses deeper than json.dumps writes, so this key counts as different
+            return object()
 
     return sorted(
         key
