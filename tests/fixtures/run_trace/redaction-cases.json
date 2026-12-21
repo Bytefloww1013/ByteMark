@@ -1110,6 +1110,13 @@
       "note": "Ambiguous: a run that starts with a hyphen is not words joined by hyphens, so the writer redacts it."
     },
     {
+      "id": "sk-trailing-hyphen",
+      "kind": "redact",
+      "text": "class sk-spinner-container-extra-large- next",
+      "want": "class [REDACTED] next",
+      "note": "Ambiguous: a run that ends with a hyphen is not words joined by hyphens, so the writer redacts it."
+    },
+    {
       "id": "pgp-private-key-block",
       "kind": "redact",
       "text": "{{pgp_begin}}\nVersion: GnuPG\n\n{{pem_body}}\n{{pgp_end}} after",

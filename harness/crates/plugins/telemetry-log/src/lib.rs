@@ -1064,6 +1064,37 @@ mod tests {
     }
 
     #[test]
+    fn skills_applied_counts_against_the_cap_and_the_summary_line_goes_without_it() {
+        let cap = 32 * 1024;
+        let capture = Capture::new(Level::Full, cap);
+        let mut events = vec![Event::run_started(vec![])];
+        for i in 0..60 {
+            let skill = format!("skill-{i:02}-{}", "s".repeat(300));
+            events.push(Event::skill_loaded(
+                "default",
+                &skill,
+                Source::BuiltIn,
+                None,
+                1,
+            ));
+        }
+        events.push(finished());
+        capture.send(events);
+
+        let len = capture.text().len() as u64;
+        assert!(len <= cap, "wrote {len} bytes past the {cap}-byte cap");
+        let lines = capture.lines();
+        let finished = lines
+            .iter()
+            .find(|l| l["event"] == "run_finished")
+            .expect("run_finished fits without skills_applied, so the cap keeps it");
+        assert!(
+            finished.get("skills_applied").is_none(),
+            "skills_applied does not fit, so the summary line goes without it: {finished}"
+        );
+    }
+
+    #[test]
     fn the_file_never_passes_its_cap() {
         for cap in [16 * 1024, 17 * 1024, 20_000, 33 * 1024, 64 * 1024] {
             for size in [0, 100, 1000, 4096] {
