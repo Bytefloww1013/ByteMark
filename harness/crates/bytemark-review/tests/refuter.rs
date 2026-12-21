@@ -192,6 +192,26 @@ fn bundle_with_own_refuter(root: &Path) -> PathBuf {
     bundle
 }
 
+/// A primary review answer whose result block holds `findings`.
+fn primary_with(findings: Value) -> String {
+    let result = json!({
+        "merge_risk": 4,
+        "max_severity": "high",
+        "verdict": "FIX_BEFORE_MERGE",
+        "findings": findings,
+    });
+    format!("## Summary\nBODY_OF_PRIMARY\n\n```opencode-review-result\n{result}\n```\n")
+}
+
+/// The candidates in the fenced prior pass output of a refuter request.
+fn refuter_candidates(request: &Value) -> Vec<Value> {
+    let prompt = request["prompt"].as_str().unwrap();
+    let section = &prompt[prompt.find("## Prior reviewer pass output").unwrap()..];
+    let fence = "```json\n";
+    let payload = &section[section.find(fence).unwrap() + fence.len()..];
+    serde_json::from_str(&payload[..payload.find("\n```").unwrap()]).unwrap()
+}
+
 fn tmp_root() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
@@ -642,6 +662,118 @@ fn refuter_answer_without_a_result_block_keeps_the_primary_review_on_both_paths(
         single.result()["not_checked"],
         chain.result()["not_checked"]
     );
+}
+
+/// The refuter gets each claim redacted first and then cut, on a character boundary, with a
+/// marker. The published findings keep every field whole.
+#[test]
+fn refuter_claims_are_redacted_then_cut_and_the_published_findings_stay_whole() {
+    let (_tmp, root) = tmp_root();
+    let title = "é".repeat(300);
+    // The registered secret starts five characters before the 2,000-character cut.
+    let summary = format!("{}refuter-test-key{}", "a".repeat(1995), "b".repeat(100));
+    let evidence = "e".repeat(1500);
+    let primary = primary_with(json!([{
+        "id": "F1",
+        "file": "src/a.rs",
+        "line": 3,
+        "end_line": 4,
+        "severity": "high",
+        "title": title,
+        "summary": summary,
+        "evidence": [evidence, "src/a.rs:3: short"],
+    }]));
+    let run = review(
+        &root,
+        "caps",
+        vec![json!({"text": primary}), json!({"text": REFUTER})],
+        Some(OPERATOR_ON),
+    );
+    assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr);
+    let candidates = refuter_candidates(&run.requests[1]);
+    let [claim] = candidates.as_slice() else {
+        panic!("one candidate: {candidates:?}");
+    };
+    assert_eq!(claim["id"], "F1");
+    assert_eq!(claim["file"], "src/a.rs");
+    assert_eq!(claim["line"], 3);
+    assert_eq!(claim["end_line"], 4);
+    assert_eq!(claim["title"], format!("{} [truncated]", "é".repeat(256)));
+    assert_eq!(
+        claim["summary"],
+        format!("{}[REDA [truncated]", "a".repeat(1995)),
+        "redaction runs before the cut, so no part of the secret is left"
+    );
+    assert_eq!(
+        claim["evidence"],
+        json!([
+            format!("{} [truncated]", "e".repeat(1000)),
+            "src/a.rs:3: short"
+        ])
+    );
+
+    let result = run.result();
+    let published = &result["findings"][0];
+    assert_eq!(published["title"], title.as_str());
+    assert_eq!(published["evidence"][0], evidence.as_str());
+    let published_summary = published["summary"].as_str().unwrap();
+    assert!(published_summary.starts_with(&"a".repeat(1995)));
+    assert!(published_summary.ends_with(&"b".repeat(100)));
+}
+
+/// Candidates still over the payload limit after the cuts skip the refuter pass on both paths.
+/// Every finding stays, and `not_checked` says why.
+#[test]
+fn refuter_skips_candidates_over_the_payload_limit_and_keeps_every_finding() {
+    let (_tmp, root) = tmp_root();
+    let findings: Vec<Value> = (1..=30)
+        .map(|n| {
+            json!({
+                "id": format!("F{n}"),
+                "file": "src/a.rs",
+                "line": n,
+                "severity": "high",
+                "title": "T",
+                "summary": "s".repeat(2000),
+            })
+        })
+        .collect();
+    let ids: Vec<String> = (1..=30).map(|n| format!("F{n}")).collect();
+    let turns = vec![json!({"text": primary_with(Value::Array(findings))})];
+    for (name, operator) in [
+        ("oversize-single", OPERATOR_ON),
+        ("oversize-chain", CHAIN_OPERATOR_ON),
+    ] {
+        let run = review(&root, name, turns.clone(), Some(operator));
+        assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr);
+        assert_eq!(
+            run.events_named("request_sent").len(),
+            1,
+            "the refuter request is never sent:\n{}",
+            run.stderr
+        );
+        assert_eq!(run.finding_ids(), ids);
+        let result = run.result();
+        assert_eq!(result["merge_risk"], 4, "{result}");
+        assert_eq!(
+            result["not_checked"],
+            json!(["refuter did not finish (candidates too large)"]),
+            "{result}"
+        );
+        let warnings: Vec<&str> = run
+            .stderr
+            .lines()
+            .filter(|line| line.contains("the primary review was kept"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{}", run.stderr);
+        assert!(
+            warnings[0].contains("its candidates are over the 51200-byte limit"),
+            "{}",
+            run.stderr
+        );
+        assert!(run.events_named("finding_dropped").is_empty());
+        assert_eq!(run.run_finished()["status"], "ok");
+    }
 }
 
 /// When the run deadline passes during the refuter pass, the run fails on both paths, and no

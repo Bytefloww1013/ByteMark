@@ -1195,6 +1195,19 @@ impl Host {
         prior
     }
 
+    /// `prior`, kept because the candidates of the `RefuteFindings` pass `sub` are over
+    /// [`REFUTER_PAYLOAD_LIMIT_BYTES`], so the pass is never sent.
+    fn keep_prior_over_payload_limit(&self, prior: Review, sub: &ReviewPass) -> Review {
+        self.keep_prior_review(
+            prior,
+            sub,
+            "candidates too large",
+            &format!(
+                "its candidates are over the {REFUTER_PAYLOAD_LIMIT_BYTES}-byte limit, so the pass did not run"
+            ),
+        )
+    }
+
     fn find_provider(&self, id: &str) -> Result<&LoadedProvider, RunError> {
         self.providers
             .iter()
@@ -1349,7 +1362,7 @@ impl Host {
         prior: &Review,
         pack_texts: &[String],
         run_all_filters: bool,
-    ) -> Result<PreparedSubagentPass, RunError> {
+    ) -> Result<Option<PreparedSubagentPass>, RunError> {
         let sub_name = sub.reviewer.as_deref().unwrap_or(sub.profile.as_str());
         stop_if_expired(
             clock.deadline,
@@ -1358,6 +1371,9 @@ impl Host {
         let rule = candidate_rule(sub);
         let claims = refutes_findings(sub);
         let payload = prior_pass_payload(prior, &self.secrets, rule, claims);
+        if claims && payload.len() > REFUTER_PAYLOAD_LIMIT_BYTES {
+            return Ok(None);
+        }
         let mut sub_req = sub.to_request();
         append_prior_pass_context(&mut sub_req, &payload, rule, claims);
         Self::emit_skills(bus, &sub_req);
@@ -1370,14 +1386,14 @@ impl Host {
         let token_limit = tighten_limit(self.token_limit, sub.budget.token_limit);
         let request =
             self.prepare_pass_request(&sub_req, pack_texts, allowlist.as_ref(), &denylist);
-        Ok(PreparedSubagentPass {
+        Ok(Some(PreparedSubagentPass {
             request,
             allowlist,
             denylist,
             clock: sub_clock,
             token_limit,
             run_all_filters,
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1429,14 +1445,18 @@ impl Host {
             }
             let run_all_filters = subagent_runs_all_filters(sub, &subagents[idx + 1..]);
             let prior_review = review;
-            let prepared = self.prepare_subagent_pass(
+            let Some(prepared) = self.prepare_subagent_pass(
                 bus,
                 clock,
                 sub,
                 &prior_review,
                 &pack_texts,
                 run_all_filters,
-            )?;
+            )?
+            else {
+                review = self.keep_prior_over_payload_limit(prior_review, sub);
+                continue;
+            };
             let next = self.run_single_pass(
                 bus,
                 tally,
@@ -1660,14 +1680,18 @@ impl Host {
             }
             let run_all_filters = subagent_runs_all_filters(sub, &subagents[idx + 1..]);
             let prior_review = review;
-            let prepared = self.prepare_subagent_pass(
+            let Some(prepared) = self.prepare_subagent_pass(
                 bus,
                 clock,
                 sub,
                 &prior_review,
                 &pack_texts,
                 run_all_filters,
-            )?;
+            )?
+            else {
+                review = self.keep_prior_over_payload_limit(prior_review, sub);
+                continue;
+            };
             let next = self.run_chain_pass(
                 bus,
                 tally,
@@ -2145,9 +2169,51 @@ fn subagent_runs_all_filters(sub: &ReviewPass, later: &[ReviewPass]) -> bool {
     candidate_rule(sub).is_none() && later.iter().all(|sub| candidate_rule(sub).is_some())
 }
 
-/// The candidates a candidate-only pass receives. With `claims`, each one also carries the
-/// finding's severity, title and summary.
-fn candidate_payload(rule: &CandidateRule, prior: &Review, claims: bool) -> Vec<serde_json::Value> {
+/// The largest prior pass payload, in bytes after escaping and redaction, that a
+/// `RefuteFindings` pass is sent. A larger payload skips the pass and keeps the primary review.
+const REFUTER_PAYLOAD_LIMIT_BYTES: usize = config::DEFAULT_OUTPUT_BOUND as usize;
+
+/// The most characters of a finding's title that a `RefuteFindings` pass receives.
+const CLAIM_TITLE_CHARS: usize = 256;
+
+/// The most characters of a finding's summary that a `RefuteFindings` pass receives.
+const CLAIM_SUMMARY_CHARS: usize = 2000;
+
+/// The most characters of each evidence item that a `RefuteFindings` pass receives.
+const CLAIM_EVIDENCE_CHARS: usize = 1000;
+
+/// The text that ends a claim [`bound_claim`] cut.
+const CLAIM_TRUNCATED_MARKER: &str = " [truncated]";
+
+/// Redacts `text`, then keeps its first `limit` characters and adds [`CLAIM_TRUNCATED_MARKER`]
+/// when it is longer. Redaction comes first, so a cut cannot leave part of a secret that
+/// redaction no longer matches. The cut counts characters, so it never splits one.
+fn bound_claim(text: &str, limit: usize, secrets: &Secrets) -> String {
+    let redacted = secrets.redact(text);
+    match redacted.char_indices().nth(limit) {
+        Some((cut, _)) => format!("{}{CLAIM_TRUNCATED_MARKER}", &redacted[..cut]),
+        None => redacted.into_owned(),
+    }
+}
+
+/// The candidates a candidate-only pass receives. With `claims` (a `RefuteFindings` pass), each
+/// one also carries the finding's severity, title and summary, and [`bound_claim`] redacts and
+/// cuts the title, the summary and each evidence item. `id`, `file`, `line` and `end_line` stay
+/// whole, and every matching finding stays in the list, because reconciliation reads a missing
+/// candidate as refuted.
+fn candidate_payload(
+    rule: &CandidateRule,
+    prior: &Review,
+    claims: bool,
+    secrets: &Secrets,
+) -> Vec<serde_json::Value> {
+    let claim = |text: &str, limit: usize| -> serde_json::Value {
+        if claims {
+            serde_json::Value::String(bound_claim(text, limit, secrets))
+        } else {
+            serde_json::Value::String(text.to_string())
+        }
+    };
     prior
         .result
         .findings()
@@ -2176,18 +2242,19 @@ fn candidate_payload(rule: &CandidateRule, prior: &Review, claims: bool) -> Vec<
                 );
                 candidate.insert(
                     "title".to_string(),
-                    serde_json::Value::String(finding.title.clone()),
+                    claim(&finding.title, CLAIM_TITLE_CHARS),
                 );
                 candidate.insert(
                     "summary".to_string(),
-                    serde_json::Value::String(finding.summary.clone()),
+                    claim(&finding.summary, CLAIM_SUMMARY_CHARS),
                 );
             }
             if let Some(evidence) = &finding.evidence {
-                candidate.insert(
-                    "evidence".to_string(),
-                    serde_json::to_value(evidence).unwrap_or(serde_json::Value::Null),
-                );
+                let items = evidence
+                    .iter()
+                    .map(|item| claim(item, CLAIM_EVIDENCE_CHARS))
+                    .collect();
+                candidate.insert("evidence".to_string(), serde_json::Value::Array(items));
             }
             serde_json::Value::Object(candidate)
         })
@@ -2323,7 +2390,7 @@ fn prior_pass_payload(
     claims: bool,
 ) -> String {
     let payload = if let Some(rule) = rule {
-        serde_json::to_string(&candidate_payload(rule, prior, claims))
+        serde_json::to_string(&candidate_payload(rule, prior, claims, secrets))
             .unwrap_or_else(|_| "[]".to_string())
     } else {
         serde_json::to_string(&prior.result).unwrap_or_else(|_| "{}".to_string())
@@ -3319,6 +3386,19 @@ mod tests {
                 assert_eq!(candidate["summary"], text, "{payload}");
             }
         }
+    }
+
+    #[test]
+    fn bound_claim_redacts_before_it_cuts_on_a_character_boundary() {
+        let none = Secrets::default();
+        assert_eq!(bound_claim("ééé", 3, &none), "ééé");
+        assert_eq!(bound_claim("éééé", 3, &none), "ééé [truncated]");
+        let secrets = Secrets::new(["secret-value".to_string()]);
+        // The secret starts two characters before the cut. Cutting first would leave `se`.
+        assert_eq!(
+            bound_claim("abcsecret-value", 5, &secrets),
+            "abc[R [truncated]"
+        );
     }
 
     #[test]
