@@ -307,7 +307,8 @@ pub fn skill_named(text: &str, skill: &str) -> bool {
 ///
 /// The kernel cuts a field at the event text bound and records it in `text_cut`. A tool's own
 /// output bound cuts its result at `bytes - bytes_cut` before the kernel adds its note. A field
-/// stays within the event text bound even when `[REDACTED]` is longer than the part it replaces.
+/// stays within the event text bound even when `[REDACTED]` is longer than the part it replaces,
+/// and keeps every marker whole (see [`shorten`]).
 fn redact_event(event: &mut RunEvent) {
     let tool_cut = match &event.event {
         Event::ToolResult {
@@ -326,17 +327,34 @@ fn redact_event(event: &mut RunEvent) {
         if name == "result" {
             cuts.extend(tool_cut);
         }
-        if let Some(mut clean) = redact_at_cuts(text, &cuts) {
-            if clean.len() > EVENT_TEXT_LIMIT_BYTES {
-                let mut end = EVENT_TEXT_LIMIT_BYTES;
-                while !clean.is_char_boundary(end) {
-                    end -= 1;
-                }
-                clean.truncate(end);
-            }
-            *text = clean;
+        if let Some(clean) = redact_at_cuts(text, &cuts) {
+            *text = shorten(&clean, EVENT_TEXT_LIMIT_BYTES);
         }
     });
+}
+
+/// Cuts `text` to at most `limit` bytes, at a character boundary, without splitting a
+/// `[REDACTED]` marker. A marker that the limit would split moves left over the text before it,
+/// so the field keeps one whole marker for each secret it held.
+fn shorten(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let m = REDACTED.len();
+    // A marker starts with an ASCII byte, so a match is at a character boundary.
+    let split = (limit.saturating_sub(m - 1)..limit)
+        .find(|&s| text.as_bytes()[s..].starts_with(REDACTED.as_bytes()));
+    match split {
+        Some(start) if limit >= m => shorten(&text[..start], limit - m) + REDACTED,
+        Some(start) => text[..start].to_string(),
+        None => {
+            let mut end = limit;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_string()
+        }
+    }
 }
 
 /// Replaces each secret that `text` holds in a known token shape with `[REDACTED]`. Returns
@@ -868,10 +886,12 @@ mod tests {
                 let want = if k <= *prefix {
                     text
                 } else {
+                    // When the marker is longer than the part it replaces, it moves left over
+                    // the text before it and stays whole.
                     let kept = if token.starts_with("Bearer ") { 7 } else { 0 };
-                    let mut want = format!("{pad}{}{REDACTED}", &token[..kept]);
-                    want.truncate(limit);
-                    want
+                    let head = format!("{pad}{}", &token[..kept]);
+                    let room = limit - REDACTED.len();
+                    format!("{}{REDACTED}", &head[..head.len().min(room)])
                 };
                 assert_eq!(got, want, "{} cut after {k} bytes", &token[..*prefix]);
                 assert!(got.len() <= limit);
@@ -1171,6 +1191,39 @@ mod tests {
             format!("x {REDACTED}"),
             "{last}"
         );
+    }
+
+    #[test]
+    fn shorten_never_splits_a_marker_or_a_character() {
+        let r = REDACTED;
+        // Under the limit, nothing changes.
+        assert_eq!(shorten("abc", 3), "abc");
+        // No marker at the limit: a plain cut.
+        assert_eq!(shorten("abcdef", 4), "abcd");
+        // A marker the limit would split moves left over the text before it.
+        assert_eq!(shorten(&format!("abcdefgh{r}"), 15), format!("abcde{r}"));
+        // A marker that ends at the limit stays where it is.
+        assert_eq!(shorten(&format!("abcde{r}xyz"), 15), format!("abcde{r}"));
+        // Two markers: the second moves, so the first moves too, and both stay whole.
+        assert_eq!(
+            shorten(&format!("abcdefg{r}{r}"), 24),
+            format!("abcd{r}{r}")
+        );
+        // A cut inside a character steps back to its start.
+        assert_eq!(shorten(&format!("a\u{e9}{r}"), 12), format!("a{r}"));
+        assert_eq!(shorten("ab\u{e9}", 3), "ab");
+        // A limit shorter than a marker drops the marker.
+        assert_eq!(shorten(&format!("ab{r}"), 5), "ab");
+        for limit in 0..40 {
+            let text = format!("x\u{e9}{r}y{r}\u{e9}{r}");
+            let got = shorten(&text, limit);
+            assert!(got.len() <= limit, "{limit}: {got}");
+            assert_eq!(
+                got.matches(r).count() * r.len(),
+                got.matches('[').count() * r.len(),
+                "{limit}: {got}"
+            );
+        }
     }
 
     #[test]

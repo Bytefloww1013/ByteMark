@@ -281,6 +281,29 @@ class TestConvertOpencode(unittest.TestCase):
         self.assertEqual(finished["text_fields_cut"], 1)
         self.assertEqual(finished["text_bytes_cut"], 6000 - run_trace.TEXT_LIMIT_BYTES)
 
+    def test_bound_never_splits_a_marker_or_a_character(self) -> None:
+        r = run_trace.REDACTED
+        shorten = run_trace._shorten
+        cases = [
+            ("abc", 3, "abc"),
+            ("abcdef", 4, "abcd"),
+            (f"abcdefgh{r}", 15, f"abcde{r}"),
+            (f"abcde{r}xyz", 15, f"abcde{r}"),
+            (f"abcdefg{r}{r}", 24, f"abcd{r}{r}"),
+            (f"a\u00e9{r}", 12, f"a{r}"),
+            ("ab\u00e9", 3, "ab"),
+            (f"ab{r}", 5, "ab"),
+        ]
+        for text, limit, want in cases:
+            with self.subTest(text=text, limit=limit):
+                self.assertEqual(shorten(text.encode(), limit).decode(), want)
+        text = f"x\u00e9{r}y{r}\u00e9{r}"
+        for limit in range(40):
+            with self.subTest(limit=limit):
+                got = shorten(text.encode(), limit).decode()
+                self.assertLessEqual(len(got.encode()), limit)
+                self.assertEqual(got.count(r), got.count("["))
+
     def test_tool_text_is_redacted(self) -> None:
         token = "ghp_" + "A1b2" * 9
         state = {"status": "completed", "input": {"key": token}, "output": f"token={token}"}
@@ -301,7 +324,15 @@ class TestConvertOpencode(unittest.TestCase):
                     state = {"status": "completed", "input": {}, "output": pad + token + " tail"}
                     trace = run_trace.convert_opencode([tool_use(state)], level="full")
                     (result,) = events_named(trace, "tool_result")
-                    self.assertEqual(result["result"], (pad + redacted + " tail")[:limit])
+                    full = pad + redacted + " tail"
+                    marker = run_trace.REDACTED
+                    at = len(pad) + len(redacted) - len(marker)
+                    if at < limit < at + len(marker):
+                        # The marker moves left over the text before it and stays whole.
+                        want = full[: limit - len(marker)] + marker
+                    else:
+                        want = full[:limit]
+                    self.assertEqual(result["result"], want)
                     # Redaction runs first, so a short `[REDACTED]` can leave nothing to cut.
                     cut = len(redacted) + len(" tail") - k
                     self.assertEqual(result.get("text_cut"), {"result": cut} if cut > 0 else None)

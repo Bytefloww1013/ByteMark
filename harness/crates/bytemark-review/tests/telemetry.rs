@@ -1129,6 +1129,11 @@ struct Review<'a> {
 
 impl Review<'_> {
     fn run(&self) -> Run {
+        self.run_with_key(None)
+    }
+
+    /// Runs the review with `key` as the provider key, which the kernel holds as a secret.
+    fn run_with_key(&self, key: Option<&str>) -> Run {
         let dir = scratch();
         let repo = dir.join("repo");
         git_fixture::init(&repo);
@@ -1156,8 +1161,11 @@ impl Review<'_> {
             .arg("--base")
             .arg(&base)
             .arg("--head")
-            .arg(&head)
-            .env_remove(KEY_ENV);
+            .arg(&head);
+        match key {
+            Some(key) => cmd.env(KEY_ENV, key),
+            None => cmd.env_remove(KEY_ENV),
+        };
         if let Some(operator) = &self.operator {
             let path = dir.join("operator.yaml");
             fs::write(&path, operator).unwrap();
@@ -1422,6 +1430,60 @@ fn a_secret_the_kernel_never_held_is_redacted_in_the_trace_file() {
 }
 
 #[test]
+fn a_token_a_lowered_output_bound_cuts_after_a_held_secret_leaves_no_part_of_its_body() {
+    // Built at run time, so the source holds no token-shaped literal. The kernel removes the
+    // held key, measures, cuts the result at the bound `k` bytes into the token, then appends
+    // its note. The held key is longer than `[REDACTED]`, so a writer that counted the cut on
+    // the text before the kernel's redaction would miss the token.
+    let token = format!("ghp_{}", "Zq7".repeat(9));
+    let (bound, k) = (200, 10);
+    // `read` prints `1: ` before the line.
+    let pad = "a".repeat(bound - k - "1: ".len() - "[REDACTED] ".len() - 1);
+    let review = Review {
+        base_files: vec![(
+            "config.env",
+            format!("{KEY} {pad} {token}{}\n", "z".repeat(200)),
+        )],
+        script: json!({
+            "turns": [
+                {
+                    "tool_calls": [{
+                        "id": "c1",
+                        "tool": "read",
+                        "arguments": json!({"path": "config.env"}).to_string()
+                    }],
+                    "usage": {"input_tokens": 100, "output_tokens": 10}
+                },
+                {"text": ANSWER, "usage": {"input_tokens": 200, "output_tokens": 20}}
+            ]
+        }),
+        operator: Some(format!(
+            "{ENABLE}settings:\n  output-bounds:\n    read: {bound}\n"
+        )),
+        repo_config: None,
+    };
+    let run = review.run_with_key(Some(KEY));
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let text = fs::read_to_string(telemetry_path(&run)).unwrap();
+    assert!(
+        !text.contains("Zq7"),
+        "the trace holds part of the token: {text}"
+    );
+    assert!(!text.contains(KEY), "the trace holds the held key: {text}");
+    let trace = run.trace(&telemetry_path(&run));
+    let result = trace.iter().find(|e| e["event"] == "tool_result").unwrap();
+    let bytes = result["bytes"].as_u64().unwrap();
+    let bytes_cut = result["bytes_cut"].as_u64().unwrap();
+    assert!(bytes_cut > 0, "{result}");
+    assert_eq!(bytes - bytes_cut, bound as u64, "{result}");
+    let got = result["result"].as_str().unwrap();
+    assert!(
+        got.starts_with(&format!("1: [REDACTED] {pad} [REDACTED]\n")),
+        "{got}"
+    );
+}
+
+#[test]
 fn a_token_the_event_text_bound_cuts_leaves_no_part_of_its_body_in_the_trace() {
     // Built at run time, so the source holds no token-shaped literal. The kernel bounds each
     // text field before the writer sees it; the writer redacts a token that runs into the cut.
@@ -1470,12 +1532,14 @@ fn a_token_the_event_text_bound_cuts_leaves_no_part_of_its_body_in_the_trace() {
             "{called}"
         );
         let pad = format!("{} ", "a".repeat(limit - prefix.len() - k - 1));
-        let mut want = if k <= 4 {
+        // A marker longer than the part it replaces moves left over the text before it.
+        let room = limit - "[REDACTED]".len();
+        let head = format!("{prefix}{pad}");
+        let want = if k <= 4 {
             format!("{prefix}{pad}{}", &token[..k])
         } else {
-            format!("{prefix}{pad}[REDACTED]")
+            format!("{}[REDACTED]", &head[..head.len().min(room)])
         };
-        want.truncate(limit);
         assert_eq!(called["arguments"], want.as_str(), "cut after {k} bytes");
     }
 }

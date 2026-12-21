@@ -168,12 +168,32 @@ def _run(text: str, start: int, allowed: frozenset[str]) -> int:
 
 
 def bound(text: str) -> tuple[str, int]:
-    """Cut `text` to the event text bound at a UTF-8 boundary. Return the kept text and the bytes cut."""
+    """Cut `text` to the event text bound at a UTF-8 boundary. Return the kept text and the bytes cut.
+
+    A `[REDACTED]` marker that the bound would split moves left over the text before it and stays
+    whole, as in the harness trace writer.
+    """
     data = text.encode("utf-8")
     if len(data) <= TEXT_LIMIT_BYTES:
         return text, 0
-    kept = data[:TEXT_LIMIT_BYTES].decode("utf-8", errors="ignore")
-    return kept, len(data) - len(kept.encode("utf-8"))
+    kept = _shorten(data, TEXT_LIMIT_BYTES)
+    return kept.decode("utf-8"), len(data) - len(kept)
+
+
+def _shorten(data: bytes, limit: int) -> bytes:
+    """Cut UTF-8 `data` to at most `limit` bytes without splitting a character or a marker."""
+    if len(data) <= limit:
+        return data
+    marker = REDACTED.encode("utf-8")
+    for start in range(max(limit - len(marker) + 1, 0), limit):
+        if data.startswith(marker, start):
+            if limit < len(marker):
+                return data[:start]
+            return _shorten(data[:start], limit - len(marker)) + marker
+    end = limit
+    while end > 0 and data[end] & 0xC0 == 0x80:
+        end -= 1
+    return data[:end]
 
 
 def parse_opencode_stream(text: str) -> list[dict[str, Any]]:
