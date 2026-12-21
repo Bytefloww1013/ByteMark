@@ -25,6 +25,7 @@ default = [
     "shell",
     "pr-context",
     "in-diff",
+    "outline",
     "usage-log",
     "telemetry-log",
 ]
@@ -40,6 +41,7 @@ github-pr = ["dep:plugin-github-pr"]
 shell = ["dep:plugin-shell"]
 pr-context = ["dep:plugin-pr-context"]
 in-diff = ["dep:plugin-in-diff"]
+outline = ["dep:plugin-outline"]
 usage-log = ["dep:plugin-usage-log"]
 telemetry-log = ["dep:plugin-telemetry-log"]
 # Links the scripted fake provider. Tests turn it on; a release build leaves it off.
@@ -72,6 +74,7 @@ plugin-github-pr = { workspace = true, optional = true }
 plugin-pr-context = { workspace = true, optional = true }
 plugin-shell = { workspace = true, optional = true }
 plugin-in-diff = { workspace = true, optional = true }
+plugin-outline = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
@@ -102,6 +105,10 @@ required-features = ["test-provider", "telemetry-log", "read", "usage-log"]
 [[test]]
 name = "repo"
 required-features = ["test-provider"]
+
+[[test]]
+name = "outline"
+required-features = ["test-provider", "outline", "read"]
 
 [[test]]
 name = "tools"

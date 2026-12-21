@@ -887,9 +887,14 @@ const REQUIRED: &[(PluginKind, &str)] = &[
 
 /// Built-in plugins that are registered in the catalog yet off until explicitly enabled (or
 /// required). The telemetry observer is the first: normal reviews pay no formatting or disk cost.
+/// The `outline` tool stays off by default until it runs in a process without the provider key
+/// and the GitHub token, because its C grammars parse files the PR author controls (#209,
+/// ADR-0003 invariant 5).
 const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[
     #[cfg(feature = "telemetry-log")]
     (PluginKind::Observers, plugin_telemetry_log::ID),
+    #[cfg(feature = "outline")]
+    (PluginKind::Tools, plugin_outline::ID),
 ];
 
 /// Optional selectable built-in plugins whose Cargo feature is not compiled into this binary.
@@ -917,6 +922,8 @@ const COMPILED_OUT_PLUGINS: &[(PluginKind, &str)] = &[
     (PluginKind::Tools, "github-pr"),
     #[cfg(not(feature = "shell"))]
     (PluginKind::Tools, "shell"),
+    #[cfg(not(feature = "outline"))]
+    (PluginKind::Tools, "outline"),
     #[cfg(not(feature = "pr-context"))]
     (PluginKind::ContextPacks, "pr-context"),
     #[cfg(not(feature = "in-diff"))]

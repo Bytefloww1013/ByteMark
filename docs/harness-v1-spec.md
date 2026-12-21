@@ -245,6 +245,7 @@ This list holds every plugin that v1 builds. Each is built in. The `markdown` Pr
 | `Tool` | `github-pr` | Reads the PR summary/body, issue comments, review comments and check runs through the origin-bound GET-only `GitHubPrReader` handle | v1 scope |
 | `Tool` | `jq` | Queries JSON with `jaq`, with limits | v1 scope |
 | `Tool` | `shell` | Runs one command in the kernel's bwrap sandbox | [ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#amendment-2026-12-12-a-sandboxed-shell-tool) (added) |
+| `Tool` | `outline` | Opt-in. Lists the symbols of one head-tree file with kind, name and line range, parsed with tree-sitter for Go, JavaScript, Python, Rust, TypeScript and TSX. It stays off by default until it runs in a process without the provider key and the GitHub token, because its C grammars parse files the PR author controls ([#209](https://github.com/Bytefloww1013/ByteMark/issues/209), [ADR-0003 invariant 5](adr/0003-plugin-kernel-shape.md#decision)) | [#204](https://github.com/Bytefloww1013/ByteMark/issues/204) |
 | `ContextPack` | `pr-context` | Adds diff stats, the merge base, PR labels and bounded PR body text (framed as untrusted data) within the 50 KiB default ContextPack output bound | v1 scope |
 | `Profile` | `markdown` | Reads the review profiles in `workflows/*.json`, the reviewers in `agents/*.md` and the skills in `skills/` | v1 scope and [ADR-0002 invariant 6](adr/0002-harness-repo-layout.md#decision) |
 | `Profile` | subagent runner | Runs a subagent reviewer such as `docs-refuter` | [#19](https://github.com/Bytefloww1013/ByteMark/issues/19#issuecomment-7608849831) made it Must, because the replay set holds the docs workflow (changed) |
@@ -495,7 +496,7 @@ The prior art in this repo is the Action's shell sandbox tests, its live OpenCod
 ## Out of scope
 
 - Writing v1 itself. That is [#26](https://github.com/Bytefloww1013/ByteMark/issues/26).
-- The plugins marked Later in the v1 scope: `models-dev`, `outline`, `code-graph`, `bytemark-scans`, `test-run`, `spin-loop`, `refuter`, `github-review` and `trace`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans tracing, the code graph and the other post-v1 plugins.
+- The plugins marked Later in the v1 scope: `models-dev`, `code-graph`, `bytemark-scans`, `test-run`, `spin-loop`, `refuter`, `github-review` and `trace`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans tracing, the code graph and the other post-v1 plugins.
 - The process plugin form, the WASM form, and any `exec` or `net` grant ([#13 amendment](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748)).
 - A pre-loop test step. The model runs tests through the sandboxed shell instead.
 - An unsandboxed shell mode. It would need a named operator grant through a new amendment to #13.

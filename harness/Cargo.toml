@@ -45,6 +45,7 @@ plugin-pr-context = { path = "crates/plugins/pr-context" }
 plugin-shell = { path = "crates/plugins/shell" }
 plugin-markdown = { path = "crates/plugins/markdown" }
 plugin-in-diff = { path = "crates/plugins/in-diff" }
+plugin-outline = { path = "crates/plugins/outline" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 globset = "0.4"
@@ -59,5 +60,14 @@ tempfile = { version = "3", default-features = false }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 serde_path_to_error = "0.1"
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+# The `outline` tool's parser and grammars (#204). tree-sitter 0.27 needs Rust 1.90, and the
+# workspace declares 1.89, so the runtime stays on 0.26.
+tree-sitter = "0.26"
+streaming-iterator = "0.1"
+tree-sitter-go = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
 # Synchronous HTTPS client for review-kernel only (never in review-core or plugin crates).
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }

@@ -196,6 +196,21 @@ plugins:
 
 The default trace path is `<out-dir>/telemetry.jsonl`. It records skill loads, provider requests and responses, tool calls and results, findings, and run totals; the kernel removes held credentials and bounds text fields before the observer writes them. The trace can still hold source code, model output, and pull request text, and it grows one line per event, so opt in only for debugging or model comparison and treat the file as sensitive. A path inside the reviewed checkout or an existing file or symlink is refused, and write errors only warn. See [Run telemetry](docs/run-telemetry.md) for the schema and analysis notes.
 
+### Symbol outline (`outline`)
+
+The harness has an opt-in `outline` tool. It lists the symbols of one file in the PR head tree: the line range, kind and name of each function, method, type and module, parsed with tree-sitter. It parses Go, JavaScript, Python, Rust, TypeScript and TSX files. For any other file type, it returns a tool error that tells the model to use `read`. Its output stays inside the tool output bound. When the symbols do not fit, the output ends with a note that gives the line where the missing symbols start. If parsing and listing one file take longer than 2 seconds, the tool stops and returns a tool error that tells the model to use `read`.
+
+The tree-sitter grammars are C code. When `outline` is on, they parse files that the PR author controls, inside the review process, which holds the provider key and, for a PR review, the GitHub token. An operator who enables `outline` accepts that exposure.
+
+The tool stays off by default until it runs in a process without the provider key and the GitHub token, because its C grammars parse files the PR author controls ([#209](https://github.com/Bytefloww1013/ByteMark/issues/209), [ADR-0003](docs/adr/0003-plugin-kernel-shape.md#decision) invariant 5). Only the operator layer can turn it on. Enable it in the operator `review.yaml`. Repo config cannot enable it and may only disable it:
+
+```yaml
+version: 1
+plugins:
+  tools:
+    enable: [outline]
+```
+
 ### Per-engine input warnings
 
 Shared inputs (including `allow-bash`, `upload-logs`, `log-retention-days`, `log-artifact-name`, `timeout-minutes`, the model inputs, routing inputs, and posting inputs) apply to both engines.
