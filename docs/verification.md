@@ -94,7 +94,7 @@ These environment variables add tests that a plain run skips:
 
 Some fitness functions also run in `scripts/verify.sh`. The others run only in CI. `bash scripts/verify.sh --help` lists the steps of `.github/workflows/ci.yml` that the script does not run.
 
-[ADR-0002](adr/0002-harness-repo-layout.md#fitness-functions) and [ADR-0003](adr/0003-plugin-kernel-shape.md#fitness-functions) define the fitness functions. The [harness v1 spec](harness-v1-spec.md#fitness-functions-in-ci) sets when each one starts. The table lists where each fitness function runs:
+[ADR-0002](adr/0002-harness-repo-layout.md#fitness-functions), [ADR-0003](adr/0003-plugin-kernel-shape.md#fitness-functions) and [ADR-0004](adr/0004-run-event-schema.md#fitness-functions) define the fitness functions. The [harness v1 spec](harness-v1-spec.md#fitness-functions-in-ci) sets when each one starts. The table lists where each fitness function runs:
 
 | Fitness function | Where it runs and what it checks |
 | --- | --- |
@@ -107,6 +107,7 @@ Some fitness functions also run in `scripts/verify.sh`. The others run only in C
 | FF-0003-2, FF-0003-3 | `harness/scripts/check_crate_graph.py`, in every `scripts/verify.sh` mode with `--locked` and in the CI `harness` job without it. An in-repo crate is any crate in `cargo metadata` without a registry or git source, workspace member or not. A plugin crate has its `Cargo.toml` in a folder at any depth under `harness/crates/plugins/`, and a shared leaf crate in one under `harness/crates/shared/`. FF-0003-2 rejects these dependencies, direct or through other crates: a plugin crate on an in-repo crate other than `plugin-api` and shared leaf crates, a shared leaf crate on an in-repo crate that is not a shared leaf crate, and `review-kernel` on a plugin crate. FF-0003-3 rejects `reqwest`, `ureq`, `hyper`, `tokio`, `gix`, `git2` and `octocrab` anywhere in the dependency tree of `review-core` or of a shared leaf crate. Neither check sees a call to `std::fs`, `std::net` or `std::process`, so review checks a shared leaf crate for those. The `harness` job also runs `tests.test_harness_crate_graph` with `BYTEMARK_HARNESS_CARGO_TESTS=1`, which plants forbidden crate edges. Two separate `cargo tree` steps in that job fail when a default `bytemark-review` build links `plugin-fake-provider` or turns on the `test-support` feature of `review-kernel`. |
 | FF-0003-4 | No check yet. The harness v1 spec defers it. |
 | FF-0003-9 | `.github/workflows/harness-ff-0003-9.yml` runs `harness/scripts/check_kernel_review_label.py`. A PR that adds a plugin crate and changes `harness/crates/review-kernel/` needs the `kernel-reviewed` label. |
+| ADR-0004, each fitness function | No named step. The tests run in the cargo tests of the CI `harness` job (`harness/crates/bytemark-review/tests/telemetry.rs` and the `telemetry-log` unit tests) and in the Python unit tests (`tests/test_run_trace.py`). `scripts/verify.sh` with no flag runs both. `SHARED_FILES` in `.github/scripts/harness_select.py` lists `bytemark/run_trace.py`, `bytemark/run_opencode.py` and `tests/fixtures/run_trace/redaction-cases.json`, so a change to one of them also runs the `harness` job. |
 
 ## `ensure-rg`
 
