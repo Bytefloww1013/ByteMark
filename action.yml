@@ -214,8 +214,11 @@ outputs:
   skipped:
     description: Whether the review was skipped ("true" or "false").
     value: ${{ steps.route.outputs.skip }}
+  skip-code:
+    description: Stable code for why the review was skipped ("draft", "fork", "bot", "untrusted-author", "same-sha", or "clean-rereview"). Empty when skipped is "false".
+    value: ${{ steps.route.outputs.skip-code }}
   skip-reason:
-    description: Reason the review was skipped, if any.
+    description: Human-readable reason the review was skipped, if any. Match on skip-code instead of this text.
     value: ${{ steps.route.outputs.skip-reason }}
   workflow:
     description: Primary workflow selected for this PR.
@@ -224,7 +227,7 @@ outputs:
     description: Door classification ("one-way-door", "two-way-door", or "unspecified").
     value: ${{ steps.route.outputs.door }}
   review-mode:
-    description: Review mode selected ("initial", "full-rereview", "delta-rereview", "quick-rereview", or skip reason).
+    description: Review mode selected ("initial", "full-rereview", "delta-rereview", or "quick-rereview"). When skipped is "true", it holds a deprecated skip value ("skip", "skip-same-sha", or "skip-clean") that v3.0.0 removes. Read skip-code instead. The README lists the skip-code for each deprecated value.
     value: ${{ steps.route.outputs.review-mode }}
   merge-risk:
     description: Final Merge Risk score (1-5).
