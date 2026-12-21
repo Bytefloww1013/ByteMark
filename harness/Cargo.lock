@@ -953,13 +953,7 @@ dependencies = [
  "plugin-api",
  "serde",
  "serde_json",
- "streaming-iterator",
- "tree-sitter",
- "tree-sitter-go",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
+ "shared-syntax",
 ]
 
 [[package]]
@@ -1356,6 +1350,19 @@ dependencies = [
  "itoa",
  "serde",
  "serde_core",
+]
+
+[[package]]
+name = "shared-syntax"
+version = "0.2.3"
+dependencies = [
+ "streaming-iterator",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
 ]
 
 [[package]]

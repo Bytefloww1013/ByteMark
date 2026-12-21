@@ -8,23 +8,18 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# One feature per grammar, so a build can leave a grammar out.
+# One feature per grammar, so a build can leave a grammar out. Each one turns on the same
+# grammar in `shared-syntax`.
 default = ["go", "javascript", "python", "rust", "typescript"]
-go = ["dep:tree-sitter-go"]
-javascript = ["dep:tree-sitter-javascript"]
-python = ["dep:tree-sitter-python"]
-rust = ["dep:tree-sitter-rust"]
+go = ["shared-syntax/go"]
+javascript = ["shared-syntax/javascript"]
+python = ["shared-syntax/python"]
+rust = ["shared-syntax/rust"]
 # Also adds the TSX grammar.
-typescript = ["dep:tree-sitter-typescript"]
+typescript = ["shared-syntax/typescript"]
 
 [dependencies]
 plugin-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-streaming-iterator.workspace = true
-tree-sitter.workspace = true
-tree-sitter-go = { workspace = true, optional = true }
-tree-sitter-javascript = { workspace = true, optional = true }
-tree-sitter-python = { workspace = true, optional = true }
-tree-sitter-rust = { workspace = true, optional = true }
-tree-sitter-typescript = { workspace = true, optional = true }
+shared-syntax.workspace = true
