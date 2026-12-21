@@ -20,6 +20,7 @@ pub const ID: &str = "fake";
 struct ScriptedAnswer {
     outcome: Result<Response, SendError>,
     expect_repair: Option<bool>,
+    delay: Option<Duration>,
 }
 
 /// Returns each scripted answer once, in order. Supports both a global queue and optional
@@ -53,6 +54,7 @@ impl FakeProvider {
                     .map(|outcome| ScriptedAnswer {
                         outcome,
                         expect_repair: None,
+                        delay: None,
                     })
                     .collect(),
             ),
@@ -180,6 +182,9 @@ impl Provider for FakeProvider {
                 ))
                 .into());
             }
+            if let Some(delay) = answer.delay {
+                std::thread::sleep(delay);
+            }
             answer.outcome
         })
     }
@@ -216,6 +221,10 @@ struct ScriptTurn {
     error: Option<ScriptError>,
     #[serde(default)]
     expect_repair: Option<bool>,
+    /// Milliseconds the provider blocks before it answers, so a test can pass the run deadline
+    /// while a request is in flight.
+    #[serde(default)]
+    delay_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +318,7 @@ fn build_turns(raw: Vec<ScriptTurn>) -> Result<VecDeque<ScriptedAnswer>, String>
         turns.push_back(ScriptedAnswer {
             outcome,
             expect_repair: turn.expect_repair,
+            delay: turn.delay_ms.map(Duration::from_millis),
         });
     }
     Ok(turns)
@@ -317,7 +327,8 @@ fn build_turns(raw: Vec<ScriptTurn>) -> Result<VecDeque<ScriptedAnswer>, String>
 /// Reads a script: the skills for the request, and the provider that plays its turns.
 ///
 /// A turn with `error` fails with that class and message, and with its usage and failure detail
-/// when present. Any other turn answers with its text, its tool calls and its usage.
+/// when present. Any other turn answers with its text, its tool calls and its usage. A turn with
+/// `delay_ms` blocks for that long before it answers or fails.
 pub fn from_script(text: &str) -> Result<(Vec<Skill>, FakeProvider), String> {
     let script: Script =
         serde_json::from_str(text).map_err(|e| format!("the fake script is invalid: {e}"))?;
