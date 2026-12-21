@@ -1479,7 +1479,7 @@ class TestEngineWarningsAndKernelForwarding(unittest.TestCase):
             | set(harness.HARNESS_ONLY_INPUTS)
         )
         self.assertEqual(classified, set(all_action_inputs.keys()))
-        self.assertEqual(len(all_action_inputs), 49)
+        self.assertEqual(len(all_action_inputs), 50)
         self.assertIn("operator-config-file", harness.HARNESS_ONLY_INPUTS)
         # Disjoint sets
         self.assertEqual(set(harness.SHARED_INPUTS) & set(harness.OPENCODE_ONLY_INPUTS), set())

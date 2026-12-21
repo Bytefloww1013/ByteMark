@@ -911,6 +911,16 @@ class TestActionWiring(unittest.TestCase):
         route_env = route_step.get("env") or {}
         self.assertEqual(route_env.get("SCAN_TIMEOUT_SECONDS"), "${{ inputs.scan-timeout-seconds }}")
 
+    def test_route_step_wires_repo_config_source_with_an_empty_default(self) -> None:
+        """Issue #221: an empty default lets route tell the implicit `head` default from an explicit value."""
+        self.assertEqual(self.action_doc["inputs"]["repo-config-source"]["default"], "")
+        steps = self.action_doc["runs"]["steps"]
+        route_step = next(s for s in steps if s.get("id") == "route")
+        route_env = route_step.get("env") or {}
+        self.assertEqual(route_env.get("REPO_CONFIG_SOURCE"), "${{ inputs.repo-config-source }}")
+        other_steps = [s.get("id") for s in steps if "REPO_CONFIG_SOURCE" in (s.get("env") or {}) and s is not route_step]
+        self.assertEqual(other_steps, [])
+
     def test_harness_run_wires_scan_env(self) -> None:
         """Issue #131: harness-run receives ISOLATED_HOME, SCAN_STATUSES, and SCAN_PHASE."""
         steps = self.action_doc["runs"]["steps"]

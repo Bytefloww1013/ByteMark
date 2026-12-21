@@ -95,6 +95,7 @@ SHARED_INPUTS: frozenset[str] = frozenset(
         "workflow",
         "repo-config-path",
         "allow-repo-config",
+        "repo-config-source",
         "scan-timeout-seconds",
         "fail-on-risk",
         "fail-job-on-risk",
@@ -241,22 +242,27 @@ def check_engine_input_warnings(
             continue
         actual = source[env_var]
         if actual != default_val:
-            msg = (
+            warnings.append(
                 f"Input '{input_name}' only applies to engine '{other_engine}' "
                 f"and is ignored when engine is '{selected}'."
             )
-            common.warn(msg)
-            warnings.append(msg)
 
-    if warnings:
-        lines = [f"### ByteMark engine warnings (`engine: {selected}`)", ""]
-        for warning in warnings:
-            lines.append(f"- {warning}")
-        lines.append("")
-        lines.append("")
-        common.append_step_summary("\n".join(lines), env=source)
-
+    report_engine_warnings(selected, warnings, env=source)
     return warnings
+
+
+def report_engine_warnings(selected: str, warnings: list[str], env: Mapping[str, str] | None = None) -> None:
+    """Emit one ::warning:: per input that `selected` ignores, and list them in one step summary section."""
+    for warning in warnings:
+        common.warn(warning)
+    if not warnings:
+        return
+    lines = [f"### ByteMark engine warnings (`engine: {selected}`)", ""]
+    for warning in warnings:
+        lines.append(f"- {warning}")
+    lines.append("")
+    lines.append("")
+    common.append_step_summary("\n".join(lines), env=env)
 
 
 def platform_target(system: str | None = None, machine: str | None = None) -> str:
