@@ -19,7 +19,6 @@
 //! refused and never replaced. The binary checks that the path does not resolve inside the
 //! reviewed repository before it constructs this observer.
 
-use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -27,7 +26,7 @@ use std::sync::Mutex;
 
 use plugin_api::{
     API_VERSION, EVENT_SCHEMA_VERSION, EVENT_TEXT_LIMIT_BYTES, Event, Level, Manifest, Observer,
-    Plugin, PluginError, RunEvent, SkillApplied,
+    Plugin, PluginError, RunEvent,
 };
 
 pub const ID: &str = "telemetry-log";
@@ -126,16 +125,22 @@ impl Observer for TelemetryLog {
         let mut event = event.clone();
         redact_event(&mut event);
         let mut writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
-        if self.level >= Level::Full {
-            writer.note_skills(&mut event);
-        }
+        let skills_applied = if self.level >= Level::Full {
+            writer.note_skills(&event)
+        } else {
+            None
+        };
         let last = matches!(event.event, Event::RunFinished { .. });
         let reserve = if last {
             CAPPED_LINE_RESERVE_BYTES
         } else {
             END_RESERVE_BYTES
         };
-        writer.write_within(&event, self.max_file_bytes.saturating_sub(reserve))?;
+        writer.write_within(
+            &event,
+            skills_applied.as_deref(),
+            self.max_file_bytes.saturating_sub(reserve),
+        )?;
         if last && writer.events_text_dropped + writer.events_dropped > 0 {
             writer.write_capped_line(&event, self.max_file_bytes)?;
         }
@@ -144,10 +149,14 @@ impl Observer for TelemetryLog {
 }
 
 impl Writer {
-    /// Records the skills that `event` loads or names, and fills `skills_applied` on
-    /// `run_finished` when the run loaded a skill. Only at `full`, where the kernel fills the
-    /// text that names a skill.
-    fn note_skills(&mut self, event: &mut RunEvent) {
+    /// Records the skills that `event` loads or names. On `run_finished`, returns the
+    /// `skills_applied` JSON when the run loaded a skill. Only at `full`, where the kernel fills
+    /// the text that names a skill.
+    ///
+    /// `skills_applied` is a trace-only field: the bus never carries it, so the writer adds it to
+    /// the `run_finished` line itself. Each name comes from a `skill_loaded` event after
+    /// [`redact_event`], so the kernel's bound and both redactions already apply to it.
+    fn note_skills(&mut self, event: &RunEvent) -> Option<String> {
         let seq = event.seq;
         let texts: Vec<&str> = match &event.event {
             Event::SkillLoaded { skill, .. } => {
@@ -176,23 +185,44 @@ impl Writer {
                 evidence.push(seq);
             }
         }
-        if let Event::RunFinished { skills_applied, .. } = &mut event.event
-            && !self.skills.is_empty()
-        {
-            *skills_applied = Some(
-                self.skills
-                    .iter()
-                    .map(|(skill, evidence)| SkillApplied::new(skill.clone(), evidence.clone()))
-                    .collect(),
-            );
+        if !matches!(event.event, Event::RunFinished { .. }) || self.skills.is_empty() {
+            return None;
         }
+        // The keys in the order `skill`, `applied`, `evidence`, as the line has always had them.
+        let skills: Vec<String> = self
+            .skills
+            .iter()
+            .map(|(skill, evidence)| {
+                let seqs: Vec<String> = evidence.iter().map(u64::to_string).collect();
+                format!(
+                    r#"{{"skill":{},"applied":{},"evidence":[{}]}}"#,
+                    json_string(skill),
+                    !evidence.is_empty(),
+                    seqs.join(",")
+                )
+            })
+            .collect();
+        Some(format!("[{}]", skills.join(",")))
     }
 
     /// Writes `event` whole if it fits within `limit` bytes of file, else without its text fields
     /// if that fits, else drops it. Once one event did not fit whole, every later event goes
-    /// without its text, so text always goes before whole events.
-    fn write_within(&mut self, event: &RunEvent, limit: u64) -> Result<(), PluginError> {
-        let whole = encode(event)?;
+    /// without its text, so text always goes before whole events. `skills_applied`, when given,
+    /// is the last key of the whole line, and the summary line goes without it.
+    fn write_within(
+        &mut self,
+        event: &RunEvent,
+        skills_applied: Option<&str>,
+        limit: u64,
+    ) -> Result<(), PluginError> {
+        let mut whole = encode(event)?;
+        if let Some(skills_applied) = skills_applied {
+            // An encoded event is a JSON object, so it ends with `}`.
+            whole.pop();
+            whole.push_str(r#","skills_applied":"#);
+            whole.push_str(skills_applied);
+            whole.push('}');
+        }
         // `run_finished` keeps `skills_applied` whenever it fits whole, even after earlier events
         // lost their text, because the reserve before the cap is kept for it.
         let finishing = matches!(event.event, Event::RunFinished { .. });
@@ -200,7 +230,7 @@ impl Writer {
             return self.write_line(&whole);
         }
         self.text_dropping = true;
-        let summary = encode(&summary_of(event))?;
+        let summary = encode(&event.to_summary())?;
         let had_text = summary != whole;
         if self.fits(&summary, limit) {
             if had_text {
@@ -251,18 +281,6 @@ fn encode(event: &RunEvent) -> Result<String, PluginError> {
 
 fn json_string(value: &str) -> String {
     serde_json::Value::String(value.to_string()).to_string()
-}
-
-/// The event without its `full`-only fields, with `text_cut` limited to the fields it keeps.
-fn summary_of(full: &RunEvent) -> RunEvent {
-    let mut summary = full.clone();
-    summary.event = full.event.to_summary();
-    let mut kept = BTreeSet::new();
-    summary.event.for_each_text(&mut |name, _| {
-        kept.insert(name.to_string());
-    });
-    summary.text_cut.retain(|name, _| kept.contains(name));
-    summary
 }
 
 /// Whether `text` names `skill` as a whole word: the name, in any ASCII case, with no letter,
@@ -1107,6 +1125,52 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(evidence, SKILL_EVIDENCE_LIMIT);
+    }
+
+    #[test]
+    fn skills_applied_takes_its_names_after_redaction_and_the_kernel_cut() {
+        let token = format!("ghp_{}", "Zq7".repeat(9));
+        let mut finding = Finding::new("F1", "a.rs", Severity::Low, "T", "S");
+        finding.evidence = Some(vec![format!("per x {token}")]);
+        // A whole token in a skill name and in a finding's evidence.
+        let capture = Capture::new(Level::Full, BIG);
+        capture.send([
+            Event::skill_loaded("default", format!("x {token}"), Source::BuiltIn, None, 1),
+            Event::finding_produced(&finding, true),
+            finished(),
+        ]);
+        let text = capture.text();
+        assert!(!text.contains(&token[4..]), "{text}");
+        let last = capture.lines().pop().unwrap();
+        assert_eq!(
+            last["skills_applied"][0]["skill"],
+            format!("x {REDACTED}"),
+            "{last}"
+        );
+
+        // A skill name that the kernel cut inside a token: the run into the cut is redacted,
+        // however short it is.
+        let capture = Capture::new(Level::Full, BIG);
+        let mut loaded = event(Event::skill_loaded(
+            "default",
+            format!("x {}", &token[..8]),
+            Source::BuiltIn,
+            None,
+            1,
+        ));
+        loaded.text_cut.insert("skill".into(), 40);
+        capture.log.on_event(&loaded).unwrap();
+        let mut end = event(finished());
+        end.seq = 2;
+        capture.log.on_event(&end).unwrap();
+        let text = capture.text();
+        assert!(!text.contains(&token[4..8]), "{text}");
+        let last = capture.lines().pop().unwrap();
+        assert_eq!(
+            last["skills_applied"][0]["skill"],
+            format!("x {REDACTED}"),
+            "{last}"
+        );
     }
 
     #[test]

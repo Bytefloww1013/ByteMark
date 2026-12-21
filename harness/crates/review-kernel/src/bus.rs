@@ -86,7 +86,7 @@ impl<'h> Bus<'h> {
             .slots
             .iter()
             .any(|s| s.level < Level::Full)
-            .then(|| summary_of(&event));
+            .then(|| event.to_summary());
         self.slots.retain(|slot| {
             let seen = match (&summary, slot.level) {
                 (Some(summary), Level::Summary) => summary,
@@ -131,18 +131,6 @@ impl<'h> Bus<'h> {
             *text_bytes_cut = self.text_bytes_cut;
         }
     }
-}
-
-/// The event as a `summary` observer sees it, with `text_cut` limited to the fields it keeps.
-fn summary_of(full: &RunEvent) -> RunEvent {
-    let mut summary = full.clone();
-    summary.event = full.event.to_summary();
-    let mut kept = Vec::new();
-    summary
-        .event
-        .for_each_text(&mut |name, _| kept.push(name.to_string()));
-    summary.text_cut.retain(|name, _| kept.contains(name));
-    summary
 }
 
 fn panicked(payload: &(dyn std::any::Any + Send)) -> String {

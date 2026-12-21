@@ -22,7 +22,7 @@ mod events;
 
 pub use events::{
     ConfigSource, EVENT_SCHEMA_VERSION, EVENT_TEXT_LIMIT_BYTES, Event, EventError, Level, Observer,
-    Point, RunEvent, RunStatus, SkillApplied, Source, ToolStatus,
+    Point, RunEvent, RunStatus, Source, ToolStatus,
 };
 
 /// The plugin API version that this crate defines. A manifest must carry the same number.

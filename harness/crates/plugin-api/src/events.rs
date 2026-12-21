@@ -36,8 +36,8 @@ pub const EVENT_TEXT_LIMIT_BYTES: usize = 4096;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    /// Every event, without the fields that only `full` carries: tool arguments and results, a
-    /// finding's `summary` and `evidence`, a dropped finding's `title`, and `skills_applied`.
+    /// Every event, without the text fields that only `full` carries: tool arguments and
+    /// results, and a finding's `summary` and `evidence`.
     Summary,
     /// Every event with its text fields, after secret removal and bounds.
     Full,
@@ -85,6 +85,19 @@ impl RunEvent {
     /// The event's name, as the `event` key spells it.
     pub fn name(&self) -> &'static str {
         self.event.name()
+    }
+
+    /// The event as a `summary` observer sees it: without the fields that only `full` carries,
+    /// and with `text_cut` limited to the fields it keeps.
+    pub fn to_summary(&self) -> RunEvent {
+        let mut summary = self.clone();
+        summary.event = self.event.to_summary();
+        let mut kept = Vec::new();
+        summary
+            .event
+            .for_each_text(&mut |name, _| kept.push(name.to_string()));
+        summary.text_cut.retain(|name, _| kept.contains(name));
+        summary
     }
 }
 
@@ -326,9 +339,13 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         refused_by: Option<String>,
         duration_ms: u64,
-        /// The size of the whole result, before any bound.
+        /// The size of the whole result, before any bound. The kernel measures it after it
+        /// removes the secrets it holds. A refused call gives the size of the refusal text.
         bytes: u64,
-        /// The bytes that the tool's output bound cut from the result.
+        /// The bytes that the tool's output bound cut from the result. When it is above 0, the
+        /// kernel removed held secrets, measured `bytes`, kept the first `bytes - bytes_cut`
+        /// bytes, and only then appended its truncation note. So `result` starts with exactly
+        /// those kept bytes, until the event text bound cuts it.
         bytes_cut: u64,
         /// Only at [`Level::Full`].
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -395,33 +412,7 @@ pub enum Event {
         /// How many event text fields the bound cut in this run, and the bytes it cut.
         text_fields_cut: u64,
         text_bytes_cut: u64,
-        /// For each loaded skill, whether the run shows that the model applied it. Only a trace
-        /// writer at [`Level::Full`] fills it, from the events it received; the kernel never
-        /// does, so it is absent on the bus.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        skills_applied: Option<Vec<SkillApplied>>,
     },
-}
-
-/// Whether the run shows that the model applied one loaded skill, and the events that show it.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct SkillApplied {
-    pub skill: String,
-    /// True when `evidence` names at least one event.
-    pub applied: bool,
-    /// The `seq` of each event that names the skill, in order.
-    pub evidence: Vec<u64>,
-}
-
-impl SkillApplied {
-    pub fn new(skill: impl Into<String>, evidence: Vec<u64>) -> Self {
-        SkillApplied {
-            skill: skill.into(),
-            applied: !evidence.is_empty(),
-            evidence,
-        }
-    }
 }
 
 impl Event {
@@ -645,7 +636,6 @@ impl Event {
             findings_dropped,
             text_fields_cut: 0,
             text_bytes_cut: 0,
-            skills_applied: None,
         }
     }
 
@@ -820,12 +810,8 @@ impl Event {
                 findings_dropped,
                 text_fields_cut: _,
                 text_bytes_cut: _,
-                skills_applied,
             } => {
                 opt("error", error, f);
-                for (i, applied) in skills_applied.iter_mut().flatten().enumerate() {
-                    f(&format!("skills_applied.{i}.skill"), &mut applied.skill);
-                }
                 // Filter ids are map keys. They come from manifests, never from the model, so
                 // they are checked for secrets here and kept whole.
                 let keys: Vec<String> = findings_dropped.keys().cloned().collect();
@@ -854,7 +840,6 @@ impl Event {
                 *evidence = None;
             }
             Event::FindingDropped { title, .. } => *title = None,
-            Event::RunFinished { skills_applied, .. } => *skills_applied = None,
             _ => {}
         }
         event
@@ -1054,5 +1039,31 @@ mod tests {
         }
         let called = serde_json::to_value(Event::tool_called("c1", "read", None)).unwrap();
         assert_eq!(called["tool"], "read");
+    }
+
+    #[test]
+    fn a_summary_event_keeps_only_the_cuts_of_the_fields_it_keeps() {
+        let mut event = RunEvent::new(
+            "run-1",
+            3,
+            "2026-12-13T00:00:00.000Z",
+            Event::tool_called("c1", "read", Some("{}".to_string())),
+        );
+        event.text_cut.insert("tool".to_string(), 5);
+        event.text_cut.insert("arguments".to_string(), 9);
+        let summary = event.to_summary();
+        assert_eq!(
+            summary.text_cut,
+            BTreeMap::from([("tool".to_string(), 5)]),
+            "{summary:?}"
+        );
+        let json = serde_json::to_value(&summary).unwrap();
+        assert!(json.get("arguments").is_none(), "{json}");
+        assert_eq!(json["seq"], 3);
+        assert_eq!(
+            event.text_cut.len(),
+            2,
+            "to_summary must not change the event"
+        );
     }
 }
