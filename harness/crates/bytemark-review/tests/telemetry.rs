@@ -1134,8 +1134,23 @@ impl Review<'_> {
 
     /// Runs the review with `key` as the provider key, which the kernel holds as a secret.
     fn run_with_key(&self, key: Option<&str>) -> Run {
+        self.launch(key, false)
+    }
+
+    /// Runs the review on the bundled `default` review profile, as the Action routes it, so that
+    /// the opt-in `refuter` pass applies.
+    fn run_on_the_default_profile(&self) -> Run {
+        self.launch(None, true)
+    }
+
+    fn launch(&self, key: Option<&str>, on_profile: bool) -> Run {
         let dir = scratch();
-        let repo = dir.join("repo");
+        // The bundle is this checkout, which must not contain the reviewed repository.
+        let outside = on_profile.then(|| tempfile::tempdir().unwrap());
+        let repo = match &outside {
+            Some(tmp) => fs::canonicalize(tmp.path()).unwrap().join("repo"),
+            None => dir.join("repo"),
+        };
         git_fixture::init(&repo);
         let mut files: Vec<(&str, Option<&str>)> = vec![("src/lib.rs", Some("fn a() {}\n"))];
         files.extend(self.base_files.iter().map(|(p, t)| (*p, Some(t.as_str()))));
@@ -1173,6 +1188,20 @@ impl Review<'_> {
         }
         if self.repo_config.is_some() {
             cmd.args(["--repo-config", "review.yaml"]);
+        }
+        if on_profile {
+            let route = dir.join("route.json");
+            let profile = json!({
+                "skip": false,
+                "primary_workflow": "default",
+                "door": "two-way-door",
+                "model_tier": "default",
+            });
+            fs::write(&route, profile.to_string()).unwrap();
+            cmd.arg("--route")
+                .arg(&route)
+                .arg("--bundle-dir")
+                .arg(repo_root());
         }
         let output = cmd.output().unwrap();
         Run {
@@ -1491,6 +1520,161 @@ fn the_python_scorer_reads_a_trace_this_writer_just_wrote() {
         "{score}"
     );
     assert_eq!(score["status"], "ok", "{score}");
+}
+
+/// The answers of a reviewer pass with two findings and of a `refuter` pass that upholds F1 and
+/// refutes F2. The title and summary of F2 hold `token`.
+fn refuter_answers(token: &str) -> (String, String) {
+    let upheld = json!({
+        "id": "F1", "file": "src/lib.rs", "line": 2, "severity": "medium",
+        "title": "Upheld", "summary": "Kept."
+    });
+    let refuted = json!({
+        "id": "F2", "file": "src/lib.rs", "line": 2, "severity": "low",
+        "title": format!("Leaks {token}"), "summary": format!("Uses {token}.")
+    });
+    let answer = |findings: Value| {
+        let block = json!({"merge_risk": 3, "max_severity": "medium", "findings": findings});
+        format!("## Summary\nOne.\n\n```opencode-review-result\n{block}\n```\n")
+    };
+    (answer(json!([upheld, refuted])), answer(json!([upheld])))
+}
+
+/// `ENABLE` with the `refuter` pass on and the trace at `level`.
+fn refuter_on_at(level: &str) -> String {
+    format!("{ENABLE}settings:\n  refuter: true\n  telemetry-log:\n    level: {level}\n")
+}
+
+#[test]
+fn a_refuter_run_is_redacted_at_full_has_no_refuter_text_at_summary_and_scores_every_request() {
+    // Built at run time, so the source holds no token-shaped literal.
+    let token = format!("ghp_{}", "Zq7".repeat(9));
+    let body = &token["ghp_".len()..];
+    let (primary, refuter) = refuter_answers(&token);
+    // The reviewer answers, then the refuter reads a file that holds the token and answers.
+    let review = |level: &str| Review {
+        base_files: vec![("config.env", format!("TOKEN={token}\n"))],
+        script: json!({
+            "turns": [
+                {"text": primary, "usage": {"input_tokens": 100, "output_tokens": 20}},
+                {
+                    "tool_calls": [{
+                        "id": "c1",
+                        "tool": "read",
+                        "arguments": json!({"path": "config.env"}).to_string()
+                    }],
+                    "usage": {"input_tokens": 30, "output_tokens": 3}
+                },
+                {"text": refuter, "usage": {"input_tokens": 40, "output_tokens": 5}}
+            ]
+        }),
+        operator: Some(refuter_on_at(level)),
+        repo_config: None,
+    };
+
+    let run = review("full").run_on_the_default_profile();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let path = telemetry_path(&run);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(body), "the trace holds the token: {text}");
+    let trace = run.trace(&path);
+    let dropped: Vec<&Value> = trace
+        .iter()
+        .filter(|e| e["event"] == "finding_dropped")
+        .collect();
+    assert_eq!(dropped.len(), 1, "{trace:?}");
+    assert_eq!(dropped[0]["filter"], "refuter", "{}", dropped[0]);
+    assert_eq!(dropped[0]["finding"], "F2", "{}", dropped[0]);
+    assert_eq!(dropped[0]["title"], "Leaks [REDACTED]", "{}", dropped[0]);
+    let result = trace.iter().find(|e| e["event"] == "tool_result").unwrap();
+    assert!(
+        result["result"]
+            .as_str()
+            .unwrap()
+            .contains("TOKEN=[REDACTED]"),
+        "{result}"
+    );
+    let finished = trace.iter().find(|e| e["event"] == "run_finished").unwrap();
+    assert_eq!(finished["findings_dropped"]["refuter"], 1, "{finished}");
+    // Every request counts, the refuter's two included.
+    let score = python_score(&path);
+    assert_eq!(score["requests"], 3, "{score}");
+    assert_eq!(score["input_tokens"], 100 + 30 + 40, "{score}");
+    assert_eq!(score["output_tokens"], 20 + 3 + 5, "{score}");
+    assert_eq!(score["input_tokens"], finished["input_tokens"], "{score}");
+    assert_eq!(score["tools"], json!({"read": 1}), "{score}");
+
+    let run = review("summary").run_on_the_default_profile();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let path = telemetry_path(&run);
+    let text = fs::read_to_string(&path).unwrap();
+    for absent in [body, "Leaks", "TOKEN="] {
+        assert!(!text.contains(absent), "the trace holds {absent}: {text}");
+    }
+    let trace = run.trace(&path);
+    let dropped = trace
+        .iter()
+        .find(|e| e["event"] == "finding_dropped")
+        .unwrap();
+    assert_eq!(dropped["filter"], "refuter", "{dropped}");
+    assert!(dropped.get("title").is_none(), "{dropped}");
+    for event in trace
+        .iter()
+        .filter(|e| e["event"] == "tool_called" || e["event"] == "tool_result")
+    {
+        assert!(
+            event.get("arguments").is_none() && event.get("result").is_none(),
+            "{event}"
+        );
+    }
+    assert_eq!(python_score(&path)["requests"], 3);
+
+    // A capped trace: the reviewer reads one file 150 times, so the trace passes its 64 KiB cap.
+    // The score takes its token totals, the refuter's included, from `run_finished`.
+    let calls: Vec<Value> = (0..150)
+        .map(|i| {
+            json!({
+                "id": format!("c{i}"),
+                "tool": "read",
+                "arguments": json!({"path": "big.txt"}).to_string()
+            })
+        })
+        .collect();
+    let run = Review {
+        base_files: vec![("big.txt", "0123456789abcdef\n".repeat(60))],
+        script: json!({
+            "turns": [
+                {"tool_calls": calls, "usage": {"input_tokens": 100, "output_tokens": 10}},
+                {"text": primary, "usage": {"input_tokens": 200, "output_tokens": 20}},
+                {"text": refuter, "usage": {"input_tokens": 40, "output_tokens": 5}}
+            ]
+        }),
+        operator: Some(format!(
+            "{}    max-file-bytes: 65536\n",
+            refuter_on_at("full")
+        )),
+        repo_config: None,
+    }
+    .run_on_the_default_profile();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let path = telemetry_path(&run);
+    let trace = run.trace(&path);
+    assert_eq!(trace.last().unwrap()["event"], "trace_capped");
+    let finished = trace.iter().find(|e| e["event"] == "run_finished").unwrap();
+    assert_eq!(finished["findings_dropped"]["refuter"], 1, "{finished}");
+    let kept_input: u64 = trace
+        .iter()
+        .filter(|e| e["event"] == "response_received")
+        .map(|e| e["input_tokens"].as_u64().unwrap())
+        .sum();
+    assert!(
+        kept_input < 340,
+        "the cap kept every response: {kept_input}"
+    );
+    let score = python_score(&path);
+    assert_eq!(score["input_tokens"], 100 + 200 + 40, "{score}");
+    assert_eq!(score["output_tokens"], 10 + 20 + 5, "{score}");
+    assert_eq!(score["input_tokens"], finished["input_tokens"], "{score}");
 }
 
 #[test]
