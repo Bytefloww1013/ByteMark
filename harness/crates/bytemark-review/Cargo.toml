@@ -141,3 +141,7 @@ required-features = ["test-provider", "scan-read"]
 [[test]]
 name = "docs_drift_assets"
 required-features = ["test-provider", "in-diff"]
+
+[[test]]
+name = "refuter"
+required-features = ["test-provider"]

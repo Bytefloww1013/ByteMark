@@ -114,6 +114,8 @@ pub struct Config {
     pub env_allowlist: Sourced<Vec<EnvName>>,
     pub granted_output_bounds: BTreeMap<PluginId, Sourced<u64>>,
     pub repo_config_source: Sourced<RepoConfigSource>,
+    /// Whether the `refuter` pass runs after the passes of every review profile.
+    pub refuter: Sourced<bool>,
     /// The warnings that the choice of the repo config commit raised.
     pub repo_notes: Vec<String>,
 }
@@ -165,6 +167,7 @@ impl Config {
             env_allowlist: Sourced::default(Vec::new()),
             granted_output_bounds: BTreeMap::new(),
             repo_config_source: Sourced::default(RepoConfigSource::Base),
+            refuter: Sourced::default(false),
             repo_notes: Vec::new(),
         }
     }
@@ -564,8 +567,12 @@ fn apply(
         budget,
         shell,
         output_bounds,
+        refuter,
     }) = file.settings
     {
+        if let Some(on) = refuter {
+            config.refuter = Sourced::new(on, source);
+        }
         if let Some(BudgetFile {
             run_time,
             max_turns,
@@ -816,6 +823,13 @@ fn refuse_operator_only(file: &ReviewFile, source: &Source) -> Result<(), Config
     }
     if file.repo_config_source.is_some() {
         return Err(operator_only("repo-config-source"));
+    }
+    if file
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.refuter.is_some())
+    {
+        return Err(operator_only("settings.refuter"));
     }
     if let Some(plugins) = &file.plugins {
         for kind in PluginKind::ALL {

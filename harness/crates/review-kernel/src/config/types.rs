@@ -339,7 +339,7 @@ impl<'de> Deserialize<'de> for LoadEntry {
     }
 }
 
-/// Limits for the run and for each tool.
+/// Limits for the run and for each tool, and the opt-in `refuter` pass.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct SettingsFile {
@@ -353,6 +353,16 @@ pub struct SettingsFile {
     /// kernel's bound, and the repo layer may only lower it further.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_bounds: Option<BTreeMap<PluginId, u64>>,
+    /// Operator layer only: `true` runs the `refuter` pass after the passes of every review
+    /// profile. It removes each finding that it does not uphold. Default `false`. The key needs a
+    /// value: `null` or no value at all is an error.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub refuter: Option<bool>,
 }
 
 /// The run budget, which the `budget` Guard enforces.

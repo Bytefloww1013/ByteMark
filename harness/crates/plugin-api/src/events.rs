@@ -8,6 +8,11 @@
 //! or an added optional field keeps [`EVENT_SCHEMA_VERSION`]. A rename, a removal, or a change of
 //! a field's type or meaning bumps it. An optional field that the run cannot fill stays absent,
 //! never zero or empty.
+//!
+//! `finding_dropped.filter` and the keys of `run_finished.findings_dropped` name what removed a
+//! finding: a filter id, or the reviewer name of a refuting subagent pass such as `refuter`. A
+//! new value there is additive and keeps the version, so a consumer must not assume that every
+//! value is a filter plugin id.
 
 use std::collections::BTreeMap;
 
@@ -349,8 +354,9 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         evidence: Option<Vec<String>>,
     },
-    /// A finding was removed by a finding filter. The kernel emits this when the pass is accepted,
-    /// before any `finding_produced` event, so a dropped finding stays attributable.
+    /// A finding was removed by a finding filter or by the opt-in `refuter` pass. `filter` holds
+    /// the filter id, or `refuter`. The kernel emits this when the pass is accepted, before any
+    /// `finding_produced` event, so a dropped finding stays attributable.
     #[non_exhaustive]
     FindingDropped {
         filter: String,
@@ -383,7 +389,8 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         cost: Option<f64>,
         findings_kept: u64,
-        /// For each filter that dropped findings, how many it dropped.
+        /// For each filter that dropped findings, and for the `refuter` pass when it finished,
+        /// how many it dropped.
         findings_dropped: BTreeMap<String, u64>,
         /// How many event text fields the bound cut in this run, and the bytes it cut.
         text_fields_cut: u64,

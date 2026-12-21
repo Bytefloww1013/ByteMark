@@ -825,6 +825,23 @@ pub enum SubagentStrategy {
     /// only. The prior review is kept, and candidate findings the subagent does not uphold by id
     /// and location are removed.
     RefuteCandidates(CandidateRule),
+    /// Like [`SubagentStrategy::RefuteCandidates`], but the subagent also receives each matching
+    /// finding's severity, title and summary, so it can refute a finding that carries no
+    /// evidence. The kernel redacts secrets in each title, summary and evidence item, then cuts
+    /// it to a fixed number of characters. It emits a `finding_dropped` event for each finding
+    /// it removes, under the pass's reviewer name.
+    ///
+    /// The kernel combines the result differently from `RefuteCandidates` in four ways:
+    /// - An answer with no `findings` key keeps every finding. `"findings": []` refutes them all.
+    /// - When the pass refutes at least one finding, `merge_risk` becomes the lower of the prior
+    ///   value and the pass's value. Otherwise it stays at the prior value.
+    /// - A pass that stops on a budget limit, or that gives no valid answer, keeps the prior
+    ///   review and adds `<reviewer> did not finish (budget)` or `(no valid answer)` to
+    ///   `not_checked`. After the run deadline the run fails instead.
+    /// - When the candidates are over the kernel's 50 KiB payload limit after the cuts, the pass
+    ///   is not sent. The prior review stays, with `<reviewer> did not finish (candidates too
+    ///   large)` in `not_checked`.
+    RefuteFindings(CandidateRule),
 }
 
 /// One review pass produced by a [`Profile`] plugin.
@@ -1871,18 +1888,33 @@ impl LoadedRules {
 
 /// Escapes a serialized JSON value with valid RFC 8259 escapes so it cannot close a Markdown
 /// fence or break the prompt framing. JSON string escaping keeps the value on one line. Runs of
-/// three or more backticks (every third one), `</`, control characters, and Unicode line and paragraph separators
-/// become `\uXXXX` or `\/` escapes.
-fn escape_untrusted_json(encoded: &str) -> String {
+/// three or more backticks (every third one), `</`, control characters, Unicode line and paragraph
+/// separators, and bidirectional controls, which can reorder the text a reader sees, become
+/// `\uXXXX` or `\/` escapes.
+///
+/// Prefer [`render_untrusted_data`], which writes the fence too. This function is public for a
+/// caller that writes its own fence and header, as the kernel does for the prior pass output of a
+/// subagent pass. Such a caller must:
+/// - pass compact JSON from `serde_json::to_string`; pretty-printed JSON would get its line breaks
+///   escaped outside a string, which is not valid JSON;
+/// - put the result inside a triple-backtick fence; single and double backticks and `~~~` stay as
+///   they are, so an inline code span or a `~~~` fence is not safe;
+/// - redact secrets first, because this function does not.
+pub fn escape_untrusted_json(encoded: &str) -> String {
     let mut escaped = String::with_capacity(encoded.len());
     for ch in encoded.chars() {
-        if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') || is_bidi_control(ch) {
             escaped.push_str(&format!("\\u{:04x}", ch as u32));
         } else {
             escaped.push(ch);
         }
     }
     escaped.replace("```", "``\\u0060").replace("</", "<\\/")
+}
+
+/// The characters with the Unicode `Bidi_Control` property.
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Renders untrusted data as a compact JSON value inside a Markdown fenced block. JSON string
@@ -3719,24 +3751,36 @@ mod tests {
 
     #[test]
     fn untrusted_data_and_structural_rules_share_one_fence_escape_rule() {
-        let input = "a```b # `c</tag>d\u{2028}e\u{2029}f\u{0085}g";
-        let expected_escaped = serde_json::to_string(&input)
+        // Every character with the Unicode `Bidi_Control` property, then a joiner that stays readable.
+        const BIDI: [char; 12] = [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        let input = format!(
+            "a```b # `c</tag>d\u{2028}e\u{2029}f\u{0085}g{}\u{200d}h",
+            BIDI.iter().collect::<String>()
+        );
+        let mut expected_escaped = serde_json::to_string(&input)
             .unwrap()
             .replace("```", "``\\u0060")
             .replace("</", "<\\/")
             .replace('\u{2028}', "\\u2028")
             .replace('\u{2029}', "\\u2029")
             .replace('\u{0085}', "\\u0085");
+        for ch in BIDI {
+            expected_escaped = expected_escaped.replace(ch, &format!("\\u{:04x}", ch as u32));
+        }
         // `#` and single backticks stay readable; only framing hazards are escaped.
         assert!(expected_escaped.contains('#'));
         assert!(expected_escaped.contains("`c"));
+        assert!(expected_escaped.contains('\u{200d}'));
         assert!(!expected_escaped.contains("```"));
         assert!(!expected_escaped.contains("</"));
         for forbidden in ['\u{2028}', '\u{2029}', '\u{0085}'] {
             assert!(!expected_escaped.contains(forbidden));
         }
 
-        let rendered = render_untrusted_data(&serde_json::Value::String(input.to_string()));
+        let rendered = render_untrusted_data(&serde_json::Value::String(input.clone()));
         assert_eq!(
             rendered,
             format!("```json\n{expected_escaped}\n```"),

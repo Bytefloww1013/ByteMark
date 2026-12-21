@@ -220,6 +220,18 @@ plugins:
     enable: [outline]
 ```
 
+### Refuter pass (`settings.refuter`)
+
+The harness has an opt-in `refuter` pass that checks the findings of every review profile. After the passes of the review profile, one more model pass tries to disprove each finding against the code. The harness removes each finding that the pass does not uphold and logs each removal as a `finding_dropped` event. The pass shares the run-time deadline of the review and has its own `max-turns` limit. If it stops on a budget limit, or its provider or model gives no valid answer, the harness keeps the review. It adds `refuter did not finish (budget)` or `refuter did not finish (no valid answer)` to `not_checked` and logs the error on stderr. The harness cuts long titles, summaries and evidence before it sends the findings. If the findings are still over 50 KiB, the pass does not run, and the harness keeps the review with `refuter did not finish (candidates too large)`. It is off by default, and only the operator layer can turn it on. Repo config cannot set the key:
+
+```yaml
+version: 1
+settings:
+  refuter: true
+```
+
+The pass applies only under `engine: harness`. See [The opt-in refuter pass](docs/harness-v1-spec.md#the-opt-in-refuter-pass) for what the pass receives and how the kernel combines its answer with the review.
+
 ### Per-engine input warnings
 
 Shared inputs (including `allow-bash`, `upload-logs`, `log-retention-days`, `log-artifact-name`, `timeout-minutes`, the model inputs, routing inputs, and posting inputs) apply to both engines.
