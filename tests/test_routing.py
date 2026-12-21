@@ -1068,6 +1068,74 @@ class TestRepoConfigSource(unittest.TestCase):
                 self.assertEqual(len(lines), 1, err)
                 self.assertIn("Could not parse repo workflow config", lines[0])
 
+    def test_head_config_that_does_not_parse_or_is_not_an_object(self) -> None:
+        for name, head_text, warns in (("invalid", "{not json", True), ("array", "[1, 2]", False)):
+            with self.subTest(name=name):
+                repo, base_sha = self._repo(json.dumps(BASE_CFG), head_text, name=f"head-{name}")
+                out, err = self._route(repo, self._event(base_sha))
+                self._assert_config(out, "none")
+                if warns:
+                    lines = self._warning_lines(err)
+                    self.assertEqual(len(lines), 1, err)
+                    self.assertIn("Could not parse repo workflow config", lines[0])
+                else:
+                    self.assertEqual(err, "")
+
+    def test_head_symlink_out_of_the_repo_is_not_read(self) -> None:
+        outside = {
+            "workflows": {"feature": {"skills": ["outside-only-skill"]}},
+            "outside-secret-key": "outside-secret-value",
+        }
+        (self.tmp / "outside.json").write_text(json.dumps(outside), encoding="utf-8")
+        repo, base_sha = self._repo(json.dumps(BASE_CFG), json.dumps(HEAD_CFG), name="head-symlink")
+        cfg = repo / ".github" / "bytemark.json"
+        cfg.unlink()
+        os.symlink(self.tmp / "outside.json", cfg)
+        out, err = self._route(repo, self._event(base_sha))
+        self._assert_config(out, "none")
+        self.assertNotIn("outside-only-skill", out["skills"])
+        for leaked in ("outside-only-skill", "outside-secret-key", "outside-secret-value"):
+            self.assertNotIn(leaked, err)
+        lines = self._warning_lines(err)
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn("found no usable repo config", lines[0])
+
+    def test_symlinked_base_config_is_refused(self) -> None:
+        target = {"workflows": {"feature": {"skills": ["symlink-target-skill"]}}, "symlink-target-key": 1}
+        repo = self.tmp / "base-symlink"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "route@example.invalid")
+        _git(repo, "config", "user.name", "Route")
+        _git(repo, "config", "core.symlinks", "true")
+        (repo / ".github").mkdir()
+        (repo / "real.json").write_text(json.dumps(target), encoding="utf-8")
+        os.symlink("../real.json", repo / ".github" / "bytemark.json")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "chore: base")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+        self.assertTrue(_git(repo, "ls-tree", base_sha, ".github/bytemark.json").startswith("120000 "))
+        _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+        _git(repo, "checkout", "-q", "-b", "feat")
+        cfg = repo / ".github" / "bytemark.json"
+        cfg.unlink()
+        cfg.write_text(json.dumps(HEAD_CFG), encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "feat: head")
+        event = self._event(base_sha)
+
+        out, err = self._route(repo, event)
+        self._assert_config(out, "head")
+        self.assertEqual(err, "")
+
+        out, err = self._route(repo, event, REPO_CONFIG_SOURCE="base")
+        self._assert_config(out, "none")
+        self.assertNotIn("symlink-target-skill", out["skills"])
+        lines = self._warning_lines(err)
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn("Refusing non-regular repo config '.github/bytemark.json' (mode 120000)", lines[0])
+        self.assertNotIn("symlink-target-key", err)
+
     def test_crafted_key_names_are_bounded_and_sanitised(self) -> None:
         crafted = {
             "evil\n::error::pwned": 1,
