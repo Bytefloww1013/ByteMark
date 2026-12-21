@@ -1420,3 +1420,62 @@ fn a_secret_the_kernel_never_held_is_redacted_in_the_trace_file() {
         "{result}"
     );
 }
+
+#[test]
+fn a_token_the_event_text_bound_cuts_leaves_no_part_of_its_body_in_the_trace() {
+    // Built at run time, so the source holds no token-shaped literal. The kernel bounds each
+    // text field before the writer sees it; the writer redacts a token that runs into the cut.
+    let token = format!("ghp_{}", "Zq7".repeat(9));
+    let limit = 4096;
+    let prefix = r#"{"path":"config.env","note":""#;
+    // The bound falls after `k` bytes of the token: in its prefix, in its body, or after it.
+    let splits = [1, 4, 5, 12, 23, 24, token.len()];
+    let calls: Vec<Value> = splits
+        .iter()
+        .map(|k| {
+            let pad = format!("{} ", "a".repeat(limit - prefix.len() - k - 1));
+            json!({
+                "id": format!("c{k}"),
+                "tool": "read",
+                "arguments": format!(r#"{prefix}{pad}{token} tail"}}"#)
+            })
+        })
+        .collect();
+    let review = Review {
+        base_files: vec![("config.env", "plain\n".to_string())],
+        script: json!({
+            "turns": [
+                {"tool_calls": calls, "usage": {"input_tokens": 100, "output_tokens": 10}},
+                {"text": ANSWER, "usage": {"input_tokens": 200, "output_tokens": 20}}
+            ]
+        }),
+        operator: Some(ENABLE.to_string()),
+        repo_config: None,
+    };
+    let run = review.run();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let text = fs::read_to_string(telemetry_path(&run)).unwrap();
+    assert!(
+        !text.contains("Zq7"),
+        "the trace holds part of the token: {text}"
+    );
+    let trace = run.trace(&telemetry_path(&run));
+    for k in splits {
+        let called = trace
+            .iter()
+            .find(|e| e["event"] == "tool_called" && e["call"] == format!("c{k}"))
+            .unwrap();
+        assert!(
+            called["text_cut"]["arguments"].as_u64().unwrap() > 0,
+            "{called}"
+        );
+        let pad = format!("{} ", "a".repeat(limit - prefix.len() - k - 1));
+        let mut want = if k <= 4 {
+            format!("{prefix}{pad}{}", &token[..k])
+        } else {
+            format!("{prefix}{pad}[REDACTED]")
+        };
+        want.truncate(limit);
+        assert_eq!(called["arguments"], want.as_str(), "cut after {k} bytes");
+    }
+}

@@ -6,7 +6,9 @@
 //! (`full` unless config says `summary`), so at `summary` the kernel builds no tool arguments,
 //! tool results or finding text at all. Before it writes an event, the observer:
 //!
-//! - redacts again, with the token patterns in [`redact`], for secrets the kernel never held;
+//! - redacts again, with the token patterns in [`redact`], for secrets the kernel never held. The
+//!   kernel bounds each text field before this observer sees it, so in a field that a bound cut,
+//!   a token that runs into the cut is redacted at any length and no part of its body is written;
 //! - at `full`, records in `run_finished.skills_applied` which loaded skills the run shows the
 //!   model applied (see [`skill_named`]);
 //! - keeps the file within its cap: it drops text fields first, then whole events, and ends the
@@ -24,8 +26,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use plugin_api::{
-    API_VERSION, EVENT_SCHEMA_VERSION, Event, Level, Manifest, Observer, Plugin, PluginError,
-    RunEvent, SkillApplied,
+    API_VERSION, EVENT_SCHEMA_VERSION, EVENT_TEXT_LIMIT_BYTES, Event, Level, Manifest, Observer,
+    Plugin, PluginError, RunEvent, SkillApplied,
 };
 
 pub const ID: &str = "telemetry-log";
@@ -120,12 +122,9 @@ impl Observer for TelemetryLog {
     }
 
     fn on_event(&self, event: &RunEvent) -> Result<(), PluginError> {
+        // Redact before the cap can drop any text, so every line, whole or summary, is redacted.
         let mut event = event.clone();
-        event.event.for_each_text(&mut |_, text| {
-            if let Some(clean) = redact(text) {
-                *text = clean;
-            }
-        });
+        redact_event(&mut event);
         let mut writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         if self.level >= Level::Full {
             writer.note_skills(&mut event);
@@ -285,23 +284,69 @@ pub fn skill_named(text: &str, skill: &str) -> bool {
     })
 }
 
+/// Redacts every text field of `event` with [`redact`]. A bound may have cut a field partway
+/// through a secret, so in a cut field a token that runs into the cut is redacted at any length.
+///
+/// The kernel cuts a field at the event text bound and records it in `text_cut`. A tool's own
+/// output bound cuts its result at `bytes - bytes_cut` before the kernel adds its note. A field
+/// stays within the event text bound even when `[REDACTED]` is longer than the part it replaces.
+fn redact_event(event: &mut RunEvent) {
+    let tool_cut = match &event.event {
+        Event::ToolResult {
+            bytes, bytes_cut, ..
+        } if *bytes_cut > 0 => bytes
+            .checked_sub(*bytes_cut)
+            .and_then(|kept| usize::try_from(kept).ok()),
+        _ => None,
+    };
+    let text_cut = &event.text_cut;
+    event.event.for_each_text(&mut |name, text| {
+        let mut cuts = Vec::new();
+        if text_cut.contains_key(name) {
+            cuts.push(text.len());
+        }
+        if name == "result" {
+            cuts.extend(tool_cut);
+        }
+        if let Some(mut clean) = redact_at_cuts(text, &cuts) {
+            if clean.len() > EVENT_TEXT_LIMIT_BYTES {
+                let mut end = EVENT_TEXT_LIMIT_BYTES;
+                while !clean.is_char_boundary(end) {
+                    end -= 1;
+                }
+                clean.truncate(end);
+            }
+            *text = clean;
+        }
+    });
+}
+
 /// Replaces each secret that `text` holds in a known token shape with `[REDACTED]`. Returns
 /// `None` when it finds none.
 ///
 /// These are secrets the kernel may never have held, such as a key that a repository file or a
 /// tool result quotes. The shapes: GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_` with
-/// 20 or more letters and digits, and `github_pat_`, as `collect-logs` matches them), AWS access
-/// key ids (`AKIA` or `ASIA` and 16 capitals or digits), Google API keys (`AIza` and 35 more),
-/// Slack tokens (`xoxa-`, `xoxb-`, `xoxo-`, `xoxp-`, `xoxr-` and `xoxs-`), provider API keys
-/// (`sk-` and 20 or more letters, digits, `_` or `-`), the token after `Bearer `, and PEM private
-/// key blocks.
+/// 20 or more letters and digits, and `github_pat_` with 22 or more), AWS access key ids (`AKIA`
+/// or `ASIA` and 16 capitals or digits), Google API keys (`AIza` and 35 more), Slack tokens
+/// (`xoxa-`, `xoxb-`, `xoxo-`, `xoxp-`, `xoxr-` and `xoxs-`), provider API keys (`sk-` and 20 or
+/// more letters, digits, `_` or `-`), the token after `Bearer `, and PEM private key blocks.
+///
+/// Every shape but a PEM block must start a word (see [`starts_word`]). An `sk-` key or a
+/// `Bearer ` token made only of short lowercase words joined by hyphens, such as a CSS class or
+/// prose, is kept. `tests/fixtures/run_trace/redaction-cases.json` holds the cases, and
+/// `bytemark/run_trace.py` passes the same table.
 pub fn redact(text: &str) -> Option<String> {
+    redact_at_cuts(text, &[])
+}
+
+/// [`redact`], where a bound cut `text` at each byte offset in `cuts`.
+fn redact_at_cuts(text: &str, cuts: &[usize]) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = String::new();
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
-        match secret_at(bytes, i) {
+        match secret_at(bytes, i, cuts) {
             Some((start, end)) => {
                 out.push_str(&text[copied..start]);
                 out.push_str(REDACTED);
@@ -318,11 +363,47 @@ pub fn redact(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether `c` can be part of a token.
+fn key_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+/// Whether a token can start at `i`: at the start of the text, after a byte that cannot be part of
+/// a token, or right after a JSON escape. Tool arguments are JSON text, so a newline before a
+/// token reads `\n`, and the `n` must not hide the token. The escapes are `\n`, `\t`, `\r`, `\b`,
+/// `\f` and any `\uXXXX`, each after an odd number of backslashes: `\\n` is an escaped backslash
+/// and a letter.
+fn starts_word(b: &[u8], i: usize) -> bool {
+    if i == 0 || !key_char(b[i - 1]) {
+        return true;
+    }
+    let short = i >= 2 && b"ntrbf".contains(&b[i - 1]) && escapes(b, i - 2);
+    let unicode = i >= 6
+        && b[i - 5] == b'u'
+        && b[i - 4..i].iter().all(u8::is_ascii_hexdigit)
+        && escapes(b, i - 6);
+    short || unicode
+}
+
+/// Whether the byte at `at` is a backslash that starts an escape: it ends an odd run of them.
+fn escapes(b: &[u8], at: usize) -> bool {
+    b[..=at].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1
+}
+
+/// Whether `body` is lowercase words of at most 16 letters joined by single hyphens, as in a CSS
+/// class or prose. A key or token has a digit, a capital, another sign or a longer run.
+fn plain_words(body: &[u8]) -> bool {
+    body.split(|&c| c == b'-')
+        .all(|word| (1..=16).contains(&word.len()) && word.iter().all(u8::is_ascii_lowercase))
+}
+
 /// The byte span of a secret that starts its match at `i`, if any. Every span starts and ends
 /// at an ASCII byte, so it is a valid `str` range.
-fn secret_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
+///
+/// A token body that runs into one of `cuts` may be the start of a longer secret, so it matches
+/// at any length.
+fn secret_at(b: &[u8], i: usize, cuts: &[usize]) -> Option<(usize, usize)> {
     let alnum = |c: u8| c.is_ascii_alphanumeric();
-    let key_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
     let run = |from: usize, ok: &dyn Fn(u8) -> bool| {
         b[from.min(b.len())..]
             .iter()
@@ -330,7 +411,7 @@ fn secret_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
             .count()
     };
     let at = |prefix: &[u8]| b[i..].starts_with(prefix);
-    let starts_word = i == 0 || !key_char(b[i - 1]);
+    let into_cut = |from: usize, n: usize| n > 0 && cuts.contains(&(from + n));
 
     if at(b"-----BEGIN ") {
         // The label ends at the next `-----`. Only a private key label counts. The block ends
@@ -350,43 +431,48 @@ fn secret_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
             .unwrap_or(rest.len());
         return Some((i, i + end));
     }
-    if !starts_word {
+    if !starts_word(b, i) {
         return None;
     }
     for prefix in [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"] {
         if at(prefix) {
             let n = run(i + 4, &alnum);
-            return (n >= 20).then_some((i, i + 4 + n));
+            return (n >= 20 || into_cut(i + 4, n)).then_some((i, i + 4 + n));
         }
     }
     if at(b"github_pat_") {
         let n = run(i + 11, &|c| c.is_ascii_alphanumeric() || c == b'_');
-        return (n >= 1).then_some((i, i + 11 + n));
+        return (n >= 22 || into_cut(i + 11, n)).then_some((i, i + 11 + n));
     }
     if at(b"AKIA") || at(b"ASIA") {
         let n = run(i + 4, &|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-        return (n == 16 && !b.get(i + 20).is_some_and(|&c| alnum(c))).then_some((i, i + 20));
+        if n == 16 && !b.get(i + 20).is_some_and(|&c| key_char(c)) {
+            return Some((i, i + 20));
+        }
+        return into_cut(i + 4, n).then_some((i, i + 4 + n));
     }
     if at(b"AIza") {
         let n = run(i + 4, &key_char);
-        return (n == 35).then_some((i, i + 39));
+        return (n == 35 || into_cut(i + 4, n)).then_some((i, i + 4 + n));
     }
     if at(b"xox")
         && b.get(i + 4) == Some(&b'-')
         && b.get(i + 3).is_some_and(|c| b"abopsr".contains(c))
     {
         let n = run(i + 5, &|c| c.is_ascii_alphanumeric() || c == b'-');
-        return (n >= 10).then_some((i, i + 5 + n));
+        return (n >= 10 || into_cut(i + 5, n)).then_some((i, i + 5 + n));
     }
     if at(b"sk-") {
         let n = run(i + 3, &key_char);
-        return (n >= 20).then_some((i, i + 3 + n));
+        let key = n >= 20 && !plain_words(&b[i + 3..i + 3 + n]);
+        return (key || into_cut(i + 3, n)).then_some((i, i + 3 + n));
     }
     if at(b"Bearer ") {
         let n = run(i + 7, &|c| {
             c.is_ascii_alphanumeric() || b"._~+/=-".contains(&c)
         });
-        return (n >= 20).then_some((i + 7, i + 7 + n));
+        let token = n >= 20 && !plain_words(&b[i + 7..i + 7 + n]);
+        return (token || into_cut(i + 7, n)).then_some((i + 7, i + 7 + n));
     }
     None
 }
@@ -640,33 +726,194 @@ mod tests {
         assert_eq!(lines[2]["error"], "failed with [REDACTED]");
     }
 
+    /// The case table that `bytemark/run_trace.py` reads too, so both redact the same text.
+    const REDACTION_CASES: &str =
+        include_str!("../../../../../tests/fixtures/run_trace/redaction-cases.json");
+
+    /// One row of the shared case table, with each `{{name}}` replaced by the token it names.
+    struct RedactionCase {
+        id: String,
+        text: String,
+        want: String,
+    }
+
+    fn redaction_cases() -> Vec<RedactionCase> {
+        let table: Value = serde_json::from_str(REDACTION_CASES).unwrap();
+        let tokens: Vec<(String, String)> = table["tokens"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, parts)| {
+                let token: String = parts
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| match part {
+                        Value::String(text) => text.clone(),
+                        Value::Array(unit) => unit[0]
+                            .as_str()
+                            .unwrap()
+                            .repeat(unit[1].as_u64().unwrap() as usize),
+                        other => panic!("token {name}: bad part {other}"),
+                    })
+                    .collect();
+                (format!("{{{{{name}}}}}"), token)
+            })
+            .collect();
+        let fill = |text: &Value| {
+            let mut text = text.as_str().unwrap().to_string();
+            for (placeholder, token) in &tokens {
+                text = text.replace(placeholder.as_str(), token);
+            }
+            assert!(!text.contains("{{"), "unknown token in {text}");
+            text
+        };
+        table["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|case| {
+                let id = case["id"].as_str().unwrap().to_string();
+                let text = fill(&case["text"]);
+                if case["escape"] == true {
+                    assert!(text.contains('\\'), "{id} holds no backslash");
+                }
+                let want = match case["kind"].as_str().unwrap() {
+                    "redact" => fill(&case["want"]),
+                    "keep" => {
+                        assert!(case.get("want").is_none(), "{id}");
+                        text.clone()
+                    }
+                    kind => panic!("{id}: unknown kind {kind}"),
+                };
+                RedactionCase { id, text, want }
+            })
+            .collect()
+    }
+
     #[test]
-    fn redaction_keeps_text_that_only_looks_like_a_token() {
-        for text in [
-            "plain text with no secret",
-            "ghp_short123",
-            "a task-list-with-a-very-long-name-here",
-            "AKIAIOSFODNN7EXAMPL",
-            "notghp_ABCDEFGHIJKLMNOPQRSTUVWX",
-            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
-            "Bearer short",
-            "github_pat_",
-            "ünïcode ghp_ and sk- stay",
-        ] {
-            assert_eq!(redact(text), None, "{text}");
+    fn redaction_gives_every_result_in_the_shared_case_table() {
+        let cases = redaction_cases();
+        assert!(cases.len() >= 100, "{} cases", cases.len());
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|case| {
+                let got = redact(&case.text).unwrap_or_else(|| case.text.clone());
+                (got != case.want).then(|| format!("{}: {got:?}", case.id))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} rows fail:\n{}",
+            failures.len(),
+            cases.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_token_cut_by_the_event_text_bound_leaves_no_part_of_its_body() {
+        // Built at run time, so the source holds no token-shaped literal. Each token comes with
+        // the length of its shape's prefix, which is no secret.
+        let tokens = [
+            (format!("ghp_{}", "Zq7".repeat(9)), 4),
+            (
+                format!("github_pat_{}_{}", "Ab1".repeat(8), "Cd2".repeat(20)),
+                11,
+            ),
+            (format!("AKIA{}", "Z7".repeat(8)), 4),
+            (format!("AIza{}ab", "k_-".repeat(11)), 4),
+            (format!("xoxb-{}", "1234-abcd".repeat(3)), 5),
+            (format!("sk-ant-api03-{}", "Qw9".repeat(14)), 3),
+            (format!("Bearer {}", "t0k.".repeat(8)), 7),
+            (
+                format!(
+                    "{}\n{}",
+                    concat!("-----BEGIN RSA PRIV", "ATE KEY-----"),
+                    "b3Bl".repeat(6)
+                ),
+                30,
+            ),
+        ];
+        let limit = EVENT_TEXT_LIMIT_BYTES;
+        for (token, prefix) in &tokens {
+            // The kernel cut the field after `k` bytes of the token.
+            for k in 1..=token.len() {
+                let pad = format!("{} ", "a".repeat(limit - k - 1));
+                let text = format!("{pad}{}", &token[..k]);
+                let mut cut = event(result_with("c1", text.clone()));
+                cut.text_cut.insert("result".into(), 500);
+                let capture = Capture::new(Level::Full, BIG);
+                capture.log.on_event(&cut).unwrap();
+                let lines = capture.lines();
+                let got = lines[0]["result"].as_str().unwrap();
+                let want = if k <= *prefix {
+                    text
+                } else {
+                    let kept = if token.starts_with("Bearer ") { 7 } else { 0 };
+                    let mut want = format!("{pad}{}{REDACTED}", &token[..kept]);
+                    want.truncate(limit);
+                    want
+                };
+                assert_eq!(got, want, "{} cut after {k} bytes", &token[..*prefix]);
+                assert!(got.len() <= limit);
+            }
         }
+
+        // With no cut, a short run after a prefix is not a token.
+        let capture = Capture::new(Level::Full, BIG);
+        capture.send([result_with("c1", "see ghp_Zq7Zq7".into())]);
+        assert_eq!(capture.lines()[0]["result"], "see ghp_Zq7Zq7");
+    }
+
+    #[test]
+    fn a_token_cut_by_a_tool_output_bound_leaves_no_part_of_its_body() {
+        let token = format!("ghp_{}", "Zq7".repeat(9));
+        let kept = format!("TOKEN={}", &token[..10]);
+        let note = "\n[output truncated for `read` at the 16-byte bound; 99 bytes omitted]";
+        let capture = Capture::new(Level::Full, BIG);
+        capture.send([Event::tool_result(
+            "c1",
+            ToolStatus::Ok,
+            3,
+            kept.len() as u64 + 99,
+            99,
+            None,
+            Some(format!("{kept}{note}")),
+        )]);
         assert_eq!(
-            redact("key=AKIAIOSFODNN7EXAMPLE;").as_deref(),
-            Some("key=[REDACTED];")
+            capture.lines()[0]["result"],
+            format!("TOKEN={REDACTED}{note}")
         );
-        assert_eq!(
-            redact("é ghp_ABCDEFGHIJKLMNOPQRSTUVWX é").as_deref(),
-            Some("é [REDACTED] é")
+    }
+
+    #[test]
+    fn lines_the_cap_writes_without_their_text_are_redacted_too() {
+        let token = format!("ghp_{}", "Zq7".repeat(9));
+        let capture = Capture::new(Level::Full, 20 * 1024);
+        let finding = Finding::new(
+            "F1",
+            "src/lib.rs",
+            Severity::Low,
+            format!("Token {token} in a title"),
+            format!("Token {token} in a summary"),
         );
-        assert_eq!(
-            redact("-----BEGIN RSA PRIVATE KEY-----\\nMIIE cut by the bound").as_deref(),
-            Some("[REDACTED]")
-        );
+        capture.send([
+            Event::run_started(vec![]),
+            result_with("c1", "x".repeat(5000)),
+            Event::finding_produced(&finding, true),
+            finished(),
+        ]);
+        let text = capture.text();
+        assert!(!text.contains(&token[4..]), "{text}");
+        let lines = capture.lines();
+        let line = lines
+            .iter()
+            .find(|l| l["event"] == "finding_produced")
+            .unwrap();
+        assert!(line.get("summary").is_none(), "written whole: {line}");
+        assert_eq!(line["title"], "Token [REDACTED] in a title");
+        assert_eq!(lines.last().unwrap()["event"], TRACE_CAPPED);
     }
 
     #[test]
