@@ -3350,7 +3350,7 @@ mod tests {
 
     #[test]
     fn prior_pass_payload_escapes_every_character_that_could_end_the_fence_or_a_line() {
-        let text = "a\u{2028}b\u{2029}c\u{85}d\u{7f}e```f`g</h";
+        let text = "a\u{2028}b\u{2029}c\u{85}d\u{7f}e```f`g</h\u{202e}i\u{2066}j";
         let mut finding = Finding::new("F1", "src/a.rs", Severity::High, text, text);
         finding.line = Some(3);
         finding.evidence = Some(vec![text.to_string()]);
@@ -3361,12 +3361,14 @@ mod tests {
         let secrets = Secrets::default();
         for (rule, claims) in [(Some(&rule), true), (Some(&rule), false), (None, false)] {
             let payload = prior_pass_payload(&prior, &secrets, rule, claims);
-            for raw in ['\u{2028}', '\u{2029}', '\u{85}', '\u{7f}', '`'] {
+            for raw in [
+                '\u{2028}', '\u{2029}', '\u{85}', '\u{7f}', '`', '\u{202e}', '\u{2066}',
+            ] {
                 assert!(!payload.contains(raw), "{raw:?} in {payload}");
             }
             assert!(!payload.contains("</"), "{payload}");
             for escaped in [
-                r"\u2028", r"\u2029", r"\u0085", r"\u007f", r"\u0060", r"<\/",
+                r"\u2028", r"\u2029", r"\u0085", r"\u007f", r"\u0060", r"<\/", r"\u202e", r"\u2066",
             ] {
                 assert!(
                     payload.contains(escaped),
