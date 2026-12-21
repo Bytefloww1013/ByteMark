@@ -1877,8 +1877,9 @@ impl LoadedRules {
 /// Escapes a serialized JSON value with valid RFC 8259 escapes so it cannot close a Markdown
 /// fence or break the prompt framing. JSON string escaping keeps the value on one line. Runs of
 /// three or more backticks (every third one), `</`, control characters, and Unicode line and paragraph separators
-/// become `\uXXXX` or `\/` escapes.
-fn escape_untrusted_json(encoded: &str) -> String {
+/// become `\uXXXX` or `\/` escapes. Public for a caller that writes its own fence and header
+/// around the value, as the kernel does for the prior pass output of a subagent pass.
+pub fn escape_untrusted_json(encoded: &str) -> String {
     let mut escaped = String::with_capacity(encoded.len());
     for ch in encoded.chars() {
         if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {

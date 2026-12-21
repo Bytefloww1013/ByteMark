@@ -1355,14 +1355,11 @@ impl Host {
             clock.deadline,
             &format!("starting subagent pass `{sub_name}`"),
         )?;
+        let rule = candidate_rule(sub);
+        let claims = refutes_findings(sub);
+        let payload = prior_pass_payload(prior, &self.secrets, rule, claims);
         let mut sub_req = sub.to_request();
-        append_prior_pass_context(
-            &mut sub_req,
-            prior,
-            &self.secrets,
-            candidate_rule(sub),
-            refutes_findings(sub),
-        );
+        append_prior_pass_context(&mut sub_req, &payload, rule, claims);
         Self::emit_skills(bus, &sub_req);
         let allowlist: Option<BTreeSet<String>> = sub
             .tool_allowlist
@@ -2315,21 +2312,32 @@ fn reconcile_if_candidate_pass(
     review
 }
 
-fn append_prior_pass_context(
-    request: &mut Request,
+/// The JSON a subagent pass receives as the prior pass output: the candidates of a candidate-only
+/// pass, or else the whole prior result. Every backtick becomes `\u0060`, and
+/// [`plugin_api::escape_untrusted_json`] escapes control characters, U+2028, U+2029 and `</`, so
+/// no value can end the fence or the line. Registered secrets are then redacted.
+fn prior_pass_payload(
     prior: &Review,
     secrets: &Secrets,
     rule: Option<&CandidateRule>,
     claims: bool,
-) {
+) -> String {
     let payload = if let Some(rule) = rule {
         serde_json::to_string(&candidate_payload(rule, prior, claims))
             .unwrap_or_else(|_| "[]".to_string())
     } else {
         serde_json::to_string(&prior.result).unwrap_or_else(|_| "{}".to_string())
     };
-    let payload = payload.replace('`', "\\u0060").replace("</", "<\\/");
-    let payload = secrets.redact(&payload);
+    let payload = plugin_api::escape_untrusted_json(&payload.replace('`', "\\u0060"));
+    secrets.redact(&payload).into_owned()
+}
+
+fn append_prior_pass_context(
+    request: &mut Request,
+    payload: &str,
+    rule: Option<&CandidateRule>,
+    claims: bool,
+) {
     if !request.prompt.is_empty() {
         if !request.prompt.ends_with('\n') {
             request.prompt.push('\n');
@@ -2355,7 +2363,7 @@ fn append_prior_pass_context(
              ```json\n",
         );
     }
-    request.prompt.push_str(&payload);
+    request.prompt.push_str(payload);
     request.prompt.push_str("\n```\n");
 }
 
@@ -3270,6 +3278,46 @@ mod tests {
         ];
         for (error, class) in cases {
             assert_eq!(refuter_stop_class(&error, is_provider), class, "{error}");
+        }
+    }
+
+    #[test]
+    fn prior_pass_payload_escapes_every_character_that_could_end_the_fence_or_a_line() {
+        let text = "a\u{2028}b\u{2029}c\u{85}d\u{7f}e```f`g</h";
+        let mut finding = Finding::new("F1", "src/a.rs", Severity::High, text, text);
+        finding.line = Some(3);
+        finding.evidence = Some(vec![text.to_string()]);
+        let mut result = ReviewResult::new(4);
+        result.findings = Some(vec![finding]);
+        let prior = Review::new("", result);
+        let rule = CandidateRule::new(Vec::<String>::new(), false);
+        let secrets = Secrets::default();
+        for (rule, claims) in [(Some(&rule), true), (Some(&rule), false), (None, false)] {
+            let payload = prior_pass_payload(&prior, &secrets, rule, claims);
+            for raw in ['\u{2028}', '\u{2029}', '\u{85}', '\u{7f}', '`'] {
+                assert!(!payload.contains(raw), "{raw:?} in {payload}");
+            }
+            assert!(!payload.contains("</"), "{payload}");
+            for escaped in [
+                r"\u2028", r"\u2029", r"\u0085", r"\u007f", r"\u0060", r"<\/",
+            ] {
+                assert!(
+                    payload.contains(escaped),
+                    "{escaped} missing from {payload}"
+                );
+            }
+            // Every escape is a JSON escape, so the pass reads the original text back.
+            let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let candidate = if rule.is_some() {
+                &value[0]
+            } else {
+                &value["findings"][0]
+            };
+            assert_eq!(candidate["evidence"][0], text, "{payload}");
+            if claims || rule.is_none() {
+                assert_eq!(candidate["title"], text, "{payload}");
+                assert_eq!(candidate["summary"], text, "{payload}");
+            }
         }
     }
 
