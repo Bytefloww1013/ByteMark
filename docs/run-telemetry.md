@@ -59,7 +59,7 @@ settings:
 - Repo config may lower `level` to `summary` and lower `max-file-bytes`. A repo value that raises either one is a config error. A cap below 64 KiB is a config error in any layer.
 - The merged-config summary on stderr lists these settings only when a config layer sets them.
 
-At the cap, the observer drops text first, then whole events, and ends the file with a `trace_capped` line that counts the drops. A trace that stays under the cap has no `trace_capped` line. [ADR-0004](adr/0004-run-event-schema.md) gives the reserve that keeps `run_finished` and that line within the cap.
+At the cap, the observer drops text first, then whole events, and ends the file with a `trace_capped` line that counts the drops. A trace that stays under the cap has no `trace_capped` line. A capped trace can have gaps in `seq` and `full` events without their text. [ADR-0004](adr/0004-run-event-schema.md) gives the reserve that keeps `run_finished` and that line within the cap.
 
 ## Trace schema
 
@@ -79,9 +79,11 @@ Each line is one `RunEvent` from the run-event schema in [ADR-0004](adr/0004-run
 | `run_finished` | Status, optional error, token totals (`input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens`), cost total, findings kept, findings dropped by each filter and by the refuter pass (key `refuter`), and text-cut totals. Totals the run did not report are absent. At `full`, `skills_applied` lists each loaded skill with `skill`, `applied`, and `evidence`: the `seq` of up to 8 events whose tool arguments or finding text name the skill as a whole word. |
 | `trace_capped` | Written only when the cap dropped something, after `run_finished`: `max_file_bytes`, `events_text_dropped` (events written without their `full` text), and `events_dropped` (events left out) |
 
+Only the observer adds `run_finished.skills_applied` and the `trace_capped` line, when it writes the file. The event bus never carries them.
+
 The cache counts `cached_input_tokens` and `cache_creation_input_tokens` are already included in `input_tokens`. Where a provider reports reasoning tokens as part of its output count, `reasoning_tokens` are already included in `output_tokens`. Do not add these counts together.
 
-The kernel event bus removes every secret value it holds and bounds each text field to 4 KiB at a UTF-8 boundary **before** handing the event to the observer, so held credentials never enter the trace file. The observer then redacts again, for secrets the kernel never held: GitHub, AWS, Google, Slack and `sk-` API key shapes, the token after `Bearer `, and PEM private key blocks. Each match becomes `[REDACTED]`. In a field that a bound cut, a token that runs into the cut is redacted at any length, so no part of it is written. [ADR-0004](adr/0004-run-event-schema.md#the-writer-redacts-again) gives the exact shapes and rules.
+The kernel event bus removes every secret value it holds and bounds each text field to 4 KiB at a UTF-8 boundary **before** handing the event to the observer, so held credentials never enter the trace file. The observer then redacts again, for secrets the kernel never held: GitHub, AWS, Google, Slack and `sk-` API key shapes, the token after `Bearer `, and PEM and PGP private key blocks. Each match becomes `[REDACTED]`. In a field that a bound cut, a token that runs into the cut is redacted at any length, so no part of it is written. When a marker makes a field longer than 4 KiB, the observer shortens the field and keeps every marker whole. [ADR-0004](adr/0004-run-event-schema.md#the-writer-redacts-again) gives the exact shapes and rules.
 
 When any finding filter or the refuter pass removes findings, the kernel writes one summary line to stderr (`harness.err` under the Action), for example `bytemark-review: findings dropped: in-diff=2, refuter=1`. The `usage-log` observer writes the same token counts on its per-request lines and omits counts the provider does not report. `attempt-summary.md` shows `cached_input_tokens`, `cache_creation_input_tokens`, and `reasoning_tokens` when the provider reports them.
 
@@ -111,7 +113,7 @@ python3 -m bytemark.run_trace score out/telemetry.jsonl opencode-trace.jsonl
 
 - `convert-opencode` reads the stream from a file, or from standard input, and writes the trace to standard output. `--level` defaults to `summary`. `--model` writes the model name on each request and response, because OpenCode's stream does not carry it.
 - The converter applies the same redaction and 4 KiB text bound as the observer. Fields that OpenCode does not report, such as `base_sha`, `bytes_cut` and `findings_kept`, stay absent.
-- `score` writes one JSON object per trace with the same keys: `requests`, the five token counts, `cost`, `tool_calls`, `tools`, `tool_results`, `tool_result_bytes`, `status`, `trace_capped`, and `truncated`. It sums tokens over `response_received` events, and a count stays `null` when no response reported it.
+- `score` writes one JSON object per trace with the same keys: `requests`, the five token counts, `cost`, `tool_calls`, `tools`, `tool_results`, `tool_result_bytes`, `status`, `trace_capped`, and `truncated`. It sums tokens over `response_received` events, and a count stays `null` when no response reported it. On a trace with a `trace_capped` line, which may have lost responses, it takes the token counts and `cost` from `run_finished` instead.
 - Either command exits 1 with a message for input that is not an OpenCode stream or a trace, or for a trace line whose `schema_version` is not `1`.
 
 [ADR-0004](adr/0004-run-event-schema.md#a-converter-maps-opencode-runs-onto-the-schema) maps each OpenCode event and token count.
