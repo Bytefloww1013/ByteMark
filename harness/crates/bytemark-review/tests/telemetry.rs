@@ -1392,6 +1392,107 @@ fn the_trace_file_stays_within_its_cap_and_counts_what_it_dropped() {
     assert_eq!(run.outputs(), off.outputs());
 }
 
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve ByteMark repository root")
+}
+
+/// What `python3 -m bytemark.run_trace score` reports for the trace at `path`.
+fn python_score(path: &Path) -> Value {
+    let out = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(repo_root())
+        .args(["-m", "bytemark.run_trace", "score"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "score failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn the_python_scorer_reads_a_trace_this_writer_just_wrote() {
+    let run = skill_review(Some(enable_with("    level: full\n"))).run();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let score = python_score(&telemetry_path(&run));
+    assert_eq!(score["requests"], 2, "{score}");
+    assert_eq!(score["input_tokens"], 300, "{score}");
+    assert_eq!(score["output_tokens"], 20 + 10, "{score}");
+    assert_eq!(score["tools"], json!({"read": 1}), "{score}");
+    assert_eq!(score["status"], "ok", "{score}");
+    assert_eq!(score["trace_capped"], Value::Null, "{score}");
+
+    // A capped trace has gaps in `seq` and `full` events without their text. The scorer reads
+    // it, and takes the token totals from `run_finished`.
+    let calls: Vec<Value> = (0..150)
+        .map(|i| {
+            json!({
+                "id": format!("c{i}"),
+                "tool": "read",
+                "arguments": json!({"path": "big.txt"}).to_string()
+            })
+        })
+        .collect();
+    let run = Review {
+        base_files: vec![("big.txt", "0123456789abcdef\n".repeat(60))],
+        script: json!({
+            "turns": [
+                {"tool_calls": calls, "usage": {"input_tokens": 100, "output_tokens": 10}},
+                {"text": ANSWER, "usage": {"input_tokens": 200, "output_tokens": 20}}
+            ]
+        }),
+        operator: Some(enable_with("    level: full\n    max-file-bytes: 65536\n")),
+        repo_config: None,
+    }
+    .run();
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let path = telemetry_path(&run);
+    let trace = run.trace(&path);
+    let seqs: Vec<u64> = trace.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert!(
+        seqs.windows(2).any(|w| w[1] > w[0] + 1),
+        "no gap in seq: {seqs:?}"
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|e| e["event"] == "tool_result" && e.get("result").is_none()),
+        "no event lost its text"
+    );
+    let finished = trace.iter().find(|e| e["event"] == "run_finished").unwrap();
+    let capped = trace.last().unwrap();
+    assert_eq!(capped["event"], "trace_capped", "{capped}");
+    let kept_input: u64 = trace
+        .iter()
+        .filter(|e| e["event"] == "response_received")
+        .map(|e| e["input_tokens"].as_u64().unwrap())
+        .sum();
+    assert!(
+        kept_input < 300,
+        "the cap kept every response: {kept_input}"
+    );
+    let score = python_score(&path);
+    assert_eq!(score["input_tokens"], finished["input_tokens"], "{score}");
+    assert_eq!(score["input_tokens"], 300, "{score}");
+    assert_eq!(score["output_tokens"], 30, "{score}");
+    assert_eq!(
+        score["trace_capped"],
+        json!({
+            "events_text_dropped": capped["events_text_dropped"],
+            "events_dropped": capped["events_dropped"]
+        }),
+        "{score}"
+    );
+    assert_eq!(score["status"], "ok", "{score}");
+}
+
 #[test]
 fn a_secret_the_kernel_never_held_is_redacted_in_the_trace_file() {
     // Built at run time, so the source holds no token-shaped literal.
