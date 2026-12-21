@@ -232,7 +232,8 @@ impl fmt::Display for SymbolKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol {
     pub kind: SymbolKind,
-    /// The name as written, with each run of whitespace made one space.
+    /// The name as written, with each run of whitespace made one space. A name longer than
+    /// [`MAX_NAME_CHARS`] characters keeps that many and ends in `...`.
     pub name: String,
     pub start_line: usize,
     pub end_line: usize,
@@ -426,13 +427,16 @@ pub fn symbols(
         {
             continue;
         }
-        let mut name = node_text(name_node, source);
-        if let Some(impl_trait) = impl_trait {
-            name = format!("{} for {name}", node_text(impl_trait, source));
-        }
+        let text = |node: Node| NamePart::Source(&source[node.byte_range()]);
+        let mut parts = Vec::new();
         if let Some(receiver) = receiver {
-            name = format!("{} {name}", node_text(receiver, source));
+            parts.extend([text(receiver), NamePart::Fixed(" ")]);
         }
+        if let Some(impl_trait) = impl_trait {
+            parts.extend([text(impl_trait), NamePart::Fixed(" for ")]);
+        }
+        parts.push(text(name_node));
+        let name = symbol_name(&parts);
         found.insert(
             key,
             (
@@ -502,9 +506,66 @@ fn end_line(node: Node) -> usize {
     }
 }
 
-fn node_text(node: Node, source: &[u8]) -> String {
-    let text = String::from_utf8_lossy(&source[node.byte_range()]);
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// The most characters a symbol name keeps. A longer name keeps this many and ends in `...`.
+pub const MAX_NAME_CHARS: usize = 120;
+
+/// One piece of a symbol name.
+pub(crate) enum NamePart<'a> {
+    /// Source bytes. Invalid UTF-8 is replaced as [`String::from_utf8_lossy`] replaces it, and
+    /// each run of whitespace becomes one space, with none at either end.
+    Source(&'a [u8]),
+    /// Text used as written, such as the ` for ` between a trait and a type.
+    Fixed(&'static str),
+}
+
+/// Joins `parts` into a symbol name of at most [`MAX_NAME_CHARS`] characters, plus `...` when it
+/// is cut. It stops reading at the cut, so a name node that holds other definitions, such as a
+/// Rust array type with a block for its length, costs no more than a short name.
+pub(crate) fn symbol_name(parts: &[NamePart<'_>]) -> String {
+    let mut name = String::new();
+    let mut chars = 0;
+    // Adds one character, or returns `false` when the name is already full.
+    let mut push = |name: &mut String, c: char| {
+        if chars == MAX_NAME_CHARS {
+            return false;
+        }
+        name.push(c);
+        chars += 1;
+        true
+    };
+    for part in parts {
+        match part {
+            NamePart::Fixed(text) => {
+                for c in text.chars() {
+                    if !push(&mut name, c) {
+                        name.push_str("...");
+                        return name;
+                    }
+                }
+            }
+            NamePart::Source(bytes) => {
+                let mut started = false;
+                let mut space = false;
+                for chunk in bytes.utf8_chunks() {
+                    let invalid =
+                        (!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
+                    for c in chunk.valid().chars().chain(invalid) {
+                        if c.is_whitespace() {
+                            space = started;
+                            continue;
+                        }
+                        if (space && !push(&mut name, ' ')) || !push(&mut name, c) {
+                            name.push_str("...");
+                            return name;
+                        }
+                        started = true;
+                        space = false;
+                    }
+                }
+            }
+        }
+    }
+    name
 }
 
 #[cfg(feature = "go")]

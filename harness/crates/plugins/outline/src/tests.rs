@@ -473,7 +473,10 @@ fn reports_no_symbols_long_names_and_read_errors() {
     let line = long.text.lines().nth(1).unwrap();
     assert!(line.starts_with("1-1 impl Wrapper<AAA"), "{line}");
     assert!(line.ends_with("..."), "{line}");
-    assert_eq!(line.len(), "1-1 impl ".len() + MAX_NAME_CHARS + "...".len());
+    assert_eq!(
+        line.len(),
+        "1-1 impl ".len() + syntax::MAX_NAME_CHARS + "...".len()
+    );
 
     let error = |raw: &str| {
         let output = run(&ctx, raw);
@@ -784,4 +787,314 @@ fn typescript_and_tsx_ranges_start_at_a_decorator_or_below_it() {
     let mut expected = decorated.to_vec();
     expected.push((15, "function App"));
     assert_starts("a.tsx", &tsx, &expected);
+}
+
+/// 30,000 nested modules on one line: a 205 KiB file whose full outline would hold about 900 MB
+/// of indentation. Only the lines that fit the bound are formatted.
+#[cfg(feature = "rust")]
+#[test]
+fn deep_nesting_stays_inside_the_bound_without_formatting_every_line() {
+    let depth = 30_000;
+    let source = format!("{}{}", "mod a{".repeat(depth), "}".repeat(depth));
+    let bound = 50_000;
+    let ctx = ctx_with(bound, &[("src/deep.rs", source.as_bytes())]);
+    let started = Instant::now();
+    let output = run(&ctx, &args("src/deep.rs"));
+    let elapsed = started.elapsed();
+    assert_eq!(output.status, ToolStatus::Ok, "{}", output.text);
+    assert!(output.text.len() <= bound as usize, "{}", output.text.len());
+    assert!(
+        output
+            .text
+            .starts_with("src/deep.rs (Rust): 30000 symbols\n1-1 module a\n  1-1 module a\n"),
+        "{}",
+        &output.text[..200]
+    );
+    assert!(
+        output
+            .text
+            .contains(" of 30000 symbols. The rest start at line 1 and do not fit"),
+        "{}",
+        &output.text[output.text.len() - 200..]
+    );
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+/// A name node can hold other definitions: each `impl`'s type here holds the next `impl`. A
+/// symbol keeps only the first characters of its name, so the names of nested symbols do not
+/// copy the nested text again at every level.
+#[cfg(feature = "rust")]
+#[test]
+fn a_name_that_holds_other_definitions_keeps_only_its_first_characters() {
+    let depth = 2_000;
+    let source = format!(
+        "{}{}",
+        "impl T for [u8; {".repeat(depth),
+        " 1 }] {}".repeat(depth)
+    );
+    let language = Language::for_path("a.rs").unwrap();
+    let outline = syntax::outline(language, source.as_bytes(), NO_LIMIT).unwrap();
+    assert!(!outline.has_syntax_errors);
+    assert_eq!(outline.symbols.len(), depth);
+    let outer = &outline.symbols[0].name;
+    assert!(
+        outer.starts_with("T for [u8; {impl T for [u8; {impl"),
+        "{outer}"
+    );
+    assert!(outer.ends_with("..."), "{outer}");
+    assert_eq!(outer.chars().count(), syntax::MAX_NAME_CHARS + "...".len());
+    assert_eq!(outline.symbols[depth - 1].name, "T for [u8; { 1 }]");
+}
+
+/// The `render` of 0a19c13, which formatted every line before it checked the bound. The
+/// differential test below checks that the bounded `render` gives the same text.
+#[cfg(feature = "rust")]
+fn eager_render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) -> String {
+    let symbols = &outline.symbols;
+    let total = symbols.len();
+    let mut header = match total {
+        0 => format!("{path} ({}): no symbols found", language.name()),
+        1 => format!("{path} ({}): 1 symbol", language.name()),
+        n => format!("{path} ({}): {n} symbols", language.name()),
+    };
+    if outline.has_syntax_errors {
+        header.push_str(". The file has syntax errors, so this list can miss symbols.");
+    }
+    let lines: Vec<String> = symbols.iter().map(eager_symbol_line).collect();
+    let full_len = header.len() + lines.iter().map(|line| 1 + line.len()).sum::<usize>();
+    let mut out = header;
+    if full_len <= bound {
+        for line in &lines {
+            out.push('\n');
+            out.push_str(line);
+        }
+        return out;
+    }
+    for (index, (symbol, line)) in symbols.iter().zip(&lines).enumerate() {
+        let trailer_if_cut_after = symbols
+            .get(index + 1)
+            .map(|next| trailer(index + 1, total, next.start_line))
+            .unwrap_or_default();
+        let needed = out.len() + 1 + line.len() + trailer_if_cut_after.len();
+        if needed > bound {
+            out.push_str(&trailer(index, total, symbol.start_line));
+            break;
+        }
+        out.push('\n');
+        out.push_str(line);
+    }
+    // Only a bound too small for the header and the trailer gets here; cut to fit.
+    if out.len() > bound {
+        let mut end = bound;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+#[cfg(feature = "rust")]
+fn eager_symbol_line(symbol: &Symbol) -> String {
+    let mut name: String = symbol.name.chars().take(syntax::MAX_NAME_CHARS).collect();
+    if name.len() < symbol.name.len() {
+        name.push_str("...");
+    }
+    format!(
+        "{:indent$}{}-{} {} {name}",
+        "",
+        symbol.start_line,
+        symbol.end_line,
+        symbol.kind,
+        indent = symbol.depth * 2
+    )
+}
+
+/// A small xorshift generator, so the differential tests are the same on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// The bounded `render` gives the text the eager one gave, for symbol sets with deep nesting,
+/// line numbers out of order, multi-byte and cut names, and syntax errors, at every bound from 0
+/// to 60, every bound within 60 bytes of the full length, random bounds and `usize::MAX`.
+#[cfg(feature = "rust")]
+#[test]
+fn render_matches_the_eager_render_at_every_bound() {
+    use syntax::SymbolKind as K;
+    let kinds = [
+        K::Function,
+        K::Method,
+        K::Class,
+        K::Impl,
+        K::Module,
+        K::Interface,
+    ];
+    let alphabet = ['a', 'Z', '_', '0', 'é', '日', '🦀'];
+    let language = Language::for_path("a.rs").unwrap();
+    let path = RepoPath::new("src/日本/a.rs").unwrap();
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for case in 0..250 {
+        let count = rng.below(40);
+        let (mut depth, mut line) = (0, 1);
+        let symbols: Vec<Symbol> = (0..count)
+            .map(|_| {
+                depth = match rng.below(20) {
+                    0 => 40 + rng.below(200),
+                    1..=4 => 0,
+                    _ => (depth + rng.below(3)).saturating_sub(1),
+                };
+                line = match rng.below(10) {
+                    0 => 1 + rng.below(2_000),
+                    _ => line + rng.below(30),
+                };
+                let len = match rng.below(5) {
+                    0 => 100 + rng.below(60),
+                    _ => 1 + rng.below(12),
+                };
+                Symbol {
+                    kind: kinds[rng.below(kinds.len())],
+                    name: (0..len)
+                        .map(|_| alphabet[rng.below(alphabet.len())])
+                        .collect(),
+                    start_line: line,
+                    end_line: line + rng.below(50),
+                    byte_range: 0..0,
+                    depth,
+                }
+            })
+            .collect();
+        let outline = Outline {
+            symbols,
+            has_syntax_errors: rng.below(3) == 0,
+        };
+        // `syntax` now cuts long names; the eager `render` cut them itself.
+        let mut cut = outline.clone();
+        for symbol in &mut cut.symbols {
+            symbol.name = syntax::symbol_name(&[syntax::NamePart::Source(symbol.name.as_bytes())]);
+        }
+        let full_len = eager_render(&path, language, &outline, usize::MAX).len();
+        let mut bounds: Vec<usize> = (0..=60)
+            .chain(full_len.saturating_sub(60)..=full_len + 2)
+            .chain([usize::MAX])
+            .collect();
+        bounds.extend((0..20).map(|_| rng.below(full_len + 1)));
+        for bound in bounds {
+            assert_eq!(
+                render(&path, language, &cut, bound),
+                eager_render(&path, language, &outline, bound),
+                "case {case}, bound {bound}, full length {full_len}"
+            );
+        }
+    }
+}
+
+/// A line whose indent alone does not fit the bound is never formatted. Formatting this one
+/// would overflow, as it did in the eager `render`.
+#[cfg(feature = "rust")]
+#[test]
+fn render_never_formats_a_line_whose_indent_alone_passes_the_bound() {
+    let symbol = |name: &str, depth| Symbol {
+        kind: syntax::SymbolKind::Module,
+        name: name.into(),
+        start_line: 1,
+        end_line: 1,
+        byte_range: 0..0,
+        depth,
+    };
+    let outline = Outline {
+        symbols: vec![symbol("a", 0), symbol("b", usize::MAX), symbol("c", 0)],
+        has_syntax_errors: false,
+    };
+    let path = RepoPath::new("src/a.rs").unwrap();
+    let text = render(&path, Language::for_path("a.rs").unwrap(), &outline, 1_000);
+    assert_eq!(
+        text,
+        "src/a.rs (Rust): 3 symbols\n1-1 module a\n[showing 1 of 3 symbols. The rest start at line 1 \
+         and do not fit the output bound. Use `read` with `offset` 1 to see them.]"
+    );
+}
+
+/// `symbol_name` gives the name the tool gave when it copied the whole text first: lossy UTF-8,
+/// each run of whitespace made one space, then cut after `MAX_NAME_CHARS` characters with `...`.
+#[test]
+fn symbol_names_match_the_whole_text_cut_after_it_is_joined() {
+    use syntax::NamePart::{Fixed, Source};
+    fn whole(parts: &[syntax::NamePart<'_>]) -> String {
+        let text: String = parts
+            .iter()
+            .map(|part| match part {
+                Source(bytes) => String::from_utf8_lossy(bytes)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Fixed(text) => text.to_string(),
+            })
+            .collect();
+        let mut name: String = text.chars().take(syntax::MAX_NAME_CHARS).collect();
+        if name.len() < text.len() {
+            name.push_str("...");
+        }
+        name
+    }
+    let pieces: [&[u8]; 15] = [
+        b"a",
+        b"Zz",
+        b" ",
+        b"\t",
+        b"\r\n",
+        "\u{a0}".as_bytes(),
+        "\u{3000}".as_bytes(),
+        "é".as_bytes(),
+        "日".as_bytes(),
+        "🦀".as_bytes(),
+        b"\xff",
+        b"\xc3",
+        b"\xe6\x97",
+        b"{",
+        b"}",
+    ];
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut sources: Vec<(Vec<u8>, Vec<u8>)> = (0..3_000)
+        .map(|_| {
+            let mut source = || -> Vec<u8> {
+                let count = match rng.below(4) {
+                    0 => 100 + rng.below(200),
+                    _ => rng.below(40),
+                };
+                (0..count)
+                    .flat_map(|_| pieces[rng.below(pieces.len())].iter().copied())
+                    .collect()
+            };
+            (source(), source())
+        })
+        .collect();
+    // Names that end at, just before or just after the cut, with and without trailing space.
+    for n in 115..=125 {
+        for tail in ["", " ", "  x"] {
+            let a = format!("{}{tail}", "x".repeat(n)).into_bytes();
+            sources.push((a.clone(), b"y".to_vec()));
+            sources.push((b" y ".to_vec(), a));
+        }
+    }
+    for (case, (a, b)) in sources.iter().enumerate() {
+        for parts in [
+            vec![Source(a)],
+            vec![Source(a), Fixed(" for "), Source(b)],
+            vec![Source(a), Fixed(" "), Source(b)],
+        ] {
+            assert_eq!(
+                syntax::symbol_name(&parts),
+                whole(&parts),
+                "case {case}: {a:?} {b:?}"
+            );
+        }
+    }
 }

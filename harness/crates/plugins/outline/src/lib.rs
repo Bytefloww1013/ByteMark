@@ -28,9 +28,6 @@ pub const PARSE_TIME_LIMIT: Duration = Duration::from_secs(2);
 /// Bytes checked for a NUL byte to detect binary content, as `read` does.
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
-/// Longest symbol name shown, in characters. A longer name ends in `...`.
-const MAX_NAME_CHARS: usize = 120;
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutlineArgs {
@@ -166,40 +163,53 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
 }
 
 /// Formats the outline in whole lines that fit in `bound` bytes. When symbols do not fit, a
-/// trailer gives the count shown and the line where the first missing symbol starts.
+/// trailer gives the count shown and the line where the first missing symbol starts. It formats
+/// only the lines that fit and the first one that does not, so its time and memory follow `bound`
+/// and the number of symbols, not the indentation of deeply nested symbols.
 fn render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) -> String {
     let symbols = &outline.symbols;
     let total = symbols.len();
-    let mut header = match total {
+    let mut out = match total {
         0 => format!("{path} ({}): no symbols found", language.name()),
         1 => format!("{path} ({}): 1 symbol", language.name()),
         n => format!("{path} ({}): {n} symbols", language.name()),
     };
     if outline.has_syntax_errors {
-        header.push_str(". The file has syntax errors, so this list can miss symbols.");
+        out.push_str(". The file has syntax errors, so this list can miss symbols.");
     }
-    let lines: Vec<String> = symbols.iter().map(symbol_line).collect();
-    let full_len = header.len() + lines.iter().map(|line| 1 + line.len()).sum::<usize>();
-    let mut out = header;
-    if full_len <= bound {
-        for line in &lines {
-            out.push('\n');
-            out.push_str(line);
+    let header_len = out.len();
+    // `ends[i]` is the length of `out` once it holds line `i`.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut first_missing = None;
+    for (index, symbol) in symbols.iter().enumerate() {
+        // A line is at least as long as its indent, so a line whose indent alone does not fit is
+        // never formatted.
+        let indent = symbol.depth.saturating_mul(2);
+        if out.len().saturating_add(1).saturating_add(indent) > bound {
+            first_missing = Some(index);
+            break;
         }
-        return out;
-    }
-    for (index, (symbol, line)) in symbols.iter().zip(&lines).enumerate() {
-        let trailer_if_cut_after = symbols
-            .get(index + 1)
-            .map(|next| trailer(index + 1, total, next.start_line))
-            .unwrap_or_default();
-        let needed = out.len() + 1 + line.len() + trailer_if_cut_after.len();
-        if needed > bound {
-            out.push_str(&trailer(index, total, symbol.start_line));
+        let line = symbol_line(symbol);
+        if out.len() + 1 + line.len() > bound {
+            first_missing = Some(index);
             break;
         }
         out.push('\n');
-        out.push_str(line);
+        out.push_str(&line);
+        ends.push(out.len());
+    }
+    if let Some(missing) = first_missing {
+        // Show the lines before the first one that does not fit together with the trailer that
+        // would follow it.
+        let shown = (0..missing)
+            .find(|&i| ends[i] + trailer(i + 1, total, symbols[i + 1].start_line).len() > bound)
+            .unwrap_or(missing);
+        out.truncate(if shown == 0 {
+            header_len
+        } else {
+            ends[shown - 1]
+        });
+        out.push_str(&trailer(shown, total, symbols[shown].start_line));
     }
     // Only a bound too small for the header and the trailer gets here; cut to fit.
     if out.len() > bound {
@@ -213,16 +223,13 @@ fn render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) 
 }
 
 fn symbol_line(symbol: &Symbol) -> String {
-    let mut name: String = symbol.name.chars().take(MAX_NAME_CHARS).collect();
-    if name.len() < symbol.name.len() {
-        name.push_str("...");
-    }
     format!(
-        "{:indent$}{}-{} {} {name}",
+        "{:indent$}{}-{} {} {}",
         "",
         symbol.start_line,
         symbol.end_line,
         symbol.kind,
+        symbol.name,
         indent = symbol.depth * 2
     )
 }
