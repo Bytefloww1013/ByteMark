@@ -1,8 +1,6 @@
 //! The `outline` Tool: lists the symbols of one file in the PR head tree, parsed with
-//! tree-sitter. The parser lives in [`syntax`], apart from the tool. Another plugin cannot reuse
-//! it until ADR-0003 invariant 3, which lets a plugin crate depend only on `plugin-api`, changes.
-
-pub mod syntax;
+//! tree-sitter. The parser lives in the shared leaf crate `shared-syntax`, apart from the tool,
+//! so that another plugin can reuse it (ADR-0003 invariant 3).
 
 use plugin_api::{
     API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
@@ -12,7 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::syntax::{Language, Outline, ParseError, Symbol};
+use shared_syntax::{Language, Outline, ParseError, Symbol};
 
 pub const ID: &str = "outline";
 pub const EFFECTS: &[Effect] = &[];
@@ -63,7 +61,8 @@ impl Tool for OutlineTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(
             ID,
-            // The `*_ranges_start_*` tests pin every case the start-line sentences describe.
+            // The `*_ranges_start_*` tests of `shared-syntax` pin every case that the start-line
+            // sentences describe.
             format!(
                 "List the symbols of one file in the PR head tree: the line range, kind and name of \
                  each function, method, type and module, indented by nesting. Comments, Rust \
@@ -147,7 +146,7 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         ));
     }
 
-    let outline = match syntax::outline(language, &bytes, PARSE_TIME_LIMIT) {
+    let outline = match shared_syntax::outline(language, &bytes, PARSE_TIME_LIMIT) {
         Ok(outline) => outline,
         Err(ParseError::TimedOut { .. }) => {
             return ToolOutput::error(format!(

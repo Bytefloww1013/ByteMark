@@ -9,7 +9,7 @@ ByteMark contains two products in one repository (see `docs/adr/0002-harness-rep
 - `scripts/bytemark.py` — CLI entry point invoked by `action.yml`.
 - `agents/`, `skills/`, `workflows/`, `schemas/` — Shared assets: bundled **reviewers** (`agents/*.md`), **skills** (`skills/<name>/SKILL.md`), bundled **scans** run by the ByteMark Action (`skills/<name>/scans/*.py`), **review profiles** (`workflows/*.json`), and `schemas/review-result.schema.json`. The harness also tests loading bundled profiles, reviewers, and skills.
 - `opencode-plugins/` — OpenCode runtime plugins for environment scrubbing and shell sandboxing.
-- `harness/` — Cargo workspace (Rust 1.89+, edition 2024) containing `crates/plugin-api`, `crates/review-core` (I/O-free loop), `crates/review-kernel` (safety rules, host, config loader), `crates/plugins/*`, `crates/bytemark-review` (composition root binary), `schemas/review.schema.json`, and `scripts/`.
+- `harness/` — Cargo workspace (Rust 1.89+, edition 2024) containing `crates/plugin-api`, `crates/review-core` (I/O-free loop), `crates/review-kernel` (safety rules, host, config loader), `crates/plugins/*`, `crates/shared/*` (shared leaf crates that plugins use, with no I/O, no tool and no dependency on an in-repo crate other than another shared leaf crate), `crates/bytemark-review` (composition root binary), `schemas/review.schema.json`, and `scripts/`.
 - `tests/` — Python `unittest` suite for routing, scans, hardening, layout, harness pin, crate graph, and binary compatibility.
 
 ## Build and test

@@ -1,13 +1,14 @@
 //! Parses one source file with tree-sitter and lists its symbols.
 //!
-//! The `outline` tool formats this module's output. The module does no I/O and knows nothing of
-//! the tool. Another plugin, such as the later `code-graph` tool, cannot depend on this crate yet.
-//! ADR-0003 invariant 3 lets a plugin crate depend only on `plugin-api`, so reuse by another
-//! plugin waits for a change to that invariant.
+//! This is a shared leaf crate (ADR-0003 invariant 3). A plugin crate may depend on it. It
+//! depends on no plugin crate, not on `review-kernel` and not on `plugin-api`, does no I/O and
+//! declares no tool. The `outline` tool formats its output. The crate exports only what
+//! `outline` needs today.
 //!
-//! [`parse`] and [`symbols`] stop at a deadline, because some short inputs take minutes: querying
-//! 1 MiB of `{` in a release build takes about 12 minutes. The deadline limits time only. It does
-//! not limit memory, and it cannot stop a loop inside a grammar's C scanner.
+//! The parse and the symbol query in [`outline`] stop at a deadline, because some short inputs
+//! take minutes: querying 1 MiB of `{` in a release build takes about 12 minutes. The deadline
+//! limits time only. It does not limit memory, and it cannot stop a loop inside a grammar's C
+//! scanner.
 //!
 //! Each language has one tree-sitter query. A query names each definition node with a capture
 //! named for its [`SymbolKind`] (`@function`, `@struct`, ...) and the node that holds its name
@@ -140,7 +141,7 @@ impl Language {
     }
 
     /// The tree-sitter grammar.
-    pub fn grammar(self) -> tree_sitter::Language {
+    fn grammar(self) -> tree_sitter::Language {
         (self.0.grammar)()
     }
 }
@@ -151,7 +152,7 @@ impl fmt::Debug for Language {
     }
 }
 
-/// What a symbol is. The query captures use [`SymbolKind::as_str`] as their names.
+/// What a symbol is. The query captures use `as_str` as their names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SymbolKind {
     Function,
@@ -188,7 +189,7 @@ impl SymbolKind {
         SymbolKind::Macro,
     ];
 
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             SymbolKind::Function => "function",
             SymbolKind::Method => "method",
@@ -295,7 +296,7 @@ impl std::error::Error for ParseError {}
 /// Parses `source` into a syntax tree. Syntax errors do not fail the parse, because the tree
 /// marks them. Returns [`ParseError::TimedOut`] if the parse is still running at `deadline`.
 /// A tiny file can finish before the parser first checks the deadline, even one already passed.
-pub fn parse(language: Language, source: &[u8], deadline: Instant) -> Result<Tree, ParseError> {
+fn parse(language: Language, source: &[u8], deadline: Instant) -> Result<Tree, ParseError> {
     let mut parser = Parser::new();
     parser
         .set_language(&language.grammar())
@@ -379,7 +380,7 @@ fn compile(language: Language) -> Result<Compiled, ParseError> {
 
 /// Lists the symbols of a tree that [`parse`] built from `source` for `language`. Returns
 /// [`ParseError::TimedOut`] if the query is still running at `deadline`.
-pub fn symbols(
+fn symbols(
     language: Language,
     tree: &Tree,
     source: &[u8],
@@ -630,3 +631,6 @@ const TYPESCRIPT: &str = r#"
 (module name: (_) @name) @module
 (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function)]) @function
 "#;
+
+#[cfg(test)]
+mod tests;
