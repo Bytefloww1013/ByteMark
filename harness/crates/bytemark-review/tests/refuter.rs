@@ -492,8 +492,9 @@ fn repo_config_cannot_turn_on_the_refuter() {
     assert!(stderr.contains("only the operator layer"), "{stderr}");
 }
 
-/// Asserts that `run` kept the primary review because the refuter pass did not finish.
-fn assert_kept_primary_after_refuter_stop(run: &Run) {
+/// Asserts that `run` kept the primary review because the refuter pass did not finish, and
+/// that `not_checked` names the failure `class`: `budget` or `no valid answer`.
+fn assert_kept_primary_after_refuter_stop(run: &Run, class: &str) {
     assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr);
     assert_eq!(run.finding_ids(), ["F1", "F2"]);
     let result = run.result();
@@ -501,8 +502,16 @@ fn assert_kept_primary_after_refuter_stop(run: &Run) {
     assert_eq!(result["verdict"], "FIX_BEFORE_MERGE", "{result}");
     assert_eq!(
         result["not_checked"],
-        json!(["refuter did not finish"]),
+        json!([format!("refuter did not finish ({class})")]),
         "{result}"
+    );
+    assert_eq!(
+        run.stderr
+            .matches("refuter did not finish, so the primary review was kept: ")
+            .count(),
+        1,
+        "{}",
+        run.stderr
     );
     assert!(run.events_named("finding_dropped").is_empty());
     let finished = run.run_finished();
@@ -532,7 +541,7 @@ fn refuter_that_hits_its_turn_limit_keeps_the_primary_review() {
     let on = review(
         &root,
         "turns-on",
-        turns,
+        turns.clone(),
         Some(&format!("{one_turn}  refuter: true\n")),
     );
     assert!(
@@ -546,7 +555,21 @@ fn refuter_that_hits_its_turn_limit_keeps_the_primary_review() {
         "the refuter pass has its own max-turns limit, so it starts and stops on its second turn:\n{}",
         on.stderr
     );
-    assert_kept_primary_after_refuter_stop(&on);
+    assert_kept_primary_after_refuter_stop(&on, "budget");
+
+    let chain = review(
+        &root,
+        "turns-chain",
+        turns,
+        Some(&format!("{CHAIN_OPERATOR_ON}  budget:\n    max-turns: 1\n")),
+    );
+    assert_eq!(
+        chain.events_named("request_sent").len(),
+        2,
+        "{}",
+        chain.stderr
+    );
+    assert_kept_primary_after_refuter_stop(&chain, "budget");
 }
 
 #[test]
@@ -554,12 +577,10 @@ fn refuter_whose_provider_fails_keeps_the_primary_review() {
     let (_tmp, root) = tmp_root();
     let turns = vec![
         json!({"text": PRIMARY}),
-        json!({"error": {"class": "auth", "message": "REFUTER_PROVIDER_DOWN", "status": 401}}),
+        json!({"error": {"class": "auth", "message": "REFUTER_PROVIDER_DOWN for refuter-test-key", "status": 401}}),
     ];
     let single = review(&root, "provider-single", turns.clone(), Some(OPERATOR_ON));
     assert_eq!(single.requests.len(), 2, "{}", single.stderr);
-    assert_kept_primary_after_refuter_stop(&single);
-
     let chain = review(&root, "provider-chain", turns, Some(CHAIN_OPERATOR_ON));
     assert_eq!(
         chain.events_named("request_sent").len(),
@@ -567,37 +588,163 @@ fn refuter_whose_provider_fails_keeps_the_primary_review() {
         "{}",
         chain.stderr
     );
-    assert_kept_primary_after_refuter_stop(&chain);
+    for run in [&single, &chain] {
+        assert_kept_primary_after_refuter_stop(run, "no valid answer");
+        // The review body is posted, so the provider's error text stays in the stderr warning.
+        let result = fs::read_to_string(run.out_dir.join("result.json")).unwrap();
+        assert!(!result.contains("REFUTER_PROVIDER_DOWN"), "{result}");
+        let body = run.body();
+        assert!(!body.contains("REFUTER_PROVIDER_DOWN"), "{body}");
+        let warning = run
+            .stderr
+            .lines()
+            .find(|line| line.contains("the primary review was kept"))
+            .unwrap_or_default();
+        assert!(warning.contains("REFUTER_PROVIDER_DOWN"), "{}", run.stderr);
+        assert!(warning.contains("for [REDACTED]"), "{}", run.stderr);
+        assert!(!run.stderr.contains("refuter-test-key"), "{}", run.stderr);
+    }
 }
 
+/// A refuter answer with no result block is a `BadResult` from the `schema` filter on the
+/// single-provider path and a failed model on the model chain. Both keep the primary review.
+#[test]
+fn refuter_answer_without_a_result_block_keeps_the_primary_review_on_both_paths() {
+    let (_tmp, root) = tmp_root();
+    let mut turns = vec![json!({"text": PRIMARY})];
+    turns.extend((0..6).map(|_| json!({"text": "## Summary\nREFUTER_PROSE_ONLY\n"})));
+    let runs = [
+        ("bad-answer-single", OPERATOR_ON),
+        ("bad-answer-chain", CHAIN_OPERATOR_ON),
+    ]
+    .map(|(name, operator)| review(&root, name, turns.clone(), Some(operator)));
+    for run in &runs {
+        assert_kept_primary_after_refuter_stop(run, "no valid answer");
+        assert!(
+            !run.stderr.contains("no scripted answer left"),
+            "the pass stops on the bad answers, not on an empty script:\n{}",
+            run.stderr
+        );
+        assert!(!run.body().contains("REFUTER_PROSE_ONLY"));
+    }
+    let [single, chain] = &runs;
+    assert_eq!(single.output.status.code(), chain.output.status.code());
+    assert_eq!(
+        single.run_finished()["status"],
+        chain.run_finished()["status"]
+    );
+    assert_eq!(single.result()["findings"], chain.result()["findings"]);
+    assert_eq!(
+        single.result()["not_checked"],
+        chain.result()["not_checked"]
+    );
+}
+
+/// A `docs-refuter` pass that stops on its turn limit, or whose model gives no valid answer,
+/// fails the run on the single-provider path and on the model chain, with the key off or on.
 #[test]
 fn failed_docs_refuter_pass_still_fails_the_run() {
     let (_tmp, root) = tmp_root();
-    let turns = vec![
+    let chain = "version: 1\nproviders:\n  - id: opencode\n    origin: https://opencode.ai/inference\n    credential-env: OPENCODE_API_KEY\nmodels:\n  chains:\n    light: [opencode/glm-5.3]\n";
+    let turn_limit = vec![
         json!({"text": DOCS_PRIMARY}),
         json!({"text": "", "tool_calls": [{"id": "c1", "tool": "read", "arguments": "{\"path\": \"README.md\"}"}]}),
         json!({"text": DOCS_PRIMARY}),
     ];
-    let one_turn = "version: 1\nsettings:\n  budget:\n    max-turns: 1\n";
-    for (name, operator) in [
-        ("docs-off", one_turn.to_string()),
-        ("docs-on", format!("{one_turn}  refuter: true\n")),
+    let mut bad_answer = vec![json!({"text": DOCS_PRIMARY})];
+    bad_answer.extend((0..6).map(|_| json!({"text": "## Summary\nDOCS_REFUTER_PROSE_ONLY\n"})));
+    for (kind, turns, budget) in [
+        ("turn-limit", &turn_limit, "  budget:\n    max-turns: 1\n"),
+        ("bad-answer", &bad_answer, ""),
     ] {
-        let run = review_profile(
-            &root,
-            name,
-            &repo_root(),
-            "docs",
-            "light",
-            turns.clone(),
-            Some(&operator),
-        );
-        assert_eq!(run.output.status.code(), Some(1), "{name}: {}", run.stderr);
-        assert_eq!(run.requests.len(), 2, "{name}: {}", run.stderr);
-        assert!(!run.out_dir.join("result.json").exists(), "{name}");
-        let finished = run.run_finished();
-        assert_eq!(finished["status"], "budget-spent", "{name}: {finished}");
+        for (path, base) in [("single", "version: 1\n"), ("chain", chain)] {
+            let [off, on] = ["", "  refuter: true\n"].map(|refuter| {
+                let settings = format!("{budget}{refuter}");
+                let operator = if settings.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{base}settings:\n{settings}")
+                };
+                let name = format!("docs-{kind}-{path}-{}", refuter.len());
+                review_profile(
+                    &root,
+                    &name,
+                    &repo_root(),
+                    "docs",
+                    "light",
+                    turns.clone(),
+                    Some(&operator),
+                )
+            });
+            let name = format!("{kind} on the {path} path");
+            for run in [&off, &on] {
+                assert_eq!(run.output.status.code(), Some(1), "{name}: {}", run.stderr);
+                assert!(!run.out_dir.join("result.json").exists(), "{name}");
+                assert_ne!(run.run_finished()["status"], "ok", "{name}");
+                assert!(
+                    !run.stderr.contains("the primary review was kept"),
+                    "{name}: {}",
+                    run.stderr
+                );
+            }
+            assert_eq!(
+                off.run_finished()["status"],
+                on.run_finished()["status"],
+                "{name}"
+            );
+            assert_eq!(off.requests.len(), on.requests.len(), "{name}");
+            if kind == "turn-limit" {
+                assert_eq!(on.requests.len(), 2, "{name}: {}", on.stderr);
+                assert_eq!(on.run_finished()["status"], "budget-spent", "{name}");
+            }
+        }
     }
+}
+
+/// The `docs-refuter` pass gets each candidate without the finder's title and summary, and
+/// drops the candidates it refutes without a `finding_dropped` event, with the key off or on.
+#[test]
+fn docs_refuter_gets_no_claims_and_drops_without_events() {
+    let (_tmp, root) = tmp_root();
+    let refuted = "## Summary\nDOCS_REFUTER\n\n```opencode-review-result\n{\"merge_risk\": 1, \"findings\": []}\n```\n";
+    let turns = vec![
+        json!({"text": DOCS_PRIMARY}),
+        json!({"text": refuted}),
+        json!({"text": CLEAN}),
+    ];
+    let [off, on] =
+        [("docs-drop-off", None), ("docs-drop-on", Some(OPERATOR_ON))].map(|(name, operator)| {
+            review_profile(
+                &root,
+                name,
+                &repo_root(),
+                "docs",
+                "light",
+                turns.clone(),
+                operator,
+            )
+        });
+    for run in [&off, &on] {
+        assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr);
+        assert!(run.finding_ids().is_empty(), "{}", run.result());
+        assert!(run.events_named("finding_dropped").is_empty());
+        let finished = run.run_finished();
+        assert!(
+            finished["findings_dropped"].get("docs-refuter").is_none(),
+            "{finished}"
+        );
+        let prompt = run.requests[1]["prompt"].as_str().unwrap();
+        assert!(prompt.contains("\"id\":\"D1\""), "{prompt}");
+        assert!(
+            prompt.contains("the finder's rationale is omitted"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("the finder's titles and summaries"),
+            "{prompt}"
+        );
+    }
+    assert_eq!(off.requests[1], on.requests[1]);
 }
 
 #[test]
@@ -693,6 +840,15 @@ fn refuter_merge_risk_counts_only_when_it_refutes_a_finding() {
             answer(2, &[f1]),
             json!(["F1"]),
             2,
+            "critical",
+            "BLOCK",
+        ),
+        // Drops F2 and answers 5: the lower of the two risks stays, so a refuter cannot raise it.
+        (
+            "keep-critical-higher-risk",
+            answer(5, &[f1]),
+            json!(["F1"]),
+            4,
             "critical",
             "BLOCK",
         ),

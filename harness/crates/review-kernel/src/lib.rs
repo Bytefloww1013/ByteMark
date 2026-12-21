@@ -1141,20 +1141,33 @@ impl Host {
         }
     }
 
-    /// Whether a `RefuteFindings` pass that failed with `error` leaves the prior review as the
-    /// final review: a budget stop (a Guard that refuses a turn is one), or a provider or model
-    /// that returned no valid answer. A filter plugin error still fails the run.
-    fn refuter_stop_keeps_prior(&self, error: &RunError) -> bool {
-        match error {
-            RunError::BudgetSpent(_)
-            | RunError::AllModelsFailed { .. }
-            | RunError::NoResult
-            | RunError::Contract(_) => true,
-            RunError::Plugin { plugin, .. } => {
-                self.providers.iter().any(|provider| &provider.id == plugin)
-            }
-            RunError::UnknownProvider(_) | RunError::UnknownProfile(_) => false,
-        }
+    /// The review after the `RefuteFindings` pass `sub` failed with `error`. When
+    /// [`refuter_stop_class`] keeps `prior` as the final review, the kernel logs a warning with
+    /// the redacted error text and adds `<label> did not finish (<class>)` to `not_checked`,
+    /// never the error text, because `not_checked` is posted in the review body. Otherwise it
+    /// returns `error`, so the run fails.
+    fn keep_prior_after_refuter_stop(
+        &self,
+        mut prior: Review,
+        sub: &ReviewPass,
+        error: RunError,
+    ) -> Result<Review, RunError> {
+        let is_provider =
+            |plugin: &str| self.providers.iter().any(|provider| provider.id == plugin);
+        let Some(class) = refuter_stop_class(&error, is_provider) else {
+            return Err(error);
+        };
+        let label = subagent_label(sub);
+        log_warning(
+            &self.secrets,
+            &format!("{label} did not finish, so the primary review was kept: {error}"),
+        );
+        prior
+            .result
+            .not_checked
+            .get_or_insert_with(Vec::new)
+            .push(format!("{label} did not finish ({class})"));
+        Ok(prior)
     }
 
     fn find_provider(&self, id: &str) -> Result<&LoadedProvider, RunError> {
@@ -1419,8 +1432,8 @@ impl Host {
             );
             review = match next {
                 Ok(next) => reconcile_if_candidate_pass(bus, tally, prior_review, next, sub),
-                Err(error) if refutes_findings(sub) && self.refuter_stop_keeps_prior(&error) => {
-                    keep_prior_after_refuter_stop(prior_review, sub)
+                Err(error) if refutes_findings(sub) => {
+                    self.keep_prior_after_refuter_stop(prior_review, sub, error)?
                 }
                 Err(error) => return Err(error),
             };
@@ -1658,8 +1671,8 @@ impl Host {
             );
             review = match next {
                 Ok(next) => reconcile_if_candidate_pass(bus, tally, prior_review, next, sub),
-                Err(error) if refutes_findings(sub) && self.refuter_stop_keeps_prior(&error) => {
-                    keep_prior_after_refuter_stop(prior_review, sub)
+                Err(error) if refutes_findings(sub) => {
+                    self.keep_prior_after_refuter_stop(prior_review, sub, error)?
                 }
                 Err(error) => return Err(error),
             };
@@ -2077,6 +2090,32 @@ fn refutes_findings(sub: &ReviewPass) -> bool {
     matches!(sub.subagent_strategy, SubagentStrategy::RefuteFindings(_))
 }
 
+/// The `not_checked` class for a `RefuteFindings` pass that failed with `error`, or `None` when
+/// the error fails the run. A budget stop (a Guard that refuses a turn is one) is `budget`. A
+/// pass whose provider or model gave no valid answer is `no valid answer`, and so is a filter
+/// `BadResult`, whichever filter returns it, because the final check counts it as a repairable
+/// model answer and the model chain turns it into `AllModelsFailed`. `is_provider` says whether
+/// a plugin id names a provider. Any other filter plugin error is `None`.
+fn refuter_stop_class(
+    error: &RunError,
+    is_provider: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    match error {
+        RunError::BudgetSpent(_) => Some("budget"),
+        RunError::AllModelsFailed { .. } | RunError::NoResult | RunError::Contract(_) => {
+            Some("no valid answer")
+        }
+        RunError::Plugin { plugin, error }
+            if matches!(error, PluginError::BadResult(_)) || is_provider(plugin) =>
+        {
+            Some("no valid answer")
+        }
+        RunError::Plugin { .. } | RunError::UnknownProvider(_) | RunError::UnknownProfile(_) => {
+            None
+        }
+    }
+}
+
 fn subagent_label(sub: &ReviewPass) -> &str {
     sub.reviewer.as_deref().unwrap_or(&sub.profile)
 }
@@ -2235,17 +2274,6 @@ fn reconcile_candidate_pass(
     let mut markdown = prior.markdown;
     append_refuter_line(&mut markdown, label, &refuted_ids);
     (Review::new(markdown, result), refuted)
-}
-
-/// The prior review, kept as the final review because the `RefuteFindings` pass `sub` stopped
-/// before it answered. `not_checked` records that the refuter did not finish.
-fn keep_prior_after_refuter_stop(mut prior: Review, sub: &ReviewPass) -> Review {
-    prior
-        .result
-        .not_checked
-        .get_or_insert_with(Vec::new)
-        .push(format!("{} did not finish", subagent_label(sub)));
-    prior
 }
 
 /// Combines a subagent pass's review with the prior review. A `RefuteFindings` pass emits a
@@ -3186,6 +3214,49 @@ fn block_on_until<F: Future>(future: F, deadline: Option<Instant>) -> Option<F::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuter_stop_class_keeps_the_review_only_for_a_budget_stop_or_no_valid_answer() {
+        let is_provider = |plugin: &str| plugin == "fake";
+        let plugin = |plugin: &str, error: PluginError| RunError::Plugin {
+            plugin: plugin.to_string(),
+            error,
+        };
+        let cases = [
+            (RunError::BudgetSpent("turns".into()), Some("budget")),
+            (
+                RunError::AllModelsFailed {
+                    tried: 1,
+                    last_error: "e".into(),
+                },
+                Some("no valid answer"),
+            ),
+            (RunError::NoResult, Some("no valid answer")),
+            (RunError::Contract("c".into()), Some("no valid answer")),
+            (
+                plugin("fake", PluginError::Auth("401".into())),
+                Some("no valid answer"),
+            ),
+            (
+                plugin("schema", PluginError::BadResult("no block".into())),
+                Some("no valid answer"),
+            ),
+            (
+                plugin("other-filter", PluginError::BadResult("no block".into())),
+                Some("no valid answer"),
+            ),
+            (plugin("schema", PluginError::Config("c".into())), None),
+            (
+                plugin("other-filter", PluginError::Request("r".into())),
+                None,
+            ),
+            (RunError::UnknownProvider("p".into()), None),
+            (RunError::UnknownProfile("p".into()), None),
+        ];
+        for (error, class) in cases {
+            assert_eq!(refuter_stop_class(&error, is_provider), class, "{error}");
+        }
+    }
 
     #[test]
     fn strip_drops_the_block_and_leading_narration() {
