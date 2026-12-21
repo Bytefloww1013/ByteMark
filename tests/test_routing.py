@@ -308,9 +308,10 @@ class TestRoutingPortedScenarios(unittest.TestCase):
 
 
 class TestSkipCodeContract(unittest.TestCase):
-    """action.yml and the README document the codes in route.SKIP_CODES, which route.py checks on every skip."""
+    """action.yml lists the codes in route.SKIP_CODES, which route.py checks on every skip."""
 
     # The review-mode value that v2 set for each skip code. v3.0.0 removed these values, and the README maps them.
+    # A code added after v2 had no such value, so it does not belong here.
     V2_REVIEW_MODE_BY_SKIP_CODE = {
         "draft": "skip",
         "fork": "skip",
@@ -339,8 +340,8 @@ class TestSkipCodeContract(unittest.TestCase):
         self.assertEqual(self._quoted(review_mode) - {"true"}, active_modes)
         self.assertIn('Empty when skipped is "true".', review_mode)
 
-    def test_v2_review_mode_map_covers_every_skip_code(self) -> None:
-        self.assertEqual(set(self.V2_REVIEW_MODE_BY_SKIP_CODE), route.SKIP_CODES)
+    def test_v2_review_mode_map_holds_only_skip_codes(self) -> None:
+        self.assertLessEqual(set(self.V2_REVIEW_MODE_BY_SKIP_CODE), route.SKIP_CODES)
 
     def test_readme_maps_each_v2_review_mode_to_its_skip_code(self) -> None:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
