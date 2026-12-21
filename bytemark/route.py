@@ -463,20 +463,33 @@ def _notice_key_name(key: str) -> str:
     return f"'{clipped}...'" if len(key) > NOTICE_MAX_KEY_CHARS else f"'{clipped}'"
 
 
-def format_head_config_notice(rel_cfg: str, keys: list[str], *, explicit: bool) -> str:
-    """Build the head repo config notice from bounded, sanitised key names (never values)."""
+def format_head_config_notice(rel_cfg: str, keys: list[str], *, explicit: bool, head_found: bool) -> str:
+    """Build the head repo config notice from bounded, sanitised key names (never values).
+
+    `head_found` is False when the PR head checkout has no usable file at `rel_cfg`: it is absent, or it resolves
+    outside the repository. Route then uses no repo config, and `keys` are the base commit's keys.
+    """
     shown = ", ".join(_notice_key_name(key) for key in keys[:NOTICE_MAX_KEYS])
     if len(keys) > NOTICE_MAX_KEYS:
         shown += f" and {len(keys) - NOTICE_MAX_KEYS} more"
-    if explicit:
-        return (
+    if not head_found:
+        lead = (
+            f"ByteMark found no usable repo config '{rel_cfg}' in the PR head and routed without one. "
+            f"The base commit's copy sets these top-level keys: {shown}. "
+        )
+    elif explicit:
+        lead = (
             f"ByteMark read repo config '{rel_cfg}' from the PR head because 'repo-config-source' is 'head', "
             f"and these top-level keys differ from the base commit: {shown}. "
-            "To read the base commit instead, set 'repo-config-source: base'."
         )
-    return (
-        f"ByteMark read repo config '{rel_cfg}' from the PR head, "
-        f"and these top-level keys differ from the base commit: {shown}. "
+    else:
+        lead = (
+            f"ByteMark read repo config '{rel_cfg}' from the PR head, "
+            f"and these top-level keys differ from the base commit: {shown}. "
+        )
+    if explicit:
+        return lead + "To read the base commit instead, set 'repo-config-source: base'."
+    return lead + (
         "In v3.0.0 the default of 'repo-config-source' changes from 'head' to 'base'. "
         "To keep reading the PR head, set 'repo-config-source: head'. "
         "To read the base commit now, set 'repo-config-source: base'."
@@ -531,7 +544,7 @@ def head_config_notice(
     keys = differing_top_level_keys(head_cfg, base_cfg)
     if not keys:
         return ""
-    return format_head_config_notice(rel_cfg, keys, explicit=explicit)
+    return format_head_config_notice(rel_cfg, keys, explicit=explicit, head_found=bool(head_file))
 
 
 def load_workflows(

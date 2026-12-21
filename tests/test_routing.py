@@ -1001,6 +1001,23 @@ class TestRepoConfigSource(unittest.TestCase):
         self.assertEqual(len(lines), 1, err)
         self.assertIn("these top-level keys differ from the base commit: 'workflows'.", lines[0])
 
+    def test_notice_says_the_pr_head_has_no_config_when_the_pr_deletes_it(self) -> None:
+        repo, base_sha = self._repo(json.dumps(BASE_CFG), None)
+        for extra, explicit in (({}, False), ({"REPO_CONFIG_SOURCE": "head"}, True)):
+            with self.subTest(explicit=explicit):
+                out, err = self._route(repo, self._event(base_sha), **extra)
+                self._assert_config(out, "none")
+                lines = self._warning_lines(err)
+                self.assertEqual(len(lines), 1, err)
+                self.assertIn(
+                    "found no usable repo config '.github/bytemark.json' in the PR head and routed without one.",
+                    lines[0],
+                )
+                self.assertIn("The base commit's copy sets these top-level keys: 'workflows'.", lines[0])
+                self.assertNotIn("read repo config", lines[0])
+                self.assertNotIn("base-only-skill", lines[0])
+                self.assertEqual("v3.0.0" in lines[0], not explicit)
+
     def test_no_notice_when_head_and_base_configs_match(self) -> None:
         # Same JSON with different formatting and key order is the same config.
         reordered = {"workflows": {"feature": {"skills": ["feature-review", "head-only-skill"]}}, "z": 1, "a": [1, 2]}
