@@ -1,0 +1,765 @@
+{
+  "about": [
+    "Redaction cases shared by the telemetry-log trace writer (harness/crates/plugins/telemetry-log)",
+    "and bytemark/run_trace.py. Both test suites read this file and must give `want` for every row.",
+    "A `redact` row gives the exact output. A `keep` row must come back unchanged.",
+    "`text` and `want` are given as they read after this file is decoded. Most rows are JSON-encoded",
+    "tool arguments, so a backslash and an n in them is an escaped newline. A row with `escape: true`",
+    "holds a backslash, and both test suites check that it does.",
+    "`{{name}}` stands for the token that `tokens.name` builds: its parts joined in order, where a string",
+    "is used as is and [unit, count] is unit repeated count times. The tokens are built at test time,",
+    "so this file holds no token-shaped literal.",
+    "A row whose note starts with `Ambiguous` could be a secret or ordinary text; the writer redacts it."
+  ],
+  "tokens": {
+    "ghp": ["gh", "p_", ["Zq7", 9]],
+    "gho": ["gh", "o_", ["B4x", 8]],
+    "ghs": ["gh", "s_", ["m5N", 8]],
+    "github_pat": ["github", "_pat_", ["Ab1", 8], "_", ["Cd2", 20]],
+    "akia": ["AK", "IA", ["Z7", 8]],
+    "asia": ["AS", "IA", ["Q4", 8]],
+    "aiza": ["AI", "za", ["k_-", 11], "ab"],
+    "xoxb": ["xo", "xb-", ["1234-abcd", 3]],
+    "sk": ["sk", "-ant-api03-", ["Qw9", 14]],
+    "sk_proj": ["sk", "-proj_", ["a1B", 10]],
+    "bearer": [["t0k.", 8]],
+    "akia_15": ["AK", "IA", ["Z7", 7], "Z"],
+    "akia_17": ["AK", "IA", ["Z7", 8], "Q"],
+    "akia_lower_tail": ["AK", "IA", ["Z7", 8], "q"],
+    "aiza_36": ["AI", "za", ["k_-", 12]],
+    "jwt": ["eyJhbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxMjM0In0", ".", ["s1g", 10]],
+    "rsa_begin": ["-----BEGIN RSA PRIV", "ATE KEY-----"],
+    "ssh_begin": ["-----BEGIN OPENSSH PRIV", "ATE KEY-----"],
+    "ssh_end": ["-----END OPENSSH PRIV", "ATE KEY-----"],
+    "pem_body": [["b3Bl", 6]]
+  },
+  "cases": [
+    {
+      "id": "ghp-in-prose",
+      "kind": "redact",
+      "text": "config: {{ghp}} done",
+      "want": "config: [REDACTED] done"
+    },
+    {
+      "id": "gho-in-prose",
+      "kind": "redact",
+      "text": "x {{gho}} y",
+      "want": "x [REDACTED] y"
+    },
+    {
+      "id": "ghs-at-start",
+      "kind": "redact",
+      "text": "{{ghs}}",
+      "want": "[REDACTED]"
+    },
+    {
+      "id": "github-pat",
+      "kind": "redact",
+      "text": "token {{github_pat}}",
+      "want": "token [REDACTED]"
+    },
+    {
+      "id": "akia-after-equals",
+      "kind": "redact",
+      "text": "key={{akia}};",
+      "want": "key=[REDACTED];"
+    },
+    {
+      "id": "asia-before-dot",
+      "kind": "redact",
+      "text": "{{asia}}.",
+      "want": "[REDACTED]."
+    },
+    {
+      "id": "aiza",
+      "kind": "redact",
+      "text": "maps key {{aiza}}",
+      "want": "maps key [REDACTED]"
+    },
+    {
+      "id": "xoxb",
+      "kind": "redact",
+      "text": "slack {{xoxb}}",
+      "want": "slack [REDACTED]"
+    },
+    {
+      "id": "sk-anthropic-shape",
+      "kind": "redact",
+      "text": "failed with {{sk}}",
+      "want": "failed with [REDACTED]"
+    },
+    {
+      "id": "sk-proj-shape",
+      "kind": "redact",
+      "text": "{{sk_proj}}",
+      "want": "[REDACTED]"
+    },
+    {
+      "id": "bearer-in-curl-header",
+      "kind": "redact",
+      "text": "curl -H 'Authorization: Bearer {{bearer}}' | done",
+      "want": "curl -H 'Authorization: Bearer [REDACTED]' | done",
+      "note": "Only the token after `Bearer ` is replaced."
+    },
+    {
+      "id": "bearer-jwt",
+      "kind": "redact",
+      "text": "Authorization: Bearer {{jwt}}",
+      "want": "Authorization: Bearer [REDACTED]"
+    },
+    {
+      "id": "pem-private-key-block",
+      "kind": "redact",
+      "text": "{{ssh_begin}}\n{{pem_body}}\n{{ssh_end}} after",
+      "want": "[REDACTED] after"
+    },
+    {
+      "id": "pem-private-key-cut-by-the-bound",
+      "kind": "redact",
+      "text": "{{rsa_begin}}\\nMIIE cut by the bound",
+      "want": "[REDACTED]",
+      "escape": true,
+      "note": "A private key block with no END line runs to the end of the text."
+    },
+    {
+      "id": "non-ascii-around-token",
+      "kind": "redact",
+      "text": "é {{ghp}} é",
+      "want": "é [REDACTED] é"
+    },
+    {
+      "id": "non-ascii-letter-right-before-token",
+      "kind": "redact",
+      "text": "é{{ghp}}",
+      "want": "é[REDACTED]",
+      "note": "A letter outside ASCII is not part of a token, so the token starts a word."
+    },
+    {
+      "id": "token-after-a-word-glued-bearer",
+      "kind": "redact",
+      "text": "xBearer {{ghp}}",
+      "want": "xBearer [REDACTED]",
+      "note": "`xBearer` is not the Bearer shape, but the token after it starts a word."
+    },
+    {
+      "id": "token-after-a-real-newline",
+      "kind": "redact",
+      "text": "line\n{{ghp}}",
+      "want": "line\n[REDACTED]"
+    },
+    {
+      "id": "token-after-a-real-tab",
+      "kind": "redact",
+      "text": "a\t{{akia}}",
+      "want": "a\t[REDACTED]"
+    },
+    {
+      "id": "ghp-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "ghp-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "ghp-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "ghp-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "ghp-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "ghp-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "github-pat-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{github_pat}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "github-pat-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{github_pat}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "github-pat-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{github_pat}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "github-pat-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{github_pat}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "github-pat-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{github_pat}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "github-pat-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{github_pat}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "akia-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{akia}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "akia-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{akia}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "akia-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{akia}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "akia-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{akia}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "akia-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{akia}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "akia-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{akia}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "aiza-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{aiza}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "aiza-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{aiza}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "aiza-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{aiza}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "aiza-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{aiza}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "aiza-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{aiza}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "aiza-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{aiza}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "xoxb-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{xoxb}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "xoxb-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{xoxb}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "xoxb-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{xoxb}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "xoxb-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{xoxb}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "xoxb-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{xoxb}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "xoxb-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{xoxb}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "sk-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\n{{sk}} end\"}",
+      "want": "{\"note\":\"line\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "sk-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\t{{sk}} end\"}",
+      "want": "{\"note\":\"line\\t[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "sk-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\r{{sk}} end\"}",
+      "want": "{\"note\":\"line\\r[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "sk-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\b{{sk}} end\"}",
+      "want": "{\"note\":\"line\\b[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "sk-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\f{{sk}} end\"}",
+      "want": "{\"note\":\"line\\f[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "sk-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u00e9{{sk}} end\"}",
+      "want": "{\"note\":\"line\\u00e9[REDACTED] end\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "bearer-after-escaped-n",
+      "kind": "redact",
+      "text": "{\"header\":\"x\\nBearer {{bearer}}\"}",
+      "want": "{\"header\":\"x\\nBearer [REDACTED]\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped newline."
+    },
+    {
+      "id": "bearer-after-escaped-t",
+      "kind": "redact",
+      "text": "{\"header\":\"x\\tBearer {{bearer}}\"}",
+      "want": "{\"header\":\"x\\tBearer [REDACTED]\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped tab."
+    },
+    {
+      "id": "bearer-after-escaped-r",
+      "kind": "redact",
+      "text": "{\"header\":\"x\\rBearer {{bearer}}\"}",
+      "want": "{\"header\":\"x\\rBearer [REDACTED]\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped carriage return."
+    },
+    {
+      "id": "bearer-after-escaped-b",
+      "kind": "redact",
+      "text": "{\"header\":\"x\\bBearer {{bearer}}\"}",
+      "want": "{\"header\":\"x\\bBearer [REDACTED]\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped backspace."
+    },
+    {
+      "id": "bearer-after-escaped-f",
+      "kind": "redact",
+      "text": "{\"header\":\"x\\fBearer {{bearer}}\"}",
+      "want": "{\"header\":\"x\\fBearer [REDACTED]\"}",
+      "escape": true,
+      "note": "The token follows a JSON-escaped form feed."
+    },
+    {
+      "id": "bearer-after-escaped-u00e9",
+      "kind": "redact",
+      "text": "{\"header\":\"x\\u00e9Bearer {{bearer}}\"}",
+      "want": "{\"header\":\"x\\u00e9Bearer [REDACTED]\"}",
+      "escape": true,
+      "note": "The token follows a JSON \\u escape."
+    },
+    {
+      "id": "ghp-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{ghp}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "github-pat-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{github_pat}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "akia-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{akia}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "aiza-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{aiza}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "xoxb-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{xoxb}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "sk-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"note\":\"line\\\\n{{sk}} end\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "bearer-after-literal-backslash-n",
+      "kind": "keep",
+      "text": "{\"header\":\"x\\\\nBearer {{bearer}}\"}",
+      "escape": true,
+      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+    },
+    {
+      "id": "ghp-after-three-backslashes-and-n",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\\\\\n{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\\\\\n[REDACTED] end\"}",
+      "escape": true,
+      "note": "An escaped backslash, then an escaped newline."
+    },
+    {
+      "id": "ghp-after-escaped-u0041",
+      "kind": "redact",
+      "text": "{\"note\":\"line\\u0041{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\u0041[REDACTED] end\"}",
+      "escape": true,
+      "note": "Ambiguous: \\u0041 stands for the letter A, so the token does not start a word. Every \\u escape counts as a word break, so the writer redacts it."
+    },
+    {
+      "id": "sk-css-class",
+      "kind": "keep",
+      "text": "class sk-cube-grid-spinner-animation-large",
+      "note": "Lowercase words joined by hyphens, as in a CSS class."
+    },
+    {
+      "id": "bearer-prose",
+      "kind": "keep",
+      "text": "Bearer authentication-schemes-are-described-in-the-spec",
+      "note": "Lowercase words joined by hyphens, as in prose."
+    },
+    {
+      "id": "akia-glued-to-an-identifier",
+      "kind": "keep",
+      "text": "+{{akia}}_not_a_key",
+      "note": "An AWS key id ends at a character that cannot be part of a token."
+    },
+    {
+      "id": "github-pat-identifier",
+      "kind": "keep",
+      "text": "const github_pat_prefix = 'github_pat_';",
+      "note": "A fine-grained token has at least 22 characters after `github_pat_`."
+    },
+    {
+      "id": "github-pat-one-short",
+      "kind": "keep",
+      "text": "github_pat_a1a1a1a1a1a1a1a1a1a1b",
+      "note": "21 characters after the prefix."
+    },
+    {
+      "id": "hex-sha1",
+      "kind": "keep",
+      "text": "commit da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    },
+    {
+      "id": "hex-sha256",
+      "kind": "keep",
+      "text": "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "jwt-like-text",
+      "kind": "keep",
+      "text": "id_token: {{jwt}}",
+      "note": "The writer has no JWT shape; a JWT after `Bearer ` is redacted."
+    },
+    {
+      "id": "base64-data-uri",
+      "kind": "keep",
+      "text": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    },
+    {
+      "id": "base64-sha512-integrity",
+      "kind": "keep",
+      "text": "\"integrity\": \"sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==\""
+    },
+    {
+      "id": "uuid",
+      "kind": "keep",
+      "text": "id 123e4567-e89b-12d3-a456-426614174000"
+    },
+    {
+      "id": "bearer-variable",
+      "kind": "keep",
+      "text": "Authorization: Bearer ${GITHUB_TOKEN}"
+    },
+    {
+      "id": "xoxb-short",
+      "kind": "keep",
+      "text": "xoxb-short"
+    },
+    {
+      "id": "plain-text",
+      "kind": "keep",
+      "text": "plain text with no secret"
+    },
+    {
+      "id": "ghp-short",
+      "kind": "keep",
+      "text": "ghp_short123",
+      "note": "Fewer than 20 letters and digits."
+    },
+    {
+      "id": "ghp-one-short",
+      "kind": "keep",
+      "text": "ghp_aaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "id": "ghp-inside-a-word",
+      "kind": "keep",
+      "text": "not{{ghp}}"
+    },
+    {
+      "id": "ghp-after-a-letter",
+      "kind": "keep",
+      "text": "x{{ghp}}"
+    },
+    {
+      "id": "sk-inside-a-word",
+      "kind": "keep",
+      "text": "my-{{sk}}"
+    },
+    {
+      "id": "sk-in-a-path",
+      "kind": "keep",
+      "text": "skills/blast-radius/sk-notes.md"
+    },
+    {
+      "id": "kebab-task-name",
+      "kind": "keep",
+      "text": "a task-list-with-a-very-long-name-here"
+    },
+    {
+      "id": "akia-one-short",
+      "kind": "keep",
+      "text": "{{akia_15}}",
+      "note": "15 capitals and digits after AKIA."
+    },
+    {
+      "id": "akia-one-long",
+      "kind": "keep",
+      "text": "{{akia_17}}",
+      "note": "17 capitals and digits after AKIA."
+    },
+    {
+      "id": "akia-lowercase-tail",
+      "kind": "keep",
+      "text": "{{akia_lower_tail}}"
+    },
+    {
+      "id": "aiza-one-long",
+      "kind": "keep",
+      "text": "{{aiza_36}}",
+      "note": "36 characters after AIza."
+    },
+    {
+      "id": "xox-unknown-letter",
+      "kind": "keep",
+      "text": "xoxz-11111111111111111111"
+    },
+    {
+      "id": "bearer-short",
+      "kind": "keep",
+      "text": "Bearer short"
+    },
+    {
+      "id": "github-pat-prefix-alone",
+      "kind": "keep",
+      "text": "github_pat_"
+    },
+    {
+      "id": "pem-certificate",
+      "kind": "keep",
+      "text": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    },
+    {
+      "id": "pem-public-key",
+      "kind": "keep",
+      "text": "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----"
+    },
+    {
+      "id": "unicode-with-bare-prefixes",
+      "kind": "keep",
+      "text": "ünïcode ghp_ and sk- stay"
+    },
+    {
+      "id": "sk-kebab-with-a-digit",
+      "kind": "redact",
+      "text": "class sk-fading-circle-2x-large-spinner",
+      "want": "class [REDACTED]",
+      "note": "Ambiguous: it may be a CSS class, but a digit is how most keys look, so the writer redacts it."
+    },
+    {
+      "id": "sk-kebab-with-capitals",
+      "kind": "redact",
+      "text": "sk-Cube-Grid-Spinner-Animation-Large",
+      "want": "[REDACTED]",
+      "note": "Ambiguous: capitals are how most keys look, so the writer redacts it."
+    },
+    {
+      "id": "sk-one-long-lowercase-run",
+      "kind": "redact",
+      "text": "sk-supercalifragilisticexpialidocious",
+      "want": "[REDACTED]",
+      "note": "Ambiguous: a run of more than 16 letters with no hyphen could be a key, so the writer redacts it."
+    },
+    {
+      "id": "bearer-snake-case",
+      "kind": "redact",
+      "text": "Bearer authentication_schemes_are_described",
+      "want": "Bearer [REDACTED]",
+      "note": "Ambiguous: only hyphens join plain words, so the writer redacts it."
+    },
+    {
+      "id": "bearer-dotted",
+      "kind": "redact",
+      "text": "Bearer described.in.the.specification.text",
+      "want": "Bearer [REDACTED]",
+      "note": "Ambiguous: dots are how most tokens look, so the writer redacts it."
+    },
+    {
+      "id": "github-pat-long-identifier",
+      "kind": "redact",
+      "text": "github_pat_token_for_the_ci_service_account",
+      "want": "[REDACTED]",
+      "note": "Ambiguous: 22 or more characters after `github_pat_` match a fine-grained token, so the writer redacts it."
+    }
+  ]
+}

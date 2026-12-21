@@ -27,6 +27,32 @@ HARNESS_TRACE = FIXTURES / "harness-full.jsonl"
 OPENCODE_STREAM = FIXTURES / "opencode-2.4.5.jsonl"
 OPENCODE_REAL_STREAM = FIXTURES / "opencode-2.6.5-stub.jsonl"
 OPENCODE_CACHE_STREAM = FIXTURES / "opencode-2.6.5-stub-cache.jsonl"
+REDACTION_CASES = FIXTURES / "redaction-cases.json"
+
+
+def load_redaction_cases() -> list[dict[str, Any]]:
+    """The rows of the shared redaction case table, with each `{{name}}` replaced by its token."""
+    table = json.loads(REDACTION_CASES.read_text(encoding="utf-8"))
+    tokens = {
+        "{{" + name + "}}": "".join(part if isinstance(part, str) else part[0] * part[1] for part in parts)
+        for name, parts in table["tokens"].items()
+    }
+
+    def fill(text: str) -> str:
+        for placeholder, token in tokens.items():
+            text = text.replace(placeholder, token)
+        if "{{" in text:
+            raise AssertionError(f"unknown token in {text!r}")
+        return text
+
+    cases = []
+    for case in table["cases"]:
+        case = dict(case)
+        case["text"] = fill(case["text"])
+        if "want" in case:
+            case["want"] = fill(case["want"])
+        cases.append(case)
+    return cases
 
 TOKEN_AND_TOOL_FIELDS = (
     "requests",
@@ -262,79 +288,49 @@ class TestConvertOpencode(unittest.TestCase):
         self.assertNotIn(token, json.dumps(trace))
         self.assertEqual(events_named(trace, "tool_result")[0]["result"], "token=[REDACTED]")
 
+    def test_a_token_across_the_text_bound_is_redacted_before_the_cut(self) -> None:
+        # Built at run time, so the source holds no token-shaped literal.
+        # Each token, what redaction leaves of it, and a piece of its body.
+        tokens = [("ghp_" + "Zq7" * 9, "[REDACTED]", "Zq7"), ("Bearer " + "t0k." * 8, "Bearer [REDACTED]", "t0k")]
+        limit = run_trace.TEXT_LIMIT_BYTES
+        for token, redacted, body in tokens:
+            # The bound falls after `k` characters of the token.
+            for k in range(1, len(token) + 1):
+                with self.subTest(token=token[:4], k=k):
+                    pad = "a" * (limit - k - 1) + " "
+                    state = {"status": "completed", "input": {}, "output": pad + token + " tail"}
+                    trace = run_trace.convert_opencode([tool_use(state)], level="full")
+                    (result,) = events_named(trace, "tool_result")
+                    self.assertEqual(result["result"], (pad + redacted + " tail")[:limit])
+                    # Redaction runs first, so a short `[REDACTED]` can leave nothing to cut.
+                    cut = len(redacted) + len(" tail") - k
+                    self.assertEqual(result.get("text_cut"), {"result": cut} if cut > 0 else None)
+                    self.assertNotIn(body, json.dumps(trace))
+
     def test_a_stream_that_is_not_opencode_events_is_refused(self) -> None:
         for text in ("not json", '{"type": "step_start"} [1]', '{"no_type": 1}'):
             with self.subTest(text=text), self.assertRaises(run_trace.TraceError):
                 run_trace.parse_opencode_stream(text)
 
 
-class TestRedact(unittest.TestCase):
-    def test_token_shapes_are_redacted(self) -> None:
-        cases = {
-            "ghp_" + "a" * 36: "[REDACTED]",
-            "x gho_" + "B" * 20 + " y": "x [REDACTED] y",
-            "github_pat_" + "a_1" * 10: "[REDACTED]",
-            "AKIA" + "ABCDEFGHIJKLMNOP": "[REDACTED]",
-            "ASIA" + "0123456789ABCDEF.": "[REDACTED].",
-            "AIza" + "x" * 35: "[REDACTED]",
-            "xoxb-" + "1234567890-abc": "[REDACTED]",
-            "sk-" + "proj_" + "a" * 20: "[REDACTED]",
-            "Authorization: Bearer " + "abc.def-ghi_jkl~mno+pq/r=": "Authorization: Bearer [REDACTED]",
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY----- after": "[REDACTED] after",
-            "-----BEGIN PRIVATE KEY-----\nMIIE cut by the bound": "[REDACTED]",
-        }
-        for text, want in cases.items():
-            with self.subTest(text=text[:12]):
+class TestSharedRedactionCases(unittest.TestCase):
+    """`redaction-cases.json` is the one case table for this module and the telemetry-log writer."""
+
+    def test_every_row_of_the_shared_table_gives_its_result(self) -> None:
+        cases = load_redaction_cases()
+        self.assertGreaterEqual(len(cases), 100)
+        for case in cases:
+            with self.subTest(case=case["id"]):
+                text = case["text"]
+                if case.get("escape"):
+                    self.assertIn("\\", text)
+                if case["kind"] == "redact":
+                    want = case["want"]
+                else:
+                    self.assertEqual(case["kind"], "keep")
+                    self.assertNotIn("want", case)
+                    want = text
                 self.assertEqual(run_trace.redact(text), want)
-
-    def test_the_inputs_of_the_harness_writer_tests_give_the_same_result(self) -> None:
-        # The inputs and results of the telemetry-log redaction unit tests.
-        planted = [
-            "ghp_" + "A1" * 18,
-            "github_pat_" + "x9_" * 20,
-            "AKIA" + "Z7" * 8,
-            "AIza" + "k_-" * 11 + "ab",
-            "xoxb-" + "1234-abcd" * 3,
-            "sk-ant-api03-" + "q" * 40,
-        ]
-        pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----"
-        bearer = "Bearer " + "t0k." * 8
-        text = f"config: {' '.join(planted)} | {pem} | curl -H 'Authorization: {bearer}' | done"
-        self.assertEqual(
-            run_trace.redact(text),
-            "config: " + " ".join(["[REDACTED]"] * 6) + " | [REDACTED] | curl -H 'Authorization: Bearer [REDACTED]' | done",
-        )
-        for kept in (
-            "plain text with no secret",
-            "ghp_short123",
-            "a task-list-with-a-very-long-name-here",
-            "AKIAIOSFODNN7EXAMPL",
-            "notghp_ABCDEFGHIJKLMNOPQRSTUVWX",
-            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
-            "Bearer short",
-            "github_pat_",
-            "ünïcode ghp_ and sk- stay",
-        ):
-            with self.subTest(kept=kept[:12]):
-                self.assertEqual(run_trace.redact(kept), kept)
-        self.assertEqual(run_trace.redact("key=AKIAIOSFODNN7EXAMPLE;"), "key=[REDACTED];")
-        self.assertEqual(run_trace.redact("é ghp_ABCDEFGHIJKLMNOPQRSTUVWX é"), "é [REDACTED] é")
-
-    def test_text_that_only_looks_like_a_token_is_kept(self) -> None:
-        for text in (
-            "ghp_" + "a" * 19,
-            "xghp_" + "a" * 36,
-            "my-sk-" + "a" * 30,
-            "AKIA" + "ABCDEFGHIJKLMNOPQ",
-            "AKIA" + "ABCDEFGHIJKLMNOPq",
-            "AIza" + "x" * 36,
-            "xoxz-" + "1" * 20,
-            "Bearer short",
-            "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----",
-            "skills/blast-radius/sk-notes.md",
-        ):
-            with self.subTest(text=text[:12]):
-                self.assertEqual(run_trace.redact(text), text)
 
 
 class TestReadTraceAndScore(unittest.TestCase):

@@ -43,21 +43,22 @@ PROVIDER = "opencode"
 # Cost sums are rounded to this many decimal places, so float sums print without noise.
 COST_DIGITS = 10
 
-# The token shapes the harness trace writer redacts (telemetry-log `redact`). A shape must start a
-# word, except a PEM private key block. Only the token after `Bearer ` is replaced.
-_KEY = r"[A-Za-z0-9_-]"
-_SECRET_RE = re.compile(
-    r"-----BEGIN (?:(?!-----)[\s\S]){0,29}PRIVATE KEY-----[\s\S]*?(?:-----END [\s\S]*?-----|\Z)"
-    rf"|(?<!{_KEY})(?:"
-    r"gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]+"
-    r"|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"
-    rf"|AIza{_KEY}{{35}}(?!{_KEY})"
-    r"|xox[abopsr]-[A-Za-z0-9-]{10,}"
-    rf"|sk-{_KEY}{{20,}}"
-    r"|Bearer (?P<bearer>[A-Za-z0-9._~+/=-]{20,})"
-    r")"
-)
+# The token shapes the harness trace writer redacts (telemetry-log `redact`), in the same order.
+# `tests/fixtures/run_trace/redaction-cases.json` holds the cases both must pass. The character
+# sets are ASCII only, as in the writer: a letter outside ASCII never joins a token.
+_DIGITS = frozenset("0123456789")
+_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
+_UPPER = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_ALNUM = _DIGITS | _LOWER | _UPPER
+_KEY_CHARS = _ALNUM | frozenset("_-")
+_PAT_CHARS = _ALNUM | frozenset("_")
+_SLACK_CHARS = _ALNUM | frozenset("-")
+_BEARER_CHARS = _ALNUM | frozenset("._~+/=-")
+_AWS_CHARS = _UPPER | _DIGITS
+_HEX = _DIGITS | frozenset("abcdefABCDEF")
+_GITHUB_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
+# Where a shape can start. The writer tries every byte; only these starts can match.
+_PREFIX_RE = re.compile(r"-----BEGIN |gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[abopsr]-|sk-|Bearer ")
 
 # The fields of a converted event that hold free text, which the converter redacts and bounds.
 _TEXT_FIELDS = ("provider", "model", "call", "tool", "arguments", "result", "error")
@@ -68,14 +69,102 @@ class TraceError(ValueError):
 
 
 def redact(text: str) -> str:
-    """Replace each secret in a token shape the harness trace writer knows with `[REDACTED]`."""
+    """Replace each secret in a token shape the harness trace writer knows with `[REDACTED]`.
 
-    def replace(match: re.Match[str]) -> str:
-        if match.group("bearer") is None:
-            return REDACTED
-        return match.group(0)[: match.start("bearer") - match.start()] + REDACTED
+    A port of telemetry-log `redact`: the same shapes, word starts and exemptions. The converter
+    redacts each field before it bounds it, so no shape here needs the writer's rule for a cut.
+    """
+    out: list[str] = []
+    copied = 0
+    pos = 0
+    while (found := _PREFIX_RE.search(text, pos)) is not None:
+        span = _secret_at(text, found.start())
+        if span is None:
+            pos = found.start() + 1
+            continue
+        start, end = span
+        out += [text[copied:start], REDACTED]
+        copied = pos = end
+    if not copied:
+        return text
+    out.append(text[copied:])
+    return "".join(out)
 
-    return _SECRET_RE.sub(replace, text)
+
+def _secret_at(text: str, i: int) -> tuple[int, int] | None:
+    """The span of a secret that starts its match at `i`, as telemetry-log `secret_at` finds it."""
+    if text.startswith("-----BEGIN ", i):
+        # Only a private key label counts. The block ends after its END line, or at the end of the
+        # text when a bound cut it.
+        label_end = text.find("-----", i + 11)
+        if label_end < 0 or label_end - (i + 11) > 40 or not text[i + 11 : label_end].endswith("PRIVATE KEY"):
+            return None
+        end = len(text)
+        footer = text.find("-----END ", label_end + 5)
+        if footer >= 0:
+            close = text.find("-----", footer + 9)
+            if close >= 0:
+                end = close + 5
+        return i, end
+    if not _starts_word(text, i):
+        return None
+    if text.startswith(_GITHUB_PREFIXES, i):
+        n = _run(text, i + 4, _ALNUM)
+        return (i, i + 4 + n) if n >= 20 else None
+    if text.startswith("github_pat_", i):
+        n = _run(text, i + 11, _PAT_CHARS)
+        return (i, i + 11 + n) if n >= 22 else None
+    if text.startswith(("AKIA", "ASIA"), i):
+        n = _run(text, i + 4, _AWS_CHARS)
+        after = text[i + 20 : i + 21]
+        return (i, i + 20) if n == 16 and not (after and after in _KEY_CHARS) else None
+    if text.startswith("AIza", i):
+        n = _run(text, i + 4, _KEY_CHARS)
+        return (i, i + 39) if n == 35 else None
+    if text.startswith("xox", i) and text[i + 3 : i + 4] in tuple("abopsr") and text[i + 4 : i + 5] == "-":
+        n = _run(text, i + 5, _SLACK_CHARS)
+        return (i, i + 5 + n) if n >= 10 else None
+    if text.startswith("sk-", i):
+        n = _run(text, i + 3, _KEY_CHARS)
+        return (i, i + 3 + n) if n >= 20 and not _plain_words(text[i + 3 : i + 3 + n]) else None
+    if text.startswith("Bearer ", i):
+        n = _run(text, i + 7, _BEARER_CHARS)
+        return (i + 7, i + 7 + n) if n >= 20 and not _plain_words(text[i + 7 : i + 7 + n]) else None
+    return None
+
+
+def _starts_word(text: str, i: int) -> bool:
+    """Whether a token can start at `i`, as telemetry-log `starts_word` decides.
+
+    At the start of the text, after a character that cannot be part of a token, or right after a
+    JSON escape (`\\n`, `\\t`, `\\r`, `\\b`, `\\f` or any `\\uXXXX`) that an odd number of backslashes starts.
+    """
+    if i == 0 or text[i - 1] not in _KEY_CHARS:
+        return True
+    short = i >= 2 and text[i - 1] in "ntrbf" and _escapes(text, i - 2)
+    unicode = i >= 6 and text[i - 5] == "u" and all(c in _HEX for c in text[i - 4 : i]) and _escapes(text, i - 6)
+    return short or unicode
+
+
+def _escapes(text: str, at: int) -> bool:
+    """Whether the character at `at` is a backslash that starts an escape: it ends an odd run of them."""
+    run = 0
+    while at - run >= 0 and text[at - run] == "\\":
+        run += 1
+    return run % 2 == 1
+
+
+def _plain_words(body: str) -> bool:
+    """Whether `body` is lowercase words of at most 16 letters joined by single hyphens."""
+    return all(1 <= len(word) <= 16 and all(c in _LOWER for c in word) for word in body.split("-"))
+
+
+def _run(text: str, start: int, allowed: frozenset[str]) -> int:
+    """The number of characters from `start` that are in `allowed`."""
+    end = start
+    while end < len(text) and text[end] in allowed:
+        end += 1
+    return end - start
 
 
 def bound(text: str) -> tuple[str, int]:
