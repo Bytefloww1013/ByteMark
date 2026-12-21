@@ -293,6 +293,7 @@ impl std::error::Error for ParseError {}
 
 /// Parses `source` into a syntax tree. Syntax errors do not fail the parse, because the tree
 /// marks them. Returns [`ParseError::TimedOut`] if the parse is still running at `deadline`.
+/// A tiny file can finish before the parser first checks the deadline, even one already passed.
 pub fn parse(language: Language, source: &[u8], deadline: Instant) -> Result<Tree, ParseError> {
     let mut parser = Parser::new();
     parser

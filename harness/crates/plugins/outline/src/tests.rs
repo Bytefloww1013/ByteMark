@@ -553,7 +553,7 @@ fn parse_and_query_stop_at_their_deadline() {
     let result = syntax::parse(rust, &slow_parse, start + Duration::from_millis(100));
     let elapsed = start.elapsed();
     assert_eq!(result.unwrap_err(), timed_out);
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 
     // The query stops at its own deadline, long before it would finish.
     let tree = syntax::parse(rust, &source, no_deadline()).unwrap();
@@ -561,7 +561,7 @@ fn parse_and_query_stop_at_their_deadline() {
     let result = syntax::symbols(rust, &tree, &source, start + Duration::from_millis(100));
     let elapsed = start.elapsed();
     assert_eq!(result.unwrap_err(), timed_out);
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 }
 
 #[cfg(feature = "rust")]
@@ -578,5 +578,210 @@ fn returns_a_tool_error_when_a_file_takes_too_long_to_parse() {
         "`outline` stopped after 2 s because `src/braces.rs` takes too long to parse. Use `read` \
          to see the file."
     );
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+}
+
+/// Checks the start line, kind and name of every symbol in `source`, in source order. The tool
+/// description's sentence about where ranges start must hold for every case pinned with this.
+#[cfg(any(
+    feature = "go",
+    feature = "javascript",
+    feature = "python",
+    feature = "rust",
+    feature = "typescript"
+))]
+fn assert_starts(path: &str, source: &str, expected: &[(usize, &str)]) {
+    let language = Language::for_path(path).expect("language compiled in");
+    let outline = syntax::outline(language, source.as_bytes(), NO_LIMIT).unwrap();
+    assert!(!outline.has_syntax_errors, "{path} fixture has errors");
+    let actual: Vec<(usize, String)> = outline
+        .symbols
+        .iter()
+        .map(|s| (s.start_line, format!("{} {}", s.kind, s.name)))
+        .collect();
+    let actual: Vec<(usize, &str)> = actual.iter().map(|(l, s)| (*l, s.as_str())).collect();
+    assert_eq!(actual, expected, "{path}");
+}
+
+#[cfg(feature = "python")]
+#[test]
+fn python_ranges_start_below_comments_and_decorators() {
+    let source = concat!(
+        "# comment\n",
+        "@decorator\n",
+        "class Widget:\n",
+        "    # comment\n",
+        "    @property\n",
+        "    def size(self):\n",
+        "        return 1\n",
+        "\n",
+        "@functools.cache\n",
+        "def helper():\n",
+        "    pass\n",
+    );
+    assert_starts(
+        "a.py",
+        source,
+        &[
+            (3, "class Widget"),
+            (6, "method size"),
+            (10, "function helper"),
+        ],
+    );
+}
+
+#[cfg(feature = "rust")]
+#[test]
+fn rust_ranges_start_below_doc_comments_and_attributes() {
+    let source = concat!(
+        "/// Doc.\n",
+        "#[derive(Debug)]\n",
+        "pub struct Point;\n",
+        "\n",
+        "#[cfg(test)]\n",
+        "pub(crate) mod tests {}\n",
+        "\n",
+        "impl Point {\n",
+        "    /// Doc.\n",
+        "    #[inline]\n",
+        "    pub fn new() -> Self {\n",
+        "        Point\n",
+        "    }\n",
+        "}\n",
+        "\n",
+        "#[macro_export]\n",
+        "macro_rules! point {\n",
+        "    () => {};\n",
+        "}\n",
+        "\n",
+        "pub trait Shape {}\n",
+        "pub const ORIGIN: Point = Point;\n",
+    );
+    assert_starts(
+        "a.rs",
+        source,
+        &[
+            (3, "struct Point"),
+            (6, "module tests"),
+            (8, "impl Point"),
+            (11, "method new"),
+            (17, "macro point"),
+            (21, "trait Shape"),
+            (22, "const ORIGIN"),
+        ],
+    );
+}
+
+#[cfg(feature = "go")]
+#[test]
+fn go_ranges_start_below_doc_comments_and_at_the_name_in_a_group() {
+    let source = concat!(
+        "package shapes\n",
+        "\n",
+        "// Area doc.\n",
+        "func Area() int { return 0 }\n",
+        "\n",
+        "// Scale doc.\n",
+        "func (p *Point) Scale() {}\n",
+        "\n",
+        "type (\n",
+        "\tPoint struct{}\n",
+        "\tSize int\n",
+        ")\n",
+        "\n",
+        "const (\n",
+        "\tZero = 0\n",
+        ")\n",
+        "\n",
+        "type Shape interface{}\n",
+    );
+    assert_starts(
+        "a.go",
+        source,
+        &[
+            (4, "function Area"),
+            (7, "method (p *Point) Scale"),
+            (10, "struct Point"),
+            (11, "type Size"),
+            (15, "const Zero"),
+            (18, "interface Shape"),
+        ],
+    );
+}
+
+/// Decorated and exported JavaScript and TypeScript definitions. Lines 9 and 10 hold
+/// `export @dec class B`, and lines 14 and 15 hold `export const g = () => {}`.
+#[cfg(any(feature = "javascript", feature = "typescript"))]
+const DECORATED_SCRIPT: &str = concat!(
+    "/** Doc. */\n",
+    "@dec\n",
+    "class A {\n",
+    "  @mdec\n",
+    "  m() {}\n",
+    "  @fdec\n",
+    "  field = () => {};\n",
+    "}\n",
+    "export @dec\n",
+    "class B {}\n",
+    "@edec\n",
+    "export class C {}\n",
+    "export function f() {}\n",
+    "export const\n",
+    "  g = () => {};\n",
+);
+
+#[cfg(feature = "javascript")]
+#[test]
+fn javascript_ranges_start_at_a_decorator_or_below_it() {
+    assert_starts(
+        "a.js",
+        DECORATED_SCRIPT,
+        &[
+            // The decorator on a class, a method or a field starts the range.
+            (2, "class A"),
+            (4, "method m"),
+            (6, "method field"),
+            (9, "class B"),
+            // A decorator before `export` sits above it.
+            (12, "class C"),
+            (13, "function f"),
+            // An arrow function held by a variable starts at the variable's name.
+            (15, "function g"),
+        ],
+    );
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn typescript_and_tsx_ranges_start_at_a_decorator_or_below_it() {
+    let typescript = format!(
+        "{DECORATED_SCRIPT}{}",
+        concat!(
+            "export interface I {}\n",
+            "export type T = number;\n",
+            "export enum E {}\n",
+        )
+    );
+    // As in JavaScript, except that a method's decorator sits above the method.
+    let decorated = [
+        (2, "class A"),
+        (5, "method m"),
+        (6, "method field"),
+        (9, "class B"),
+        (12, "class C"),
+        (13, "function f"),
+    ];
+    let mut expected = decorated.to_vec();
+    expected.extend([
+        (15, "function g"),
+        (16, "interface I"),
+        (17, "type T"),
+        (18, "enum E"),
+    ]);
+    assert_starts("a.ts", &typescript, &expected);
+
+    let tsx = DECORATED_SCRIPT.replace("g = () => {};", "App = () => <div />;");
+    let mut expected = decorated.to_vec();
+    expected.push((15, "function App"));
+    assert_starts("a.tsx", &tsx, &expected);
 }

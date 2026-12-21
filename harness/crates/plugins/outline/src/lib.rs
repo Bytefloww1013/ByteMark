@@ -66,12 +66,15 @@ impl Tool for OutlineTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(
             ID,
+            // The `*_ranges_start_*` tests pin every case the start-line sentences describe.
             format!(
                 "List the symbols of one file in the PR head tree: the line range, kind and name of \
-                 each function, method, type and module, indented by nesting. A range starts at \
-                 the definition keyword. Decorators, attributes and doc comments sit above it. \
-                 Supported files: {}. Use it to see a file's structure, then `read` the lines you \
-                 need.",
+                 each function, method, type and module, indented by nesting. Comments, Rust \
+                 attributes and Python decorators sit above a symbol's start line. In JavaScript, \
+                 TypeScript and TSX, a decorator sits on the start line or above it. An entry in a \
+                 Go `type (...)` or `const (...)` group, and a variable that holds an arrow \
+                 function, start at the name. Supported files: {}. Use it to see a file's \
+                 structure, then `read` the lines you need.",
                 supported_files()
             ),
             r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository-relative file path"}},"required":["path"],"additionalProperties":false}"#,
