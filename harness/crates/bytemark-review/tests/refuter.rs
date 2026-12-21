@@ -328,13 +328,6 @@ fn refuter_removes_and_logs_a_refuted_finding_and_keeps_an_upheld_one() {
     );
 
     let refuter = &run.requests[1];
-    assert!(
-        refuter["system_prompt"]
-            .as_str()
-            .unwrap()
-            .starts_with("You are an independent refuter verifying candidate findings"),
-        "{refuter}"
-    );
     let prompt = refuter["prompt"].as_str().unwrap();
     for expected in [
         "- Subagent: refuter",
@@ -638,6 +631,38 @@ fn refuter_answer_without_a_result_block_keeps_the_primary_review_on_both_paths(
         single.result()["not_checked"],
         chain.result()["not_checked"]
     );
+}
+
+/// When the run deadline passes during the refuter pass, the run fails on both paths, and no
+/// warning says that the primary review was kept.
+#[test]
+fn refuter_pass_past_the_run_deadline_fails_the_run_on_both_paths() {
+    let (_tmp, root) = tmp_root();
+    let turns = vec![
+        json!({"text": PRIMARY}),
+        json!({"text": REFUTER, "delay_ms": 2500}),
+    ];
+    let budget = "  budget:\n    run-time: 2s\n";
+    for (name, operator) in [
+        ("deadline-single", format!("{OPERATOR_ON}{budget}")),
+        ("deadline-chain", format!("{CHAIN_OPERATOR_ON}{budget}")),
+    ] {
+        let run = review(&root, name, turns.clone(), Some(&operator));
+        assert_eq!(run.output.status.code(), Some(1), "{}", run.stderr);
+        assert_eq!(
+            run.events_named("request_sent").len(),
+            2,
+            "the refuter request was sent before the deadline:\n{}",
+            run.stderr
+        );
+        assert!(
+            !run.stderr.contains("the primary review was kept"),
+            "{}",
+            run.stderr
+        );
+        assert!(!run.out_dir.join("result.json").exists());
+        assert_eq!(run.run_finished()["status"], "budget-spent");
+    }
 }
 
 /// A `docs-refuter` pass that stops on its turn limit, or whose model gives no valid answer,

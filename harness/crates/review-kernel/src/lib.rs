@@ -1141,33 +1141,58 @@ impl Host {
         }
     }
 
-    /// The review after the `RefuteFindings` pass `sub` failed with `error`. When
-    /// [`refuter_stop_class`] keeps `prior` as the final review, the kernel logs a warning with
-    /// the redacted error text and adds `<label> did not finish (<class>)` to `not_checked`,
-    /// never the error text, because `not_checked` is posted in the review body. Otherwise it
-    /// returns `error`, so the run fails.
-    fn keep_prior_after_refuter_stop(
-        &self,
-        mut prior: Review,
+    /// The review after the subagent pass `sub` returned `next`, on either dispatch path. A
+    /// pass that answered is reconciled with `prior`. A `RefuteFindings` pass that failed keeps
+    /// `prior` as the final review when [`refuter_stop_class`] gives a class and the run deadline
+    /// has not passed. After the deadline the run fails anyway, because no `Sink` writes then, so
+    /// the original error is returned and no warning says the review was kept. Any other error
+    /// is returned too.
+    fn finish_subagent_pass<'a>(
+        &'a self,
+        bus: &mut Bus<'a>,
+        tally: &mut Tally,
+        prior: Review,
+        next: Result<Review, RunError>,
         sub: &ReviewPass,
-        error: RunError,
+        deadline: Option<Instant>,
     ) -> Result<Review, RunError> {
+        let error = match next {
+            Ok(next) => return Ok(reconcile_if_candidate_pass(bus, tally, prior, next, sub)),
+            Err(error) => error,
+        };
+        if !refutes_findings(sub) || deadline_expired(deadline) {
+            return Err(error);
+        }
         let is_provider =
             |plugin: &str| self.providers.iter().any(|provider| provider.id == plugin);
         let Some(class) = refuter_stop_class(&error, is_provider) else {
             return Err(error);
         };
+        Ok(self.keep_prior_review(prior, sub, class, &error.to_string()))
+    }
+
+    /// `prior`, kept as the final review because the `RefuteFindings` pass `sub` did not finish.
+    /// The kernel logs a warning with `detail` after secret redaction, and adds `<label> did not
+    /// finish (<class>)` to `not_checked`, never `detail`, because `not_checked` is posted in the
+    /// review body.
+    fn keep_prior_review(
+        &self,
+        mut prior: Review,
+        sub: &ReviewPass,
+        class: &str,
+        detail: &str,
+    ) -> Review {
         let label = subagent_label(sub);
         log_warning(
             &self.secrets,
-            &format!("{label} did not finish, so the primary review was kept: {error}"),
+            &format!("{label} did not finish, so the primary review was kept: {detail}"),
         );
         prior
             .result
             .not_checked
             .get_or_insert_with(Vec::new)
             .push(format!("{label} did not finish ({class})"));
-        Ok(prior)
+        prior
     }
 
     fn find_provider(&self, id: &str) -> Result<&LoadedProvider, RunError> {
@@ -1430,13 +1455,8 @@ impl Host {
                 &mut requests,
                 &mut rng_state,
             );
-            review = match next {
-                Ok(next) => reconcile_if_candidate_pass(bus, tally, prior_review, next, sub),
-                Err(error) if refutes_findings(sub) => {
-                    self.keep_prior_after_refuter_stop(prior_review, sub, error)?
-                }
-                Err(error) => return Err(error),
-            };
+            review =
+                self.finish_subagent_pass(bus, tally, prior_review, next, sub, clock.deadline)?;
         }
 
         self.publish_and_write(bus, review, out_dir, clock.deadline)
@@ -1669,13 +1689,8 @@ impl Host {
                 &mut resends_in_run,
                 &mut rng_state,
             );
-            review = match next {
-                Ok(next) => reconcile_if_candidate_pass(bus, tally, prior_review, next, sub),
-                Err(error) if refutes_findings(sub) => {
-                    self.keep_prior_after_refuter_stop(prior_review, sub, error)?
-                }
-                Err(error) => return Err(error),
-            };
+            review =
+                self.finish_subagent_pass(bus, tally, prior_review, next, sub, clock.deadline)?;
         }
 
         self.publish_and_write(bus, review, out_dir, clock.deadline)
