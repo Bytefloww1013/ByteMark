@@ -163,6 +163,22 @@ Use the `engine` input to choose which review engine runs:
 
 In `v3.0.0` the default changes to `harness`. A workflow that stays on `@v2` keeps OpenCode. To try the new default now, set `engine: harness`. To keep OpenCode after you move to `@v3`, set `engine: opencode`.
 
+### What the harness needs
+
+Check your workflow against this list before you set `engine: harness`. If your workflow does not meet one of these five needs, the job fails and posts no review:
+
+- **Runner:** Linux x64 or Linux arm64.
+- **Models:** Every model input names an `anthropic/` model, an `openai/` model, or an `opencode/` or `opencode-go/` model that the harness lists. Any other model, such as a `google/` or `openrouter/` model, fails every run, even if the run does not use that model's tier. The lists are in `harness/crates/plugins/opencode/src/lib.rs` and `harness/crates/plugins/opencode-go/src/lib.rs`, at the release tag that `bytemark/harness-pin.json` names. To use another OpenAI-compatible or Anthropic-compatible provider, set it up in an [operator config file](#operator-config-file-operator-config-file).
+- **Base commit:** The checkout contains the pull request's base commit, as `fetch-depth: 0` in the quick start does. The `actions/checkout` default, `fetch-depth: 1`, leaves it out.
+- **Checkout owner:** The user that runs ByteMark owns the checkout. In a `container:` job, the owner can be a different user. Git's `safe.directory` setting does not help, because the harness ignores it.
+- **ripgrep:** `rg` is on `PATH`, outside the checkout. If it is missing, ByteMark installs it with `apt-get`, but only as root or on a GitHub-hosted runner with passwordless `sudo`.
+
+These parts work differently from OpenCode:
+
+- **Inputs:** The harness ignores `repo-config-source: head` and the OpenCode-only inputs, and ByteMark warns about each one. See [Per-engine input warnings](#per-engine-input-warnings).
+- **Time limit:** `timeout-minutes` limits the whole run, not each model attempt. ByteMark ignores a value that is not a whole number, with a warning, and the harness uses its own limit.
+- **Outputs:** `opencode-version` is empty.
+
 ### Platform support and fail-closed verification
 
 - **Supported targets:** Linux x64 (`linux-x64`) and Linux arm64 (`linux-arm64`).

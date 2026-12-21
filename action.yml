@@ -194,7 +194,7 @@ inputs:
     required: false
     default: ""
   timeout-minutes:
-    description: Maximum minutes allowed per model tier attempt.
+    description: Maximum minutes. Under engine "opencode" the limit applies to each model attempt. Under engine "harness" it applies to the whole run, and the value must be a whole number.
     required: false
     default: "30"
   github-token:
