@@ -375,25 +375,32 @@ def repo_config_source_from_env(env: Mapping[str, str]) -> tuple[str, bool]:
     return raw, True
 
 
+def harness_ignored_source_warning(*, engine: str, config_source: str, explicit: bool) -> str:
+    """Return the warning for an explicit `repo-config-source: head` under engine 'harness', else ''.
+
+    The Action never passes this input to the harness, and route reads the base commit under the harness.
+    """
+    if engine != "harness" or not explicit or config_source != "head":
+        return ""
+    return (
+        "Input 'repo-config-source: head' has no effect when engine is 'harness'. "
+        "ByteMark reads repo-config-path from the base commit. "
+        "The Action does not pass this input to the harness, "
+        "whose own repo-config-source key is set in operator-config-file."
+    )
+
+
 def choose_repo_config_side(
     *,
     engine: str,
     config_source: str,
-    explicit: bool,
     base_sha_override: bool,
     pr_author: str,
     pr_from: str,
     assoc: str,
 ) -> tuple[str, str]:
     """Return ('base' or 'head', warning) for where route reads repo config; the warning is '' when none applies."""
-    if engine == "harness":
-        if config_source == "head" and explicit:
-            return "base", (
-                "Input 'repo-config-source: head' is ignored when engine is 'harness', "
-                "which always reads repo config from the base commit."
-            )
-        return "base", ""
-    if base_sha_override or config_source == "base":
+    if engine == "harness" or base_sha_override or config_source == "base":
         return "base", ""
     reasons: list[str] = []
     if pr_author != "trusted":
@@ -700,10 +707,14 @@ def route_pr(
     rel_cfg = common.env_str(source, "REPO_CONFIG_PATH", ".github/bytemark.json")
     compare_head_config = False
     if common.env_bool(source, "ALLOW_REPO_CONFIG", True):
+        ignored_warning = harness_ignored_source_warning(
+            engine=engine, config_source=config_source, explicit=config_source_explicit
+        )
+        if ignored_warning:
+            harness.report_engine_warnings(engine, [ignored_warning], env=source)
         side, side_warning = choose_repo_config_side(
             engine=engine,
             config_source=config_source,
-            explicit=config_source_explicit,
             base_sha_override=bool(common.env_str(source, "REPO_CONFIG_BASE_SHA", "")),
             pr_author=pr_author,
             pr_from=pr_from,

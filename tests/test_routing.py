@@ -784,6 +784,7 @@ class TestRepoConfigSource(unittest.TestCase):
         (self.tmp / "prior.json").write_text("[]", encoding="utf-8")
         (self.tmp / "issues.json").write_text("[]", encoding="utf-8")
         (self.tmp / "runner").mkdir()
+        self.summary_path = self.tmp / "step-summary.md"
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -843,12 +844,18 @@ class TestRepoConfigSource(unittest.TestCase):
             "OA_LINKED_ISSUES_FILE": str(self.tmp / "issues.json"),
             "OPENCODE_API_KEY": "oc-key",
             "RUNNER_TEMP": str(self.tmp / "runner"),
+            "GITHUB_STEP_SUMMARY": str(self.summary_path),
         }
         env.update(extra)
+        self.summary_path.unlink(missing_ok=True)
         err = io.StringIO()
         with redirect_stderr(err):
             out = route.route_pr(event, str(REPO_ROOT), str(repo), env=env)
         return out, err.getvalue()
+
+    def _summary(self) -> str:
+        """The step summary text that the last `_route` call wrote, or '' when it wrote none."""
+        return self.summary_path.read_text(encoding="utf-8") if self.summary_path.exists() else ""
 
     def _assert_config(self, out: dict[str, Any], expected: str) -> None:
         skills = set(out["skills"])
@@ -894,7 +901,7 @@ class TestRepoConfigSource(unittest.TestCase):
                 self.assertNotIn("v3.0.0", err)
 
     def test_fork_or_untrusted_under_head_chooses_base_with_a_reason(self) -> None:
-        common_args = {"engine": "opencode", "config_source": "head", "explicit": False, "base_sha_override": False}
+        common_args = {"engine": "opencode", "config_source": "head", "base_sha_override": False}
         side, warning = route.choose_repo_config_side(
             **common_args, pr_author="trusted", pr_from="fork", assoc="OWNER"
         )
@@ -920,9 +927,18 @@ class TestRepoConfigSource(unittest.TestCase):
                 if warns:
                     lines = self._warning_lines(err)
                     self.assertEqual(len(lines), 1, err)
-                    self.assertIn("'repo-config-source: head' is ignored when engine is 'harness'", lines[0])
+                    self.assertIn("'repo-config-source: head' has no effect when engine is 'harness'", lines[0])
+                    self.assertIn("does not pass this input to the harness", lines[0])
+                    self.assertNotIn("always", lines[0])
+                    self.assertEqual(
+                        self._summary(),
+                        "### ByteMark engine warnings (`engine: harness`)\n\n- "
+                        + lines[0].removeprefix("::warning::")
+                        + "\n\n",
+                    )
                 else:
                     self.assertEqual(err, "")
+                    self.assertEqual(self._summary(), "")
 
     def test_invalid_value_stops_the_run(self) -> None:
         repo, base_sha = self._repo(json.dumps(BASE_CFG), json.dumps(HEAD_CFG))
@@ -1056,6 +1072,7 @@ class TestRepoConfigSource(unittest.TestCase):
                 out, err = self._route(repo, self._event(base_sha, assoc=assoc), ALLOW_REPO_CONFIG="false", **extra)
                 self._assert_config(out, "none")
                 self.assertEqual(err, "")
+                self.assertEqual(self._summary(), "")
 
     def test_repo_config_base_sha_override_still_reads_the_base_commit(self) -> None:
         repo, base_sha = self._repo(json.dumps(BASE_CFG), json.dumps(HEAD_CFG))

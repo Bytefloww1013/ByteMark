@@ -88,7 +88,7 @@ inputs:
     required: false
     default: "true"
   repo-config-source:
-    description: Which commit ByteMark reads repo-config-path from, "head" or "base". "head" reads the checked-out pull request, but only for a trusted author on a same-repo pull request. Any other pull request gets the base commit's copy and a warning. "base" reads the pull request's base commit. Empty means "head", and v3.0.0 changes the default to "base". Under engine "harness", ByteMark always reads the base commit. Any other value fails the route step.
+    description: Which commit ByteMark reads repo-config-path from, "head" or "base". "head" reads the checked-out pull request, but only for a trusted author on a same-repo pull request. Any other pull request gets the base commit's copy and a warning. "base" reads the pull request's base commit. Empty means "head", and v3.0.0 changes the default to "base". Under engine "harness" this input has no effect. ByteMark reads the base commit, and the Action does not pass this input to the harness, whose own repo-config-source key is set in operator-config-file. Any other value fails the route step.
     required: false
     default: ""
   custom-prompt:

@@ -139,7 +139,7 @@ ByteMark reads this file, or the file that `repo-config-path` names, from the co
 
 Under `head`, when the head copy and the base commit's copy differ, ByteMark prints one warning that names the top-level keys that differ, never their values. In `v3.0.0` the default changes to `base`. To keep the current behavior, set `repo-config-source: head`. To switch now, set `repo-config-source: base`. If the checkout does not contain the base commit, ByteMark skips the comparison and prints nothing.
 
-Under `engine: harness`, ByteMark always reads the base commit and warns when you set `repo-config-source: head`. A value other than `head`, `base`, or empty fails the route step. With `allow-repo-config: false`, ByteMark reads no repo config and prints none of these warnings.
+This input has no effect under `engine: harness`. There ByteMark reads `repo-config-path` from the base commit, and it warns in the job log and the step summary when you set `repo-config-source: head`. The Action does not pass this input to the harness, whose own `repo-config-source` key is set in the file that `operator-config-file` names. A value other than `head`, `base`, or empty fails the route step. With `allow-repo-config: false`, ByteMark reads no repo config and prints none of these warnings.
 
 Pass additional options directly under `with:` in your workflow (see [action.yml](action.yml) for the complete input list):
 
