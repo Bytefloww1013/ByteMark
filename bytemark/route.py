@@ -14,6 +14,13 @@ from typing import Any
 from bytemark import common, harness, scans
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+VALID_REPO_CONFIG_SOURCES: tuple[str, ...] = ("head", "base")
+# The `repo-config-source` input is empty unless the caller sets it, so route can tell the default from an explicit value.
+DEFAULT_REPO_CONFIG_SOURCE = "head"
+# Bounds for the PR-controlled key names that the head repo config notice prints.
+NOTICE_MAX_KEYS = 10
+NOTICE_MAX_KEY_CHARS = 40
+_NOTICE_UNSAFE_KEY_CHAR_RE = re.compile(r"[^A-Za-z0-9_.-]")
 STATE_COMMENT_RE = re.compile(r"<!-- (?:bytemark|opencode-action)-state: (\{[^\n]*?\}) -->")
 
 CLOSING_ISSUES_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
@@ -356,6 +363,154 @@ def _read_repo_config_from_commit(
     return parsed if isinstance(parsed, dict) else None
 
 
+def repo_config_source_from_env(env: Mapping[str, str]) -> tuple[str, bool]:
+    """Read and strictly validate `REPO_CONFIG_SOURCE`; return (source, explicit). Unset or empty is the default."""
+    raw = env.get("REPO_CONFIG_SOURCE")
+    if not raw:
+        return DEFAULT_REPO_CONFIG_SOURCE, False
+    if raw not in VALID_REPO_CONFIG_SOURCES:
+        raise ValueError(
+            f"Invalid repo-config-source {raw!r}. Expected one of: {', '.join(VALID_REPO_CONFIG_SOURCES)}."
+        )
+    return raw, True
+
+
+def choose_repo_config_side(
+    *,
+    engine: str,
+    config_source: str,
+    explicit: bool,
+    base_sha_override: bool,
+    pr_author: str,
+    pr_from: str,
+    assoc: str,
+) -> tuple[str, str]:
+    """Return ('base' or 'head', warning) for where route reads repo config; the warning is '' when none applies."""
+    if engine == "harness":
+        if config_source == "head" and explicit:
+            return "base", (
+                "Input 'repo-config-source: head' is ignored when engine is 'harness', "
+                "which always reads repo config from the base commit."
+            )
+        return "base", ""
+    if base_sha_override or config_source == "base":
+        return "base", ""
+    reasons: list[str] = []
+    if pr_author != "trusted":
+        reasons.append(f"the PR author is not trusted (author association {assoc or 'NONE'})")
+    if pr_from != "same-repo":
+        reasons.append("the pull request is from a fork")
+    if reasons:
+        return "base", (
+            f"Input 'repo-config-source' is 'head', but {' and '.join(reasons)}, "
+            "so ByteMark reads repo config from the base commit."
+        )
+    return "head", ""
+
+
+_MISSING = object()
+
+
+def differing_top_level_keys(head: Mapping[str, Any], base: Mapping[str, Any]) -> list[str]:
+    """Return the sorted top-level keys whose JSON values differ, counting a key missing on one side."""
+
+    def canonical(value: Any) -> Any:
+        return value if value is _MISSING else json.dumps(value, sort_keys=True)
+
+    return sorted(
+        key
+        for key in set(head) | set(base)
+        if canonical(head.get(key, _MISSING)) != canonical(base.get(key, _MISSING))
+    )
+
+
+def _notice_key_name(key: str) -> str:
+    """Clip a PR-controlled key name and replace every character outside [A-Za-z0-9_.-] with '?'."""
+    clipped = _NOTICE_UNSAFE_KEY_CHAR_RE.sub("?", key[:NOTICE_MAX_KEY_CHARS])
+    return f"'{clipped}...'" if len(key) > NOTICE_MAX_KEY_CHARS else f"'{clipped}'"
+
+
+def format_head_config_notice(rel_cfg: str, keys: list[str], *, explicit: bool) -> str:
+    """Build the head repo config notice from bounded, sanitised key names (never values)."""
+    shown = ", ".join(_notice_key_name(key) for key in keys[:NOTICE_MAX_KEYS])
+    if len(keys) > NOTICE_MAX_KEYS:
+        shown += f" and {len(keys) - NOTICE_MAX_KEYS} more"
+    if explicit:
+        return (
+            f"ByteMark read repo config '{rel_cfg}' from the PR head because 'repo-config-source' is 'head', "
+            f"and these top-level keys differ from the base commit: {shown}. "
+            "To read the base commit instead, set 'repo-config-source: base'."
+        )
+    return (
+        f"ByteMark read repo config '{rel_cfg}' from the PR head, "
+        f"and these top-level keys differ from the base commit: {shown}. "
+        "In v3.0.0 the default of 'repo-config-source' changes from 'head' to 'base'. "
+        "To keep reading the PR head, set 'repo-config-source: head'. "
+        "To read the base commit now, set 'repo-config-source: base'."
+    )
+
+
+def _read_head_config_for_compare(head_file: str) -> dict[str, Any] | None:
+    """Parse the working-tree repo config without warnings: {} when absent, None when unreadable or not an object."""
+    if not head_file:
+        return {}
+    try:
+        parsed = common.read_json_file(head_file)
+    except (OSError, ValueError, RecursionError):  # quiet-ok: load_workflows already warns about this file
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_base_config_for_compare(
+    repo_root: str,
+    base_sha: str,
+    rel_cfg: str,
+    source: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Parse the base commit's repo config without warnings: {} when absent, None when unreadable or not an object."""
+    try:
+        blob = common.read_git_regular_blob(
+            repo_root,
+            base_sha,
+            rel_cfg,
+            max_bytes=None,
+            require_commit_oid=False,
+            env=source,
+        )
+    except common.GitBlobError as exc:  # quiet-ok: an unreadable base commit skips the comparison silently
+        return {} if exc.kind == "not_found" else None
+    try:
+        parsed = json.loads(blob.data.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):  # quiet-ok: an unparsable base config skips the comparison silently
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def head_config_notice(
+    repo_root: str,
+    base_sha: str,
+    rel_cfg: str,
+    head_file: str,
+    source: Mapping[str, str],
+    *,
+    explicit: bool,
+) -> str:
+    """Return the notice when the head repo config's top-level keys differ from the base commit's, else ''.
+
+    An unreadable base commit or config (for example a shallow checkout) compares nothing and returns ''.
+    """
+    head_cfg = _read_head_config_for_compare(head_file)
+    if head_cfg is None:
+        return ""
+    base_cfg = _read_base_config_for_compare(repo_root, base_sha, rel_cfg, source)
+    if base_cfg is None:
+        return ""
+    keys = differing_top_level_keys(head_cfg, base_cfg)
+    if not keys:
+        return ""
+    return format_head_config_notice(rel_cfg, keys, explicit=explicit)
+
+
 def load_workflows(
     action_path: str,
     repo_override_file: str = "",
@@ -466,6 +621,7 @@ def route_pr(
     """Compute the complete routing decision for a pull request event JSON file."""
     source = os.environ if env is None else env
     engine = harness.engine_from_env(source)
+    config_source, config_source_explicit = repo_config_source_from_env(source)
     event = common.read_json_file(event_file)
 
     skip_reason = check_skip_reason(
@@ -541,17 +697,35 @@ def route_pr(
 
     repo_override = ""
     repo_override_data: dict[str, Any] | None = None
+    rel_cfg = common.env_str(source, "REPO_CONFIG_PATH", ".github/bytemark.json")
+    compare_head_config = False
     if common.env_bool(source, "ALLOW_REPO_CONFIG", True):
-        rel_cfg = common.env_str(source, "REPO_CONFIG_PATH", ".github/bytemark.json")
-        read_from_base = engine == "harness" or bool(common.env_str(source, "REPO_CONFIG_BASE_SHA", ""))
-        if read_from_base:
+        side, side_warning = choose_repo_config_side(
+            engine=engine,
+            config_source=config_source,
+            explicit=config_source_explicit,
+            base_sha_override=bool(common.env_str(source, "REPO_CONFIG_BASE_SHA", "")),
+            pr_author=pr_author,
+            pr_from=pr_from,
+            assoc=assoc,
+        )
+        if side_warning:
+            common.warn(side_warning)
+        if side == "base":
             repo_override_data = _read_repo_config_from_commit(repo_root, pr_base_sha, rel_cfg, source)
         else:
             resolved_cfg = common.resolve_in_repo(repo_root, rel_cfg)
             if resolved_cfg and os.path.isfile(resolved_cfg):
                 repo_override = resolved_cfg
+            compare_head_config = True
 
     workflows = load_workflows(action_path, repo_override, repo_override_data=repo_override_data)
+    if compare_head_config:
+        notice = head_config_notice(
+            repo_root, pr_base_sha, rel_cfg, repo_override, source, explicit=config_source_explicit
+        )
+        if notice:
+            common.warn(notice)
     sorted_wfs = sorted(
         (workflows[k] for k in sorted(workflows.keys())),
         key=lambda w: -(w.get("priority") or 0),

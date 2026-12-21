@@ -87,6 +87,10 @@ inputs:
     description: Whether to read repo-config-path from trusted same-repo pull requests.
     required: false
     default: "true"
+  repo-config-source:
+    description: Which commit ByteMark reads repo-config-path from, "head" or "base". "head" reads the checked-out pull request, but only for a trusted author on a same-repo pull request. Any other pull request gets the base commit's copy and a warning. "base" reads the pull request's base commit. Empty means "head", and v3.0.0 changes the default to "base". Under engine "harness", ByteMark always reads the base commit. Any other value fails the route step.
+    required: false
+    default: ""
   custom-prompt:
     description: Optional additional instructions appended to the review prompt (limited to 128 KiB by the runner environment; use custom-prompt-file for longer text).
     required: false
@@ -288,6 +292,7 @@ runs:
         LAST_FALLBACK_MODEL: ${{ inputs.last-fallback-model }}
         ALLOW_REPO_CONFIG: ${{ inputs.allow-repo-config }}
         REPO_CONFIG_PATH: ${{ inputs.repo-config-path }}
+        REPO_CONFIG_SOURCE: ${{ inputs.repo-config-source }}
         REVIEW_DRAFTS: ${{ inputs.review-drafts }}
         ALLOW_UNTRUSTED: ${{ inputs.allow-untrusted }}
         ALLOW_BOTS: ${{ inputs.allow-bots }}

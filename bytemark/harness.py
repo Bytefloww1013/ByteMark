@@ -95,6 +95,7 @@ SHARED_INPUTS: frozenset[str] = frozenset(
         "workflow",
         "repo-config-path",
         "allow-repo-config",
+        "repo-config-source",
         "scan-timeout-seconds",
         "fail-on-risk",
         "fail-job-on-risk",
