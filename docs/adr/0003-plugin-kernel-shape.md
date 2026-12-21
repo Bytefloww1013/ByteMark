@@ -4,11 +4,11 @@ description: ADR-0003 deciding the harness kernel-plus-plugins architecture and 
 
 # A small kernel owns the safety rules, and every review feature is a plugin behind one of nine traits
 
-- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount), [Amendment 2026-12-15: Action-provisioned `rg` and bounded snapshots](#amendment-2026-12-15-action-provisioned-rg-and-bounded-snapshots), and [Amendment 2026-12-15: a read-only mount for the bundled skills directory](#amendment-2026-12-15-a-read-only-mount-for-the-bundled-skills-directory).
+- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount), [Amendment 2026-12-15: Action-provisioned `rg` and bounded snapshots](#amendment-2026-12-15-action-provisioned-rg-and-bounded-snapshots), and [Amendment 2026-12-15: a read-only mount for the bundled skills directory](#amendment-2026-12-15-a-read-only-mount-for-the-bundled-skills-directory). Amended again on 2026-12-21: see [Amendment 2026-12-21: shared leaf crates](#amendment-2026-12-21-shared-leaf-crates).
 - Decides: [Accept the kernel-plus-plugins shape?](https://github.com/Bytefloww1013/ByteMark/issues/20), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Decision type: Type 1
 - Deciders: the ByteMark maintainer delegated this decision to the 2026-12-12 review run, which took it following the [recommendation on #20](https://github.com/Bytefloww1013/ByteMark/issues/20#issuecomment-7637957369); agent-drafted: yes
-- Scope: `harness/crates/review-core/**`, `harness/crates/review-kernel/**`, `harness/crates/plugin-api/**`, `harness/crates/plugins/**`, `harness/schemas/**` and the user config file `review.yaml`. These are planned paths in the Cargo workspace under `harness/` that [ADR-0002](0002-harness-repo-layout.md) sets up, and no code exists yet. This ADR does not fix the exact crate paths. The #12 spec places them.
+- Scope: `harness/crates/review-core/**`, `harness/crates/review-kernel/**`, `harness/crates/plugin-api/**`, `harness/crates/plugins/**`, `harness/crates/shared/**`, `harness/schemas/**` and the user config file `review.yaml`. These are planned paths in the Cargo workspace under `harness/` that [ADR-0002](0002-harness-repo-layout.md) sets up, and no code exists yet. This ADR does not fix the exact crate paths. The #12 spec places them.
 - Supersedes: none
 
 ## Context and forces
@@ -35,7 +35,7 @@ The harness has a kernel and plugins. These invariants hold:
 
 1. The kernel owns the run lifecycle, the plugin host, the config loader, the `Finding` contract, the event bus and four safety rules: read-only tools, secret isolation, hardened git and bounded output. Every safety rule is on by default. Only a named, narrow operator grant relaxes one. No blanket switch exists. The v1 grants are environment allowlist extensions (non-secret names by default) and per-tool output bound adjustments. A grant leaves that list only by an explicit amendment to #13. Repo config, caller-owned plugins, PR-head content and model output can only tighten a rule. Each active grant logs a warning in the job log and the step summary that names the relaxed rule and its trade-off. Untrusted PR content cannot activate, widen or suppress a grant or its warning. The kernel enforces the rules for built-in and declarative plugins. Only the built-in `shell` Tool gives the model a shell, and every command runs in the kernel's sandbox, which keeps all four rules. The shell is on by default. The operator can turn it off, and so can repo config ([amendment](#amendment-2026-12-12-a-sandboxed-shell-tool)).
 2. Every review feature is a plugin that implements exactly one of nine traits in the `plugin-api` crate: `Provider`, `Catalog`, `Tool`, `ContextPack`, `Profile`, `Guard`, `FindingFilter`, `Sink` and `Observer`.
-3. Plugin crates depend on `plugin-api` only. They never depend on `review-kernel`, and `review-kernel` never depends on a plugin crate. Only the binary crate (the composition root) names concrete plugins.
+3. Plugin crates depend on `plugin-api` and on shared leaf crates only. A plugin crate never depends on another plugin crate or on `review-kernel`, and `review-kernel` never depends on a plugin crate. A shared leaf crate sits under `harness/crates/shared/`. It depends on no plugin crate, not on `review-kernel` and not on `plugin-api`. It does no I/O and declares no tool ([amendment](#amendment-2026-12-21-shared-leaf-crates)). Only the binary crate (the composition root) names concrete plugins.
 4. The loop core is its own crate, `review-core`, and does no I/O. HTTP, git and file access live in `review-kernel` services that the loop calls through traits.
 5. A plugin comes in one of two forms in v1: built-in (compiled in) or declarative (a YAML or Markdown file read by a built-in plugin). Process (an MCP server over stdio, `Tool` only) is a later form. It needs a named operator grant for the plugin artifact and its effects. It also needs a boundary verified to enforce the approved effects and to keep provider and GitHub credentials out of the process's reach. WASM is a later form. Dynamic libraries are never a form.
 6. Each plugin has a manifest with an `api` version and declared effects from a closed set. The kernel refuses to load a plugin that declares `write`, and refuses `exec` and `net` unless a named operator grant allows them. No v1 grant allows `exec` or `net`. The kernel accepts the effect `sandboxed-exec` only from the built-in `shell` plugin, and only when sandbox setup, the probe included, passed in that run. Any other plugin that declares `sandboxed-exec` fails to load. When sandbox setup fails, the kernel does not load the `shell` plugin for that run, and the review runs without it. The declared-effect check applies to every plugin form.
@@ -90,7 +90,7 @@ Identity: tokens have one owner, the kernel's secret store, and plugins get orig
 
 ## Dependency direction
 
-`binary → {review-kernel, plugins/*} → plugin-api`, and `review-kernel → review-core → plugin-api`. The arrows point at `plugin-api`, the most stable crate. No cycles. The loop core has no I/O dependency. HTTP and git clients sit in kernel service modules or in plugins, not in the loop core. The sandbox adds no arrow: its handle trait lives in `plugin-api`, `review-kernel` implements it, and the `shell` plugin uses it. This is qualitative: no code exists to measure.
+`binary → {review-kernel, plugins/*}`, `plugins/* → {plugin-api, shared/*}`, and `review-kernel → review-core → plugin-api`. The arrows point at `plugin-api`, the most stable crate, and at the shared leaf crates. A shared leaf crate points at no workspace crate other than another shared leaf crate. No cycles, and no arrow between two plugin crates. The loop core and the shared leaf crates have no I/O dependency. HTTP and git clients sit in kernel service modules or in plugins, not in the loop core or a shared leaf crate. The sandbox adds no arrow: its handle trait lives in `plugin-api`, `review-kernel` implements it, and the `shell` plugin uses it. This is qualitative: no code exists to measure.
 
 ## Consequences
 
@@ -127,8 +127,8 @@ Type 1. The plugin API, the manifest, the config format and the trust boundary b
 | ID | Invariant | Check | Runs in |
 |---|---|---|---|
 | FF-0003-1 | No built-in tool declares `write`. No built-in tool declares `exec` or `net` without a named operator grant, and no v1 grant allows them. Only the built-in `shell` tool declares `sandboxed-exec`; only the built-in `grep` tool receives the kernel-owned ripgrep search handle, and only the built-in `scan-read` tool receives the kernel-owned read-only scan-files handle | `const` assertion over the built-in tool table, plus a `cargo test` that loads every built-in manifest and host tests asserting only built-in `grep` receives the search handle and `only_built_in_scan_read_receives_scan_files_handle` | CI |
-| FF-0003-2 | Plugin crates never depend on `review-kernel`; `review-kernel` never depends on a plugin crate | `cargo metadata --format-version 1` read by a test script that walks the dependency graph and fails on a forbidden edge | CI |
-| FF-0003-3 | The loop core has no HTTP or git crate in its dependency tree | Same script: fail if `review-core` depends on `reqwest`, `gix`, `git2` or `octocrab` | CI |
+| FF-0003-2 | Plugin crates never depend on `review-kernel` or on another plugin crate; `review-kernel` never depends on a plugin crate; a shared leaf crate never depends on a plugin crate, `review-kernel` or `plugin-api` | `cargo metadata --format-version 1` read by a test script that walks the dependency graph and fails on a forbidden edge | CI |
+| FF-0003-3 | Neither the loop core nor a shared leaf crate has an HTTP, git or async crate in its dependency tree | Same script: fail if `review-core` or a shared leaf crate depends on `reqwest`, `ureq`, `hyper`, `tokio`, `gix`, `git2` or `octocrab` | CI |
 | FF-0003-4 | Applies once the later process form ships. A process plugin's environment holds only allowlisted names and no token | Integration test with a fixture MCP server that reports its environment | CI |
 | FF-0003-5 | Repo config, profiles, prompts and repo plugins come from the base commit. `head` takes only the config file from the PR head, and only for trusted same-repo authors | Fixture repo whose PR head edits the config, a profile and a plugin file. By default, the test asserts that every base copy applies. Under `head` with a trusted same-repo author, it asserts that only the config file comes from the PR head and that the warning lists the differing keys. For a fork or untrusted author, it asserts that the base config applies | CI |
 | FF-0003-6 | The kernel's git service runs no repository code. The `shell` Tool runs repository code inside the sandbox by design, and FF-0003-10 covers it | Fixture repo with a hook, a filter driver and `core.fsmonitor` set; the test asserts none ran | CI |
@@ -269,11 +269,41 @@ The FF-0003-10 CI step runs `ff_0003_10_bundled_skills_mount_runs_quote_check_an
 
 This amendment records this mount. It changes no earlier invariant, no connascence row, and no fitness function.
 
+## Amendment 2026-12-21: shared leaf crates
+
+On 2026-12-21 the maintainer [decided on #223](https://github.com/Bytefloww1013/ByteMark/issues/223#issuecomment-7926801931) that plugin crates may share a leaf crate that holds no plugin code. The first case is the tree-sitter parser of the `outline` tool. The planned `code-graph` tool (#205) needs the same parser, and invariant 3 let a plugin crate depend on `plugin-api` only. This amendment changes no safety default, adds no operator grant, and adds no effect to any manifest.
+
+### What a shared leaf crate is
+
+A crate under `harness/crates/shared/` is a shared leaf crate, in the same way that a crate under `harness/crates/plugins/` is a plugin crate. It holds code that plugins share, and no plugin code:
+
+- It depends on no plugin crate, not on `review-kernel` and not on `plugin-api`. Without `plugin-api` it cannot implement a plugin trait, so it declares no tool.
+- It does no I/O. A plugin passes it data and gets data back.
+- A plugin crate still never depends on another plugin crate.
+
+The first shared leaf crate is `shared-syntax`, at `harness/crates/shared/syntax`. It holds the parser that was `harness/crates/plugins/outline/src/syntax.rs`, and it exports only what `outline` needs. `plugin-outline` depends on it and forwards its grammar features, so a build can still leave a grammar out. The output of the `outline` tool does not change.
+
+### What the crate-graph check enforces
+
+`harness/scripts/check_crate_graph.py` reports these edges, direct or through other crates, and prints the dependency chain of each:
+
+- FF-0003-2: a plugin crate that reaches another plugin crate.
+- FF-0003-2: a shared leaf crate that reaches a plugin crate, `review-kernel` or `plugin-api`.
+- FF-0003-3: a shared leaf crate that reaches one of the HTTP, git and async crates that `review-core` must not reach.
+
+As before, a crate's own dev-dependencies count, and the dev-dependencies of the crates it reaches do not. A workspace with no shared leaf crate passes.
+
+A dependency graph cannot show a call to `std::fs`, `std::net` or `std::process`. No lint or test checks plugin crates for such calls, so only review enforces that part of "no I/O" in a shared leaf crate.
+
+### What changes
+
+This amendment changes the Status line, the Scope line, invariant 3, Dependency direction, FF-0003-2, FF-0003-3 and the FF-0003-2 and FF-0003-3 item under Implementation status. It also updates `docs/harness-v1-spec.md`, `docs/verification.md` and `AGENTS.md`. Invariants 1, 2 and 4 to 9, the connascence table and the other fitness functions do not change. The maintainer decided the rule.
+
 ## Implementation status
 
 This section tracks which fitness functions run. It changes no decision above.
 
-- **FF-0003-2 and FF-0003-3** run since #57 in the `harness` job through `harness/scripts/check_crate_graph.py`, which reads `cargo metadata`. `tests/test_harness_crate_graph.py` plants each forbidden edge in a copy of the workspace.
+- **FF-0003-2 and FF-0003-3** run since #57 in the `harness` job through `harness/scripts/check_crate_graph.py`, which reads `cargo metadata`. `tests/test_harness_crate_graph.py` plants each forbidden edge in a copy of the workspace. Since #223 they also check edges between plugin crates and the shared leaf crates under `harness/crates/shared/`.
 - **FF-0003-12** has its manifest half since #57. `harness/crates/review-kernel/tests/host.rs` loads a declarative fixture plugin that declares `sandboxed-exec` and checks that the error names the effect. No sandbox service exists yet, so the kernel refuses every `sandboxed-exec` declaration. The `ToolCtx` half starts with the `shell` Tool.
 - **FF-0003-1 grep handle check** runs since #108: `harness/crates/review-kernel/tests/host.rs` asserts that only the built-in `grep` tool receives `ctx.search()`, while every other built-in tool and any declarative plugin named `"grep"` receive `None`. `harness/crates/review-kernel/tests/search.rs` and `harness/crates/bytemark-review/tests/tools.rs` cover the hardened `rg` boundary.
 - **FF-0003-1 scan handle check** runs since #131: `harness/crates/review-kernel/tests/host.rs` asserts that only the built-in `scan-read` tool receives `ctx.scan_files()`, while other built-in tools and any declarative plugin named `"scan-read"` receive `None`. `harness/crates/review-kernel/src/scan.rs` and `harness/crates/bytemark-review/tests/scan_results.rs` cover the read path and prompt summary.
