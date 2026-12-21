@@ -1,10 +1,10 @@
 ---
-description: ADR-0004 proposing the run-event schema that harness traces and converted OpenCode runs share, with trace levels, writer redaction and the file cap.
+description: ADR-0004 deciding the run-event schema that harness traces and converted OpenCode runs share, with trace levels, writer redaction and the file cap.
 ---
 
 # Harness traces and converted OpenCode runs share one versioned run-event schema
 
-- Status: Proposed, 2026-12-20.
+- Status: Accepted, 2026-12-21. Proposed 2026-12-20.
 - Decides: the event-schema ADR that the [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks for before a scorer reads the trace format, as part of [#203](https://github.com/Bytefloww1013/ByteMark/issues/203) for [#27](https://github.com/Bytefloww1013/ByteMark/issues/27).
 - Decision type: Type 1. A scorer that reads the trace makes the format a one-way door.
 - Deciders: the ByteMark maintainer; agent-drafted: yes.
