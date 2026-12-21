@@ -135,7 +135,7 @@ Add an optional `.github/bytemark.json` in a target repository to extend or over
 ByteMark reads this file, or the file that `repo-config-path` names, from the commit that the `repo-config-source` input selects:
 
 - `head` (the `v2` default): ByteMark reads the checked-out pull request, but only for a trusted author on a same-repo pull request. Any other pull request gets the base commit's copy and a warning in the job log. ByteMark always skips fork pull requests, and it reviews an untrusted author only under `allow-untrusted: true`, so the rule changes behavior only for that opt-in. Earlier `v2` releases gave those pull requests the head copy.
-- `base`: ByteMark reads the pull request's base commit, so a pull request that edits the file is routed with the copy it merges into. The checkout must contain the base commit, as `fetch-depth: 0` in the quick start does.
+- `base`: ByteMark reads the pull request's base commit, so a pull request that edits the file is routed with the copy it merges into. The checkout must contain the base commit, as `fetch-depth: 0` in the quick start does. If the checkout lacks the base commit, ByteMark logs a warning and skips repo config.
 
 Under `head`, when the head copy and the base commit's copy differ, ByteMark prints one warning that names the top-level keys that differ, never their values. In `v3.0.0` the default changes to `base`. To keep the current behavior, set `repo-config-source: head`. To switch now, set `repo-config-source: base`. If the checkout does not contain the base commit, ByteMark skips the comparison and prints nothing.
 
