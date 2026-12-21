@@ -230,6 +230,7 @@ class SelectorTests(unittest.TestCase):
                 "schemas/review-result.schema.json",
                 "tests/fixtures/verdict-parity.json",
                 "tests/fixtures/scan-grade-parity.json",
+                "tests/fixtures/run_trace/redaction-cases.json",
             )
         ):
             with self.subTest(path=path):

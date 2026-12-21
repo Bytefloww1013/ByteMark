@@ -314,7 +314,7 @@ class TestConvertOpencode(unittest.TestCase):
     def test_a_token_across_the_text_bound_is_redacted_before_the_cut(self) -> None:
         # Built at run time, so the source holds no token-shaped literal.
         # Each token, what redaction leaves of it, and a piece of its body.
-        tokens = [("ghp_" + "Zq7" * 9, "[REDACTED]", "Zq7"), ("Bearer " + "t0k." * 8, "Bearer [REDACTED]", "t0k")]
+        tokens = [("ghp_" + "Zq7" * 9, "[REDACTED]", "Zq7"), ("Bearer " + "t0k." * 8 + "Z9", "Bearer [REDACTED]", "t0k")]
         limit = run_trace.TEXT_LIMIT_BYTES
         for token, redacted, body in tokens:
             # The bound falls after `k` characters of the token.

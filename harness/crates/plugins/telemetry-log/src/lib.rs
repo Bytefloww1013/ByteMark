@@ -365,11 +365,12 @@ fn shorten(text: &str, limit: usize) -> String {
 /// 20 or more letters and digits, and `github_pat_` with 22 or more), AWS access key ids (`AKIA`
 /// or `ASIA` and 16 capitals or digits), Google API keys (`AIza` and 35 more), Slack tokens
 /// (`xoxa-`, `xoxb-`, `xoxo-`, `xoxp-`, `xoxr-` and `xoxs-`), provider API keys (`sk-` and 20 or
-/// more letters, digits, `_` or `-`), the token after `Bearer `, and PEM private key blocks.
+/// more letters, digits, `_` or `-`), the token after `Bearer ` up to any periods that end it,
+/// and PEM and PGP private key blocks.
 ///
-/// Every shape but a PEM block must start a word (see [`starts_word`]). An `sk-` key or a
-/// `Bearer ` token made only of short lowercase words joined by hyphens, such as a CSS class or
-/// prose, is kept. `tests/fixtures/run_trace/redaction-cases.json` holds the cases, and
+/// Every shape but a key block must start a word (see [`starts_word`]). An `sk-` key or a
+/// `Bearer ` token made only of short lowercase words joined by one hyphen or two, such as a CSS
+/// class or prose, is kept. `tests/fixtures/run_trace/redaction-cases.json` holds the cases, and
 /// `bytemark/run_trace.py` passes the same table.
 pub fn redact(text: &str) -> Option<String> {
     redact_at_cuts(text, &[])
@@ -407,30 +408,30 @@ fn key_char(c: u8) -> bool {
 /// Whether a token can start at `i`: at the start of the text, after a byte that cannot be part of
 /// a token, or right after a JSON escape. Tool arguments are JSON text, so a newline before a
 /// token reads `\n`, and the `n` must not hide the token. The escapes are `\n`, `\t`, `\r`, `\b`,
-/// `\f` and any `\uXXXX`, each after an odd number of backslashes: `\\n` is an escaped backslash
-/// and a letter.
+/// `\f` and any `\uXXXX`, after any number of backslashes. JSON inside JSON writes a newline as
+/// `\\n`, which could also be an escaped backslash and a letter; the writer redacts that case.
 fn starts_word(b: &[u8], i: usize) -> bool {
     if i == 0 || !key_char(b[i - 1]) {
         return true;
     }
-    let short = i >= 2 && b"ntrbf".contains(&b[i - 1]) && escapes(b, i - 2);
+    let short = i >= 2 && b"ntrbf".contains(&b[i - 1]) && b[i - 2] == b'\\';
     let unicode = i >= 6
         && b[i - 5] == b'u'
         && b[i - 4..i].iter().all(u8::is_ascii_hexdigit)
-        && escapes(b, i - 6);
+        && b[i - 6] == b'\\';
     short || unicode
 }
 
-/// Whether the byte at `at` is a backslash that starts an escape: it ends an odd run of them.
-fn escapes(b: &[u8], at: usize) -> bool {
-    b[..=at].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1
-}
-
-/// Whether `body` is lowercase words of at most 16 letters joined by single hyphens, as in a CSS
-/// class or prose. A key or token has a digit, a capital, another sign or a longer run.
+/// Whether `body` is lowercase words of at most 16 letters joined by one hyphen or two, as in a
+/// CSS class (`block--modifier`) or prose. A key or token has a digit, a capital, another sign or
+/// a longer run.
 fn plain_words(body: &[u8]) -> bool {
-    body.split(|&c| c == b'-')
-        .all(|word| (1..=16).contains(&word.len()) && word.iter().all(u8::is_ascii_lowercase))
+    !body.starts_with(b"-")
+        && !body.ends_with(b"-")
+        && !body.windows(3).any(|w| w == b"---")
+        && body
+            .split(|&c| c == b'-')
+            .all(|word| word.len() <= 16 && word.iter().all(u8::is_ascii_lowercase))
 }
 
 /// The byte span of a secret that starts its match at `i`, if any. Every span starts and ends
@@ -450,11 +451,15 @@ fn secret_at(b: &[u8], i: usize, cuts: &[usize]) -> Option<(usize, usize)> {
     let into_cut = |from: usize, n: usize| n > 0 && cuts.contains(&(from + n));
 
     if at(b"-----BEGIN ") {
-        // The label ends at the next `-----`. Only a private key label counts. The block ends
-        // after its `-----END ...-----` line, or at the end of the text when the bound cut it.
+        // The label ends at the next `-----` and has at most 40 characters. Only a private key
+        // label counts: PEM ends it with `PRIVATE KEY`, PGP with `PRIVATE KEY BLOCK`. The block
+        // ends after its `-----END ...-----` line, or at the end of the text when the bound cut it.
         let rest = text_from(b, i);
-        let label_end = 11 + rest[11..].find("-----").filter(|&n| n <= 40)?;
-        if !rest[11..label_end].ends_with("PRIVATE KEY") {
+        let label_end = 11 + rest[11..].find("-----")?;
+        let label = &rest[11..label_end];
+        if label.chars().count() > 40
+            || !(label.ends_with("PRIVATE KEY") || label.ends_with("PRIVATE KEY BLOCK"))
+        {
             return None;
         }
         let body = label_end + 5;
@@ -507,8 +512,17 @@ fn secret_at(b: &[u8], i: usize, cuts: &[usize]) -> Option<(usize, usize)> {
         let n = run(i + 7, &|c| {
             c.is_ascii_alphanumeric() || b"._~+/=-".contains(&c)
         });
+        if into_cut(i + 7, n) {
+            return Some((i + 7, i + 7 + n));
+        }
+        // A period after the token ends a sentence, so it is not part of the token.
+        let n = n - b[i + 7..i + 7 + n]
+            .iter()
+            .rev()
+            .take_while(|&&c| c == b'.')
+            .count();
         let token = n >= 20 && !plain_words(&b[i + 7..i + 7 + n]);
-        return (token || into_cut(i + 7, n)).then_some((i + 7, i + 7 + n));
+        return token.then_some((i + 7, i + 7 + n));
     }
     None
 }
@@ -725,7 +739,7 @@ mod tests {
             format!("sk-ant-api03-{}", "q".repeat(40)),
         ];
         let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----";
-        let bearer = format!("Bearer {}", "t0k.".repeat(8));
+        let bearer = format!("Bearer {}Z9", "t0k.".repeat(8));
         let quoted = format!(
             "config: {} | {pem} | curl -H 'Authorization: {bearer}' | done",
             planted.join(" ")

@@ -42,6 +42,8 @@ SHARED_FILES = (
     b"tests/fixtures/verdict-parity.json",
     # The scan grade parity tests read this shared table (#142).
     b"tests/fixtures/scan-grade-parity.json",
+    # The telemetry-log redaction tests read this shared table (#203).
+    b"tests/fixtures/run_trace/redaction-cases.json",
 )
 
 

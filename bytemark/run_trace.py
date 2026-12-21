@@ -94,10 +94,12 @@ def redact(text: str) -> str:
 def _secret_at(text: str, i: int) -> tuple[int, int] | None:
     """The span of a secret that starts its match at `i`, as telemetry-log `secret_at` finds it."""
     if text.startswith("-----BEGIN ", i):
-        # Only a private key label counts. The block ends after its END line, or at the end of the
-        # text when a bound cut it.
+        # The label has at most 40 characters. Only a private key label counts: PEM ends it with
+        # `PRIVATE KEY`, PGP with `PRIVATE KEY BLOCK`. The block ends after its END line, or at the
+        # end of the text when a bound cut it.
         label_end = text.find("-----", i + 11)
-        if label_end < 0 or label_end - (i + 11) > 40 or not text[i + 11 : label_end].endswith("PRIVATE KEY"):
+        label = text[i + 11 : label_end]
+        if label_end < 0 or len(label) > 40 or not label.endswith(("PRIVATE KEY", "PRIVATE KEY BLOCK")):
             return None
         end = len(text)
         footer = text.find("-----END ", label_end + 5)
@@ -128,7 +130,8 @@ def _secret_at(text: str, i: int) -> tuple[int, int] | None:
         n = _run(text, i + 3, _KEY_CHARS)
         return (i, i + 3 + n) if n >= 20 and not _plain_words(text[i + 3 : i + 3 + n]) else None
     if text.startswith("Bearer ", i):
-        n = _run(text, i + 7, _BEARER_CHARS)
+        # A period after the token ends a sentence, so it is not part of the token.
+        n = len(text[i + 7 : i + 7 + _run(text, i + 7, _BEARER_CHARS)].rstrip("."))
         return (i + 7, i + 7 + n) if n >= 20 and not _plain_words(text[i + 7 : i + 7 + n]) else None
     return None
 
@@ -137,26 +140,20 @@ def _starts_word(text: str, i: int) -> bool:
     """Whether a token can start at `i`, as telemetry-log `starts_word` decides.
 
     At the start of the text, after a character that cannot be part of a token, or right after a
-    JSON escape (`\\n`, `\\t`, `\\r`, `\\b`, `\\f` or any `\\uXXXX`) that an odd number of backslashes starts.
+    JSON escape (`\\n`, `\\t`, `\\r`, `\\b`, `\\f` or any `\\uXXXX`) after any number of backslashes.
     """
     if i == 0 or text[i - 1] not in _KEY_CHARS:
         return True
-    short = i >= 2 and text[i - 1] in "ntrbf" and _escapes(text, i - 2)
-    unicode = i >= 6 and text[i - 5] == "u" and all(c in _HEX for c in text[i - 4 : i]) and _escapes(text, i - 6)
+    short = i >= 2 and text[i - 1] in "ntrbf" and text[i - 2] == "\\"
+    unicode = i >= 6 and text[i - 5] == "u" and all(c in _HEX for c in text[i - 4 : i]) and text[i - 6] == "\\"
     return short or unicode
 
 
-def _escapes(text: str, at: int) -> bool:
-    """Whether the character at `at` is a backslash that starts an escape: it ends an odd run of them."""
-    run = 0
-    while at - run >= 0 and text[at - run] == "\\":
-        run += 1
-    return run % 2 == 1
-
-
 def _plain_words(body: str) -> bool:
-    """Whether `body` is lowercase words of at most 16 letters joined by single hyphens."""
-    return all(1 <= len(word) <= 16 and all(c in _LOWER for c in word) for word in body.split("-"))
+    """Whether `body` is lowercase words of at most 16 letters joined by one hyphen or two."""
+    if body.startswith("-") or body.endswith("-") or "---" in body:
+        return False
+    return all(len(word) <= 16 and all(c in _LOWER for c in word) for word in body.split("-"))
 
 
 def _run(text: str, start: int, allowed: frozenset[str]) -> int:

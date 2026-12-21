@@ -22,7 +22,7 @@
     "xoxb": ["xo", "xb-", ["1234-abcd", 3]],
     "sk": ["sk", "-ant-api03-", ["Qw9", 14]],
     "sk_proj": ["sk", "-proj_", ["a1B", 10]],
-    "bearer": [["t0k.", 8]],
+    "bearer": [["t0k.", 8], "Z9"],
     "akia_15": ["AK", "IA", ["Z7", 7], "Z"],
     "akia_17": ["AK", "IA", ["Z7", 8], "Q"],
     "akia_lower_tail": ["AK", "IA", ["Z7", 8], "q"],
@@ -31,7 +31,12 @@
     "rsa_begin": ["-----BEGIN RSA PRIV", "ATE KEY-----"],
     "ssh_begin": ["-----BEGIN OPENSSH PRIV", "ATE KEY-----"],
     "ssh_end": ["-----END OPENSSH PRIV", "ATE KEY-----"],
-    "pem_body": [["b3Bl", 6]]
+    "pem_body": [["b3Bl", 6]],
+    "pgp_begin": ["-----BEGIN PGP PRIV", "ATE KEY BLOCK-----"],
+    "pgp_end": ["-----END PGP PRIV", "ATE KEY BLOCK-----"],
+    "wide_label_begin": ["-----BEGIN ", ["é", 20], " PRIV", "ATE KEY-----"],
+    "wide_label_end": ["-----END ", ["é", 20], " PRIV", "ATE KEY-----"],
+    "long_label_begin": ["-----BEGIN ", ["é", 30], " PRIV", "ATE KEY-----"]
   },
   "cases": [
     {
@@ -739,80 +744,107 @@
     },
     {
       "id": "ghp-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{ghp}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "gho-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{gho}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "ghs-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{ghs}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "github-pat-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{github_pat}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "akia-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{akia}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "asia-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{asia}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "aiza-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{aiza}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "xoxb-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{xoxb}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "sk-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{sk}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "sk-proj-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"note\":\"line\\\\n{{sk_proj}} end\"}",
+      "want": "{\"note\":\"line\\\\n[REDACTED] end\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
     },
     {
       "id": "bearer-after-literal-backslash-n",
-      "kind": "keep",
+      "kind": "redact",
       "text": "{\"header\":\"x\\\\nBearer {{bearer}}\"}",
+      "want": "{\"header\":\"x\\\\nBearer [REDACTED]\"}",
       "escape": true,
-      "note": "`\\\\n` is an escaped backslash and a letter n, so an n comes right before the token."
+      "note": "Ambiguous: `\\\\n` is an escaped backslash and a letter n, or a newline in JSON inside JSON. Any backslash before the n counts as a word break, so the writer redacts it."
+    },
+    {
+      "id": "ghp-in-json-inside-json",
+      "kind": "redact",
+      "text": "{\"inner\":\"{\\\"note\\\":\\\"line\\\\n{{ghp}} end\\\"}\"}",
+      "want": "{\"inner\":\"{\\\"note\\\":\\\"line\\\\n[REDACTED] end\\\"}\"}",
+      "escape": true,
+      "note": "JSON inside JSON escapes a newline as `\\\\n`."
+    },
+    {
+      "id": "sk-after-escaped-n-in-a-shell-command",
+      "kind": "redact",
+      "text": "{\"command\":\"printf 'a\\\\n{{sk}}'\"}",
+      "want": "{\"command\":\"printf 'a\\\\n[REDACTED]'\"}",
+      "escape": true,
+      "note": "A shell command in JSON escapes the backslash of its own `\\n`."
     },
     {
       "id": "ghp-after-three-backslashes-and-n",
@@ -1036,6 +1068,71 @@
       "text": "github_pat_token_for_the_ci_service_account",
       "want": "[REDACTED]",
       "note": "Ambiguous: 22 or more characters after `github_pat_` match a fine-grained token, so the writer redacts it."
+    },
+    {
+      "id": "bearer-prose-with-a-period",
+      "kind": "keep",
+      "text": "See Bearer authentication-schemes-are-described-in-the-spec.",
+      "note": "A period after the run ends the sentence; it is not part of a token."
+    },
+    {
+      "id": "bearer-token-before-a-period",
+      "kind": "redact",
+      "text": "Send Bearer {{bearer}}.",
+      "want": "Send Bearer [REDACTED].",
+      "note": "The period that ends the sentence stays."
+    },
+    {
+      "id": "bearer-dotted-words",
+      "kind": "redact",
+      "text": "Bearer described.in.the.specification.text",
+      "want": "Bearer [REDACTED]",
+      "note": "Ambiguous: periods inside the run are how a JWT looks, so the writer redacts it."
+    },
+    {
+      "id": "sk-css-bem-modifier",
+      "kind": "keep",
+      "text": "class sk-spinner-container--extra-large-modifier",
+      "note": "A BEM modifier joins lowercase words with two hyphens."
+    },
+    {
+      "id": "sk-three-hyphens",
+      "kind": "redact",
+      "text": "class sk-spinner---extra-large-modifier",
+      "want": "class [REDACTED]",
+      "note": "Ambiguous: three hyphens in a row do not join CSS words, so the writer redacts it."
+    },
+    {
+      "id": "sk-leading-double-hyphen",
+      "kind": "redact",
+      "text": "class sk--spinner-container-extra-large",
+      "want": "class [REDACTED]",
+      "note": "Ambiguous: a run that starts with a hyphen is not words joined by hyphens, so the writer redacts it."
+    },
+    {
+      "id": "pgp-private-key-block",
+      "kind": "redact",
+      "text": "{{pgp_begin}}\nVersion: GnuPG\n\n{{pem_body}}\n{{pgp_end}} after",
+      "want": "[REDACTED] after",
+      "note": "A PGP label ends with PRIVATE KEY BLOCK."
+    },
+    {
+      "id": "pgp-public-key-block",
+      "kind": "keep",
+      "text": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQENBFexample\n-----END PGP PUBLIC KEY BLOCK-----"
+    },
+    {
+      "id": "pem-label-of-wide-characters",
+      "kind": "redact",
+      "text": "{{wide_label_begin}}\n{{pem_body}}\n{{wide_label_end}} after",
+      "want": "[REDACTED] after",
+      "note": "The label has 32 characters in 52 bytes. Both redactors count characters, at most 40."
+    },
+    {
+      "id": "pem-label-over-40-characters",
+      "kind": "keep",
+      "text": "{{long_label_begin}}\n{{pem_body}}",
+      "note": "The label has 42 characters, over the limit of 40."
     }
   ]
 }
