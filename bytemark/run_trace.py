@@ -24,7 +24,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from bytemark import common
+from bytemark import common, run_opencode
 
 SCHEMA_VERSION = 1
 LEVELS = ("summary", "full")
@@ -211,8 +211,8 @@ def convert_opencode(
     """Map OpenCode `run --format json` events to harness run events at `level`.
 
     `step_start` becomes `request_sent`, `step_finish` becomes `response_received`, and each
-    finished `tool_use` becomes `tool_called` and `tool_result`. An `error` event makes the run
-    `failed`. The trace starts with `run_started` and ends with `run_finished`. Fields that OpenCode
+    finished `tool_use` becomes `tool_called` and `tool_result`. The first `error` event makes the run
+    `failed`, with the message that `run_opencode` reports for it. The trace starts with `run_started` and ends with `run_finished`. Fields that OpenCode
     does not report stay absent. Only `full` keeps tool arguments and results.
     """
     if level not in LEVELS:
@@ -287,8 +287,8 @@ def convert_opencode(
             emit(ms, "response_received", received)
         elif kind == "tool_use":
             _emit_tool(emit, part, ms, full)
-        elif kind == "error":
-            error = _opencode_error(ev)
+        elif kind == "error" and error is None:
+            error = run_opencode.error_event_message(ev)
 
     finished: dict[str, Any] = {"status": "ok" if error is None else "failed"}
     if error is not None:
@@ -357,20 +357,6 @@ def _opencode_tokens(tokens: Any) -> dict[str, int]:
         "reasoning_tokens": reasoning,
     }
     return {key: value for key, value in counts.items() if value is not None}
-
-
-def _opencode_error(ev: Mapping[str, Any]) -> str:
-    """The message of an OpenCode `error` event."""
-    err = ev.get("error")
-    if isinstance(err, Mapping):
-        if isinstance(err.get("message"), str) and err["message"]:
-            return err["message"]
-        data = err.get("data")
-        if isinstance(data, Mapping) and isinstance(data.get("message"), str) and data["message"]:
-            return data["message"]
-    if isinstance(ev.get("message"), str) and ev["message"]:
-        return ev["message"]
-    return "opencode error"
 
 
 def _is_count(value: Any) -> bool:

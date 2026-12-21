@@ -20,7 +20,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
-from bytemark import run_trace
+from bytemark import run_opencode, run_trace
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "run_trace"
 HARNESS_TRACE = FIXTURES / "harness-full.jsonl"
@@ -268,6 +268,31 @@ class TestConvertOpencode(unittest.TestCase):
         clean = events_named(run_trace.convert_opencode([step_start("m1")]), "run_finished")[0]
         self.assertEqual(clean["status"], "ok")
         self.assertNotIn("error", clean)
+
+    def test_an_error_reads_as_run_opencode_reports_it(self) -> None:
+        cases = [
+            [{"type": "error", "error": {"message": "boom"}}],
+            [{"type": "error", "error": {"data": {"message": "inner"}}}],
+            [{"type": "error", "message": "top"}],
+            [{"type": "error", "error": {"message": "one"}}, {"type": "error", "error": {"message": "two"}}],
+            [{"type": "error", "error": {"message": "bad \ud800"}}],
+        ]
+        for events in cases:
+            with self.subTest(events=events):
+                stream = "\n".join(json.dumps(ev) for ev in events) + "\n"
+                with tempfile.TemporaryDirectory() as tmp:
+                    raw = Path(tmp) / "raw.ndjson"
+                    raw.write_text(stream, encoding="utf-8")
+                    want = run_opencode.stream_error(raw)
+                    with self.assertRaises(run_opencode.StreamError) as raised:
+                        run_opencode.extract_assistant_text(raw)
+                self.assertEqual(str(raised.exception), want)
+                trace = run_trace.convert_opencode(run_trace.parse_opencode_stream(stream))
+                (finished,) = events_named(trace, "run_finished")
+                self.assertEqual(finished["error"], want)
+        # The message today's `run_opencode` prints for each shape.
+        self.assertEqual(run_opencode.error_event_message(cases[1][0]), "opencode error")
+        self.assertEqual(run_opencode.error_event_message(cases[4][0]), "bad ?")
 
     def test_text_over_the_bound_is_cut_at_a_utf8_boundary_and_counted(self) -> None:
         output = "é" * 3000  # 6000 bytes
