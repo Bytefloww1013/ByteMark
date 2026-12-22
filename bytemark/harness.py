@@ -34,10 +34,16 @@ TEST_RELEASE_BASE_URL_ENV = "BYTEMARK_HARNESS_RELEASE_BASE_URL"
 SUPPORTED_SCHEMA_VERSION = 1
 KERNEL_WARNING_PREFIX = "bytemark-review: warning:"
 KERNEL_ERROR_PREFIX = "bytemark-review: "
-# Two kernel errors that a workflow setting fixes. A test pins each phrase to the Rust source that
-# prints it: harness/crates/review-kernel/src/config/merge.rs and .../review-kernel/src/git.rs.
+# Two harness start failures that a workflow setting fixes. Both exit with EXIT_INVALID_INPUT.
+# test_kernel_texts_match_the_rust_sources pins each text to the Rust source at the pinned tag and
+# at HEAD. The Action runs the pinned release, so a reworded kernel text is matched beside the old
+# one until the pin moves.
+HARNESS_EXIT_INVALID_INPUT = 2
+MISSING_BASE_LINE = "bytemark-review: invalid input: the base revision does not name a commit"
 UNKNOWN_MODEL_PHRASE = "is not in any loaded model catalog"
-MISSING_BASE_PHRASE = "the base revision does not name a commit"
+UNKNOWN_MODEL_HINT = "; check the spelling or load a catalog that defines it"
+ACTION_INPUTS_LAYER = "operator layer, Action inputs"
+OPERATOR_FILE_LAYER = "operator layer, operator file"
 DOWNLOAD_CHUNK_BYTES = 1 << 16
 DOWNLOAD_TIMEOUT_SECONDS = 120
 MAX_DOWNLOAD_REDIRECTS = 5
@@ -884,7 +890,19 @@ def forward_kernel_warnings(stderr_text: str, *, env: Mapping[str, str] | None =
     return warnings
 
 
-_UNKNOWN_MODEL_RE = re.compile(r"model `([^`\s]+)` " + re.escape(UNKNOWN_MODEL_PHRASE) + r"(?:;|$)")
+# A redaction marker stands for a secret: `[REDACTED]` from the harness, `***` from collect_logs.
+_REDACTION_MARKER = r"(?:\[REDACTED\]|\*\*\*)"
+# The kernel's `ConfigError` line: `invalid config: <file>[:line:col] (<layer>): <key path>: <message>`.
+# The model group holds only model ID characters and redaction markers.
+_UNKNOWN_MODEL_RE = re.compile(
+    "^"
+    + re.escape(f"{KERNEL_ERROR_PREFIX}invalid config: ")
+    + r".+ \((?P<layer>[^()]+)\): "
+    + r"models\.chains\.[a-z][a-z0-9-]*\[\d+\]: "
+    + r"model `(?P<model>(?:[A-Za-z0-9._:/#-]|" + _REDACTION_MARKER + r")+)` "
+    + re.escape(UNKNOWN_MODEL_PHRASE)
+    + "(?:" + re.escape(UNKNOWN_MODEL_HINT) + ")?$"
+)
 
 
 def model_inputs_from_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -892,7 +910,14 @@ def model_inputs_from_env(env: Mapping[str, str]) -> dict[str, str]:
     return {name: common.env_str(env, var, default) for name, var, default in MODEL_INPUTS}
 
 
+def _input_matcher(model: str) -> re.Pattern[str]:
+    """Match a redacted input value against the model the harness names; a redaction marker matches any text."""
+    parts = re.split(_REDACTION_MARKER, _strip_effort(model))
+    return re.compile(".+".join(re.escape(part) for part in parts))
+
+
 def harness_start_guidance(
+    returncode: int,
     safe_stderr: str,
     model_inputs: Mapping[str, str],
     *,
@@ -900,43 +925,44 @@ def harness_start_guidance(
 ) -> str:
     """Return the workflow setting to change for a known harness start failure, or "".
 
-    `safe_stderr` must already be redacted. Only its last line counts, and only when that line is
-    the harness's own error (`bytemark-review: `, not a warning): a pull request controls other
-    stderr text, such as file paths and model output, and must not choose the advice. Input values
-    are compared after redaction with `env` and are never printed.
+    Only exit status 2 counts, and only when the last line of `safe_stderr` (already redacted) has
+    the exact shape of one of the two kernel errors. A pull request controls other stderr text, such
+    as file paths and model output, and must not choose the advice. Input values are compared after
+    redaction with `env` and are never printed.
     """
+    if returncode != HARNESS_EXIT_INVALID_INPUT:
+        return ""
     lines = safe_stderr.rstrip().splitlines()
     final = lines[-1] if lines else ""
-    if not final.startswith(KERNEL_ERROR_PREFIX) or final.startswith(KERNEL_WARNING_PREFIX):
-        return ""
-    if final.endswith(MISSING_BASE_PHRASE):
+    if final == MISSING_BASE_LINE:
         return (
             "The checkout does not contain the pull request's base commit. "
             "Set `fetch-depth: 0` on the `actions/checkout` step."
         )
-    match = _UNKNOWN_MODEL_RE.search(final)
+    match = _UNKNOWN_MODEL_RE.match(final)
     if match is None:
         return ""
-    model = match.group(1)
-    wanted = _strip_effort(model)
+    model, layer = match["model"], match["layer"]
+    lead = f"The harness has no model catalog that lists `{model}`"
+    if layer == OPERATOR_FILE_LAYER:
+        return (
+            f"{lead}, which the operator config file sets. Change it there to a model that the harness "
+            "supports, or set `engine: opencode`, which does not read that file."
+        )
+    if layer != ACTION_INPUTS_LAYER:
+        return ""
+    matcher = _input_matcher(model)
     holders = [
         f"`{name}`"
         for name, value in model_inputs.items()
-        if value.strip() and _strip_effort(collect_logs.redact_text(value.strip(), env=env)) == wanted
+        if value.strip() and matcher.fullmatch(_strip_effort(collect_logs.redact_text(value.strip(), env=env)))
     ]
-    lead = f"The harness has no model catalog that lists `{model}`"
+    fixes = "to a model that the harness supports, or set `engine: opencode` to run it with OpenCode."
     if not holders:
-        return (
-            f"{lead}, and no Action input sets it, so it comes from the operator config file. "
-            "Change it there to a model that the harness supports, "
-            "or set `engine: opencode`, which does not read that file."
-        )
+        return f"{lead}, which comes from one of the Action's model inputs. Change that input {fixes}"
     names = holders[0] if len(holders) == 1 else ", ".join(holders[:-1]) + f" and {holders[-1]}"
     noun = "input" if len(holders) == 1 else "inputs"
-    return (
-        f"{lead} (set by the {names} {noun}). Change {names} to a model that the harness supports, "
-        "or set `engine: opencode` to run it with OpenCode."
-    )
+    return f"{lead} (set by the {names} {noun}). Change {names} {fixes}"
 
 
 def shell_state_from_result(raw_shell: Any) -> sandbox.ShellState:
@@ -3168,7 +3194,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     if proc.returncode != 0:
         failure = f"Harness binary exited with status {proc.returncode}; writing no result and posting no review."
         # One annotation: the job summary shows the failure and its fix together.
-        guidance = harness_start_guidance(safe_stderr, model_inputs, env=source)
+        guidance = harness_start_guidance(proc.returncode, safe_stderr, model_inputs, env=source)
         common.error(f"{failure} {guidance}" if guidance else failure)
         return 1
 
