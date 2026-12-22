@@ -386,7 +386,7 @@ These examples use `bytemark` as the `id` of the ByteMark step:
 `v3.0.0` changes the default of `repo-config-source` from `head` to `base`. ByteMark now reads `.github/bytemark.json`, or the file that `repo-config-path` names, from the pull request's base commit. Two kinds of repositories notice:
 
 - **Repositories that rely on a pull request's own config edits.** A pull request that changes the file is routed with the copy it merges into, not with its own edits.
-- **Repositories with repo config and a shallow checkout.** The `actions/checkout` default of `fetch-depth: 1` leaves out the base commit. Under `engine: opencode`, ByteMark then routes without repo config and prints a warning on each run. Under `engine: harness`, the job fails, even in a repository without repo config.
+- **Repositories with repo config and a shallow checkout.** The `actions/checkout` default of `fetch-depth: 1` leaves out the base commit. Under `engine: opencode`, ByteMark then routes without repo config and prints a warning on each run. Under `engine: harness`, the job fails, even in a repository without repo config. [What the harness needs](#what-the-harness-needs) lists its other requirements.
 
 To fix a shallow checkout, set `fetch-depth: 0` on the `actions/checkout` step, as the quick start does. `repo-config-source: head` works only under `engine: opencode` and has no effect under `engine: harness`, so keeping the `v2` behavior takes both `engine: opencode` and `repo-config-source: head`. A workflow that already set `engine: harness` read the base commit in `v2` as well, and its repo config source does not change.
 
