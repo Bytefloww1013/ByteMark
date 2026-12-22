@@ -2,7 +2,7 @@
 //! A secret that lies across the cut must leave no part: a value the kernel holds in the model's
 //! text or the trace, and a token shape in the trace.
 //!
-//! `shell` needs bubblewrap, so its test is `a_held_secret_across_a_shell_cut_leaves_no_part` in
+//! `shell` needs bubblewrap, so its test is `a_secret_across_a_shell_cut_leaves_no_part` in
 //! `sandbox.rs`. The kernel cuts its output, and the kernel's `sandbox` tests and the
 //! `plugin-shell` tests cover how the cut is reported.
 

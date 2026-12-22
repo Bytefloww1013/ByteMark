@@ -590,9 +590,9 @@ impl GitHubPrReader for GitHubPrHandle {
     }
 }
 
-/// Wraps `inner` so that the text of its pull request holds no secret in `secrets`. A context pack
-/// or a tool can cut that text before the kernel sees its output, and a cut through a secret would
-/// leave a part that no later redaction finds.
+/// Wraps `inner` so that the text of its pull request, comments and check runs holds no secret in
+/// `secrets`. A context pack or a tool can cut that text before the kernel sees its output, and a
+/// cut through a secret would leave a part that no later redaction finds.
 pub(crate) fn redact_pull_request(
     inner: Arc<dyn GitHubPrReader>,
     secrets: Secrets,
@@ -605,34 +605,52 @@ struct RedactedPullRequest {
     secrets: Secrets,
 }
 
+impl RedactedPullRequest {
+    fn redact<'a>(&self, texts: impl IntoIterator<Item = &'a mut String>) {
+        for text in texts {
+            *text = self.secrets.redact(text).into_owned();
+        }
+    }
+}
+
 impl GitHubPrReader for RedactedPullRequest {
     fn pull_request(&self) -> Result<PullRequestInfo, PluginError> {
         let mut info = self.inner.pull_request()?;
-        for text in [
+        self.redact([
             &mut info.title,
             &mut info.body,
             &mut info.author,
             &mut info.base_ref,
             &mut info.head_ref,
-        ]
-        .into_iter()
-        .chain(&mut info.labels)
-        {
-            *text = self.secrets.redact(text).into_owned();
-        }
+        ]);
+        self.redact(&mut info.labels);
         Ok(info)
     }
 
     fn issue_comments(&self, max_pages: u32) -> Result<PagedList<PrIssueComment>, PluginError> {
-        self.inner.issue_comments(max_pages)
+        let mut list = self.inner.issue_comments(max_pages)?;
+        for comment in &mut list.items {
+            self.redact([&mut comment.author, &mut comment.body]);
+        }
+        Ok(list)
     }
 
     fn review_comments(&self, max_pages: u32) -> Result<PagedList<PrReviewComment>, PluginError> {
-        self.inner.review_comments(max_pages)
+        let mut list = self.inner.review_comments(max_pages)?;
+        for comment in &mut list.items {
+            self.redact([&mut comment.author, &mut comment.path, &mut comment.body]);
+        }
+        Ok(list)
     }
 
     fn check_runs(&self, max_pages: u32) -> Result<CheckRuns, PluginError> {
-        self.inner.check_runs(max_pages)
+        let mut checks = self.inner.check_runs(max_pages)?;
+        for run in &mut checks.runs.items {
+            self.redact([&mut run.name]);
+            self.redact(&mut run.title);
+            self.redact(&mut run.summary);
+        }
+        Ok(checks)
     }
 }
 

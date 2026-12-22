@@ -2207,19 +2207,19 @@ fn scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt() {
     );
 }
 
-/// Issue #262: a held secret that lies across a cut in the `shell` output leaves no part in the
-/// model's text or in the trace. The sandbox stops reading at its read cap, and the kernel then
+/// Issue #262: a secret that lies across a cut in the `shell` output leaves no part: a value the
+/// kernel holds in the model's text or the trace, and a token shape in the trace. The sandbox stops reading at its read cap, and the kernel then
 /// cuts the tool's text at its output bound.
 #[cfg(feature = "telemetry-log")]
 #[test]
-fn a_held_secret_across_a_shell_cut_leaves_no_part() {
+fn a_secret_across_a_shell_cut_leaves_no_part() {
     if !bwrap_available() {
         assert!(
             !require_sandbox(),
             "BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
         );
         eprintln!(
-            "skipping a_held_secret_across_a_shell_cut_leaves_no_part: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+            "skipping a_secret_across_a_shell_cut_leaves_no_part: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
         );
         return;
     }
@@ -2333,20 +2333,25 @@ fn a_held_secret_across_a_shell_cut_leaves_no_part() {
             (call, shown)
         })
         .collect();
-    let with_secret = |call: &str| {
-        let before = &filler[..cuts[call] - SHOWN];
-        format!("{before}{secret}{filler}")
-    };
-
-    // When the harness does not hold the secret, the model sees the part before the cut and no
-    // more. This proves that the secret lies across the cut.
-    for (call, (model, _)) in CALLS.iter().zip(review("not-held", false, &with_secret)) {
-        assert!(model.contains(&secret[..SHOWN]), "{call}: {model}");
-        assert!(!model.contains(&secret[..SHOWN + 1]), "{call}: {model}");
-    }
+    // The space makes the token start a word, as a token shape must.
+    let before = |call: &str| format!("{} ", &filler[..cuts[call] - SHOWN - 1]);
+    let across_cut = |call: &str, secret: &str| format!("{}{secret}{filler}", before(call));
 
     let mut failures = Vec::new();
-    for (call, (model, trace)) in CALLS.iter().zip(review("held", true, &with_secret)) {
+    // The harness does not hold this token shape, so the model sees the part before the cut and no
+    // more. This proves that the text lies across the cut. The trace must hide that part.
+    let token = format!("ghp_{}", "Zq7".repeat(9));
+    let with_token = review("not-held", false, &|call| across_cut(call, &token));
+    for (call, (model, trace)) in CALLS.iter().zip(with_token) {
+        assert!(model.contains(&token[..SHOWN]), "{call}: {model}");
+        assert!(!model.contains(&token[..SHOWN + 1]), "{call}: {model}");
+        if trace.contains(&token[..5]) {
+            failures.push(format!("{call}: the trace holds a part of the token"));
+        }
+    }
+
+    let with_secret = review("held", true, &|call| across_cut(call, &secret));
+    for (call, (model, trace)) in CALLS.iter().zip(with_secret) {
         for (place, text) in [("model text", &model), ("trace", &trace)] {
             let left: Vec<&str> = (0..=secret.len() - 5)
                 .map(|at| &secret[at..at + 5])
@@ -2355,7 +2360,7 @@ fn a_held_secret_across_a_shell_cut_leaves_no_part() {
             if !left.is_empty() {
                 failures.push(format!("{call}: the {place} holds {left:?}"));
             }
-            let marked = format!("{}[REDACTED]", &filler[..cuts[call] - SHOWN]);
+            let marked = format!("{}[REDACTED]", before(call));
             if !text.contains(&marked) {
                 failures.push(format!("{call}: the {place} has no marker at the cut"));
             }
