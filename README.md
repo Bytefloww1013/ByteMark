@@ -351,7 +351,7 @@ Callers on the moving `@v2` tag get these changes without editing their workflow
 
 This affects a workflow that compares `review-mode` with a skip value. That comparison now gives the same result for every PR. For example, `review-mode != 'skip'` is always true. Comparisons with an active mode, such as `review-mode == 'quick-rereview'`, keep working.
 
-Read `skip-code` instead. It is empty when `skipped` is `"false"`. The `v2` releases after `v2.1.5` set it too, so on one of those you can change your workflow before you upgrade. This table gives the code for each removed value:
+Read `skip-code` instead. It is empty when `skipped` is `"false"`. `v2.2.0` and later `v2` releases set it too, so on one of those you can change your workflow before you upgrade. This table gives the code for each removed value:
 
 | v2 `review-mode` value | Why ByteMark skipped the PR | `skip-code` | `skip-reason` (example) |
 | --- | --- | --- | --- |
