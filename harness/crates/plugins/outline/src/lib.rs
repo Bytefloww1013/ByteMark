@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use shared_syntax::{Language, Outline, ParseError, Symbol};
+use shared_syntax::{Language, Outline, ParseError, Symbol, supported_files};
 
 pub const ID: &str = "outline";
 pub const EFFECTS: &[Effect] = &[];
@@ -84,22 +84,6 @@ impl Tool for OutlineTool {
     ) -> BoxFuture<'a, Result<ToolOutput, PluginError>> {
         Box::pin(async move { Ok(run(ctx, &call.arguments)) })
     }
-}
-
-/// The supported languages and their extensions, for the tool description and the error for an
-/// unsupported file.
-fn supported_files() -> String {
-    Language::all()
-        .map(|language| {
-            let extensions: Vec<String> = language
-                .extensions()
-                .iter()
-                .map(|extension| format!(".{extension}"))
-                .collect();
-            format!("{} ({})", language.name(), extensions.join(", "))
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {

@@ -249,6 +249,29 @@ plugins:
     enable: [outline]
 ```
 
+### Call graph (`code-graph`)
+
+The `code-graph` tool needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.
+
+The harness has an opt-in `code-graph` tool. The model gives it 1 to 8 names, such as `parse` or `Counter`, and an optional `path` that limits the matched definitions to one directory or file. For each name, the tool returns the source of its first 10 definitions, the location of up to 40 more, up to 40 callers per called name, and up to 40 calls inside each shown definition. A shown definition has its kind, path, line range and up to 8,192 bytes of source. For two or more names, it also returns the shortest call path between each pair, of up to 6 calls, and at most 16 paths, fewest calls first. The tool numbers source lines as `read` does, so a start line works as a `read` offset.
+
+The first call in a review builds an index of the PR head tree in memory, and later calls in the same review reuse it. The tool lists the tree and reads each Go, JavaScript, Python, Rust, TypeScript and TSX file through the kernel, then parses it with tree-sitter. It writes nothing to disk and runs no code from the repository. It counts symbolic links and submodules and never follows them.
+
+Every link in the output is a name match. Only an identifier gives a name, so a string, number or computed name, such as `obj["run"]()` or the method `[getKey()]() {}`, links nothing. Tree-sitter gives names, not types, so a call to `step` links to every definition named `step`, and the output says how many there are. The tool does not see calls inside Rust macro arguments, or Go calls with one type argument, such as `Map[int](x)`.
+
+The index stops after 20 seconds, 20,000 files, 64 MiB of source, 500,000 definitions or 2,000,000 call sites. It skips files over 1 MiB. When a limit or a skipped file leaves part of the tree out, the output says that the index is partial and what it misses, so an empty list of callers is not proof that nothing calls a name. The output stays inside the tool output bound. When the entries do not fit, the output ends with a note that counts the entries it left out and names each name that lost one.
+
+The tree-sitter grammars are C code. When `code-graph` is on, they parse every supported file in the PR head tree, which the PR author controls, inside the review process. That process holds the provider key and, for a PR review, the GitHub token. An operator who enables `code-graph` accepts that exposure.
+
+The tool stays off by default until it runs in a process without the provider key and the GitHub token ([#209](https://github.com/Bytefloww1013/ByteMark/issues/209), [ADR-0003](docs/adr/0003-plugin-kernel-shape.md#decision) invariant 5). Turning it on by default also needs its own replay-set numbers ([#205](https://github.com/Bytefloww1013/ByteMark/issues/205)). Only the operator layer can turn it on. Enable it in the operator `review.yaml`. Repo config cannot enable it and may only disable it:
+
+```yaml
+version: 1
+plugins:
+  tools:
+    enable: [code-graph]
+```
+
 ### Refuter pass (`settings.refuter`)
 
 This setting needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.

@@ -895,14 +895,17 @@ const REQUIRED: &[(PluginKind, &str)] = &[
 
 /// Built-in plugins that are registered in the catalog yet off until explicitly enabled (or
 /// required). The telemetry observer is the first: normal reviews pay no formatting or disk cost.
-/// The `outline` tool stays off by default until it runs in a process without the provider key
-/// and the GitHub token, because its C grammars parse files the PR author controls (#209,
-/// ADR-0003 invariant 5).
+/// The `outline` and `code-graph` tools stay off by default until they run in a process without
+/// the provider key and the GitHub token, because their C grammars parse files the PR author
+/// controls (#209, ADR-0003 invariant 5). `code-graph` also needs its own replay-set numbers
+/// before it is on by default (#205).
 const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[
     #[cfg(feature = "telemetry-log")]
     (PluginKind::Observers, plugin_telemetry_log::ID),
     #[cfg(feature = "outline")]
     (PluginKind::Tools, plugin_outline::ID),
+    #[cfg(feature = "code-graph")]
+    (PluginKind::Tools, plugin_code_graph::ID),
 ];
 
 /// Optional selectable built-in plugins whose Cargo feature is not compiled into this binary.
@@ -932,6 +935,8 @@ const COMPILED_OUT_PLUGINS: &[(PluginKind, &str)] = &[
     (PluginKind::Tools, "shell"),
     #[cfg(not(feature = "outline"))]
     (PluginKind::Tools, "outline"),
+    #[cfg(not(feature = "code-graph"))]
+    (PluginKind::Tools, "code-graph"),
     #[cfg(not(feature = "pr-context"))]
     (PluginKind::ContextPacks, "pr-context"),
     #[cfg(not(feature = "in-diff"))]

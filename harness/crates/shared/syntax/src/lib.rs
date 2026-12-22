@@ -1,20 +1,26 @@
-//! Parses one source file with tree-sitter and lists its symbols.
+//! Parses one source file with tree-sitter and lists its symbols and call sites.
 //!
 //! This is a shared leaf crate (ADR-0003 invariant 3). A plugin crate may depend on it. It
 //! depends on no plugin crate, not on `review-kernel` and not on `plugin-api`, does no I/O and
-//! declares no tool. The `outline` tool formats its output. The crate exports only what
-//! `outline` needs today.
+//! declares no tool. The crate exports what its two users need: [`outline`] for the `outline`
+//! tool, [`index`] for the `code-graph` tool, and [`supported_files`] for the description of
+//! each. [`outline`] and [`index`] each parse a file once. No tree-sitter type is public.
 //!
-//! The parse and the symbol query in [`outline`] stop at a deadline, because some short inputs
-//! take minutes: querying 1 MiB of `{` in a release build takes about 12 minutes. The deadline
-//! limits time only. It does not limit memory, and it cannot stop a loop inside a grammar's C
-//! scanner.
+//! The parse and the queries stop at a deadline, because some short inputs take minutes:
+//! querying 1 MiB of `{` in a release build takes about 12 minutes. The deadline limits time
+//! only. It does not limit memory, and it cannot stop a loop inside a grammar's C scanner.
 //!
-//! Each language has one tree-sitter query. A query names each definition node with a capture
-//! named for its [`SymbolKind`] (`@function`, `@struct`, ...) and the node that holds its name
-//! with `@name`. Two optional captures add to the name: `@impl.trait` (Rust `impl Trait for Type`)
-//! and `@method.receiver` (a Go method's receiver). When two patterns match the same definition,
-//! the pattern that comes first in the query wins.
+//! Each language has one symbol query. A query names each definition node with a capture named
+//! for its [`SymbolKind`] (`@function`, `@struct`, ...) and the node that holds its name with
+//! `@name`. Two optional captures add to the name: `@impl.trait` (Rust `impl Trait for Type`) and
+//! `@method.receiver` (a Go method's receiver). When two patterns match the same definition, the
+//! pattern that comes first in the query wins.
+//!
+//! Each language also has one call query, used by [`index`] only. It captures the name that a
+//! call, a method call or a constructor call names with `@call`. Tree-sitter gives names, not
+//! types, so a call site records the called name and nothing about which definition it reaches.
+//! Both a definition's call name and a call's name come from an identifier node only, so a
+//! string, number or computed name gives no name and joins nothing.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -40,6 +46,9 @@ struct Spec {
     query: &'static str,
     /// The compiled query, built on first use and kept for the life of the process.
     compiled: &'static CompiledCell,
+    calls: &'static str,
+    /// The compiled call query, built on first use and kept for the life of the process.
+    compiled_calls: &'static CallsCell,
 }
 
 /// A compiled symbol query and the role of each of its captures.
@@ -49,19 +58,32 @@ struct Compiled {
 }
 
 type CompiledCell = OnceLock<Result<Compiled, ParseError>>;
+type CallsCell = OnceLock<Result<Query, ParseError>>;
 
 #[cfg(feature = "go")]
 static GO_COMPILED: CompiledCell = OnceLock::new();
+#[cfg(feature = "go")]
+static GO_CALLS_COMPILED: CallsCell = OnceLock::new();
 #[cfg(feature = "javascript")]
 static JAVASCRIPT_COMPILED: CompiledCell = OnceLock::new();
+#[cfg(feature = "javascript")]
+static JAVASCRIPT_CALLS_COMPILED: CallsCell = OnceLock::new();
 #[cfg(feature = "python")]
 static PYTHON_COMPILED: CompiledCell = OnceLock::new();
+#[cfg(feature = "python")]
+static PYTHON_CALLS_COMPILED: CallsCell = OnceLock::new();
 #[cfg(feature = "rust")]
 static RUST_COMPILED: CompiledCell = OnceLock::new();
+#[cfg(feature = "rust")]
+static RUST_CALLS_COMPILED: CallsCell = OnceLock::new();
 #[cfg(feature = "typescript")]
 static TYPESCRIPT_COMPILED: CompiledCell = OnceLock::new();
 #[cfg(feature = "typescript")]
+static TYPESCRIPT_CALLS_COMPILED: CallsCell = OnceLock::new();
+#[cfg(feature = "typescript")]
 static TSX_COMPILED: CompiledCell = OnceLock::new();
+#[cfg(feature = "typescript")]
+static TSX_CALLS_COMPILED: CallsCell = OnceLock::new();
 
 static SPECS: &[Spec] = &[
     #[cfg(feature = "go")]
@@ -71,6 +93,8 @@ static SPECS: &[Spec] = &[
         grammar: || tree_sitter_go::LANGUAGE.into(),
         query: GO,
         compiled: &GO_COMPILED,
+        calls: GO_CALLS,
+        compiled_calls: &GO_CALLS_COMPILED,
     },
     #[cfg(feature = "javascript")]
     Spec {
@@ -79,6 +103,8 @@ static SPECS: &[Spec] = &[
         grammar: || tree_sitter_javascript::LANGUAGE.into(),
         query: JAVASCRIPT,
         compiled: &JAVASCRIPT_COMPILED,
+        calls: SCRIPT_CALLS,
+        compiled_calls: &JAVASCRIPT_CALLS_COMPILED,
     },
     #[cfg(feature = "python")]
     Spec {
@@ -87,6 +113,8 @@ static SPECS: &[Spec] = &[
         grammar: || tree_sitter_python::LANGUAGE.into(),
         query: PYTHON,
         compiled: &PYTHON_COMPILED,
+        calls: PYTHON_CALLS,
+        compiled_calls: &PYTHON_CALLS_COMPILED,
     },
     #[cfg(feature = "rust")]
     Spec {
@@ -95,6 +123,8 @@ static SPECS: &[Spec] = &[
         grammar: || tree_sitter_rust::LANGUAGE.into(),
         query: RUST,
         compiled: &RUST_COMPILED,
+        calls: RUST_CALLS,
+        compiled_calls: &RUST_CALLS_COMPILED,
     },
     #[cfg(feature = "typescript")]
     Spec {
@@ -103,6 +133,8 @@ static SPECS: &[Spec] = &[
         grammar: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         query: TYPESCRIPT,
         compiled: &TYPESCRIPT_COMPILED,
+        calls: SCRIPT_CALLS,
+        compiled_calls: &TYPESCRIPT_CALLS_COMPILED,
     },
     #[cfg(feature = "typescript")]
     Spec {
@@ -111,6 +143,8 @@ static SPECS: &[Spec] = &[
         grammar: || tree_sitter_typescript::LANGUAGE_TSX.into(),
         query: TYPESCRIPT,
         compiled: &TSX_COMPILED,
+        calls: SCRIPT_CALLS,
+        compiled_calls: &TSX_CALLS_COMPILED,
     },
 ];
 
@@ -263,6 +297,11 @@ pub enum ParseError {
         language: &'static str,
         reason: String,
     },
+    /// The built-in call query does not compile against its grammar.
+    CallQuery {
+        language: &'static str,
+        reason: String,
+    },
     /// The parser returned no tree.
     NoTree { language: &'static str },
     /// Parsing or querying passed its deadline and stopped.
@@ -277,6 +316,9 @@ impl fmt::Display for ParseError {
             }
             ParseError::Query { language, reason } => {
                 write!(f, "the {language} symbol query is invalid: {reason}")
+            }
+            ParseError::CallQuery { language, reason } => {
+                write!(f, "the {language} call query is invalid: {reason}")
             }
             ParseError::NoTree { language } => {
                 write!(f, "the {language} parser returned no syntax tree")
@@ -329,6 +371,86 @@ pub fn outline(language: Language, source: &[u8], limit: Duration) -> Result<Out
     let tree = parse(language, source, deadline)?;
     Ok(Outline {
         symbols: symbols(language, &tree, source, deadline)?,
+        has_syntax_errors: tree.root_node().has_error(),
+    })
+}
+
+/// The compiled-in languages and their extensions, as both tools write them in their
+/// descriptions: `Go (.go), JavaScript (.js, .jsx, .mjs, .cjs), ...`.
+pub fn supported_files() -> String {
+    Language::all()
+        .map(|language| {
+            let extensions: Vec<String> = language
+                .extensions()
+                .iter()
+                .map(|extension| format!(".{extension}"))
+                .collect();
+            format!("{} ({})", language.name(), extensions.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One definition that [`index`] found: the symbol as [`outline`] lists it, and the name that a
+/// call uses to reach it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    pub symbol: Symbol,
+    /// The identifier that names the definition in a call, taken from the identifier node in
+    /// the name node alone: `Inc` for the Go method `(c *Counter) Inc`, `Counter` for the Rust
+    /// `impl Display for Counter`, `Vec` for `impl<T> Vec<T>`, `#total` for the JavaScript
+    /// private method `#total`. Empty when the name is not an identifier, such as the string
+    /// `"foo-bar"`, the computed `[getKey()]` or the Rust type `[u8; 4]`, or when the parser cut
+    /// the identifier out of a longer word, and then no call reaches the definition.
+    pub call_name: String,
+}
+
+/// One call in a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallSite {
+    /// The called name, from the identifier that the callee ends in: `run` for `run()`,
+    /// `self.run()`, `Runner::run()` and `new Run()` alike. A call through a string or a
+    /// computed key, such as `obj["run"]()`, has no identifier and is not listed, and neither
+    /// is a call whose identifier the parser cut out of a longer word.
+    pub callee: String,
+    /// The 1-based line of the called name.
+    pub line: usize,
+    /// The index in [`FileIndex::definitions`] of the innermost definition that holds the call,
+    /// or `None` for a call outside every definition.
+    pub caller: Option<usize>,
+}
+
+/// The definitions and call sites of one file, each in source order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileIndex {
+    /// The symbols that [`outline`] lists for the same file, in the same order.
+    pub definitions: Vec<Definition>,
+    pub calls: Vec<CallSite>,
+    /// The parser recovered from at least one syntax error, so either list can miss entries.
+    pub has_syntax_errors: bool,
+}
+
+/// Parses `source` once and lists its definitions and call sites, giving up with
+/// [`ParseError::TimedOut`] once the parse or a query is still running at `deadline`. An index of
+/// many files passes them all the same `deadline`, so that one limit covers the whole index.
+pub fn index(
+    language: Language,
+    source: &[u8],
+    deadline: Instant,
+) -> Result<FileIndex, ParseError> {
+    // The parser checks the deadline only from its progress callback, which a small file can
+    // finish before it first runs, so a call that starts past the deadline stops here.
+    if Instant::now() >= deadline {
+        return Err(ParseError::TimedOut {
+            language: language.name(),
+        });
+    }
+    let tree = parse(language, source, deadline)?;
+    let definitions = definitions(language, &tree, source, deadline)?;
+    let calls = calls(language, &tree, source, deadline, &definitions)?;
+    Ok(FileIndex {
+        definitions,
+        calls,
         has_syntax_errors: tree.root_node().has_error(),
     })
 }
@@ -386,6 +508,20 @@ fn symbols(
     source: &[u8],
     deadline: Instant,
 ) -> Result<Vec<Symbol>, ParseError> {
+    Ok(definitions(language, tree, source, deadline)?
+        .into_iter()
+        .map(|definition| definition.symbol)
+        .collect())
+}
+
+/// Lists the definitions of a tree that [`parse`] built from `source` for `language`, in source
+/// order. Returns [`ParseError::TimedOut`] if the query is still running at `deadline`.
+fn definitions(
+    language: Language,
+    tree: &Tree,
+    source: &[u8],
+    deadline: Instant,
+) -> Result<Vec<Definition>, ParseError> {
     let Compiled { query, roles } = language
         .0
         .compiled
@@ -395,7 +531,7 @@ fn symbols(
 
     // Keyed by definition node and name start, so two patterns that match the same definition
     // give one symbol; the lower pattern index wins.
-    let mut found: BTreeMap<(usize, usize), (usize, Symbol)> = BTreeMap::new();
+    let mut found: BTreeMap<(usize, usize), (usize, Definition)> = BTreeMap::new();
     let timed_out = Cell::new(false);
     let mut stop_at_deadline = |_: &QueryCursorState| past(deadline, &timed_out);
     let mut cursor = QueryCursor::new();
@@ -442,13 +578,18 @@ fn symbols(
             key,
             (
                 found_match.pattern_index,
-                Symbol {
-                    kind,
-                    name,
-                    start_line: node.start_position().row + 1,
-                    end_line: end_line(node),
-                    byte_range: node.byte_range(),
-                    depth: 0,
+                Definition {
+                    symbol: Symbol {
+                        kind,
+                        name,
+                        start_line: node.start_position().row + 1,
+                        end_line: end_line(node),
+                        byte_range: node.byte_range(),
+                        depth: 0,
+                    },
+                    call_name: identifier(name_node)
+                        .and_then(|node| whole_call_name(source, node))
+                        .unwrap_or_default(),
                 },
             ),
         );
@@ -460,23 +601,30 @@ fn symbols(
         });
     }
 
-    let mut symbols: Vec<Symbol> = found.into_values().map(|(_, symbol)| symbol).collect();
-    nest(&mut symbols);
-    Ok(symbols)
+    let mut definitions: Vec<Definition> = found
+        .into_values()
+        .map(|(_, definition)| definition)
+        .collect();
+    nest(&mut definitions);
+    Ok(definitions)
 }
 
-/// Sorts symbols into source order, sets each one's depth, and makes a function directly inside
-/// a class, impl, trait or interface a method. Uses a stack, not recursion, so deep nesting in
-/// untrusted input cannot overflow the thread's stack.
-fn nest(symbols: &mut [Symbol]) {
-    symbols.sort_by(|a, b| {
-        a.byte_range
+/// Sorts definitions into source order, sets each one's depth, and makes a function directly
+/// inside a class, impl, trait or interface a method. Uses a stack, not recursion, so deep nesting
+/// in untrusted input cannot overflow the thread's stack.
+fn nest(definitions: &mut [Definition]) {
+    definitions.sort_by(|a, b| {
+        a.symbol
+            .byte_range
             .start
-            .cmp(&b.byte_range.start)
-            .then(b.byte_range.end.cmp(&a.byte_range.end))
+            .cmp(&b.symbol.byte_range.start)
+            .then(b.symbol.byte_range.end.cmp(&a.symbol.byte_range.end))
     });
     let mut open: Vec<(usize, SymbolKind)> = Vec::new();
-    for symbol in symbols.iter_mut() {
+    for symbol in definitions
+        .iter_mut()
+        .map(|definition| &mut definition.symbol)
+    {
         while open
             .last()
             .is_some_and(|(end, _)| *end <= symbol.byte_range.start)
@@ -493,6 +641,165 @@ fn nest(symbols: &mut [Symbol]) {
         }
         open.push((symbol.byte_range.end, symbol.kind));
     }
+}
+
+/// Compiles the call query for `language` and checks that `@call` is its only capture.
+fn compile_calls(language: Language) -> Result<Query, ParseError> {
+    let invalid = |reason: String| ParseError::CallQuery {
+        language: language.name(),
+        reason,
+    };
+    let query = Query::new(&language.grammar(), language.0.calls)
+        .map_err(|err| invalid(err.to_string()))?;
+    if let Some(other) = query.capture_names().iter().find(|name| **name != "call") {
+        return Err(invalid(format!("unknown capture `@{other}`")));
+    }
+    Ok(query)
+}
+
+/// Lists the call sites of a tree that [`parse`] built from `source` for `language`, in source
+/// order, each with the innermost of `definitions` that holds it. `definitions` must be in the
+/// order that [`definitions`] returns. Returns [`ParseError::TimedOut`] if the query is still
+/// running at `deadline`.
+fn calls(
+    language: Language,
+    tree: &Tree,
+    source: &[u8],
+    deadline: Instant,
+    definitions: &[Definition],
+) -> Result<Vec<CallSite>, ParseError> {
+    let query = language
+        .0
+        .compiled_calls
+        .get_or_init(|| compile_calls(language))
+        .as_ref()
+        .map_err(Clone::clone)?;
+
+    // Keyed by the start of the called name, so a name that two patterns capture counts once.
+    let mut found: BTreeMap<usize, CallSite> = BTreeMap::new();
+    let timed_out = Cell::new(false);
+    let mut stop_at_deadline = |_: &QueryCursorState| past(deadline, &timed_out);
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches_with_options(
+        query,
+        tree.root_node(),
+        source,
+        QueryCursorOptions::new().progress_callback(&mut stop_at_deadline),
+    );
+    while let Some(found_match) = matches.next() {
+        for capture in found_match.captures {
+            let Some(node) = identifier(capture.node) else {
+                continue;
+            };
+            let Some(callee) = whole_call_name(source, node) else {
+                continue;
+            };
+            found.entry(node.start_byte()).or_insert_with(|| CallSite {
+                callee,
+                line: node.start_position().row + 1,
+                caller: None,
+            });
+        }
+    }
+    if timed_out.get() {
+        return Err(ParseError::TimedOut {
+            language: language.name(),
+        });
+    }
+
+    // Both lists are in source order, so one pass with a stack of the open definitions finds
+    // each call's innermost definition. A definition left on the stack that does not hold the
+    // call ended before it, so it is popped before the top is read.
+    let mut open: Vec<usize> = Vec::new();
+    let mut next = 0;
+    let mut calls = Vec::with_capacity(found.len());
+    for (start, mut call) in found {
+        while definitions
+            .get(next)
+            .is_some_and(|definition| definition.symbol.byte_range.start <= start)
+        {
+            open.push(next);
+            next += 1;
+        }
+        while open
+            .last()
+            .is_some_and(|&index| definitions[index].symbol.byte_range.end <= start)
+        {
+            open.pop();
+        }
+        call.caller = open.last().copied();
+        calls.push(call);
+    }
+    Ok(calls)
+}
+
+/// The identifier node that a call can name, found in a definition's name node or a callee
+/// node, or `None` when it holds no identifier that a call could name: a string, number,
+/// computed or template name, or a Rust tuple, array or primitive type. A Rust type goes to the
+/// type it names (`Vec` in `&'a mut Vec<T>`), and a path or a dotted name goes to its last part
+/// (`Order` in `crate::model::Order`). A loop, not recursion, so a deeply nested type in
+/// untrusted input cannot overflow the thread's stack.
+fn identifier(mut node: Node) -> Option<Node> {
+    loop {
+        let field = match node.kind() {
+            "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "private_property_identifier" => return Some(node),
+            "generic_type" | "reference_type" | "pointer_type" => "type",
+            "scoped_type_identifier" | "scoped_identifier" => "name",
+            "nested_identifier" => "property",
+            _ => return None,
+        };
+        node = node.child_by_field_name(field)?;
+    }
+}
+
+/// The call name of an identifier node that [`identifier`] found, or `None` when the node is a
+/// piece of a longer word: a character that the grammar did not lex into it touches it, such as
+/// an invalid UTF-8 byte, a letter the language does not allow in a name or a `\` that does not
+/// end a line. The word can be a held secret, which the redactor recognizes only whole.
+fn whole_call_name(source: &[u8], node: Node) -> Option<String> {
+    let range = node.byte_range();
+    // A character is at most 4 bytes, so these windows hold the characters next to the node.
+    let before = String::from_utf8_lossy(&source[range.start.saturating_sub(4)..range.start]);
+    let after = String::from_utf8_lossy(&source[range.end..source.len().min(range.end + 4)]);
+    let mut after = after.chars();
+    let word = |c: char, next: Option<char>| match c {
+        '\\' => !matches!(next, Some('\n' | '\r')),
+        '_' => true,
+        '\u{feff}' => false,
+        c if c.is_ascii() => c.is_ascii_alphanumeric(),
+        c => !c.is_whitespace(),
+    };
+    let glued_before = before.chars().next_back().is_some_and(|c| word(c, None));
+    let glued_after = after.next().is_some_and(|c| word(c, after.next()));
+    if glued_before || glued_after {
+        return None;
+    }
+    Some(call_name(&source[range]))
+}
+
+/// The most bytes of a node that [`call_name`] reads: enough for a name of [`MAX_NAME_CHARS`]
+/// four-byte characters and one more.
+const CALL_NAME_SCAN_BYTES: usize = 4 * (MAX_NAME_CHARS + 1);
+
+/// The name that a call uses: the whole text of an identifier node that [`identifier`] found,
+/// decoded as [`String::from_utf8_lossy`] decodes it. It keeps every character, so `#total`
+/// stays `#total` and `r#type` stays `r#type`, and a held secret in a name reaches the redactor
+/// whole. A name longer than [`MAX_NAME_CHARS`] characters keeps that many and ends in `...`.
+/// Definitions and call sites both go through this function, so the same identifier gives the
+/// same name on both sides.
+pub(crate) fn call_name(text: &[u8]) -> String {
+    // A character or an invalid sequence takes at most 4 bytes, so the scanned bytes hold the
+    // first `MAX_NAME_CHARS` characters whole and show whether one more follows.
+    let scanned = String::from_utf8_lossy(&text[..text.len().min(CALL_NAME_SCAN_BYTES)]);
+    let mut name: String = scanned.chars().take(MAX_NAME_CHARS).collect();
+    if scanned.chars().nth(MAX_NAME_CHARS).is_some() {
+        name.push_str("...");
+    }
+    name
 }
 
 /// The 1-based last line of a node. A node that ends at the start of a line ends on the line
@@ -630,6 +937,41 @@ const TYPESCRIPT: &str = r#"
 (internal_module name: (_) @name) @module
 (module name: (_) @name) @module
 (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function)]) @function
+"#;
+
+#[cfg(feature = "go")]
+const GO_CALLS: &str = r#"
+(call_expression function: (identifier) @call)
+(call_expression function: (selector_expression field: (field_identifier) @call))
+"#;
+
+#[cfg(feature = "python")]
+const PYTHON_CALLS: &str = r#"
+(call function: (identifier) @call)
+(call function: (attribute attribute: (identifier) @call))
+"#;
+
+/// Calls inside a macro's arguments are a token tree to tree-sitter, so the query cannot see
+/// them.
+#[cfg(feature = "rust")]
+const RUST_CALLS: &str = r#"
+(call_expression function: (identifier) @call)
+(call_expression function: (scoped_identifier name: (identifier) @call))
+(call_expression function: (field_expression field: (field_identifier) @call))
+(call_expression function: (generic_function function: (identifier) @call))
+(call_expression function: (generic_function function: (scoped_identifier name: (identifier) @call)))
+(call_expression function: (generic_function function: (field_expression field: (field_identifier) @call)))
+(macro_invocation macro: (identifier) @call)
+(macro_invocation macro: (scoped_identifier name: (identifier) @call))
+"#;
+
+/// JavaScript, TypeScript and TSX name calls with the same nodes.
+#[cfg(any(feature = "javascript", feature = "typescript"))]
+const SCRIPT_CALLS: &str = r#"
+(call_expression function: (identifier) @call)
+(call_expression function: (member_expression property: (_) @call))
+(new_expression constructor: (identifier) @call)
+(new_expression constructor: (member_expression property: (_) @call))
 "#;
 
 #[cfg(test)]

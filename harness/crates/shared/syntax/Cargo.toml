@@ -1,6 +1,6 @@
 [package]
 name = "shared-syntax"
-description = "A shared leaf crate: parses one source file with tree-sitter and lists its symbols."
+description = "A shared leaf crate: parses one source file with tree-sitter and lists its symbols and call sites."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

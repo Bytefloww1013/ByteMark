@@ -599,3 +599,602 @@ fn symbol_names_match_the_whole_text_cut_after_it_is_joined() {
         }
     }
 }
+
+/// (callee, line, caller name) for each call site that `index` finds in `source`.
+#[cfg(any(
+    feature = "go",
+    feature = "javascript",
+    feature = "python",
+    feature = "rust",
+    feature = "typescript"
+))]
+fn call_summary(path: &str, source: &str) -> Vec<(String, usize, Option<String>)> {
+    let language = Language::for_path(path).expect("language compiled in");
+    let index = crate::index(language, source.as_bytes(), no_deadline()).unwrap();
+    assert!(!index.has_syntax_errors, "{path} fixture has errors");
+    index
+        .calls
+        .iter()
+        .map(|call| {
+            let caller = call
+                .caller
+                .map(|caller| index.definitions[caller].symbol.name.clone());
+            (call.callee.clone(), call.line, caller)
+        })
+        .collect()
+}
+
+#[cfg(any(
+    feature = "go",
+    feature = "javascript",
+    feature = "python",
+    feature = "rust",
+    feature = "typescript"
+))]
+fn call(callee: &str, line: usize, caller: Option<&str>) -> (String, usize, Option<String>) {
+    (callee.to_string(), line, caller.map(str::to_string))
+}
+
+#[test]
+fn every_compiled_language_loads_its_call_query() {
+    for language in Language::all() {
+        let index = crate::index(language, b"", no_deadline())
+            .unwrap_or_else(|err| panic!("{language:?}: {err}"));
+        assert!(index.definitions.is_empty(), "{language:?}");
+        assert!(index.calls.is_empty(), "{language:?}");
+    }
+}
+
+#[cfg(feature = "rust")]
+#[test]
+fn indexes_rust_calls_with_their_innermost_caller() {
+    let source = "\
+const LIMIT: u32 = compute();
+
+impl Counter {
+    fn tick(&mut self) {
+        self.bump();
+        Counter::reset::<u8>();
+        helpers::log(format!(\"{}\", hidden()));
+        fn inner() {
+            deep();
+        }
+        after();
+    }
+}
+
+fn main() {
+    let c = Counter::new();
+    c.tick();
+    parse::<u32>(\"1\");
+    my_macro!();
+}
+";
+    assert_eq!(
+        call_summary("src/lib.rs", source),
+        vec![
+            call("compute", 1, Some("LIMIT")),
+            call("bump", 5, Some("tick")),
+            call("reset", 6, Some("tick")),
+            call("log", 7, Some("tick")),
+            call("format", 7, Some("tick")),
+            call("deep", 9, Some("inner")),
+            call("after", 11, Some("tick")),
+            call("new", 16, Some("main")),
+            call("tick", 17, Some("main")),
+            call("parse", 18, Some("main")),
+            call("my_macro", 19, Some("main")),
+        ]
+    );
+}
+
+#[cfg(feature = "python")]
+#[test]
+fn indexes_python_calls_with_their_innermost_caller() {
+    let source = "\
+import os
+
+setup()
+
+class Runner:
+    limit = compute()
+
+    def run(self):
+        self.prepare()
+        os.path.join('a', 'b')
+        return Result(1)
+";
+    assert_eq!(
+        call_summary("tool.py", source),
+        vec![
+            call("setup", 3, None),
+            call("compute", 6, Some("Runner")),
+            call("prepare", 9, Some("run")),
+            call("join", 10, Some("run")),
+            call("Result", 11, Some("run")),
+        ]
+    );
+}
+
+#[cfg(feature = "go")]
+#[test]
+fn indexes_go_calls_with_their_innermost_caller() {
+    let source = "\
+package main
+
+func (c *Counter) Inc() {
+	c.add(1)
+	fmt.Println(c)
+}
+
+func main() {
+	run()
+}
+";
+    assert_eq!(
+        call_summary("main.go", source),
+        vec![
+            call("add", 4, Some("(c *Counter) Inc")),
+            call("Println", 5, Some("(c *Counter) Inc")),
+            call("run", 9, Some("main")),
+        ]
+    );
+    let language = Language::for_path("main.go").unwrap();
+    let index = crate::index(language, source.as_bytes(), no_deadline()).unwrap();
+    let call_names: Vec<&str> = index
+        .definitions
+        .iter()
+        .map(|definition| definition.call_name.as_str())
+        .collect();
+    assert_eq!(call_names, ["Inc", "main"]);
+}
+
+#[cfg(any(feature = "javascript", feature = "typescript"))]
+const SCRIPT_WITH_CALLS: &str = "\
+class Shop {
+  #total() {
+    return sum(this.items);
+  }
+  pay() {
+    this.#total();
+    return new Receipt(api.client.send());
+  }
+}
+const helper = () => new models.Order();
+start();
+";
+
+#[cfg(any(feature = "javascript", feature = "typescript"))]
+fn script_calls() -> Vec<(String, usize, Option<String>)> {
+    vec![
+        call("sum", 3, Some("#total")),
+        call("#total", 6, Some("pay")),
+        call("Receipt", 7, Some("pay")),
+        call("send", 7, Some("pay")),
+        call("Order", 10, Some("helper")),
+        call("start", 11, None),
+    ]
+}
+
+#[cfg(feature = "javascript")]
+#[test]
+fn indexes_javascript_calls_and_constructors() {
+    assert_eq!(call_summary("shop.js", SCRIPT_WITH_CALLS), script_calls());
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn indexes_typescript_and_tsx_calls_and_constructors() {
+    assert_eq!(call_summary("shop.ts", SCRIPT_WITH_CALLS), script_calls());
+    assert_eq!(call_summary("shop.tsx", SCRIPT_WITH_CALLS), script_calls());
+    assert_eq!(
+        call_summary("generic.ts", "function f() { return parse<number>(x); }\n"),
+        vec![call("parse", 1, Some("f"))]
+    );
+}
+
+/// `index` lists the same symbols as `outline` for the same file, from one parse.
+#[cfg(feature = "rust")]
+#[test]
+fn index_definitions_are_the_outline_symbols() {
+    let source = "\
+mod a {
+    pub struct S;
+    impl std::fmt::Display for S {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+    }
+    impl<T> Vec<T> { fn push(&mut self) {} }
+}
+broken(
+";
+    let language = Language::for_path("a.rs").unwrap();
+    let outline = crate::outline(language, source.as_bytes(), NO_LIMIT).unwrap();
+    let index = crate::index(language, source.as_bytes(), no_deadline()).unwrap();
+    assert!(index.has_syntax_errors);
+    assert_eq!(index.has_syntax_errors, outline.has_syntax_errors);
+    let symbols: Vec<Symbol> = index
+        .definitions
+        .iter()
+        .map(|definition| definition.symbol.clone())
+        .collect();
+    assert_eq!(symbols, outline.symbols);
+    let call_names: Vec<&str> = index
+        .definitions
+        .iter()
+        .map(|definition| definition.call_name.as_str())
+        .collect();
+    assert_eq!(call_names, ["a", "S", "S", "fmt", "Vec", "push"]);
+}
+
+/// A call name is the identifier's whole text, decoded as `read` decodes it, so a held secret
+/// in it reaches the redactor whole. Only a name longer than [`crate::MAX_NAME_CHARS`]
+/// characters is cut, and the cut ends in `...`.
+#[test]
+fn call_names_keep_the_whole_identifier_and_cut_only_a_long_one() {
+    let cases: &[(&[u8], &str)] = &[
+        (b"run", "run"),
+        (b"#total", "#total"),
+        (b"r#type", "r#type"),
+        (b"$store", "$store"),
+        ("größe".as_bytes(), "größe"),
+        ("नमस्ते".as_bytes(), "नमस्ते"),
+        (b"ghp_\\u004dZq", "ghp_\\u004dZq"),
+        (b"ghp_\xffZq", "ghp_\u{fffd}Zq"),
+        (b"", ""),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(crate::call_name(text), *expected, "{text:?}");
+    }
+    // The whole name, decoded, up to the cut: whatever characters it holds and wherever they
+    // sit, `\` and an invalid byte included, before or after the bytes that `call_name` reads.
+    let max = crate::MAX_NAME_CHARS;
+    let mut long: Vec<Vec<u8>> = vec![
+        "x".repeat(max + 1).into_bytes(),
+        "😀".repeat(max).into_bytes(),
+        "😀".repeat(max + 1).into_bytes(),
+        format!("{}x", "😀".repeat(max)).into_bytes(),
+        format!("{}😀", "a".repeat(4 * max + 3)).into_bytes(),
+        b"\xf0\x9f\x98".repeat(max + 1),
+        b"\xff".repeat(max),
+    ];
+    for at in [100, 119, 120, 364, 470, 483, 484, 485] {
+        let mut name = b"a".repeat(at);
+        name.extend_from_slice(b"\\u004dZq7\xffZq7");
+        name.extend(b"b".repeat(40));
+        long.push(name);
+    }
+    for text in long {
+        let decoded = String::from_utf8_lossy(&text);
+        let mut expected: String = decoded.chars().take(max).collect();
+        if decoded.chars().count() > max {
+            expected.push_str("...");
+        }
+        assert_eq!(crate::call_name(&text), expected, "{text:?}");
+    }
+    // A 1 MiB name costs no more than a short one, and keeps the cut.
+    let huge = "y".repeat(1024 * 1024);
+    assert_eq!(
+        crate::call_name(huge.as_bytes()),
+        format!("{}...", &huge[..max])
+    );
+}
+
+/// The call query stops at the deadline that `index` passes to it, as the parse and the symbol
+/// query do.
+#[cfg(feature = "rust")]
+#[test]
+fn the_call_query_stops_at_its_deadline() {
+    let rust = Language::for_path("braces.rs").unwrap();
+    let source = open_braces();
+    let tree = crate::parse(rust, &source, no_deadline()).unwrap();
+    let start = Instant::now();
+    let result = crate::calls(
+        rust,
+        &tree,
+        &source,
+        start + Duration::from_millis(100),
+        &[],
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(
+        result.unwrap_err(),
+        ParseError::TimedOut { language: "Rust" }
+    );
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    // A deadline that has passed stops `index` too.
+    assert_eq!(
+        crate::index(rust, &source, Instant::now()).unwrap_err(),
+        ParseError::TimedOut { language: "Rust" }
+    );
+}
+
+/// Each definition as `name -> call name`, and each call's name, as `index` gives them.
+#[cfg(any(
+    feature = "go",
+    feature = "javascript",
+    feature = "python",
+    feature = "rust",
+    feature = "typescript"
+))]
+fn call_names(path: &str, source: &str) -> (Vec<String>, Vec<String>) {
+    let language = Language::for_path(path).expect("language compiled in");
+    let index = crate::index(language, source.as_bytes(), no_deadline()).unwrap();
+    assert!(!index.has_syntax_errors, "{path} fixture has errors");
+    let definitions = index
+        .definitions
+        .iter()
+        .map(|definition| format!("{} -> {}", definition.symbol.name, definition.call_name))
+        .collect();
+    let calls = index.calls.iter().map(|call| call.callee.clone()).collect();
+    (definitions, calls)
+}
+
+/// A class whose methods have a string, computed, template and number name, none of which a
+/// call can name, beside names that a call can.
+#[cfg(any(feature = "javascript", feature = "typescript"))]
+const SCRIPT_NAMES: &str = "\
+class Client {
+  \"foo-bar\"() { this.ping(); }
+  [getKey()]() {}
+  [`tpl`]() {}
+  42() {}
+  #secret() {}
+  plain() {}
+}
+function bar() {}
+function trigger() { bar(); obj[\"bar\"](); obj[key](); tag`x`; }
+";
+
+#[cfg(any(feature = "javascript", feature = "typescript"))]
+fn script_names() -> Vec<String> {
+    [
+        "Client -> Client",
+        "\"foo-bar\" -> ",
+        "[getKey()] -> ",
+        "[`tpl`] -> ",
+        "42 -> ",
+        "#secret -> #secret",
+        "plain -> plain",
+        "bar -> bar",
+        "trigger -> trigger",
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
+/// A string, number, computed or template name gives no call name, so no call reaches the
+/// method through a word inside it.
+#[cfg(feature = "javascript")]
+#[test]
+fn javascript_names_only_identifiers() {
+    let (definitions, calls) = call_names("a.js", SCRIPT_NAMES);
+    assert_eq!(definitions, script_names());
+    assert_eq!(calls, ["ping", "getKey", "bar", "tag"]);
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn typescript_and_tsx_name_only_identifiers() {
+    for path in ["a.ts", "a.tsx"] {
+        let (definitions, calls) = call_names(path, SCRIPT_NAMES);
+        assert_eq!(definitions, script_names(), "{path}");
+        assert_eq!(calls, ["ping", "getKey", "bar", "tag"], "{path}");
+    }
+    let modules = "\
+declare module \"pkg/utils\" {
+  export function helper(): void;
+}
+namespace A.B {
+  export function inner() {}
+}
+";
+    let (definitions, _) = call_names("b.ts", modules);
+    assert_eq!(
+        definitions,
+        [
+            "\"pkg/utils\" -> ",
+            "helper -> helper",
+            "A.B -> B",
+            "inner -> inner"
+        ]
+    );
+}
+
+#[cfg(feature = "python")]
+#[test]
+fn python_names_only_identifiers() {
+    let source = "\
+class Handler:
+    def run(self):
+        handlers[\"run\"]()
+        getattr(self, \"run\")()
+        self.done()
+";
+    let (definitions, calls) = call_names("a.py", source);
+    assert_eq!(definitions, ["Handler -> Handler", "run -> run"]);
+    assert_eq!(calls, ["getattr", "done"]);
+}
+
+#[cfg(feature = "go")]
+#[test]
+fn go_names_only_identifiers() {
+    let source = "\
+package main
+
+func (c *Counter) Inc() {}
+
+func main() {
+	handlers[\"run\"]()
+	Map[int](x)
+	Pair[int, string](1, \"a\")
+}
+";
+    let (definitions, calls) = call_names("main.go", source);
+    assert_eq!(definitions, ["(c *Counter) Inc -> Inc", "main -> main"]);
+    // Tree-sitter reads `Map[int](x)` as a call of the index expression `Map[int]`, so a call
+    // with one type argument is not seen. Two type arguments cannot be an index, so `Pair` is.
+    assert_eq!(calls, ["Pair"]);
+}
+
+#[cfg(feature = "rust")]
+#[test]
+fn rust_names_only_identifiers() {
+    let source = "\
+impl Tr for [u8; 4] {}
+impl Tr for (A, B) {}
+impl Tr for u8 {}
+impl<'a, T> Tr for &'a mut Vec<T> {}
+impl Tr for crate::model::Order {}
+impl Tr for *const Q {}
+fn main() { (handlers[0])(); run(); }
+";
+    let (definitions, calls) = call_names("a.rs", source);
+    assert_eq!(
+        definitions,
+        [
+            "Tr for [u8; 4] -> ",
+            "Tr for (A, B) -> ",
+            "Tr for u8 -> ",
+            "Tr for &'a mut Vec<T> -> Vec",
+            "Tr for crate::model::Order -> Order",
+            "Tr for *const Q -> Q",
+            "main -> main",
+        ]
+    );
+    assert_eq!(calls, ["run"]);
+}
+
+/// Each definition as `name -> call name`, and each call's name, as `index` gives them for a
+/// file that can have syntax errors.
+fn call_names_of(path: &str, source: &[u8]) -> (Vec<String>, Vec<String>) {
+    let language = Language::for_path(path).expect("language compiled in");
+    let index = crate::index(language, source, no_deadline()).unwrap();
+    let definitions = index
+        .definitions
+        .iter()
+        .map(|definition| format!("{} -> {}", definition.symbol.name, definition.call_name))
+        .collect();
+    let calls = index.calls.iter().map(|call| call.callee.clone()).collect();
+    (definitions, calls)
+}
+
+/// Every grammar ends an identifier at an invalid UTF-8 byte, and all but JavaScript's end it
+/// at a `\`, so one word of the file becomes two identifiers. Neither piece is a name: a held
+/// secret that the word holds would show as a piece that the redactor does not know. A `\` that
+/// ends a line, a BOM and a no-break space are not part of a word.
+#[cfg(all(
+    feature = "go",
+    feature = "javascript",
+    feature = "python",
+    feature = "rust",
+    feature = "typescript"
+))]
+#[test]
+fn a_word_that_the_parser_splits_gives_no_name() {
+    let split: &[(&str, &[u8], &[&str])] = &[
+        (
+            "a.js",
+            b"function ab\xffcd() {}\nfunction go() { ab\xffcd(); }\n",
+            &["ab -> ", "go -> go"],
+        ),
+        (
+            "a.ts",
+            b"function ab\xffcd() {}\nfunction go() { ab\xffcd(); }\n",
+            &["ab -> ", "go -> go"],
+        ),
+        (
+            "a.py",
+            b"def ab\xffcd():\n    pass\ndef go():\n    ab\xffcd()\n    ab\\u0063d()\n",
+            &["ab -> ", "go -> go"],
+        ),
+        (
+            "a.rs",
+            b"fn ab\xffcd() {}\nfn go() { ab\xffcd(); ab\\u0063d(); }\n",
+            &["ab -> ", "go -> go"],
+        ),
+        (
+            "a.go",
+            b"package p\nfunc ab\xffcd() {}\nfunc go() { ab\xffcd(); ab\\u0063d() }\n",
+            &["ab -> "],
+        ),
+    ];
+    for (path, source, definitions) in split {
+        let (found, calls) = call_names_of(path, source);
+        assert_eq!(found, *definitions, "{path}");
+        assert!(calls.is_empty(), "{path}: {calls:?}");
+    }
+    let whole: &[(&str, &str, &[&str])] = &[
+        ("b.py", "x = compute\\\n(1)\n", &["compute"]),
+        (
+            "b.js",
+            "\u{feff}start();\nfunction go() {\u{a0}start(); }\n",
+            &["start", "start"],
+        ),
+    ];
+    for (path, source, expected) in whole {
+        let (_, calls) = call_names_of(path, source.as_bytes());
+        assert_eq!(calls, *expected, "{path}");
+    }
+}
+
+/// A raw identifier keeps its `r#` in the definition and in the call, so the call finds it.
+#[cfg(feature = "rust")]
+#[test]
+fn rust_raw_identifiers_keep_their_prefix() {
+    let source = "fn r#type() {}\nfn main() { r#type(); }\n";
+    let (definitions, calls) = call_names("a.rs", source);
+    assert_eq!(definitions, ["r#type -> r#type", "main -> main"]);
+    assert_eq!(calls, ["r#type"]);
+}
+
+/// A name with a combining mark, such as the virama in `नमस्ते`, is one name in the definition
+/// and in the call.
+#[cfg(any(feature = "javascript", feature = "python"))]
+#[test]
+fn a_name_with_a_combining_mark_stays_one_name() {
+    for (path, source) in [
+        #[cfg(feature = "javascript")]
+        ("a.js", "function नमस्ते() {}\nfunction go() { नमस्ते(); }\n"),
+        #[cfg(feature = "python")]
+        ("a.py", "def नमस्ते():\n    pass\ndef go():\n    नमस्ते()\n"),
+    ] {
+        let (definitions, calls) = call_names(path, source);
+        assert_eq!(definitions, ["नमस्ते -> नमस्ते", "go -> go"], "{path}");
+        assert_eq!(calls, ["नमस्ते"], "{path}");
+    }
+}
+
+/// `index` stops at a deadline that has passed before it parses even a tiny file, which the
+/// parser's progress callback would finish before it first runs. `outline` keeps its own
+/// behaviour: a tiny file still gets its symbols.
+#[cfg(feature = "rust")]
+#[test]
+fn index_checks_its_deadline_before_it_parses() {
+    let rust = Language::for_path("a.rs").unwrap();
+    assert_eq!(
+        crate::index(rust, b"fn a() {}", Instant::now()).unwrap_err(),
+        ParseError::TimedOut { language: "Rust" }
+    );
+    let outline = crate::outline(rust, b"fn a() {}", Duration::ZERO).unwrap();
+    assert_eq!(outline.symbols.len(), 1);
+}
+
+#[test]
+fn supported_files_lists_each_compiled_language_with_its_extensions() {
+    let expected: Vec<&str> = [
+        #[cfg(feature = "go")]
+        "Go (.go)",
+        #[cfg(feature = "javascript")]
+        "JavaScript (.js, .jsx, .mjs, .cjs)",
+        #[cfg(feature = "python")]
+        "Python (.py, .pyi)",
+        #[cfg(feature = "rust")]
+        "Rust (.rs)",
+        #[cfg(feature = "typescript")]
+        "TypeScript (.ts, .mts, .cts)",
+        #[cfg(feature = "typescript")]
+        "TSX (.tsx)",
+    ]
+    .to_vec();
+    assert_eq!(crate::supported_files(), expected.join(", "));
+}

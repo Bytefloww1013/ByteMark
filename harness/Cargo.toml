@@ -47,6 +47,7 @@ plugin-shell = { path = "crates/plugins/shell" }
 plugin-markdown = { path = "crates/plugins/markdown" }
 plugin-in-diff = { path = "crates/plugins/in-diff" }
 plugin-outline = { path = "crates/plugins/outline" }
+plugin-code-graph = { path = "crates/plugins/code-graph" }
 # A plugin crate turns on the grammar features it needs.
 shared-syntax = { path = "crates/shared/syntax", default-features = false }
 serde = { version = "1", features = ["derive"] }

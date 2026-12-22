@@ -290,6 +290,30 @@ fn declares_no_effects_and_lists_the_languages_in_its_description() {
     serde_json::from_str::<serde_json::Value>(&definition.parameters).unwrap();
 }
 
+/// The description stays word for word what it was before the list of supported files moved
+/// into `shared-syntax`.
+#[cfg(all(
+    feature = "go",
+    feature = "javascript",
+    feature = "python",
+    feature = "rust",
+    feature = "typescript"
+))]
+#[test]
+fn the_description_text_is_unchanged() {
+    assert_eq!(
+        OutlineTool::new().definition().description,
+        "List the symbols of one file in the PR head tree: the line range, kind and name of each \
+         function, method, type and module, indented by nesting. Comments, Rust attributes and \
+         Python decorators sit above a symbol's start line. In JavaScript, TypeScript and TSX, a \
+         decorator sits on the start line or above it. An entry in a Go `type (...)` or \
+         `const (...)` group, and a variable that holds an arrow function, start at the name. \
+         Supported files: Go (.go), JavaScript (.js, .jsx, .mjs, .cjs), Python (.py, .pyi), Rust \
+         (.rs), TypeScript (.ts, .mts, .cts), TSX (.tsx). Use it to see a file's structure, then \
+         `read` the lines you need."
+    );
+}
+
 #[cfg(feature = "rust")]
 #[test]
 fn returns_a_tool_error_when_a_file_takes_too_long_to_parse() {
