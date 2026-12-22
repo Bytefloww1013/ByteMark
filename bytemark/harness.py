@@ -20,7 +20,7 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from bytemark import collect_logs, common, run_opencode, sandbox, scans
 
@@ -44,6 +44,14 @@ UNKNOWN_MODEL_PHRASE = "is not in any loaded model catalog"
 UNKNOWN_MODEL_HINT = "; check the spelling or load a catalog that defines it"
 ACTION_INPUTS_LAYER = "operator layer, Action inputs"
 OPERATOR_FILE_LAYER = "operator layer, operator file"
+# The file that a harness writes to its output directory when one of these two failures stops it, and its values.
+STARTUP_ERROR_FILE = "startup-error.json"
+STARTUP_ERROR_VERSION = 1
+MAX_STARTUP_ERROR_BYTES = 512
+MISSING_BASE_COMMIT = "missing-base-commit"
+UNKNOWN_MODEL = "unknown-model"
+ACTION_INPUTS_SOURCE = "action-inputs"
+OPERATOR_FILE_SOURCE = "operator-file"
 DOWNLOAD_CHUNK_BYTES = 1 << 16
 DOWNLOAD_TIMEOUT_SECONDS = 120
 MAX_DOWNLOAD_REDIRECTS = 5
@@ -884,6 +892,49 @@ def model_inputs_from_env(env: Mapping[str, str]) -> dict[str, str]:
     return {name: common.env_str(env, var, default) for name, var, default in MODEL_INPUTS}
 
 
+class StartupError(NamedTuple):
+    """A known harness start failure. `source`, `tier` and `index` say which `models.chains` entry is unknown."""
+
+    name: str
+    source: str = ""
+    tier: str = ""
+    index: int = 0
+
+
+def _read_startup_error(path: str | Path) -> StartupError | None:
+    """Return the failure that the harness wrote to `path`, or None unless each field is exactly as expected."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            data = os.read(fd, MAX_STARTUP_ERROR_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(data) > MAX_STARTUP_ERROR_BYTES:
+            return None
+        raw = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError):  # quiet-ok: with no usable file, the caller reads the error text
+        return None
+    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != STARTUP_ERROR_VERSION:
+        return None
+    name = raw.get("name")
+    if name == MISSING_BASE_COMMIT and raw.keys() == {"version", "name"}:
+        return StartupError(MISSING_BASE_COMMIT)
+    if name != UNKNOWN_MODEL or raw.keys() != {"version", "name", "source", "tier", "index"}:
+        return None
+    source, tier, index = raw["source"], raw["tier"], raw["index"]
+    if (
+        source not in (ACTION_INPUTS_SOURCE, OPERATOR_FILE_SOURCE)
+        or not isinstance(tier, str)
+        or not re.fullmatch(r"[a-z][a-z0-9-]*", tier)
+        or type(index) is not int
+        or index < 0
+    ):
+        return None
+    return StartupError(UNKNOWN_MODEL, source, tier, index)
+
+
 def _unknown_model_slot(final: str, config_file: str | Path | None, layer: str) -> tuple[str, int] | None:
     """Return the `models.chains` tier and index if `final` is the kernel's unknown-model error for `config_file`."""
     if config_file is None:
@@ -900,6 +951,27 @@ def _unknown_model_slot(final: str, config_file: str | Path | None, layer: str) 
     return (match["tier"], int(match["index"])) if match else None
 
 
+# Fallback for a harness that writes no STARTUP_ERROR_FILE, as the pinned harness-v0.2.3 does. When
+# bytemark/harness-pin.json pins a release that writes the file, delete this function, _unknown_model_slot,
+# the error texts and layer names they match, and test_kernel_texts_match_the_rust_sources.
+def _startup_error_from_text(
+    stderr: str, action_inputs_file: str | Path, operator_config_file: str | Path | None
+) -> StartupError | None:
+    """Return the failure that the last line of `stderr` states, only when that whole line is the kernel's error."""
+    # The harness ends a line only with "\n"; splitlines() would also split inside a quoted value.
+    final = stderr.rstrip().rsplit("\n", 1)[-1]
+    if final == MISSING_BASE_LINE:
+        return StartupError(MISSING_BASE_COMMIT)
+    for source, config_file, layer in (
+        (OPERATOR_FILE_SOURCE, operator_config_file, OPERATOR_FILE_LAYER),
+        (ACTION_INPUTS_SOURCE, action_inputs_file, ACTION_INPUTS_LAYER),
+    ):
+        slot = _unknown_model_slot(final, config_file, layer)
+        if slot:
+            return StartupError(UNKNOWN_MODEL, source, *slot)
+    return None
+
+
 def harness_start_guidance(
     returncode: int,
     stderr: str,
@@ -907,36 +979,35 @@ def harness_start_guidance(
     *,
     action_inputs_file: str | Path,
     operator_config_file: str | Path | None = None,
+    startup_error_file: str | Path | None = None,
 ) -> str:
     """Return the workflow setting to change for a known harness start failure, or "".
 
-    Only exit status 2 counts, and only when the last line of `stderr` is a whole kernel error: the
-    missing base commit, or a model that no catalog lists at a `models.chains` slot of a config file
-    that the Action passed. The slot, not the printed model, picks the inputs to name. The advice holds
-    no text from `stderr`, which a pull request can partly control.
+    Only exit status 2 counts. The failure comes from `startup_error_file`, or from the last line of
+    `stderr` when that file is missing or not valid. The `models.chains` slot, not the printed model,
+    picks the inputs to name. The advice holds no text from either one.
     """
     if returncode != HARNESS_EXIT_INVALID_INPUT:
         return ""
-    # The harness ends a line only with "\n"; splitlines() would also split inside a quoted value.
-    final = stderr.rstrip().rsplit("\n", 1)[-1]
-    if final == MISSING_BASE_LINE:
+    error = _read_startup_error(startup_error_file) if startup_error_file is not None else None
+    if error is None:
+        error = _startup_error_from_text(stderr, action_inputs_file, operator_config_file)
+    if error is None:
+        return ""
+    if error.name == MISSING_BASE_COMMIT:
         return (
             "The checkout does not contain the pull request's base commit. "
             "Set `fetch-depth: 0` on the `actions/checkout` step."
         )
-    if _unknown_model_slot(final, operator_config_file, OPERATOR_FILE_LAYER):
+    if error.source == OPERATOR_FILE_SOURCE:
         return (
             "The harness has no model catalog that lists a model in the operator config file. Change it there "
             "to a model that the harness supports, or set `engine: opencode`, which does not read that file."
         )
-    slot = _unknown_model_slot(final, action_inputs_file, ACTION_INPUTS_LAYER)
-    if slot is None:
+    chain = action_model_chains(model_inputs).get(error.tier, [])
+    if error.index >= len(chain):
         return ""
-    tier, index = slot
-    chain = action_model_chains(model_inputs).get(tier, [])
-    if index >= len(chain):
-        return ""
-    holders = [f"`{name}`" for name, value in model_inputs.items() if value.strip() == chain[index]]
+    holders = [f"`{name}`" for name, value in model_inputs.items() if value.strip() == chain[error.index]]
     if len(holders) == 1:
         names, noun, pronoun = holders[0], "input", "it"
     else:
@@ -3134,6 +3205,12 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     )
     sub_env = _harness_subprocess_env(source, pass_github_token=pass_github_token)
 
+    startup_error_file: Path | None = out_dir / STARTUP_ERROR_FILE
+    try:
+        startup_error_file.unlink(missing_ok=True)
+    except OSError:  # quiet-ok: a file that an earlier run left and that stays is not read
+        startup_error_file = None
+
     try:
         proc = subprocess.run(
             cmd,
@@ -3182,6 +3259,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
             model_inputs,
             action_inputs_file=action_inputs_path,
             operator_config_file=operator_config_path,
+            startup_error_file=startup_error_file,
         )
         common.error(f"{failure} {guidance}" if guidance else failure)
         return 1

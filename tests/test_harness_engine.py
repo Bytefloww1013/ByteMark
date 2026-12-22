@@ -2200,8 +2200,10 @@ class TestHarnessStartGuidance(unittest.TestCase):
         repo_root: Path = REPO_ROOT,
         route: dict[str, Any] | None = None,
         run_dir: Callable[[Path], Path] | None = None,
+        startup_error: dict[str, Any] | None = None,
     ) -> tuple[int, list[str], list[str]]:
-        """Run main_run with a stub harness that prints `stderr_lines`; return rc, ::error:: and ::warning:: lines."""
+        """Run main_run with a stub harness that prints `stderr_lines` and, as a new harness does, writes
+        `startup_error` to its output directory; return rc, ::error:: and ::warning:: lines."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             action_copy = tmp / "action"
@@ -2212,6 +2214,13 @@ class TestHarnessStartGuidance(unittest.TestCase):
             stub_bytes = stub_harness_bytes(exit_code=exit_code, stderr_lines=stderr_lines)
             for marker, flag in ((self.ACTION_INPUTS, "--action-inputs"), (self.OPERATOR_CONFIG, "--operator-config")):
                 stub_bytes = stub_bytes.replace(marker.encode(), f"' + sys.argv[sys.argv.index({flag!r}) + 1] + '".encode())
+            if startup_error is not None:
+                write_file = (
+                    "error_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"
+                    "error_dir.mkdir(parents=True, exist_ok=True)\n"
+                    f"(error_dir / 'startup-error.json').write_text({json.dumps(startup_error)!r}, encoding='utf-8')\n"
+                )
+                stub_bytes = stub_bytes.replace(b"summary = ", write_file.encode() + b"summary = ", 1)
             (action_copy / "bytemark" / "harness-pin.json").write_text(
                 json.dumps(
                     {
@@ -2402,9 +2411,119 @@ class TestHarnessStartGuidance(unittest.TestCase):
     def test_missing_base_commit_says_to_set_fetch_depth(self) -> None:
         self.assertEqual(
             self._advice([self.MISSING_BASE_LINE]),
-            "The checkout does not contain the pull request's base commit. "
-            "Set `fetch-depth: 0` on the `actions/checkout` step.",
+            self.MISSING_BASE_ADVICE,
         )
+
+    MISSING_BASE_ERROR = {"version": 1, "name": "missing-base-commit"}
+    UNKNOWN_MODEL_ERROR = {"version": 1, "name": "unknown-model", "source": "action-inputs", "tier": "default", "index": 0}
+    MISSING_BASE_ADVICE = (
+        "The checkout does not contain the pull request's base commit. "
+        "Set `fetch-depth: 0` on the `actions/checkout` step."
+    )
+
+    def test_startup_error_file_picks_the_advice_when_the_text_is_reworded(self) -> None:
+        reworded = ["bytemark-review: the run cannot start"]
+        bad_default = {"DEFAULT_MODEL": self.BAD}
+        for startup_error, advice in (
+            (self.MISSING_BASE_ERROR, self.MISSING_BASE_ADVICE),
+            (self.UNKNOWN_MODEL_ERROR, self.inputs_advice("default-model")),
+            ({**self.UNKNOWN_MODEL_ERROR, "source": "operator-file"}, self.OPERATOR_FILE_ADVICE),
+        ):
+            with self.subTest(startup_error):
+                self.assertEqual(self._advice(reworded, bad_default, startup_error=startup_error), advice)
+
+    def test_startup_error_file_counts_only_from_this_run_and_with_exit_status_2(self) -> None:
+        def with_old_file(tmp: Path) -> Path:
+            out = tmp / "run-out" / "out"
+            out.mkdir(parents=True)
+            (out / "startup-error.json").write_text(json.dumps(self.MISSING_BASE_ERROR), encoding="utf-8")
+            return tmp / "run-out"
+
+        other = ["bytemark-review: invalid input: the head revision does not name a commit"]
+        rc, errors, _ = self._run(other, run_dir=with_old_file)
+        self.assertEqual((rc, errors), (1, [f"::error::{self.failure()}"]))
+
+        real_unlink = Path.unlink
+
+        def refuse(path: Path, missing_ok: bool = False) -> None:
+            if path.name == harness.STARTUP_ERROR_FILE:
+                raise PermissionError("denied")
+            real_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", refuse):
+            rc, errors, _ = self._run(other, run_dir=with_old_file)
+        self.assertEqual((rc, errors), (1, [f"::error::{self.failure()}"]))
+        rc, errors, _ = self._run(other, exit_code=1, startup_error=self.MISSING_BASE_ERROR)
+        self.assertEqual((rc, errors), (1, [f"::error::{self.failure(1)}"]))
+
+    def test_invalid_startup_error_file_leaves_the_choice_to_the_error_text(self) -> None:
+        base, model = self.MISSING_BASE_ERROR, self.UNKNOWN_MODEL_ERROR
+        texts: dict[str, bytes] = {
+            name: json.dumps(value).encode()
+            for name, value in {
+                "a list": [base],
+                "no version": {"name": base["name"]},
+                "another version": {**base, "version": 2},
+                "a boolean version": {**base, "version": True},
+                "an unknown name": {**base, "name": "::error::other"},
+                "a name that is not text": {**base, "name": [base["name"]]},
+                "an extra key": {**base, "note": "x"},
+                "a missing key": {key: value for key, value in model.items() if key != "tier"},
+                "an unknown source": {**model, "source": "repo"},
+                "a source that is not text": {**model, "source": ["action-inputs"]},
+                "a tier with a line end": {**model, "tier": "default\n"},
+                "a tier that is not text": {**model, "tier": 1},
+                "a negative index": {**model, "index": -1},
+                "a boolean index": {**model, "index": False},
+                "a decimal index": {**model, "index": 0.0},
+            }.items()
+        }
+        texts["an empty file"] = b""
+        texts["not JSON"] = b"missing-base-commit"
+        texts["not UTF-8"] = json.dumps(base).encode() + b"\xff"
+        texts["deep nesting"] = b"[" * 512
+        texts["too large"] = json.dumps(base).encode() + b" " * 1024
+        inputs = {**harness.model_inputs_from_env({}), "default-model": self.BAD}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "startup-error.json"
+
+            def guidance(line: str) -> str:
+                return harness.harness_start_guidance(
+                    2, f"{line}\n", inputs, action_inputs_file=self.ACTION_INPUTS, startup_error_file=path
+                )
+
+            path.write_text(json.dumps(base), encoding="utf-8")
+            self.assertEqual(guidance("reworded"), self.MISSING_BASE_ADVICE)
+            for name, data in texts.items():
+                with self.subTest(name):
+                    path.write_bytes(data)
+                    self.assertEqual(guidance("reworded"), "")
+                    self.assertEqual(guidance(self.unknown_model_line()), self.inputs_advice("default-model"))
+            path.unlink()
+
+            def fill_pipe(pipe: Path) -> None:
+                os.mkfifo(pipe)
+                fd = os.open(pipe, os.O_RDWR)
+                self.addCleanup(os.close, fd)
+                os.write(fd, json.dumps(base).encode())
+
+            good = Path(td) / "good.json"
+            good.write_text(json.dumps(base), encoding="utf-8")
+            for name, make in {
+                "a missing file": lambda: None,
+                "a symlink": lambda: path.symlink_to(good),
+                "a directory": path.mkdir,
+                "an empty named pipe": lambda: os.mkfifo(path),
+                "a named pipe that holds a valid text": lambda: fill_pipe(path),
+            }.items():
+                with self.subTest(name):
+                    make()
+                    self.assertEqual(guidance("reworded"), "")
+                    self.assertEqual(guidance(self.unknown_model_line()), self.inputs_advice("default-model"))
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink(missing_ok=True)
 
     def test_unrelated_harness_failure_gets_no_guidance(self) -> None:
         for final in (
@@ -4528,6 +4647,72 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                     self.assertEqual(proc.returncode, 1, proc.stderr)
                     if name == "allow_bash_false":
                         self.assertNotIn("bubblewrap", proc.stderr)
+
+    def test_start_failures_reach_the_advice_through_the_startup_error_file(self) -> None:
+        subprocess.run(
+            ["cargo", "build", "--locked", "--manifest-path", str(REPO_ROOT / "harness" / "Cargo.toml"), "--bin", "bytemark-review"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        built_bin = self._cargo_target_dir() / "debug" / "bytemark-review"
+        texts = TestHarnessStartGuidance
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "start@example.invalid")
+            _git(repo, "config", "user.name", "Start")
+            for text in ("x = 1\n", "x = 2\n"):
+                (repo / "app.py").write_text(text, encoding="utf-8")
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-q", "-m", "chore: change")
+            route = {**SAMPLE_ROUTE, "base_sha": _git(repo, "rev-parse", "HEAD~1"), "head_sha": _git(repo, "rev-parse", "HEAD")}
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(route), encoding="utf-8")
+            shallow = tmp / "shallow"
+            _git(tmp, "clone", "-q", "--depth", "1", repo.as_uri(), str(shallow))
+            operator_config = tmp / "operator.yaml"
+            operator_config.write_text(f"version: 1\nmodels:\n  chains:\n    default: [{texts.BAD}]\n", encoding="utf-8")
+            bad_default = {"DEFAULT_MODEL": texts.BAD}
+            for name, checkout, env, operator_file, advice in (
+                ("missing base", shallow, {}, None, texts.MISSING_BASE_ADVICE),
+                ("unknown input model", repo, bad_default, None, texts.inputs_advice("default-model")),
+                ("unknown operator model", repo, {}, operator_config, texts.OPERATOR_FILE_ADVICE),
+            ):
+                with self.subTest(name):
+                    inputs = harness.model_inputs_from_env(env)
+                    inputs_path, _ = harness.write_action_inputs(tmp / name / "cfg", default_model=inputs["default-model"])
+                    cmd, _ = harness.build_harness_command(
+                        built_bin,
+                        route_file=route_file,
+                        action_path=REPO_ROOT,
+                        action_inputs_file=inputs_path,
+                        out_dir=tmp / name / "out",
+                        attempt_summary_file=tmp / name / "attempt-summary.md",
+                        repo_root=checkout,
+                        route_data=route,
+                        operator_config_file=operator_file,
+                    )
+                    proc = subprocess.run(
+                        cmd,
+                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    # With no error text, the advice can come only from the file.
+                    guidance = harness.harness_start_guidance(
+                        2,
+                        "",
+                        inputs,
+                        action_inputs_file=inputs_path,
+                        operator_config_file=operator_file,
+                        startup_error_file=tmp / name / "out" / harness.STARTUP_ERROR_FILE,
+                    )
+                    self.assertEqual(guidance, advice, proc.stderr)
 
     def test_test_provider_allow_bash_false_records_operator_denial_and_normalizes_to_risk_3(self) -> None:
         cargo_env = dict(os.environ)

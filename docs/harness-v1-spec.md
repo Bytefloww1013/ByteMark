@@ -183,6 +183,13 @@ The [#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomm
 
 The decision function lives in `review-core` and does no I/O. The binary exits with 0 after it writes the review, 1 if the review fails, and 2 for invalid input or config. A failed review writes no result and runs no `Sink`.
 
+For two startup failures, the binary exits with 2 and also writes `startup-error.json` to `--out-dir`. The Action reads the file to tell the user which workflow setting to change, so it does not depend on the wording of the error. The file holds `"version": 1` and one of these names:
+
+- `missing-base-commit`: the repository does not contain the base commit.
+- `unknown-model`: a `models.chains` entry from the Action inputs file or the operator file names a model that no loaded catalog lists. A bad entry from repo config or the built-in defaults writes no file. The file also holds the `source` of the chain (`action-inputs` or `operator-file`), its `tier`, and the `index` of the model in that tier's list, counted from 0.
+
+The kernel sets the kind of each error, so no text from a pull request or a model can choose a name. A review that fails later exits with 1 and writes no such file. If the binary cannot write the file, it prints a warning before the error. The binary does not remove the file on a later run, so a reader deletes an old file before it starts the binary and reads the file only after status 2. `harness-v0.2.3` does not write the file, so the Action still matches the error text for that release ([#239](https://github.com/Bytefloww1013/ByteMark/issues/239)).
+
 #### Run events and observers
 
 The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) fixes one versioned run-event schema for the event bus and the later trace file. Every event carries `schema_version`, `run_id`, `seq`, `time` and `event`. There are ten events, `run_started` to `run_finished`, including `plugin_loaded` with `form` and `source` and `finding_dropped` for a finding that a filter or the `refuter` pass removed. The event types live in `plugin-api` beside the `Observer` trait.

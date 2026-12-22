@@ -327,7 +327,7 @@ impl Config {
         models: &ModelCatalog,
         has_env: impl Fn(&str) -> bool,
     ) -> Result<(Vec<CatalogRow>, Vec<String>), ConfigError> {
-        let Some((_, chain)) = self.chains.iter().find(|(t, _)| t.as_str() == tier) else {
+        let Some((tier_key, chain)) = self.chains.iter().find(|(t, _)| t.as_str() == tier) else {
             return Err(ConfigError::at(
                 &Source::Defaults,
                 format!("models.chains.{tier}"),
@@ -338,9 +338,10 @@ impl Config {
         let mut warnings = Vec::new();
         for (i, model_id) in chain.value.iter().enumerate() {
             let Some(base_row) = models.lookup(model_id.as_str()) else {
-                return Err(ConfigError::at(
+                return Err(ConfigError::unknown_model(
                     &chain.source,
-                    format!("models.chains.{tier}[{i}]"),
+                    tier_key,
+                    i,
                     format!("model `{model_id}` is not in any loaded model catalog"),
                 ));
             };
@@ -972,9 +973,10 @@ fn check_chains(config: &Config, models: &ModelCatalog) -> Result<(), ConfigErro
         for (i, model_id) in chain.value.iter().enumerate() {
             let path = format!("models.chains.{tier}[{i}]");
             let Some(row) = models.lookup(model_id.as_str()) else {
-                return Err(ConfigError::at(
+                return Err(ConfigError::unknown_model(
                     &chain.source,
-                    path,
+                    tier,
+                    i,
                     format!(
                         "model `{model_id}` is not in any loaded model catalog; check the spelling or load a catalog that defines it"
                     ),

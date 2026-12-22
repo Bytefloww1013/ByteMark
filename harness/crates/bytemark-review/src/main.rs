@@ -35,18 +35,18 @@ use plugin_api::{
     render_structural_rules_block,
 };
 use review_kernel::config::{
-    self, Config, DeclarativeKind, EnvName, ModelCatalog, Origin, PluginIds, PluginKind,
-    PullRequest, RepoConfigSource, RepoLayer, Sources, escape,
+    self, Config, ConfigError, ConfigErrorKind, DeclarativeKind, EnvName, ModelCatalog, Origin,
+    PluginIds, PluginKind, PullRequest, RepoConfigSource, RepoLayer, Sources, escape,
 };
 use review_kernel::git::RepoPath;
 #[cfg(feature = "telemetry-log")]
 use review_kernel::path::{PathGuard, resolve_posix_path};
 use review_kernel::sandbox::{is_within, resolve_path};
 use review_kernel::{
-    DEFAULT_GITHUB_API_ORIGIN, Git, GitHubPrConfig, GitHubRepo, Host, PluginSlot, Registered, Repo,
-    RunError, SandboxConfig, Secrets, clean_text,
+    DEFAULT_GITHUB_API_ORIGIN, Git, GitErrorKind, GitHubPrConfig, GitHubRepo, Host, PluginSlot,
+    Registered, Repo, RunError, SandboxConfig, Secrets, clean_text,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
 const EXIT_INVALID_INPUT: u8 = 2;
@@ -1159,6 +1159,65 @@ fn print_config(log: &mut dyn Write, secrets: &Secrets, config: &Config, registr
     }
 }
 
+/// The file in the output directory that names a known startup failure for the ByteMark Action.
+const STARTUP_ERROR_FILE: &str = "startup-error.json";
+
+/// Why the run ended without a review: the exit status and the text for people.
+#[derive(Debug)]
+struct Failure {
+    code: u8,
+    message: String,
+    /// What [`STARTUP_ERROR_FILE`] holds. Set only with [`EXIT_INVALID_INPUT`], and only from the
+    /// kind of a kernel error, so no text that a pull request or a model wrote can choose it.
+    startup_error: Option<Value>,
+}
+
+impl From<(u8, String)> for Failure {
+    fn from((code, message): (u8, String)) -> Self {
+        Failure {
+            code,
+            message,
+            startup_error: None,
+        }
+    }
+}
+
+impl From<ConfigError> for Failure {
+    fn from(error: ConfigError) -> Self {
+        let source = match error.source {
+            config::Source::ActionInputs(_) => Some("action-inputs"),
+            config::Source::OperatorFile(_) => Some("operator-file"),
+            config::Source::Defaults | config::Source::Repo(_) => None,
+        };
+        let startup_error = match (&error.kind, source) {
+            (ConfigErrorKind::UnknownModel { tier, index }, Some(source)) => Some(json!({
+                "version": 1,
+                "name": "unknown-model",
+                "source": source,
+                "tier": tier.as_str(),
+                "index": index,
+            })),
+            _ => None,
+        };
+        Failure {
+            code: EXIT_INVALID_INPUT,
+            message: format!("invalid config: {error}"),
+            startup_error,
+        }
+    }
+}
+
+/// Replaces [`STARTUP_ERROR_FILE`] in `out_dir`. It never writes through a symlink.
+fn write_startup_error(out_dir: &Path, error: &Value) -> io::Result<()> {
+    fs::create_dir_all(out_dir)?;
+    let path = out_dir.join(STARTUP_ERROR_FILE);
+    if fs::symlink_metadata(&path).is_ok() {
+        fs::remove_file(&path)?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    writeln!(file, "{error}")
+}
+
 /// Opens the repository, resolves the base and head commits once, and reads repo config from
 /// the commit that the operator layer selects. `None` when the run has no repository.
 #[allow(clippy::type_complexity)]
@@ -1167,15 +1226,19 @@ fn read_repo(
     operator: &config::Operator,
     log: &mut dyn Write,
     secrets: &Secrets,
-) -> Result<Option<(Repo, Option<RepoLayer>)>, (u8, String)> {
+) -> Result<Option<(Repo, Option<RepoLayer>)>, Failure> {
     let Some(repo_args) = &args.repo else {
         return Ok(None);
     };
-    let invalid = |message: String| (EXIT_INVALID_INPUT, message);
+    let invalid = |message: String| Failure::from((EXIT_INVALID_INPUT, message));
     let git =
         Git::open(&repo_args.dir).map_err(|e| invalid(format!("invalid input: `--repo`: {e}")))?;
-    let repo = Repo::resolve(git, &repo_args.base, &repo_args.head)
-        .map_err(|e| invalid(format!("invalid input: {e}")))?;
+    let repo = Repo::resolve(git, &repo_args.base, &repo_args.head).map_err(|e| Failure {
+        code: EXIT_INVALID_INPUT,
+        message: format!("invalid input: {e}"),
+        startup_error: (e.kind() == GitErrorKind::MissingBaseCommit)
+            .then(|| json!({"version": 1, "name": "missing-base-commit"})),
+    })?;
     let Some(path) = &repo_args.config_path else {
         return Ok(Some((repo, None)));
     };
@@ -2125,8 +2188,8 @@ fn run(
     log: &mut dyn Write,
     secrets_slot: &mut Arc<Secrets>,
     update_panic_hook: bool,
-) -> Result<Wrote, (u8, String)> {
-    let invalid = |message: String| (EXIT_INVALID_INPUT, message);
+) -> Result<Wrote, Failure> {
+    let invalid = |message: String| Failure::from((EXIT_INVALID_INPUT, message));
     // Load every readable custom catalog and register all discovered credentials before any error
     // or output check can print a path or a diagnostic that holds a custom-catalog credential.
     // The kernel hides operator and catalog error details while that discovery is incomplete.
@@ -2213,7 +2276,7 @@ fn run(
             &model_catalog,
             repo.as_ref().and_then(|(_, layer)| layer.clone()),
         )
-        .map_err(|e| invalid(format!("invalid config: {e}")))?;
+        .map_err(Failure::from)?;
     let bound_secrets = bind_origin_credentials(secrets_slot, &config, &model_catalog);
     *secrets_slot = Arc::new(bound_secrets);
     if update_panic_hook {
@@ -2515,7 +2578,7 @@ fn run(
             .resolve_chain(tier, &model_catalog, |env| {
                 std::env::var(env).is_ok_and(|v| !v.is_empty())
             })
-            .map_err(|e| invalid(format!("invalid config: {e}")))?;
+            .map_err(Failure::from)?;
         for warning in warnings {
             say(log, secrets_slot, "bytemark-review: warning: ", &warning);
         }
@@ -2567,7 +2630,7 @@ fn run(
                 ..
             },
         ) => Err(invalid(format!("invalid input or config: {e}"))),
-        Err(e) => Err((EXIT_REVIEW_FAILED, format!("the review failed: {e}"))),
+        Err(e) => Err((EXIT_REVIEW_FAILED, format!("the review failed: {e}")).into()),
     }
 }
 
@@ -2683,7 +2746,22 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err((code, message)) => {
+        Err(Failure {
+            code,
+            message,
+            startup_error,
+        }) => {
+            // Any warning goes first: the Action reads the last line when there is no file.
+            if let Some(error) = startup_error
+                && let Err(e) = write_startup_error(&args.out_dir, &error)
+            {
+                say(
+                    &mut io::stderr(),
+                    &secrets,
+                    "bytemark-review: warning: ",
+                    &format!("could not write {STARTUP_ERROR_FILE}: {e}"),
+                );
+            }
             // Plugin messages can quote a secret, so the error passes the secret store too.
             say(&mut io::stderr(), &secrets, "bytemark-review: ", &message);
             ExitCode::from(code)

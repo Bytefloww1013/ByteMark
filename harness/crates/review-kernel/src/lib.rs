@@ -51,7 +51,7 @@ use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
 use bus::Bus;
 pub use bus::{log_warning, log_warning_to, panic_message};
-pub use git::{BoundedGitOutput, CommitId, Git, GitError, Repo};
+pub use git::{BoundedGitOutput, CommitId, Git, GitError, GitErrorKind, Repo};
 pub use github::{DEFAULT_GITHUB_API_ORIGIN, GitHubPrConfig, GitHubPrHandle, GitHubRepo};
 #[cfg(any(test, feature = "github-fixture"))]
 pub use github_fixture::GitHubPrFixture;

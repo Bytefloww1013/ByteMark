@@ -83,27 +83,40 @@ const MAX_LIST_ENTRIES: usize = 50_000;
 /// attributes cannot execute textconv, external diff, or gpg programs.
 const NO_REPO_CODE_FLAGS: &[&str] = &["--no-textconv", "--no-ext-diff", "--no-show-signature"];
 
+/// What went wrong, for a caller that handles a failure by kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitErrorKind {
+    /// The base revision does not name a commit in the repository.
+    MissingBaseCommit,
+    TimedOut,
+    Other,
+}
+
 /// A failure of the git service. The message is the service's own, never git's output, so it
 /// cannot quote repository text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitError {
     message: String,
-    timed_out: bool,
+    kind: GitErrorKind,
 }
 
 impl GitError {
     fn new(message: impl Into<String>) -> Self {
         GitError {
             message: message.into(),
-            timed_out: false,
+            kind: GitErrorKind::Other,
         }
     }
 
     fn timed_out(message: impl Into<String>) -> Self {
         GitError {
             message: message.into(),
-            timed_out: true,
+            kind: GitErrorKind::TimedOut,
         }
+    }
+
+    pub fn kind(&self) -> GitErrorKind {
+        self.kind
     }
 }
 
@@ -224,8 +237,14 @@ impl Git {
         command
     }
 
-    /// Resolves `rev` to the full id of a commit. Only [`Repo::resolve`] calls it.
-    fn resolve(&self, what: &str, rev: &str) -> Result<CommitId, GitError> {
+    /// Resolves `rev` to the full id of a commit. A `rev` that names no commit is an error of kind
+    /// `not_found`. Only [`Repo::resolve`] calls it.
+    fn resolve(
+        &self,
+        what: &str,
+        rev: &str,
+        not_found: GitErrorKind,
+    ) -> Result<CommitId, GitError> {
         if rev.is_empty() || rev.chars().any(char::is_control) {
             return Err(GitError::new(format!(
                 "the {what} revision is empty or holds a control character"
@@ -235,7 +254,10 @@ impl Git {
         command
             .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
             .arg(format!("{rev}^{{commit}}"));
-        let not_found = || GitError::new(format!("the {what} revision does not name a commit"));
+        let not_found = || GitError {
+            message: format!("the {what} revision does not name a commit"),
+            kind: not_found,
+        };
         let out = run(command, SMALL_OUTPUT).map_err(|_| not_found())?;
         let id = std::str::from_utf8(&out)
             .map(str::trim_end)
@@ -1135,8 +1157,8 @@ pub struct Repo {
 impl Repo {
     /// Resolves the base and head revisions to commit ids, once for the whole run.
     pub fn resolve(git: Git, base: &str, head: &str) -> Result<Repo, GitError> {
-        let base = git.resolve("base", base)?;
-        let head = git.resolve("head", head)?;
+        let base = git.resolve("base", base, GitErrorKind::MissingBaseCommit)?;
+        let head = git.resolve("head", head, GitErrorKind::Other)?;
         Ok(Repo { git, base, head })
     }
 
@@ -1214,7 +1236,7 @@ fn map_read_error(error: ReadError) -> RepoReadError {
 }
 
 fn map_git_error(err: GitError) -> RepoReadError {
-    if err.timed_out {
+    if err.kind == GitErrorKind::TimedOut {
         RepoReadError::TimedOut
     } else {
         RepoReadError::Git(err.to_string())

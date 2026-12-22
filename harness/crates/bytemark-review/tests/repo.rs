@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use git_fixture::{Fixture, plain_git};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_bytemark-review");
 
@@ -1306,19 +1306,21 @@ fn repository_options_need_each_other_and_valid_values() {
 }
 
 #[test]
-fn a_commit_or_repository_that_git_cannot_pin_exits_2_and_writes_nothing() {
+fn a_commit_or_repository_that_git_cannot_pin_exits_2_and_writes_no_review() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(dir.path());
-    for (name, args, want) in [
+    for (name, args, want, startup_error) in [
         (
             "no-base",
             &["--base", "no-such-branch", "--head", "topic"][..],
             "invalid input: the base revision does not name a commit",
+            Some(json!({"version": 1, "name": "missing-base-commit"})),
         ),
         (
             "no-head",
             &["--base", "main", "--head", "main:review.yaml"][..],
             "invalid input: the head revision does not name a commit",
+            None,
         ),
     ] {
         let run = review(&fixture, name, None, args, &[]);
@@ -1326,6 +1328,11 @@ fn a_commit_or_repository_that_git_cannot_pin_exits_2_and_writes_nothing() {
         assert!(run.stderr().contains(want), "{name}: {}", run.stderr());
         assert!(run.events.is_empty(), "{name}");
         assert!(!run.out.join("result.json").exists(), "{name}");
+        // The Action reads this file to tell the user to fetch the base commit.
+        let written: Option<Value> = fs::read_to_string(run.out.join("startup-error.json"))
+            .ok()
+            .map(|text| serde_json::from_str(&text).unwrap());
+        assert_eq!(written, startup_error, "{name}");
     }
     let output = Command::new(BIN)
         .args(["--out-dir", "x", "--provider", "fake", "--repo"])
@@ -1336,6 +1343,30 @@ fn a_commit_or_repository_that_git_cannot_pin_exits_2_and_writes_nothing() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("invalid input: `--repo`:"), "{stderr}");
+}
+
+/// The Action's advice names a workflow setting, and the repository's own config is not one.
+#[test]
+fn an_unknown_chain_model_in_repo_config_writes_no_startup_error_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    git_fixture::init(&repo);
+    let config = "version: 1\nmodels:\n  chains:\n    default: [opencode/no-such-model]\n";
+    git_fixture::commit(&repo, &[("review.yaml", Some(config))], "repo chain");
+    let out = dir.path().join("out");
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--provider", "fake", "--tier", "default", "--repo"])
+        .arg(&repo)
+        .args(["--base", "HEAD", "--head", "HEAD"])
+        .args(["--repo-config", "review.yaml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("opencode/no-such-model"), "{stderr}");
+    assert!(!out.join("startup-error.json").exists(), "{stderr}");
 }
 
 #[test]
