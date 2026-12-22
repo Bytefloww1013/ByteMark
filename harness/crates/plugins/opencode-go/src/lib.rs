@@ -58,11 +58,6 @@ impl Catalog for OpenCodeGoCatalog {
             ),
             row("opencode-go/beam-contributor", WireFormat::OpenAiChat, &[]),
             row(
-                "opencode-go/muse-ember-1.1-free",
-                WireFormat::OpenAiResponses,
-                &[],
-            ),
-            row(
                 "opencode-go/subq-savant-1.4-free",
                 WireFormat::OpenAiResponses,
                 &["status:beta"],
@@ -91,7 +86,8 @@ mod tests {
     #[test]
     fn rows_use_go_origin_and_session_header_quirk() {
         let rows = OpenCodeGoCatalog::new().rows();
-        assert!(!rows.is_empty());
+        // tests/test_check_model_catalog.py reads the same count from this file's source.
+        assert_eq!(rows.len(), 5);
         for r in &rows {
             assert_eq!(r.origin, ORIGIN);
             assert_eq!(r.credential_env.as_deref(), Some(CREDENTIAL_ENV));
@@ -107,7 +103,7 @@ mod tests {
             WireFormat::OpenAiChat
         );
         assert_eq!(
-            find("opencode-go/muse-ember-1.1-free").wire_format,
+            find("opencode-go/subq-savant-1.4-free").wire_format,
             WireFormat::OpenAiResponses
         );
         assert_eq!(

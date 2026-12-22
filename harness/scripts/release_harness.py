@@ -33,6 +33,7 @@ DEFAULT_WORKSPACE_CARGO = Path("harness/Cargo.toml")
 DEFAULT_CRATE_CARGO = Path("harness/crates/bytemark-review/Cargo.toml")
 DEFAULT_PIN_FILE = Path("bytemark/harness-pin.json")
 WORKFLOW_FILENAME = "harness-release.yml"
+ACCEPT_CATALOG_FLAG = "--accept-catalog-findings"
 
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -565,11 +566,54 @@ def _build_bump_pr_title(target_version: str) -> str:
     return f"chore(harness): bump harness version to {target_version}"
 
 
-def _build_bump_pr_body(target_version: str, tag: str, selection: PluginSelection) -> str:
-    return (
+def _build_bump_pr_body(
+    target_version: str, tag: str, selection: PluginSelection, accepted: Sequence[str] = ()
+) -> str:
+    body = (
         f"Bump harness workspace version to `{target_version}` for release `{tag}` "
         f"(plugins: `{selection.summary}`)."
     )
+    if accepted:
+        # In a code block, because the lines hold text from models.dev. Each starts with "- ", so none can close it.
+        body += "\n".join(
+            [f"\n\nModel catalog findings accepted with `{ACCEPT_CATALOG_FLAG}`:\n", "```text", *accepted, "```"]
+        )
+    return body
+
+
+def _build_catalog_check_cmd(check_catalog_script_arg: str) -> list[str]:
+    return ["python3", check_catalog_script_arg, "--repo-root", "."]
+
+
+def _run_catalog_check(repo_root: Path, *, accept: bool) -> list[str]:
+    """Run `check_model_catalog.py`. Stop the release unless nothing differs or the maintainer accepts the result.
+
+    The maintainer can accept findings and an unreachable models.dev, but not a check that could not compare every
+    row. Returns the accepted lines (empty when nothing differs) for the version-bump PR text.
+    """
+    cmd = _build_catalog_check_cmd(_helper_script_arg("check_model_catalog.py", repo_root))
+    proc = _run_cmd(cmd, cwd=repo_root, check=False)
+    if proc.returncode == 0:
+        return []
+    findings = [line for line in proc.stdout.splitlines() if line.startswith("- ")]
+    errors = [f"- {line}" for line in proc.stderr.strip().splitlines()]
+    if proc.returncode == 1 and findings:
+        problem = "the model catalog check found rows that differ from models.dev:"
+        how = f"Fix the rows, or pass {ACCEPT_CATALOG_FLAG} to go on and list these findings in the version PR."
+    elif proc.returncode == 3:
+        findings += errors
+        problem = "the model catalog check could not reach models.dev:"
+        how = f"Run it again when models.dev can be reached, or pass {ACCEPT_CATALOG_FLAG} to go on and say so in the version PR."
+    elif proc.returncode == 2:
+        problem = "the model catalog check could not compare every row:"
+        raise ReleaseError("\n".join([problem, *findings, *errors, "Fix the cause, then run the release again."]))
+    else:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise ToolError(f"command failed (exit {proc.returncode}): {shlex.join(cmd)}\n{detail}")
+    if not accept:
+        raise ReleaseError("\n".join([problem, *findings, how]))
+    print("\n".join([f"Going on with {ACCEPT_CATALOG_FLAG}: {problem}", *findings]))
+    return findings
 
 
 def _build_bump_git_cmds(
@@ -595,6 +639,7 @@ def _build_bump_pr_create_cmd(
     target_version: str,
     tag: str,
     selection: PluginSelection,
+    accepted: Sequence[str] = (),
 ) -> list[str]:
     return [
         "gh",
@@ -608,7 +653,7 @@ def _build_bump_pr_create_cmd(
         "--title",
         _build_bump_pr_title(target_version),
         "--body",
-        _build_bump_pr_body(target_version, tag, selection),
+        _build_bump_pr_body(target_version, tag, selection, accepted),
     ]
 
 
@@ -878,6 +923,8 @@ def build_release_plan(
             shlex.join(_build_check_harness_tag_cmd(check_tag_script_arg, tag, workspace_cargo_arg)),
         ]
         if not local_only:
+            check_catalog_script_arg = _helper_script_arg("check_model_catalog.py", repo_root)
+            bump_cmds.insert(0, shlex.join(_build_catalog_check_cmd(check_catalog_script_arg)))
             for git_cmd in _build_bump_git_cmds(
                 bump_branch=bump_branch,
                 workspace_cargo_arg=workspace_cargo_arg,
@@ -1057,6 +1104,7 @@ def _execute_bump_stage(
     bump_branch: str,
     repo_slug: str | None,
     local_only: bool,
+    accept_catalog_findings: bool = False,
 ) -> bool:
     """Perform the version bump stage. Returns True if a bump was created/modified."""
     workspace_cargo_arg = _display_path(workspace_cargo, repo_root)
@@ -1084,6 +1132,7 @@ def _execute_bump_stage(
             raise ReleaseError(
                 "working tree has uncommitted changes; commit/stash them or pass --local-only before bumping"
             )
+        accepted = _run_catalog_check(repo_root, accept=accept_catalog_findings)
         _run_cmd(git_cmds[0], cwd=repo_root)
 
     update_workspace_cargo_version(workspace_cargo, target_version)
@@ -1103,6 +1152,7 @@ def _execute_bump_stage(
             target_version=target_version,
             tag=tag,
             selection=selection,
+            accepted=accepted,
         ),
         cwd=repo_root,
     )
@@ -1411,6 +1461,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="release stage to plan or run (default: all)",
     )
     parser.add_argument(
+        ACCEPT_CATALOG_FLAG,
+        dest="accept_catalog_findings",
+        action="store_true",
+        help="open the version-bump PR even when check_model_catalog.py finds rows that differ from "
+        "models.dev or cannot reach it; the PR text lists what was accepted. A check that cannot compare "
+        "every row for another reason still stops the release",
+    )
+    parser.add_argument(
         "--skip-bump",
         action="store_true",
         help="skip the version bump stage even when --stage is all",
@@ -1607,6 +1665,7 @@ def main(argv: list[str] | None = None) -> int:
                 bump_branch=bump_branch,
                 repo_slug=args.repo_slug,
                 local_only=args.local_only,
+                accept_catalog_findings=args.accept_catalog_findings,
             )
             if bumped and args.stage == "all":
                 followup = _build_followup_dispatch_cmd(
