@@ -249,6 +249,26 @@ plugins:
     enable: [outline]
 ```
 
+### Repeated tool calls (`spin-loop`)
+
+The `spin-loop` guard needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.
+
+The harness has an opt-in `spin-loop` guard. It refuses a tool call when the same tool, with the same argument text, was already called `settings.spin-loop.max-identical-calls` times in one model pass. The default limit is 3, so the guard refuses the fourth identical call. The harness compares the argument text byte for byte, so other arguments, or the same JSON with other spacing, count separately. A call counts once the guards allow it, also when the tool fails, is unknown, or is not in the review profile. A call that a guard refused does not count. Each model pass counts from zero. So does a follow-up pass, such as the refuter pass, and the next model in a chain.
+
+A refusal does not stop the run. The model gets a tool result with status `refused`. It names the tool and the count, says that the result is already in the conversation, and tells the model to use that result, call the tool with other arguments, or give its answer. The `tool_result` event names `spin-loop` in `refused_by`. The required `budget` guard runs first, so the run still reports a spent budget as `budget`.
+
+The guard stays off by default, because a refused call can change what a review reports. Only the operator layer can turn it on. Repo config cannot enable it and may only disable it. Setting the limit does not turn the guard on. Repo config may only lower the limit, and the limit must be a whole number of at least 1:
+
+```yaml
+version: 1
+plugins:
+  guards:
+    enable: [spin-loop]
+settings:
+  spin-loop:
+    max-identical-calls: 3
+```
+
 ### Refuter pass (`settings.refuter`)
 
 This setting needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.

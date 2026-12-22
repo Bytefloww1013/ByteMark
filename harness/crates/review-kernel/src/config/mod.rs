@@ -70,6 +70,11 @@ pub const DEFAULT_TRACE_MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// `run_finished` line and the drop count after the trace fills.
 pub const MIN_TRACE_MAX_FILE_BYTES: u64 = 64 * 1024;
 
+/// The default `settings.spin-loop.max-identical-calls`. In 101 model passes with 1,431 tool
+/// calls, 15 calls were made twice, none three times, and all 15 repeats returned the same result.
+/// So 3 is above anything a real run did, and it still leaves room for two retries.
+pub const DEFAULT_SPIN_LOOP_MAX_IDENTICAL_CALLS: u32 = 3;
+
 /// Where a value or a file came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {

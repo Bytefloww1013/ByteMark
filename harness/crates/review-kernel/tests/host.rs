@@ -6217,3 +6217,122 @@ fn mixed_chain_filters_kept_review_and_skips_refuter_without_candidates() {
         }
     }
 }
+
+#[test]
+fn guards_see_how_many_identical_calls_they_already_allowed_in_the_pass() {
+    use plugin_api::{Guard, PlannedCall, RunCounters, Verdict};
+
+    /// Each gate the guard saw: its label, and `identical_calls` for a tool call.
+    type Seen = Arc<Mutex<Vec<(String, Option<u32>)>>>;
+
+    /// Records each gate in `seen` and refuses call `c3`.
+    struct CountingGuard {
+        manifest: Manifest,
+        seen: Seen,
+    }
+    impl Plugin for CountingGuard {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Guard for CountingGuard {
+        fn gate(&self, call: &PlannedCall, _counters: &RunCounters) -> Verdict {
+            let (label, count) = match call {
+                PlannedCall::Turn { turn, .. } => (format!("turn {turn}"), None),
+                PlannedCall::ToolCall {
+                    call_id,
+                    identical_calls,
+                    ..
+                } => (call_id.clone(), Some(*identical_calls)),
+                _ => ("other".to_string(), None),
+            };
+            self.seen.lock().unwrap().push((label.clone(), count));
+            if label == "c3" {
+                Verdict::refuse("refused by the test guard")
+            } else {
+                Verdict::allow()
+            }
+        }
+    }
+
+    const ARGS: &str = r#"{"marker":"ARGUMENT-TEXT-MARKER"}"#;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = TurnProvider {
+        manifest: Manifest::new("turn-provider", API_VERSION, []),
+        responses: Mutex::new(VecDeque::from([
+            Response::new("").with_tool_calls(vec![
+                ToolCall::new("c1", "echo", ARGS),
+                ToolCall::new("c2", "echo", ARGS),
+                // Refused by the guard, so it does not raise the count.
+                ToolCall::new("c3", "echo", ARGS),
+                ToolCall::new("c4", "echo", ARGS),
+                // The same JSON with a space: other argument text, so another count.
+                ToolCall::new("c5", "echo", r#"{"marker": "ARGUMENT-TEXT-MARKER"}"#),
+                // Another tool with the same argument text: another count.
+                ToolCall::new("c6", "missing-tool", ARGS),
+            ]),
+            Response::new("").with_tool_calls(vec![ToolCall::new("c7", "echo", ARGS)]),
+            Response::new(answer_with(r#"{"merge_risk":1}"#)),
+        ])),
+        seen_outcomes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let registry = vec![
+        Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Tool(Box::new(EchoTool {
+                manifest: Manifest::new("echo", API_VERSION, []),
+                payload: "ok".to_string(),
+                ask_max_bytes: None,
+                fail_with_plugin_error: false,
+                seen_bound: Arc::new(Mutex::new(None)),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Guard(Box::new(CountingGuard {
+                manifest: Manifest::new("counting-guard", API_VERSION, []),
+                seen: Arc::clone(&seen),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Observer(Box::new(EventCollector {
+                manifest: Manifest::new("collector", API_VERSION, []),
+                events: Arc::clone(&events),
+            })),
+        ),
+    ];
+    Host::load(registry)
+        .unwrap()
+        .review("turn-provider", &Request::default(), Path::new("unused"))
+        .unwrap();
+
+    let seen = seen.lock().unwrap();
+    let seen: Vec<(&str, Option<u32>)> = seen.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+    assert_eq!(
+        seen,
+        [
+            ("turn 1", None),
+            ("c1", Some(0)),
+            ("c2", Some(1)),
+            ("c3", Some(2)),
+            ("c4", Some(2)),
+            ("c5", Some(0)),
+            ("c6", Some(0)),
+            ("turn 2", None),
+            ("c7", Some(3)),
+            ("turn 3", None),
+        ]
+    );
+
+    // The argument text reaches only the `tool_called` events that already carry it at full level.
+    let events = events.lock().unwrap();
+    for event in events.iter() {
+        if !matches!(event.event, Event::ToolCalled { .. }) {
+            let text = format!("{:?}", event.event);
+            assert!(!text.contains("ARGUMENT-TEXT-MARKER"), "{text}");
+        }
+    }
+}

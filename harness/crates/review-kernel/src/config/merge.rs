@@ -22,12 +22,12 @@ use super::catalog::PluginIds;
 use super::types::{
     BudgetFile, Duration, EnvName, GrantsFile, LoadEntry, ModelId, ModelsFile, PluginId,
     PluginKind, ProviderEntry, RepoConfigSource, RetryFile, ReviewFile, SettingsFile, ShellFile,
-    TelemetryLogFile, Tier, TraceLevel,
+    SpinLoopFile, TelemetryLogFile, Tier, TraceLevel,
 };
 use super::{
     ConfigError, DEFAULT_OUTPUT_BOUND, DEFAULT_SHELL_COMMAND_TIMEOUT,
-    DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, DEFAULT_TRACE_MAX_FILE_BYTES, MIN_TRACE_MAX_FILE_BYTES,
-    ModelCatalog, Source,
+    DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, DEFAULT_SPIN_LOOP_MAX_IDENTICAL_CALLS,
+    DEFAULT_TRACE_MAX_FILE_BYTES, MIN_TRACE_MAX_FILE_BYTES, ModelCatalog, Source,
 };
 use crate::secrets::{Secrets, contains_bytes, normalize_origin};
 
@@ -117,6 +117,8 @@ pub struct Config {
     pub shell: ShellSettings,
     pub output_bounds: BTreeMap<PluginId, Sourced<u64>>,
     pub telemetry_log: TelemetryLogSettings,
+    /// How many identical tool calls the opt-in `spin-loop` guard allows in one model pass.
+    pub spin_loop_max_identical_calls: Sourced<u32>,
     pub chains: BTreeMap<Tier, Sourced<Vec<ModelId>>>,
     pub retry: Retry,
     pub providers: Sourced<Vec<ProviderEntry>>,
@@ -168,6 +170,7 @@ impl Config {
                 level: Sourced::default(TraceLevel::Full),
                 max_file_bytes: Sourced::default(DEFAULT_TRACE_MAX_FILE_BYTES),
             },
+            spin_loop_max_identical_calls: Sourced::default(DEFAULT_SPIN_LOOP_MAX_IDENTICAL_CALLS),
             chains: BTreeMap::new(),
             retry: Retry {
                 resends_per_request: Sourced::default(2),
@@ -582,6 +585,7 @@ fn apply(
         output_bounds,
         refuter,
         telemetry_log,
+        spin_loop,
     }) = file.settings
     {
         if let Some(on) = refuter {
@@ -611,6 +615,24 @@ fn apply(
                 max_file_bytes,
                 source,
                 "settings.telemetry-log.max-file-bytes",
+            )?;
+        }
+        if let Some(SpinLoopFile {
+            max_identical_calls,
+        }) = spin_loop
+        {
+            if max_identical_calls == Some(0) {
+                return Err(ConfigError::at(
+                    source,
+                    "settings.spin-loop.max-identical-calls",
+                    "the identical-call limit must be greater than 0",
+                ));
+            }
+            set_limit(
+                &mut config.spin_loop_max_identical_calls,
+                max_identical_calls,
+                source,
+                "settings.spin-loop.max-identical-calls",
             )?;
         }
         if let Some(BudgetFile {

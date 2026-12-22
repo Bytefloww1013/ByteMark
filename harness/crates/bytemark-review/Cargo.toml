@@ -26,6 +26,7 @@ default = [
     "pr-context",
     "in-diff",
     "outline",
+    "spin-loop",
     "usage-log",
     "telemetry-log",
 ]
@@ -42,6 +43,7 @@ shell = ["dep:plugin-shell"]
 pr-context = ["dep:plugin-pr-context"]
 in-diff = ["dep:plugin-in-diff"]
 outline = ["dep:plugin-outline"]
+spin-loop = ["dep:plugin-spin-loop"]
 usage-log = ["dep:plugin-usage-log"]
 telemetry-log = ["dep:plugin-telemetry-log"]
 # Links the scripted fake provider. Tests turn it on; a release build leaves it off.
@@ -75,6 +77,7 @@ plugin-pr-context = { workspace = true, optional = true }
 plugin-shell = { workspace = true, optional = true }
 plugin-in-diff = { workspace = true, optional = true }
 plugin-outline = { workspace = true, optional = true }
+plugin-spin-loop = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 plugin-fake-provider = { workspace = true, optional = true }
@@ -109,6 +112,10 @@ required-features = ["test-provider"]
 [[test]]
 name = "outline"
 required-features = ["test-provider", "outline", "read"]
+
+[[test]]
+name = "spin_loop"
+required-features = ["test-provider", "spin-loop", "read"]
 
 [[test]]
 name = "tools"

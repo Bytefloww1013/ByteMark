@@ -367,6 +367,21 @@ pub struct SettingsFile {
     /// lower them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_log: Option<TelemetryLogFile>,
+    /// The limit of the opt-in `spin-loop` guard. The repo layer may only lower it. Setting it does
+    /// not turn the guard on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin_loop: Option<SpinLoopFile>,
+}
+
+/// The limit of the opt-in `spin-loop` guard.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SpinLoopFile {
+    /// How many calls with the same tool name and the same argument text the guard allows in one
+    /// model pass. It refuses the next one. Default `3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = u32::MAX))]
+    pub max_identical_calls: Option<u32>,
 }
 
 /// The trace that the opt-in `telemetry-log` observer writes.

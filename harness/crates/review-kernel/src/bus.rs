@@ -319,6 +319,7 @@ mod tests {
                 accepted_review: None,
                 last_run_error: None,
                 budget_exceeded: None,
+                identical_calls: std::collections::BTreeMap::new(),
             };
             turns.request_sent(1, 1, &Request::new("test"));
             assert!(turns.started.is_none());
