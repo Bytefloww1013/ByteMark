@@ -27,7 +27,7 @@ Quality attribute scenarios:
 |---|---|---|---|---|---|---|
 | Q1 Security | PR author | Adds or edits the repo review config to enable a process plugin | config loader | CI review of that PR | By default, the loader reads the config from the base commit and ignores the PR-head copy. Under `head`, it does the same unless the author is trusted and the PR comes from the same repo. No repo config key enables a process plugin from either source. The loader refuses the declaration with an error that names the key and the file | 0 PR-head config keys applied on a fixture PR by default, or for a fork or untrusted author under `head`; and, for a trusted same-repo author under `head`, a PR-head config file that names a process plugin fails with that error and activates no process plugin |
 | Q2 Modifiability | harness maintainer | Adds a new read-only tool | plugin crates and registry | development | The change adds one plugin crate and one registry entry | 0 changed files under `harness/crates/review-kernel/**` |
-| Q3 Upkeep | model provider | Ships a model on a wire format the harness already speaks | `Catalog` data | production | A catalog refresh routes the model | 0 code changes. Refresh interval: TBD (owner: maintainer) |
+| Q3 Upkeep | model provider | Ships a model on a wire format the harness already speaks | `Catalog` data | production | A catalog refresh routes the model | 0 code changes. Refresh interval: each harness release. Before the version bump, `harness/scripts/check_model_catalog.py` compares the `opencode` and `opencode-go` rows with models.dev, and a difference stops the release until the maintainer fixes the rows or accepts the finding ([#249](https://github.com/Bytefloww1013/ByteMark/pull/249)) |
 
 ## Decision
 
