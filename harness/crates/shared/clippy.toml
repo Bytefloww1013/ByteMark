@@ -1,0 +1,76 @@
+# FF-0003-3: no std::fs, std::net or std::process in a shared leaf crate or in review-core.
+#
+# For each crate, clippy looks for its configuration in the crate's folder, then in each folder
+# above it, and reads only the first file it finds. This file covers every crate under
+# crates/shared/, and crates/review-core/clippy.toml is a symbolic link to it. A second clippy.toml
+# deeper under crates/shared/ would replace this one for its crate.
+#
+# clippy takes no wildcard, so the lists name every stable function, type and trait of the three
+# modules, up to Rust 1.100. Add the items that a later Rust version adds. Only
+# std::process::ExitCode is left out: the main function that rustc generates for a crate's unit
+# tests returns it, so the entry would fail every crate that has a test.
+disallowed-methods = [
+    # The type list catches this trait only where the code names it, and a glob import does not.
+    "std::net::ToSocketAddrs::to_socket_addrs",
+    "std::fs::canonicalize",
+    "std::fs::copy",
+    "std::fs::create_dir",
+    "std::fs::create_dir_all",
+    "std::fs::exists",
+    "std::fs::hard_link",
+    "std::fs::metadata",
+    "std::fs::read",
+    "std::fs::read_dir",
+    "std::fs::read_link",
+    "std::fs::read_to_string",
+    "std::fs::remove_dir",
+    "std::fs::remove_dir_all",
+    "std::fs::remove_file",
+    "std::fs::rename",
+    "std::fs::set_permissions",
+    # Rust 1.99 added these two, and allow-invalid keeps an older clippy from warning about them.
+    { path = "std::fs::set_times", allow-invalid = true },
+    { path = "std::fs::set_times_nofollow", allow-invalid = true },
+    "std::fs::soft_link",
+    "std::fs::symlink_metadata",
+    "std::fs::write",
+    "std::process::abort",
+    "std::process::exit",
+    "std::process::id",
+]
+disallowed-types = [
+    "std::fs::DirBuilder",
+    "std::fs::DirEntry",
+    "std::fs::File",
+    "std::fs::FileTimes",
+    "std::fs::FileType",
+    "std::fs::Metadata",
+    "std::fs::OpenOptions",
+    "std::fs::Permissions",
+    "std::fs::ReadDir",
+    "std::fs::TryLockError",
+    "std::net::AddrParseError",
+    "std::net::Incoming",
+    "std::net::IpAddr",
+    "std::net::Ipv4Addr",
+    "std::net::Ipv6Addr",
+    "std::net::Shutdown",
+    "std::net::SocketAddr",
+    "std::net::SocketAddrV4",
+    "std::net::SocketAddrV6",
+    "std::net::TcpListener",
+    "std::net::TcpStream",
+    "std::net::ToSocketAddrs",
+    "std::net::UdpSocket",
+    "std::process::Child",
+    "std::process::ChildStderr",
+    "std::process::ChildStdin",
+    "std::process::ChildStdout",
+    "std::process::Command",
+    "std::process::CommandArgs",
+    "std::process::CommandEnvs",
+    "std::process::ExitStatus",
+    "std::process::Output",
+    "std::process::Stdio",
+    "std::process::Termination",
+]
