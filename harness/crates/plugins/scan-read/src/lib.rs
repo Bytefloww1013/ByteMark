@@ -120,6 +120,8 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
     let max_end = (start + limit).min(total);
     let mut out = String::new();
     let mut included = 0usize;
+    // Where the line that did not fit was cut.
+    let mut cut = None;
     for (idx, line) in lines.iter().enumerate().take(max_end).skip(start) {
         let line = *line;
         let line_no = idx + 1;
@@ -152,12 +154,14 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
             if available > TRUNCATED_LINE_MARKER.len() {
                 let keep = available - TRUNCATED_LINE_MARKER.len() - 1;
                 out.push_str(truncate_utf8(line, keep));
+                cut = Some(out.len());
                 out.push(' ');
                 out.push_str(TRUNCATED_LINE_MARKER);
             } else if available >= TRUNCATED_LINE_MARKER.len() {
                 out.push_str(TRUNCATED_LINE_MARKER);
             } else {
                 out.push_str(truncate_utf8(line, available));
+                cut = Some(out.len());
             }
             included = 1;
         }
@@ -167,7 +171,7 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
     if last_line < total {
         out.push_str(&trailer(offset, last_line, total));
     }
-    ToolOutput::ok(out)
+    ToolOutput::ok(out).with_cuts(cut)
 }
 
 #[cfg(test)]
@@ -303,6 +307,19 @@ mod tests {
             "{}",
             out.text
         );
+        assert_eq!(out.cuts, [out.text.rfind('y').unwrap() + 1]);
+
+        // A bound with no room for the marker still reports the cut.
+        let text = format!("{}\nshort", "y".repeat(5000));
+        let ctx = ToolCtx::new(60).with_scan_files(Arc::new(MockScans { text, error: None }));
+        let path = r#"{"path":"blast-radius/scan-results/blast-scan.ndjson"}"#;
+        let out = run(&ctx, path);
+        assert!(!out.text.contains(TRUNCATED_LINE_MARKER), "{}", out.text);
+        assert_eq!(out.cuts, [out.text.rfind('y').unwrap() + 1]);
+
+        // A page of whole lines has no cut.
+        let out = run(&ctx_with("line 1\nline 2"), path);
+        assert!(out.cuts.is_empty(), "{:?}", out.cuts);
     }
 
     #[test]

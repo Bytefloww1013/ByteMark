@@ -824,12 +824,11 @@ impl Sandbox {
                     let finalized = self
                         .secrets
                         .finalize_bounded_bytes(&buf, read_cap, stream_end);
-                    return Ok(ShellResult::new(
-                        status.code(),
-                        finalized.text,
-                        false,
-                        timeout,
-                    ));
+                    let ended_early = stream_end == StreamEnd::Incomplete;
+                    return Ok(
+                        ShellResult::new(status.code(), finalized.text, false, timeout)
+                            .with_output_truncated(finalized.truncated || ended_early),
+                    );
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -869,7 +868,8 @@ impl Sandbox {
                 let finalized = self
                     .secrets
                     .finalize_bounded_bytes(&buf, read_cap, stream_end);
-                return Ok(ShellResult::new(None, finalized.text, true, timeout));
+                return Ok(ShellResult::new(None, finalized.text, true, timeout)
+                    .with_output_truncated(finalized.truncated));
             }
 
             if !eof {

@@ -250,21 +250,47 @@ impl Secrets {
     /// marker or a value that ends where another begins. The result is checked, and when it
     /// still holds a value, the whole text is cleared to an empty string.
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.redact_with_cuts(text, &mut Vec::new())
+    }
+
+    /// [`Secrets::redact`], which also moves each byte offset in `cuts` to the same place in the
+    /// result. It drops an offset that has no such place: one past the end of `text`, one inside a
+    /// character or a replaced value, and every one when the text is cleared.
+    pub(crate) fn redact_with_cuts<'a>(
+        &self,
+        text: &'a str,
+        cuts: &mut Vec<usize>,
+    ) -> Cow<'a, str> {
+        cuts.retain(|&cut| text.is_char_boundary(cut));
         let spans = self.matches(text);
         if spans.is_empty() {
             return Cow::Borrowed(text);
         }
         let mut redacted = String::with_capacity(text.len());
         let mut kept_from = 0;
-        for (start, end) in spans {
+        // The end of each marker in `redacted`.
+        let mut marker_ends = Vec::with_capacity(spans.len());
+        for &(start, end) in &spans {
             redacted.push_str(&text[kept_from..start]);
             redacted.push_str(REDACTED);
+            marker_ends.push(redacted.len());
             kept_from = end;
         }
         redacted.push_str(&text[kept_from..]);
         if self.contains_secret(&redacted) {
             redacted.clear();
+            cuts.clear();
         }
+        cuts.retain_mut(|cut| {
+            let before = spans.partition_point(|&(_, end)| end <= *cut);
+            if spans.get(before).is_some_and(|&(start, _)| start < *cut) {
+                return false;
+            }
+            if before > 0 {
+                *cut = *cut - spans[before - 1].1 + marker_ends[before - 1];
+            }
+            true
+        });
         Cow::Owned(redacted)
     }
 
@@ -725,21 +751,26 @@ impl Secrets {
         merge_spans(spans)
     }
 
-    /// `bytes` with every secret value replaced by [`REDACTED`], compared byte for byte.
+    /// `bytes` with every secret value replaced by [`REDACTED`].
     ///
     /// Mirrors [`Secrets::redact`] for raw (possibly non-UTF-8) buffers: overlapping matches
     /// become one marker, line breaks inside matched spans are preserved, and if the redacted
     /// output still contains any held value, the whole buffer is cleared.
+    ///
+    /// Bytes that are not valid UTF-8 are searched as tools read them, with `U+FFFD` for each
+    /// ill-formed sequence, so such a buffer gets the same search as valid text. Every byte
+    /// outside a match stays as it is.
     pub fn redact_bytes<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
         if self.values.is_empty() || bytes.is_empty() {
             return Cow::Borrowed(bytes);
         }
-        let spans = match std::str::from_utf8(bytes) {
-            Ok(text) => self.matches(text),
-            Err(_) => self.match_spans(bytes),
-        };
+        let text = String::from_utf8_lossy(bytes);
+        let mut spans = self.matches(&text);
         if spans.is_empty() {
             return Cow::Borrowed(bytes);
+        }
+        if matches!(text, Cow::Owned(_)) {
+            lossy_spans_to_raw(bytes, &mut spans);
         }
         Cow::Owned(self.redact_bytes_prefix_spans(bytes, bytes.len(), &spans))
     }
@@ -891,29 +922,10 @@ impl Secrets {
         if kept_from < limit {
             redacted.extend_from_slice(&bytes[kept_from..limit]);
         }
-        let still_leaks = self.found_in(&redacted)
-            || std::str::from_utf8(&redacted).is_ok_and(|s| self.contains_secret(s));
-        if still_leaks {
+        if self.contains_secret(&String::from_utf8_lossy(&redacted)) {
             redacted.clear();
         }
         redacted
-    }
-
-    /// The byte spans of every match of every held value and decorated multiline secret in
-    /// `bytes`, overlapping matches included, sorted and with overlapping spans merged.
-    fn match_spans(&self, bytes: &[u8]) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        for value in &self.values {
-            let needle = value.as_bytes();
-            let mut from = 0;
-            while let Some(found) = find_bytes(&bytes[from..], needle) {
-                let start = from + found;
-                spans.push((start, start + needle.len()));
-                from = start + 1;
-            }
-        }
-        spans.extend(self.find_multiline_spans(bytes));
-        merge_spans(spans)
     }
 
     fn find_literal_spans(&self, text: &str) -> Vec<(usize, usize)> {
@@ -1190,6 +1202,33 @@ fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     merged
+}
+
+/// Moves `spans`, found in the lossy UTF-8 decode of `bytes`, to the same places in `bytes`. The
+/// spans are sorted, do not overlap, and start and end at character boundaries, so one pass over
+/// `bytes` moves them all.
+fn lossy_spans_to_raw(bytes: &[u8], spans: &mut [(usize, usize)]) {
+    let mut offsets = spans
+        .iter_mut()
+        .flat_map(|(start, end)| [start, end])
+        .peekable();
+    let mut decoded = 0;
+    let mut raw = 0;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid().len();
+        while let Some(offset) = offsets.next_if(|offset| **offset <= decoded + valid) {
+            *offset = *offset - decoded + raw;
+        }
+        decoded += valid;
+        raw += valid + chunk.invalid().len();
+        if !chunk.invalid().is_empty() {
+            decoded += char::REPLACEMENT_CHARACTER.len_utf8();
+        }
+    }
+    // Only an offset at the end of the text is left.
+    for offset in offsets {
+        *offset = raw;
+    }
 }
 
 /// Splits a secret string on `\r\n`, `\n`, and `\r`, preserving empty lines as `""`.
@@ -2015,9 +2054,21 @@ pub fn bound_text(text: &mut String, limit: usize) -> u64 {
 /// `text` with secrets removed, then cut to `limit` bytes. The order matters: a bound applied
 /// first could leave the start of a secret behind.
 pub fn clean_text(secrets: &Secrets, text: &str, limit: usize) -> (String, u64) {
-    let mut text = secrets.redact(text).into_owned();
-    let cut = bound_text(&mut text, limit);
-    (text, cut)
+    clean_text_with_cuts(secrets, text, limit, &mut Vec::new())
+}
+
+/// [`clean_text`], which also moves each byte offset in `cuts` to the same place in the result, as
+/// [`Secrets::redact_with_cuts`] does, and drops each one past `limit`.
+pub(crate) fn clean_text_with_cuts(
+    secrets: &Secrets,
+    text: &str,
+    limit: usize,
+    cuts: &mut Vec<usize>,
+) -> (String, u64) {
+    let mut text = secrets.redact_with_cuts(text, cuts).into_owned();
+    let bytes_cut = bound_text(&mut text, limit);
+    cuts.retain(|&cut| cut <= text.len());
+    (text, bytes_cut)
 }
 
 #[cfg(test)]
@@ -2681,6 +2732,129 @@ mod tests {
             secrets.redact_bytes(&[0xff, 0x00]),
             Cow::Borrowed(_)
         ));
+    }
+
+    /// Every spelling that [`Secrets::redact_bytes`] finds in valid text, it finds in the same text
+    /// next to a byte that is not valid UTF-8, and it changes no other byte.
+    #[test]
+    fn redact_bytes_finds_every_spelling_next_to_invalid_utf8() {
+        // (held value, spelling in the file)
+        let cases: &[(&str, &[u8])] = &[
+            ("tok_MADEUP-SECRET98765", br"tok_\u004dADEUP-SECRET98765"),
+            ("tok_MADEUP.SECRET98765", br"tok_\u004dADEUP.SECRET98765"),
+            ("tok_MADEUP/SECRET98765", br"tok_MADEUP\/SECRET98765"),
+            ("tok_MADEUP::SECRET98765", br"tok_\u004dADEUP::SECRET98765"),
+            ("#MADEUPHASHSECRET98765", br"#\u004dADEUPHASHSECRET98765"),
+            // Two JSON layers.
+            ("tok_MADEUP-SECRET98765", br"tok_\\u004dADEUP-SECRET98765"),
+            ("tok\"MADEUP\\SECRET98765", br#"tok\"MADEUP\\SECRET98765"#),
+            // Tools read an invalid byte as U+FFFD, so it can complete a value that holds one.
+            ("tok_\u{fffd}-SECRET98765", b"tok_\xff-SECRET98765"),
+            ("tok_\u{fffd}-SECRET98765", b"tok_\xe2\x82-SECRET98765"),
+            ("\u{fffd}tok_SECRET98765", b"\xfftok_SECRET98765"),
+            ("tok_SECRET98765\u{fffd}", b"tok_SECRET98765\xf0\x9f\x98"),
+            (
+                "tok_é😀-SECRET98765",
+                br"tok_\u00e9\ud83d\ude00-SECRET98765",
+            ),
+            ("tok_MADEUP-SECRET98765", b"tok_MADEUP-SECRET98765"),
+        ];
+        // Invalid sequences of 1, 2 and 3 bytes, a NUL, and valid characters of 2 to 4 bytes.
+        let before: &[u8] =
+            b"// \xff\r\n\xe2\x82 \xf0\x9f\x98\n\0caf\xc3\xa9 \xf0\x9f\x98\x80 x = ";
+        let after: &[u8] = b";\n\xc3\xa9\xfe \xe2\x82\n// end \xff";
+        for (value, spelling) in cases {
+            let secrets = Secrets::new([value.to_string()]);
+            let raw = [before, spelling, b" + ", spelling, after].concat();
+            let want = [
+                before,
+                REDACTED.as_bytes(),
+                b" + ",
+                REDACTED.as_bytes(),
+                after,
+            ]
+            .concat();
+            assert_eq!(
+                secrets.redact_bytes(&raw).as_ref(),
+                want,
+                "{value:?} as {:?}",
+                String::from_utf8_lossy(spelling)
+            );
+            let without = [before, after].concat();
+            assert!(
+                matches!(secrets.redact_bytes(&without), Cow::Borrowed(_)),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_bytes_keeps_line_breaks_next_to_invalid_utf8() {
+        let secrets = Secrets::new(["FIRST_TOKEN_123\nSECOND_TOKEN_456".to_string()]);
+        assert_eq!(
+            secrets
+                .redact_bytes(b"\xff\n+FIRST_TOKEN_123\r\n+SECOND_TOKEN_456\n\xe2\x82 line 4\n")
+                .as_ref(),
+            b"\xff\n+[REDACTED]\r\n+[REDACTED]\n\xe2\x82 line 4\n"
+        );
+        assert_eq!(
+            secrets
+                .redact_bytes(b"\xff\nFIRST_TOKEN_123\nSECOND_TOKEN_456\n\xe2\x82 line 4\n")
+                .as_ref(),
+            b"\xff\n[REDACTED]\n[REDACTED]\n\xe2\x82 line 4\n"
+        );
+    }
+
+    /// A value that the marker completes clears the buffer, as in valid text.
+    #[test]
+    fn redact_bytes_clears_invalid_utf8_that_still_holds_a_value() {
+        let secrets = Secrets::new(["MADEUP-98765".to_string(), "]\u{fffd}x".to_string()]);
+        assert_eq!(secrets.redact_bytes(b"a MADEUP-98765\xffx").as_ref(), b"");
+    }
+
+    /// Each offset keeps its place in the text, and an offset without a place is dropped.
+    #[test]
+    fn a_cut_offset_moves_with_the_text_or_is_dropped() {
+        let secrets = Secrets::new(["LONG-SECRET-98765".to_string(), "ab".to_string()]);
+        let check = |text: &str, cut: usize, limit: usize, want: Option<&str>| {
+            let mut cuts = vec![cut];
+            let (clean, _) = clean_text_with_cuts(&secrets, text, limit, &mut cuts);
+            assert_eq!(clean, clean_text(&secrets, text, limit).0);
+            let before: Vec<&str> = cuts.iter().map(|&cut| &clean[..cut]).collect();
+            assert_eq!(
+                before,
+                Vec::from_iter(want),
+                "{text:?} cut at {cut}, limit {limit}"
+            );
+        };
+        let text = "x LONG-SECRET-98765 y ab z|end";
+        let cut = text.find('|').unwrap();
+        // No secret, a longer one and a shorter one before the offset.
+        check("no value|end", 8, 99, Some("no value"));
+        check(text, cut, 99, Some("x [REDACTED] y [REDACTED] z"));
+        check(text, 0, 99, Some(""));
+        check(text, 1, 99, Some("x"));
+        // At each end of a value, and inside it.
+        check(text, 2, 99, Some("x "));
+        check(text, 19, 99, Some("x [REDACTED]"));
+        check(text, 3, 99, None);
+        check(text, 18, 99, None);
+        // At the end of the text, and past it.
+        check("no value", 8, 99, Some("no value"));
+        check("no value", 9, 99, None);
+        check(text, usize::MAX, 99, None);
+        // At the bound, and past it.
+        check(text, cut, 27, Some("x [REDACTED] y [REDACTED] z"));
+        check(text, cut, 26, None);
+        // At each end of a character, and inside it.
+        check("ab é", 3, 99, Some("[REDACTED] "));
+        check("ab é", 4, 99, None);
+        check("ab é", 5, 99, Some("[REDACTED] é"));
+        // A cleared text has no place for any offset.
+        let clears = Secrets::new(["ab".to_string(), "]c".to_string()]);
+        let mut cuts = vec![0, 3];
+        assert_eq!(clears.redact_with_cuts("abc", &mut cuts), "");
+        assert!(cuts.is_empty(), "{cuts:?}");
     }
 
     #[test]

@@ -119,10 +119,16 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         }
         return ToolOutput::ok(format!("{path}: no blame lines"));
     }
+    let mut cut = None;
     if output.truncated {
+        // The cap can cut the source line that ends git's output.
+        let last = output.text.rsplit('\n').next();
+        cut = last
+            .is_some_and(|line| line.starts_with('\t'))
+            .then_some(formatted.len());
         formatted.push_str("\n[git-blame output truncated at kernel cap]");
     }
-    ToolOutput::ok(formatted)
+    ToolOutput::ok(formatted).with_cuts(cut)
 }
 
 #[derive(Default)]
@@ -303,6 +309,35 @@ filename src/lib.rs
         assert_eq!(out.status, ToolStatus::Error, "{}", out.text);
         assert!(out.text.contains("truncated"), "{}", out.text);
         assert!(!out.text.contains("no blame lines"), "{}", out.text);
+    }
+
+    /// The cap can stop git's output in a source line, after one or in a header. Only the first
+    /// leaves part of a line in the text.
+    #[test]
+    fn reports_a_cut_only_inside_the_last_source_line() {
+        let header = "0123456789abcdef0123456789abcdef01234567 1 1 2\nauthor Alice\n";
+        let next = "0123456789abcdef0123456789abcdef01234567 2 2\n";
+        for (porcelain, truncated, cut) in [
+            (format!("{header}\tfn main() {{\n{next}\tlet a"), true, true),
+            (
+                format!("{header}\tfn main() {{\n{next}\tlet a\n"),
+                true,
+                false,
+            ),
+            (format!("{header}\tfn main() {{\n{next}"), true, false),
+            (format!("{header}\tfn main() {{\n01234"), true, false),
+            (format!("{header}\tfn main() {{"), false, false),
+        ] {
+            let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
+                blame_result: Ok(BoundedGitOutput::new(porcelain.clone(), truncated)),
+            }));
+            let out = run(&ctx, r#"{"path":"src/lib.rs"}"#);
+            assert_eq!(out.status, ToolStatus::Ok, "{}", out.text);
+            let end = out.text.rfind("\n[git-blame output truncated");
+            assert_eq!(end.is_some(), truncated, "{}", out.text);
+            let want: Vec<usize> = end.into_iter().filter(|_| cut).collect();
+            assert_eq!(out.cuts, want, "{porcelain:?}: {}", out.text);
+        }
     }
 
     #[test]

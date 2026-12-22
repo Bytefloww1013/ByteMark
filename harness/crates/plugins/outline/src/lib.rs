@@ -3,14 +3,14 @@
 //! so that another plugin can reuse it (ADR-0003 invariant 3).
 
 use plugin_api::{
-    API_VERSION, BoxFuture, Effect, Manifest, Plugin, PluginError, RepoPath, RepoReadError, Tool,
-    ToolCall, ToolCtx, ToolDefinition, ToolOutput,
+    API_VERSION, BoxFuture, Effect, Manifest, OutputRedactor, Plugin, PluginError, RepoPath,
+    RepoReadError, Tool, ToolCall, ToolCtx, ToolDefinition, ToolOutput,
 };
 use std::time::Duration;
 
 use serde::Deserialize;
 
-use shared_syntax::{Language, Outline, ParseError, Symbol};
+use shared_syntax::{Language, MAX_NAME_CHARS, Outline, ParseError, Symbol};
 
 pub const ID: &str = "outline";
 pub const EFFECTS: &[Effect] = &[];
@@ -158,14 +158,20 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         Err(err) => return ToolOutput::error(format!("cannot outline `{path}`: {err}")),
     };
     let bound = usize::try_from(ctx.output_bound()).unwrap_or(usize::MAX);
-    ToolOutput::ok(render(&path, language, &outline, bound))
+    render(&path, language, &outline, bound, ctx.output_redactor())
 }
 
 /// Formats the outline in whole lines that fit in `bound` bytes. When symbols do not fit, a
 /// trailer gives the count shown and the line where the first missing symbol starts. It formats
 /// only the lines that fit and the first one that does not, so its time and memory follow `bound`
 /// and the number of symbols, not the indentation of deeply nested symbols.
-fn render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) -> String {
+fn render(
+    path: &RepoPath,
+    language: Language,
+    outline: &Outline,
+    bound: usize,
+    redactor: Option<&dyn OutputRedactor>,
+) -> ToolOutput {
     let symbols = &outline.symbols;
     let total = symbols.len();
     let mut out = match total {
@@ -179,6 +185,8 @@ fn render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) 
     let header_len = out.len();
     // `ends[i]` is the length of `out` once it holds line `i`.
     let mut ends: Vec<usize> = Vec::new();
+    // Where each cut name ends in `out`.
+    let mut cuts: Vec<usize> = Vec::new();
     let mut first_missing = None;
     for (index, symbol) in symbols.iter().enumerate() {
         // A line is at least as long as its indent, so a line whose indent alone does not fit is
@@ -188,12 +196,13 @@ fn render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) 
             first_missing = Some(index);
             break;
         }
-        let line = symbol_line(symbol);
+        let (line, cut) = symbol_line(symbol, redactor);
         if out.len() + 1 + line.len() > bound {
             first_missing = Some(index);
             break;
         }
         out.push('\n');
+        cuts.extend(cut.map(|cut| out.len() + cut));
         out.push_str(&line);
         ends.push(out.len());
     }
@@ -208,29 +217,62 @@ fn render(path: &RepoPath, language: Language, outline: &Outline, bound: usize) 
         } else {
             ends[shown - 1]
         });
+        cuts.retain(|&cut| cut < out.len());
         out.push_str(&trailer(shown, total, symbols[shown].start_line));
     }
     // Only a bound too small for the header and the trailer gets here; cut to fit.
     if out.len() > bound {
-        let mut end = bound;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
+        out = cut_text(&out, bound, false, redactor);
+        cuts = vec![out.len()];
     }
-    out
+    ToolOutput::ok(out).with_cuts(cuts)
 }
 
-fn symbol_line(symbol: &Symbol) -> String {
-    format!(
-        "{:indent$}{}-{} {} {}",
+/// The line for `symbol`. A name longer than [`MAX_NAME_CHARS`] characters keeps that many and ends
+/// in `...`; the second value is then the length of the line before `...`.
+fn symbol_line(symbol: &Symbol, redactor: Option<&dyn OutputRedactor>) -> (String, Option<usize>) {
+    let mut line = format!(
+        "{:indent$}{}-{} {} ",
         "",
         symbol.start_line,
         symbol.end_line,
         symbol.kind,
-        symbol.name,
         indent = symbol.depth * 2
-    )
+    );
+    let Some((end, _)) = symbol.name.char_indices().nth(MAX_NAME_CHARS) else {
+        line.push_str(&symbol.name);
+        return (line, None);
+    };
+    line.push_str(&cut_text(
+        &symbol.name,
+        end,
+        symbol.name_truncated,
+        redactor,
+    ));
+    let cut = line.len();
+    line.push_str("...");
+    (line, Some(cut))
+}
+
+/// The start of `text`, at most `end` bytes. A held secret that lies across `end` is redacted
+/// first, so no part of it stays. `truncated` says that more text followed `text`.
+fn cut_text(
+    text: &str,
+    end: usize,
+    truncated: bool,
+    redactor: Option<&dyn OutputRedactor>,
+) -> String {
+    match redactor {
+        Some(redactor) => {
+            redactor
+                .finalize_bounded(text.as_bytes(), end, truncated)
+                .text
+        }
+        None => {
+            let end = (0..=end).rev().find(|&end| text.is_char_boundary(end));
+            text[..end.unwrap_or(0)].to_string()
+        }
+    }
 }
 
 fn trailer(shown: usize, total: usize, next_line: usize) -> String {

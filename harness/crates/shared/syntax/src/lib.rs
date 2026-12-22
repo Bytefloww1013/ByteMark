@@ -233,9 +233,11 @@ impl fmt::Display for SymbolKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol {
     pub kind: SymbolKind,
-    /// The name as written, with each run of whitespace made one space. A name longer than
-    /// [`MAX_NAME_CHARS`] characters keeps that many and ends in `...`.
+    /// The name as written, with each run of whitespace made one space. It has at most
+    /// [`MAX_NAME_CHARS`] and [`NAME_LOOKAHEAD_CHARS`] characters together.
     pub name: String,
+    /// The name goes on after `name` ends.
+    pub name_truncated: bool,
     pub start_line: usize,
     pub end_line: usize,
     pub byte_range: Range<usize>,
@@ -437,7 +439,7 @@ fn symbols(
             parts.extend([text(impl_trait), NamePart::Fixed(" for ")]);
         }
         parts.push(text(name_node));
-        let name = symbol_name(&parts);
+        let (name, name_truncated) = symbol_name(&parts);
         found.insert(
             key,
             (
@@ -445,6 +447,7 @@ fn symbols(
                 Symbol {
                     kind,
                     name,
+                    name_truncated,
                     start_line: node.start_position().row + 1,
                     end_line: end_line(node),
                     byte_range: node.byte_range(),
@@ -507,8 +510,12 @@ fn end_line(node: Node) -> usize {
     }
 }
 
-/// The most characters a symbol name keeps. A longer name keeps this many and ends in `...`.
+/// The most characters of a symbol name that an outline shows.
 pub const MAX_NAME_CHARS: usize = 120;
+
+/// How many characters [`Symbol::name`] keeps past [`MAX_NAME_CHARS`], so that the code that cuts
+/// the name can tell whether a secret lies across the cut.
+pub const NAME_LOOKAHEAD_CHARS: usize = 64;
 
 /// One piece of a symbol name.
 pub(crate) enum NamePart<'a> {
@@ -519,15 +526,15 @@ pub(crate) enum NamePart<'a> {
     Fixed(&'static str),
 }
 
-/// Joins `parts` into a symbol name of at most [`MAX_NAME_CHARS`] characters, plus `...` when it
-/// is cut. It stops reading at the cut, so a name node that holds other definitions, such as a
-/// Rust array type with a block for its length, costs no more than a short name.
-pub(crate) fn symbol_name(parts: &[NamePart<'_>]) -> String {
+/// Joins `parts` into a [`Symbol::name`], and says whether more text follows it. It stops reading
+/// there, so a name node that holds other definitions, such as a Rust array type with a block for
+/// its length, costs no more than a short name.
+pub(crate) fn symbol_name(parts: &[NamePart<'_>]) -> (String, bool) {
     let mut name = String::new();
     let mut chars = 0;
     // Adds one character, or returns `false` when the name is already full.
     let mut push = |name: &mut String, c: char| {
-        if chars == MAX_NAME_CHARS {
+        if chars == MAX_NAME_CHARS + NAME_LOOKAHEAD_CHARS {
             return false;
         }
         name.push(c);
@@ -539,8 +546,7 @@ pub(crate) fn symbol_name(parts: &[NamePart<'_>]) -> String {
             NamePart::Fixed(text) => {
                 for c in text.chars() {
                     if !push(&mut name, c) {
-                        name.push_str("...");
-                        return name;
+                        return (name, true);
                     }
                 }
             }
@@ -556,8 +562,7 @@ pub(crate) fn symbol_name(parts: &[NamePart<'_>]) -> String {
                             continue;
                         }
                         if (space && !push(&mut name, ' ')) || !push(&mut name, c) {
-                            name.push_str("...");
-                            return name;
+                            return (name, true);
                         }
                         started = true;
                         space = false;
@@ -566,7 +571,7 @@ pub(crate) fn symbol_name(parts: &[NamePart<'_>]) -> String {
             }
         }
     }
-    name
+    (name, false)
 }
 
 #[cfg(feature = "go")]

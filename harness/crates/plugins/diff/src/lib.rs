@@ -271,7 +271,7 @@ fn run_with_cache(ctx: &ToolCtx, raw_args: &str, cache: &DiffCache) -> ToolOutpu
         take += 1;
     }
     if take == 0 {
-        return ToolOutput::ok(cut_line_page(remaining[0], offset, bound_bytes));
+        return cut_line_page(remaining[0], offset, bound_bytes);
     }
 
     loop {
@@ -310,7 +310,7 @@ fn run_with_cache(ctx: &ToolCtx, raw_args: &str, cache: &DiffCache) -> ToolOutpu
         bytes -= removed;
         take -= 1;
         if take == 0 {
-            return ToolOutput::ok(cut_line_page(remaining[0], offset, bound_bytes));
+            return cut_line_page(remaining[0], offset, bound_bytes);
         }
     }
 }
@@ -349,7 +349,7 @@ fn page_notes(lines: &[&str]) -> String {
     notes
 }
 
-fn cut_line_page(line: &str, offset: usize, bound_bytes: usize) -> String {
+fn cut_line_page(line: &str, offset: usize, bound_bytes: usize) -> ToolOutput {
     let next = offset + 1;
     let markers = [
         format!(
@@ -375,12 +375,12 @@ fn cut_line_page(line: &str, offset: usize, bound_bytes: usize) -> String {
             let mut text = String::with_capacity(end + suffix.len());
             text.push_str(&line[..end]);
             text.push_str(&suffix);
-            return text;
+            return ToolOutput::ok(text).with_cuts((end < line.len()).then_some(end));
         }
     }
     let marker = &markers[2];
     let end = floor_char_boundary(marker, bound_bytes);
-    marker[..end].to_string()
+    ToolOutput::ok(&marker[..end])
 }
 
 fn floor_char_boundary(text: &str, max: usize) -> usize {
@@ -709,8 +709,10 @@ mod tests {
                     "{}",
                     page.get(..16).unwrap_or(page)
                 );
+                assert_eq!(out.cuts, [out.text.rfind('m').unwrap() + 1]);
                 long_page = Some(out.text.clone());
             } else {
+                assert!(out.cuts.is_empty(), "{:?}", out.cuts);
                 seen.extend(page.lines().map(str::to_string));
             }
             let next = trailer

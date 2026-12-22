@@ -97,6 +97,15 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
 }
 
 fn format_result(result: ShellResult) -> ToolOutput {
+    // The time limit kills the command, so it can stop in the middle of a write.
+    let truncated = result.output_truncated || result.timed_out;
+    let output = format_output(result);
+    // The command output comes last, so its cut is at the end of the text.
+    let cut = truncated.then_some(output.text.len());
+    output.with_cuts(cut)
+}
+
+fn format_output(result: ShellResult) -> ToolOutput {
     if result.timed_out {
         // Put the timeout note first so it survives kernel output-bound truncation.
         let note = format!(
@@ -243,6 +252,29 @@ mod tests {
         let out = run(&ctx, r#"{"command":"exit 2"}"#);
         assert_eq!(out.status, ToolStatus::Error);
         assert_eq!(out.text, "[exit code 2]\nboom\n");
+    }
+
+    #[test]
+    fn reports_the_cut_of_a_read_cap_or_a_time_limit_at_the_end_of_the_output() {
+        let limit = Duration::from_secs(120);
+        for (exit_code, timed_out) in [
+            (Some(0), false),
+            (Some(2), false),
+            (None, false),
+            (None, true),
+        ] {
+            for truncated in [false, true] {
+                let mock =
+                    MockSandbox::new(Ok(ShellResult::new(exit_code, "par", timed_out, limit)
+                        .with_output_truncated(truncated)));
+                let ctx = ToolCtx::new(16_384).with_sandbox(mock);
+                let out = run(&ctx, r#"{"command":"cat big"}"#);
+                assert!(out.text.ends_with("par"), "{}", out.text);
+                let cut = truncated || timed_out;
+                let want: &[usize] = if cut { &[out.text.len()] } else { &[] };
+                assert_eq!(out.cuts, want, "{exit_code:?} {timed_out}: {}", out.text);
+            }
+        }
     }
 
     #[test]
