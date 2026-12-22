@@ -2206,3 +2206,160 @@ fn scan_results_are_read_only_in_the_sandbox_and_forwarded_to_the_prompt() {
         "host scan result file must be unchanged"
     );
 }
+
+/// Issue #262: a held secret that lies across a cut in the `shell` output leaves no part in the
+/// model's text or in the trace. The sandbox stops reading at its read cap, and the kernel then
+/// cuts the tool's text at its output bound.
+#[cfg(feature = "telemetry-log")]
+#[test]
+fn a_held_secret_across_a_shell_cut_leaves_no_part() {
+    if !bwrap_available() {
+        assert!(
+            !require_sandbox(),
+            "BYTEMARK_REQUIRE_SANDBOX=1 is set, but {BWRAP} is missing or not executable"
+        );
+        eprintln!(
+            "skipping a_held_secret_across_a_shell_cut_leaves_no_part: {BWRAP} is not installed and BYTEMARK_REQUIRE_SANDBOX is not set"
+        );
+        return;
+    }
+    /// The output bound of `shell`. It is below the 4 KiB event text bound, so each cut reaches
+    /// the trace.
+    const BOUND: usize = 3_700;
+    /// How much of the secret comes before the cut.
+    const SHOWN: usize = 10;
+    const CALLS: [&str; 2] = ["output-bound", "read-cap"];
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    // Each place in the secret is different, so any part of it is easy to find.
+    let secret: String = (0..40).map(|i| format!("Hk{:03}", i * 37 % 1000)).collect();
+    // A second held value. The kernel replaces each copy with a short marker, so the text up to
+    // the read cap is shorter than the output bound.
+    let padding_key = format!("Pad-{}", "p".repeat(396));
+    // Each place in the filler is different too, so the output shows where the cut is.
+    let filler: String = (0..2_000).map(|i| format!("_{i:04}")).collect();
+
+    // The model's text and the trace event of each call. `held` says whether the harness holds
+    // the secret.
+    let review = |name: &str, held: bool, text: &dyn Fn(&str) -> String| {
+        let repo = root.join(name).join("repo");
+        init(&repo);
+        let padding = format!("{padding_key} ").repeat(170);
+        let sha = commit(
+            &repo,
+            &[
+                ("output-bound.txt", Some(text("output-bound").as_str())),
+                (
+                    "read-cap.txt",
+                    Some(format!("{padding}{}", text("read-cap")).as_str()),
+                ),
+            ],
+            "texts",
+        );
+        let calls = CALLS.map(|call| {
+            let arguments = json!({"command": format!("cat {call}.txt")}).to_string();
+            json!({"id": call, "tool": "shell", "arguments": arguments})
+        });
+        let dir = root.join(name).join("run");
+        let requests = root.join(name).join("requests.jsonl");
+        let mut env = vec![("GITHUB_TOKEN", padding_key.clone())];
+        if held {
+            env.push(("BYTEMARK_FAKE_PROVIDER_KEY", secret.clone()));
+        }
+        let run = run_binary_with_args(
+            &dir,
+            RepoRef {
+                dir: &repo,
+                base: &sha,
+                head: &sha,
+            },
+            &json!({"turns": [{"tool_calls": calls}, {"text": FINAL_ANSWER}]}),
+            Some(&format!(
+                "version: 1\nplugins:\n  observers:\n    enable: [telemetry-log]\nsettings:\n  \
+                 output-bounds:\n    shell: {BOUND}\n"
+            )),
+            None,
+            &env,
+            &["--fake-requests".as_ref(), requests.as_os_str()],
+        );
+        assert_eq!(run.code(), Some(0), "{name}: {}", run.stderr());
+        let lines = |path: &Path| -> Vec<Value> {
+            fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let last_request = lines(&requests).pop().unwrap();
+        let trace = lines(&dir.join("out/telemetry.jsonl"));
+        CALLS.map(|call| {
+            let model = last_request["tool_results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|result| result["call"] == call)
+                .unwrap();
+            assert_eq!(model["status"], "ok", "{name}: {model}");
+            let event = trace
+                .iter()
+                .find(|event| event["event"] == "tool_result" && event["call"] == call)
+                .unwrap();
+            assert!(event["text_cut"].is_null(), "{name}: {event}");
+            // Only the output bound is a cut that the kernel counts.
+            assert_eq!(
+                event["bytes_cut"].as_u64().unwrap() > 0,
+                call == "output-bound",
+                "{name}: {event}"
+            );
+            let text = |value: &Value| value.as_str().unwrap().to_string();
+            (text(&model["output"]), text(&event["result"]))
+        })
+    };
+
+    let plain = review("plain", true, &|_| filler.clone());
+    let cuts: BTreeMap<&str, usize> = CALLS
+        .into_iter()
+        .zip(&plain)
+        .map(|(call, (model, _))| {
+            let shown = (0..=filler.len())
+                .rev()
+                .find(|&end| model.contains(&filler[..end]))
+                .unwrap();
+            assert!(
+                shown > SHOWN && shown < filler.len(),
+                "{call}: {shown}: {model}"
+            );
+            (call, shown)
+        })
+        .collect();
+    let with_secret = |call: &str| {
+        let before = &filler[..cuts[call] - SHOWN];
+        format!("{before}{secret}{filler}")
+    };
+
+    // When the harness does not hold the secret, the model sees the part before the cut and no
+    // more. This proves that the secret lies across the cut.
+    for (call, (model, _)) in CALLS.iter().zip(review("not-held", false, &with_secret)) {
+        assert!(model.contains(&secret[..SHOWN]), "{call}: {model}");
+        assert!(!model.contains(&secret[..SHOWN + 1]), "{call}: {model}");
+    }
+
+    let mut failures = Vec::new();
+    for (call, (model, trace)) in CALLS.iter().zip(review("held", true, &with_secret)) {
+        for (place, text) in [("model text", &model), ("trace", &trace)] {
+            let left: Vec<&str> = (0..=secret.len() - 5)
+                .map(|at| &secret[at..at + 5])
+                .filter(|part| text.contains(part))
+                .collect();
+            if !left.is_empty() {
+                failures.push(format!("{call}: the {place} holds {left:?}"));
+            }
+            let marked = format!("{}[REDACTED]", &filler[..cuts[call] - SHOWN]);
+            if !text.contains(&marked) {
+                failures.push(format!("{call}: the {place} has no marker at the cut"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
