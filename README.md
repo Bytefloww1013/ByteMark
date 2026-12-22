@@ -230,6 +230,8 @@ plugins:
 
 The default trace path is `<out-dir>/telemetry.jsonl`. It records skill loads, provider requests and responses, tool calls and results, findings, and run totals. The kernel removes held credentials and bounds text fields, and the observer redacts known token shapes again before it writes them. Under `settings.telemetry-log`, `level: summary` leaves out tool and finding text, and `max-file-bytes` caps the file (default 20 MiB). At the default `full` level the trace can still hold source code, model output, and pull request text, so opt in only for debugging or model comparison and treat the file as sensitive. `python3 -m bytemark.run_trace` converts an OpenCode `--format json` run to the same format and scores either trace. A path inside the reviewed checkout or an existing file or symlink is refused, and write errors only warn. See [Run telemetry](docs/run-telemetry.md) for the schema and analysis notes.
 
+`settings.telemetry-log`, the redaction of token shapes and the size cap need a harness release newer than `harness-v0.2.3`. That release rejects the setting, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs, and [Run telemetry](docs/run-telemetry.md#what-harness-v023-does-differently) lists the differences.
+
 ### Symbol outline (`outline`)
 
 The `outline` tool needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.
