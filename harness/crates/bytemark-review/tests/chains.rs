@@ -642,6 +642,57 @@ models:
     assert!(!out_dir.exists());
 }
 
+/// The Action reads this whole line to tell the user which input to change
+/// (`harness_start_guidance` in `bytemark/harness.py`). It needs the path as it was passed and the
+/// model's position in the list.
+#[test]
+fn an_unknown_chain_model_error_names_the_file_as_passed_and_the_position() {
+    let dir = scratch();
+    fs::create_dir(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    let config = dir.join("link").join("config (1).yaml");
+    fs::write(
+        &config,
+        r#"version: 1
+providers:
+  - id: opencode
+    origin: https://opencode.ai/inference
+models:
+  chains:
+    default: [opencode/glm-5.3, opencode/no-such-model]
+"#,
+    )
+    .unwrap();
+    for (flag, layer) in [
+        ("--action-inputs", "operator layer, Action inputs"),
+        ("--operator-config", "operator layer, operator file"),
+    ] {
+        let output = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(dir.join("out"))
+            .args(["--provider", "fake", "--tier", "default"])
+            .arg(flag)
+            .arg(&config)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{flag}: {stderr}");
+        assert_eq!(
+            stderr.lines().last(),
+            Some(
+                format!(
+                    "bytemark-review: invalid config: {} ({layer}): models.chains.default[1]: \
+                     model `opencode/no-such-model` is not in any loaded model catalog; \
+                     check the spelling or load a catalog that defines it",
+                    config.display()
+                )
+                .as_str()
+            ),
+            "{flag}"
+        );
+    }
+}
+
 #[test]
 fn custom_catalog_file_and_unset_credential_skip_work_end_to_end() {
     let dir = scratch();

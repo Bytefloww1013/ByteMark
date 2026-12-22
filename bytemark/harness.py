@@ -14,7 +14,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,8 +36,8 @@ KERNEL_WARNING_PREFIX = "bytemark-review: warning:"
 KERNEL_ERROR_PREFIX = "bytemark-review: "
 # Two harness start failures that a workflow setting fixes. Both exit with EXIT_INVALID_INPUT.
 # test_kernel_texts_match_the_rust_sources pins each text to the Rust source at the pinned tag and
-# at HEAD. The Action runs the pinned release, so a reworded kernel text is matched beside the old
-# one until the pin moves.
+# at HEAD. The Action runs the pinned release: if the kernel rewords a text, match both wordings until
+# the pin moves.
 HARNESS_EXIT_INVALID_INPUT = 2
 MISSING_BASE_LINE = "bytemark-review: invalid input: the base revision does not name a commit"
 UNKNOWN_MODEL_PHRASE = "is not in any loaded model catalog"
@@ -915,18 +914,12 @@ def model_inputs_from_env(env: Mapping[str, str]) -> dict[str, str]:
     return {name: common.env_str(env, var, default) for name, var, default in MODEL_INPUTS}
 
 
-def _kernel_escape(text: str) -> str:
-    """Escape control characters as the kernel's `escape` does before it prints a config file path."""
-    named = {"\t": "\\t", "\n": "\\n", "\r": "\\r"}
-    return "".join(named.get(c, f"\\u{{{ord(c):x}}}") if unicodedata.category(c) == "Cc" else c for c in text)
-
-
 def _unknown_model_slot(final: str, config_file: str | Path | None, layer: str) -> tuple[str, int] | None:
     """Return the `models.chains` tier and index if `final` is the kernel's unknown-model error for `config_file`."""
     if config_file is None:
         return None
     match = re.fullmatch(
-        re.escape(f"{KERNEL_ERROR_PREFIX}invalid config: {_kernel_escape(str(config_file))}")
+        re.escape(f"{KERNEL_ERROR_PREFIX}invalid config: {config_file}")
         + r"(?::[0-9]+:[0-9]+)?"
         + re.escape(f" ({layer}): models.chains.")
         + r"(?P<tier>[a-z][a-z0-9-]*)\[(?P<index>0|[1-9][0-9]{0,8})\]: model `[^`\s]*` "

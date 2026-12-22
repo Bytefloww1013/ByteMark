@@ -2358,13 +2358,6 @@ class TestHarnessStartGuidance(unittest.TestCase):
             self._advice([self.unknown_model_line()], {"DEFAULT_MODEL": self.BAD}, run_dir=behind_a_symlink),
             self.inputs_advice("default-model"),
         )
-        # The harness escapes control characters in the path, as Rust's `char::escape_default` does.
-        path = Path("/runner/a\tb\x1bc (d)/action-inputs.yaml")
-        inputs = {**harness.model_inputs_from_env({}), "default-model": self.BAD}
-        line = self.unknown_model_line(file="/runner/a\\tb\\u{1b}c (d)/action-inputs.yaml")
-        self.assertEqual(
-            harness.harness_start_guidance(2, line, inputs, action_inputs_file=path), self.inputs_advice("default-model")
-        )
 
     def test_advice_holds_no_text_from_the_error_output(self) -> None:
         rc, errors, _ = self._run(
