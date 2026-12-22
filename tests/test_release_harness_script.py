@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import test_check_model_catalog as catalog_fixture
 from tests.harness_stubs import write_exec
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -444,6 +445,10 @@ class ExecutionTests(unittest.TestCase):
                 '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.1.1"\n',
                 encoding="utf-8",
             )
+            # The bump stage runs the model catalog check first: give it rows and a matching models.dev copy.
+            catalog_fixture.write_repo(tmp_path)
+            models = catalog_fixture.write_upstream(tmp_path / "api.json", catalog_fixture.UPSTREAM)
+            catalog_fixture.write_python_stub(fake_bin, models)
 
             env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
             # Compare dry-run plan PR create command with live execution (F5) and ensure

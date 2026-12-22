@@ -1740,23 +1740,23 @@ class TestActionInputsYamlAndAllowBashFalse(unittest.TestCase):
             )
             self.assertIsNotNone(catalog_path)
             catalog = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
-            by_model = {row["model"]: row for row in catalog["models"]}
-            self.assertIn("opencode-go/deepseek-v4.1-flash", by_model)
+            # The harness has its own rows for opencode/ and opencode-go/ models, so the file names none.
             self.assertEqual(
-                by_model["opencode-go/deepseek-v4.1-flash"],
-                {
-                    "model": "opencode-go/deepseek-v4.1-flash",
-                    "wire-format": "openai-chat",
-                    "origin": "https://opencode.ai/inference/go",
-                    "credential-env": "OPENCODE_API_KEY",
-                    "quota-codes": [
-                        "FreeUsageLimitError",
-                        "enforced_spend_limit_reached",
-                        "credit_balance_exhausted",
-                    ],
-                    "limits": {"quirks": ["requires-session-header"]},
-                },
+                [row["model"] for row in catalog["models"]],
+                ["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5"],
             )
+
+    def test_write_action_inputs_writes_no_catalog_when_the_harness_has_every_row(self) -> None:
+        go, free = "opencode-go/deepseek-v4.1-flash#max", "opencode/deepseek-v4.1-flash-free#max"
+        with tempfile.TemporaryDirectory() as td:
+            inputs_path, catalog_path = harness.write_action_inputs(
+                td, default_model=go, critical_model=go, light_model=go, default_fallback=go, critical_fallback=go,
+                last_fallback=free,
+            )
+            parsed = yaml.safe_load(inputs_path.read_text(encoding="utf-8"))
+            self.assertIsNone(catalog_path)
+            self.assertNotIn("plugins", parsed)
+            self.assertEqual(parsed["models"]["chains"]["default"], [go, free])
 
     def test_default_action_inputs_models_are_backed_by_pinned_tag_or_catalog(self) -> None:
         """Every default model in write_action_inputs must exist in action-inputs-catalog.yaml

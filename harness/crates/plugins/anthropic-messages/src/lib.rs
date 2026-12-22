@@ -13,7 +13,7 @@
 //! # Model ID and `#effort` suffix mapping
 //!
 //! Catalog identifiers use `<catalog>/<wire-model>[#<effort>]` (for example
-//! `opencode/claude-sonnet-4-5` or `anthropic/claude-sonnet-5-5#high`). The provider strips any
+//! `opencode/claude-opus-4-5` or `anthropic/claude-sonnet-5-5#high`). The provider strips any
 //! `#<effort>` suffix and the leading `<catalog>/` namespace before sending `"model"`. Recognized
 //! effort suffixes enable Anthropic adaptive thinking with `output_config.effort`:
 //! - `low` -> `thinking: { type: "adaptive" }`, `output_config: { effort: "low" }`

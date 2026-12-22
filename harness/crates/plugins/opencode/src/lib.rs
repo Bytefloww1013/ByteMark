@@ -58,11 +58,9 @@ impl Catalog for OpenCodeCatalog {
         vec![
             // Paid models on https://opencode.ai/inference.
             paid("opencode/glm-5.3", WireFormat::OpenAiChat),
-            paid("opencode/claude-sonnet-4-5", WireFormat::AnthropicMessages),
             paid("opencode/claude-opus-4-5", WireFormat::AnthropicMessages),
             paid("opencode/gpt-5", WireFormat::OpenAiResponses),
-            paid("opencode/gpt-4.1", WireFormat::OpenAiChat),
-            // Free models from #18: nine Chat Completions models and two Responses-only models.
+            // Free models from #18: eight Chat Completions models and two Responses-only models.
             free(
                 "opencode/big-pickle",
                 WireFormat::OpenAiChat,
@@ -86,7 +84,6 @@ impl Catalog for OpenCodeCatalog {
                 &[],
             ),
             free("opencode/hy4-flash-free", WireFormat::OpenAiChat, &[]),
-            free("opencode/seaglass-alpha-free", WireFormat::OpenAiChat, &[]),
             free("opencode/flint-v1.1-free", WireFormat::OpenAiChat, &[]),
             free(
                 "opencode/muse-ember-1.1-free",
@@ -117,6 +114,8 @@ mod tests {
     #[test]
     fn rows_use_inference_origin_and_exact_free_model_wire_formats() {
         let rows = OpenCodeCatalog::new().rows();
+        // tests/test_check_model_catalog.py reads the same count from this file's source.
+        assert_eq!(rows.len(), 13);
         assert!(rows.iter().all(|r| r.origin == ORIGIN));
         let find = |id: &str| rows.iter().find(|r| r.model == id).expect(id);
         assert_eq!(find("opencode/glm-5.3").wire_format, WireFormat::OpenAiChat);

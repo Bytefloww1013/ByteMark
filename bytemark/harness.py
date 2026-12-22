@@ -193,24 +193,6 @@ PROVIDER_SPECS: dict[str, dict[str, str]] = {
     },
 }
 
-# Declarative catalog rows emitted in action-inputs-catalog.yaml for built-in Action defaults
-# that older pinned harness binaries (e.g. harness-v0.1.1) do not yet ship in their compiled
-# opencode-go catalog. Identical to harness/crates/plugins/opencode-go/src/lib.rs so loading
-# alongside a newer harness binary is idempotent.
-ACTION_CATALOG_ROWS: dict[str, dict[str, object]] = {
-    "opencode-go/deepseek-v4.1-flash": {
-        "wire-format": "openai-chat",
-        "origin": "https://opencode.ai/inference/go",
-        "credential-env": "OPENCODE_API_KEY",
-        "quota-codes": (
-            "FreeUsageLimitError",
-            "enforced_spend_limit_reached",
-            "credit_balance_exhausted",
-        ),
-        "quirks": ("requires-session-header",),
-    },
-}
-
 # Environment keys stripped from the harness subprocess for defense in depth.
 STRIPPED_HARNESS_ENV_VARS: tuple[str, ...] = (
     "ACTIONS_RUNTIME_TOKEN",
@@ -784,11 +766,10 @@ def write_action_inputs(
         "last-fallback-model": last_fallback,
     })
 
-    # Collect origins and custom catalog rows needed for any anthropic/... or openai/... entries,
-    # plus compatibility rows from ACTION_CATALOG_ROWS for defaults absent from older pinned binaries.
+    # Collect origins and custom catalog rows needed for any anthropic/... or openai/... entries.
     needed_providers: list[str] = []
     seen_providers: set[str] = set()
-    custom_catalog_rows: list[dict[str, object]] = []
+    custom_catalog_rows: list[dict[str, str]] = []
     seen_catalog_models: set[str] = set()
 
     for entries in chains.values():
@@ -811,10 +792,6 @@ def write_action_inputs(
                         "credential-env": spec["credential-env"],
                     }
                 )
-            elif base_model in ACTION_CATALOG_ROWS:
-                seen_catalog_models.add(base_model)
-                row_spec = ACTION_CATALOG_ROWS[base_model]
-                custom_catalog_rows.append({"model": base_model, **row_spec})
 
     catalog_path: Path | None = None
     catalog_filename = "action-inputs-catalog.yaml"
@@ -822,21 +799,10 @@ def write_action_inputs(
         catalog_path = out_dir / catalog_filename
         cat_lines = ["models:"]
         for row in custom_catalog_rows:
-            cat_lines.append(f"  - model: {_yaml_str(str(row['model']))}")
-            cat_lines.append(f"    wire-format: {_yaml_str(str(row['wire-format']))}")
-            cat_lines.append(f"    origin: {_yaml_str(str(row['origin']))}")
-            cat_lines.append(f"    credential-env: {_yaml_str(str(row['credential-env']))}")
-            quota_codes = row.get("quota-codes")
-            if quota_codes:
-                cat_lines.append("    quota-codes:")
-                for code in quota_codes:  # type: ignore[union-attr]
-                    cat_lines.append(f"      - {_yaml_str(str(code))}")
-            quirks = row.get("quirks")
-            if quirks:
-                cat_lines.append("    limits:")
-                cat_lines.append("      quirks:")
-                for quirk in quirks:  # type: ignore[union-attr]
-                    cat_lines.append(f"        - {_yaml_str(str(quirk))}")
+            cat_lines.append(f"  - model: {_yaml_str(row['model'])}")
+            cat_lines.append(f"    wire-format: {_yaml_str(row['wire-format'])}")
+            cat_lines.append(f"    origin: {_yaml_str(row['origin'])}")
+            cat_lines.append(f"    credential-env: {_yaml_str(row['credential-env'])}")
         cat_lines.append("")
         _write_text_nofollow(catalog_path, "\n".join(cat_lines))
 

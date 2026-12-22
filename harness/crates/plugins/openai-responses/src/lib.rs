@@ -14,7 +14,7 @@
 //! # Model ID and `#effort` suffix mapping
 //!
 //! Catalog identifiers use `<catalog>/<wire-model>[#<effort>]` (for example
-//! `opencode/gpt-5`, `opencode-go/muse-ember-1.1-free`, or `openai/gpt-5:2026#medium`). The
+//! `opencode/gpt-5`, `opencode-go/subq-savant-1.4-free`, or `openai/gpt-5:2026#medium`). The
 //! provider strips any `#<effort>` suffix and the leading `<catalog>/` namespace before sending
 //! `"model"`. Recognized effort suffixes map to `"reasoning": { "effort": "<effort>" }`:
 //! - `none` -> `"none"`

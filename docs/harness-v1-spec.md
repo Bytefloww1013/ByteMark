@@ -117,7 +117,7 @@ The contracts for the other four traits:
 
 | Trait | Input | Output | Who does the I/O |
 | --- | --- | --- | --- |
-| `Catalog` (sync) | A model name | Its wire format, base URL, key name, limits and quirks, or none | The kernel loads the rows, and any later `models-dev` refresh, and passes them in at load |
+| `Catalog` (sync) | A model name | Its wire format, base URL, key name, limits and quirks, or none | The kernel loads the rows and passes them in at load |
 | `ContextPack` (async) | The pull request context: resolved commits, origin-bound read handles, and the output bound | Bounded prompt text | The plugin, through the handles in its context |
 | `Profile` (sync) | The text of its Markdown files, at construction | One review pass: system prompt, skills, tool allowlist, budget, model tier | The kernel reads the files from the base commit |
 | `Guard` (sync) | A planned call at `Gate`, with the run's counters. A planned tool call carries how many calls with the same tool name and the same argument text the guards already allowed in this model pass | Allow, or refuse with a reason | None |
@@ -234,7 +234,7 @@ This list holds every plugin that v1 builds. Each is built in. The `markdown` Pr
 | `Provider` | `anthropic-messages` | Speaks the Anthropic Messages wire format | v1 scope |
 | `Provider` | `openai-chat` | Speaks the OpenAI Chat Completions wire format | v1 scope |
 | `Provider` | `openai-responses` | Speaks the OpenAI Responses wire format | v1 scope. Two free models are Responses-only ([#18](https://github.com/Bytefloww1013/ByteMark/issues/18#issuecomment-7608898737)) |
-| `Catalog` | `opencode`, `opencode-go` | Rows for `opencode.ai/inference` and `/inference/go` | v1 scope and [#18](https://github.com/Bytefloww1013/ByteMark/issues/18#issuecomment-7608898737) |
+| `Catalog` | `opencode`, `opencode-go` | Rows for `opencode.ai/inference` and `/inference/go`. Before each harness release, `harness/scripts/check_model_catalog.py` compares them with models.dev. The check does not run during a review, so a review needs no access to models.dev and one harness release always uses the same rows | v1 scope, [#18](https://github.com/Bytefloww1013/ByteMark/issues/18#issuecomment-7608898737) and [#208](https://github.com/Bytefloww1013/ByteMark/issues/208#issuecomment-7935500461) |
 | `Catalog` | `custom` | Rows from config for any compatible provider | v1 scope |
 | `Tool` | `read` | Reads the head tree, paged | v1 scope |
 | `Tool` | `scan-read` | Reads the precomputed `scan-results/*.ndjson` files through the kernel's read-only scan handle, paged, when the ByteMark Action forwards them | Issue #131; [ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount) |
@@ -552,8 +552,8 @@ The prior art in this repo is the Action's shell sandbox tests, its live OpenCod
 ## Out of scope
 
 - Writing v1 itself. That is [#26](https://github.com/Bytefloww1013/ByteMark/issues/26).
-- The plugins marked Later in the v1 scope: `models-dev` and `code-graph`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans the code graph and the other post-v1 plugins.
-- Three plugins that the plan named and that are now declined: `test-run` ([#210](https://github.com/Bytefloww1013/ByteMark/issues/210#issuecomment-7927272281)), `bytemark-scans` ([#211](https://github.com/Bytefloww1013/ByteMark/issues/211#issuecomment-7927272256)) and `github-review` ([#212](https://github.com/Bytefloww1013/ByteMark/issues/212#issuecomment-7927272215)). Each issue says why, and what would reopen it.
+- A plugin for the `models-dev` row of the v1 scope. A release-time check takes its place ([#208](https://github.com/Bytefloww1013/ByteMark/issues/208#issuecomment-7935500461)).
+- Four plugins that the plan named and that are now declined: `test-run` ([#210](https://github.com/Bytefloww1013/ByteMark/issues/210#issuecomment-7927272281)), `bytemark-scans` ([#211](https://github.com/Bytefloww1013/ByteMark/issues/211#issuecomment-7927272256)), `github-review` ([#212](https://github.com/Bytefloww1013/ByteMark/issues/212#issuecomment-7927272215)) and `code-graph` ([#205](https://github.com/Bytefloww1013/ByteMark/issues/205#issuecomment-7936249399)). Each of the first three issues says why, and what would reopen it.
 - The process plugin form, the WASM form, and any `exec` or `net` grant ([#13 amendment](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748)).
 - A pre-loop test step. The model runs tests through the sandboxed shell instead.
 - An unsandboxed shell mode. It would need a named operator grant through a new amendment to #13.
