@@ -2886,15 +2886,29 @@ mod tests {
 
     #[test]
     fn kernel_source_names_no_bundled_reviewer_or_skill() {
-        let source = concat!(include_str!("lib.rs"), include_str!("subagent.rs"));
-        for forbidden in [
-            concat!("docs-", "refuter"),
-            concat!("docs-drift-", "review"),
-        ] {
-            assert!(
-                !source.contains(forbidden),
-                "review-kernel source names bundled reviewer or skill `{forbidden}`"
-            );
+        let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut read = 0;
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                read += 1;
+                for forbidden in [
+                    concat!("docs-", "refuter"),
+                    concat!("docs-drift-", "review"),
+                ] {
+                    assert!(
+                        !source.contains(forbidden),
+                        "{} names bundled reviewer or skill `{forbidden}`",
+                        path.display()
+                    );
+                }
+            }
         }
+        assert!(read > 1, "read only {read} kernel source files");
     }
 }
