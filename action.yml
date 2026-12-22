@@ -47,9 +47,9 @@ inputs:
     required: false
     default: "opencode-go/deepseek-v4.1-flash#max"
   last-fallback-model:
-    description: Final fallback provider/model[#variant] if earlier tiers fail.
+    description: Final fallback provider/model[#variant] if earlier tiers fail. When empty, engine "opencode" uses opencode/deepseek-v4.1-flash-free#max, and engine "harness" has no last fallback, because OpenCode serves its free models only to the OpenCode program.
     required: false
-    default: "opencode/deepseek-v4.1-flash-free#max"
+    default: ""
 
   workflow:
     description: Optional workflow name override (architecture, docs, bug, feature, refactor, performance, default).

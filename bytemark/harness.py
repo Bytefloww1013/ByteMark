@@ -91,8 +91,9 @@ CRITICAL_MODEL_VALUE = "anthropic/claude-opus-5-5#high"
 LIGHT_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
 DEFAULT_FALLBACK_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
 CRITICAL_FALLBACK_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
-LAST_FALLBACK_MODEL_VALUE = "opencode/deepseek-v4.1-flash-free#max"
-# (Action input, environment variable, value when the input is empty), in write_action_inputs order.
+# Only `route.py` uses this one, for the OpenCode engine: OpenCode refuses its free models to the harness (#246).
+OPENCODE_LAST_FALLBACK_MODEL_VALUE = "opencode/deepseek-v4.1-flash-free#max"
+# (Action input, environment variable, value in the harness when the input is empty), in write_action_inputs order.
 MODEL_INPUTS: tuple[tuple[str, str, str], ...] = (
     ("model", "MODEL_OVERRIDE", ""),
     ("default-model", "DEFAULT_MODEL", DEFAULT_MODEL_VALUE),
@@ -100,7 +101,7 @@ MODEL_INPUTS: tuple[tuple[str, str, str], ...] = (
     ("light-model", "LIGHT_MODEL", LIGHT_MODEL_VALUE),
     ("default-fallback-model", "DEFAULT_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL_VALUE),
     ("critical-fallback-model", "CRITICAL_FALLBACK_MODEL", CRITICAL_FALLBACK_MODEL_VALUE),
-    ("last-fallback-model", "LAST_FALLBACK_MODEL", LAST_FALLBACK_MODEL_VALUE),
+    ("last-fallback-model", "LAST_FALLBACK_MODEL", ""),
 )
 
 # Inputs shared by both engines (class a).
@@ -168,8 +169,8 @@ HARNESS_ONLY_INPUTS: dict[str, tuple[str, str]] = {
 }
 
 # Provider origins for action-inputs model chains.
-# Built-in opencode/opencode-go entries omit credential-env so free opencode rows stay keyless
-# while paid rows keep their catalog default (OPENCODE_API_KEY).
+# Built-in opencode/opencode-go entries omit credential-env, so each catalog row keeps its own
+# (OPENCODE_API_KEY). The free opencode/ rows of harness-v0.2.3 stay keyless.
 PROVIDER_SPECS: dict[str, dict[str, str]] = {
     "anthropic": {
         "id": "anthropic",
@@ -747,7 +748,7 @@ def write_action_inputs(
     light_model: str = LIGHT_MODEL_VALUE,
     default_fallback: str = DEFAULT_FALLBACK_MODEL_VALUE,
     critical_fallback: str = CRITICAL_FALLBACK_MODEL_VALUE,
-    last_fallback: str = LAST_FALLBACK_MODEL_VALUE,
+    last_fallback: str = "",
 ) -> tuple[Path, Path | None]:
     """Write `action-inputs.yaml` (and companion custom catalog YAML if needed) under `dest_dir`.
 
@@ -792,6 +793,9 @@ def write_action_inputs(
                         "credential-env": spec["credential-env"],
                     }
                 )
+    # An operator config file can name an `opencode/` model without a `providers` entry of its own.
+    if "opencode" not in seen_providers:
+        needed_providers.append("opencode")
 
     catalog_path: Path | None = None
     catalog_filename = "action-inputs-catalog.yaml"

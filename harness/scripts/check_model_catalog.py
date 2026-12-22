@@ -34,7 +34,7 @@ SAFE_RE = re.compile(r"[A-Za-z0-9@._:/#+-]{1,200}")
 ORIGIN_RE = re.compile(r'^pub const ORIGIN: &str = "([^"\\]+)";$', re.M)
 ROWS_RE = re.compile(r"fn rows\(&self\) -> Vec<CatalogRow> \{\s*vec!\[(.*?)\n\s*\]\s*\}", re.S)
 CALL_RE = re.compile(r'\s*(?:paid|free|row)\(\s*"([^"\\]+)"\s*,\s*WireFormat::(\w+)\s*,?(?:\s*&\[(?:\s*"[^"\\]*"\s*,?)*\s*\]\s*,?)?\s*\),?')
-Entry = tuple[str, str, str, str]  # (model, wire format, origin, where it is set)
+Entry = tuple[str, str, str, str]  # (model, wire format or "" when the harness never runs it, origin, where it is set)
 
 
 class CatalogError(Exception):
@@ -92,6 +92,8 @@ def entries(root: Path) -> tuple[list[Entry], list[str]]:
         for name, _env, model in value(names["MODEL_INPUTS"]):
             if model:
                 defaults.setdefault(model.split("#", 1)[0], []).append(name)
+        free = value(names["OPENCODE_LAST_FALLBACK_MODEL_VALUE"]).split("#", 1)[0]
+        checked.append((free, "", "", f"{HARNESS_PY}, last-fallback-model of the OpenCode engine"))
         findings = []
         for model, inputs in sorted(defaults.items()):
             where, spec = f"{HARNESS_PY}, {', '.join(inputs)}", specs.get(model.split("/", 1)[0], {})
@@ -137,6 +139,8 @@ def compare(checked: list[Entry], data: dict[str, Any]) -> tuple[list[str], list
         values = (found.get("status"), spec.get("npm"), spec.get("api"), spec.get("shape"))
         if not all(value is None or isinstance(value, str) for value in values):
             fault(model)
+            continue
+        if not wire:  # Only the OpenCode program runs it, and that program picks the wire format and the address.
             continue
         upstream_wire = SHAPE_WIRE.get(spec.get("shape")) or NPM_WIRE.get(spec.get("npm"))
         if upstream_wire != wire:
