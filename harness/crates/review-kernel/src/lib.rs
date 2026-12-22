@@ -1445,6 +1445,7 @@ impl Host {
             accepted_review: None,
             last_run_error: None,
             budget_exceeded: None,
+            identical_calls: BTreeMap::new(),
         };
         let Some(outcome) = block_on_until(
             review_core::run(
@@ -1690,6 +1691,7 @@ impl Host {
                 accepted_review: None,
                 last_run_error: None,
                 budget_exceeded: None,
+                identical_calls: BTreeMap::new(),
             };
 
             // Each model starts fresh from turn 1 with no transcript from any failed model.
@@ -2049,6 +2051,9 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) accepted_review: Option<Review>,
     pub(crate) last_run_error: Option<RunError>,
     pub(crate) budget_exceeded: Option<String>,
+    /// How many calls with each tool name and argument text the guards allowed in this pass.
+    /// Guards see only the count: the argument text stays in this field.
+    identical_calls: BTreeMap<(String, String), u32>,
 }
 
 impl KernelTurns<'_, '_> {
@@ -2361,7 +2366,10 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             Event::tool_called(&call.id, &call.tool, full.then(|| call.arguments.clone()))
         });
         let started = active.then(Instant::now);
-        if let Err((guard_id, reason)) = self.gate(&PlannedCall::tool_call(&call.id, &call.tool)) {
+        let key = (call.tool.clone(), call.arguments.clone());
+        let count = self.identical_calls.get(&key).copied().unwrap_or(0);
+        let planned = PlannedCall::counted_tool_call(&call.id, &call.tool, count);
+        if let Err((guard_id, reason)) = self.gate(&planned) {
             let outcome = ToolOutcome::new(&call.id, ToolStatus::Refused, reason);
             self.bus.emit(|full| {
                 Event::tool_result(
@@ -2376,6 +2384,8 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             });
             return outcome;
         }
+        let allowed = self.identical_calls.entry(key).or_default();
+        *allowed = allowed.saturating_add(1);
 
         let effective_bound = self
             .output_bounds

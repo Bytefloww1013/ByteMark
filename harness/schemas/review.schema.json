@@ -485,6 +485,17 @@
           ],
           "description": "Per-command time limits for the built-in `shell` tool. The repo layer may only lower them."
         },
+        "spin-loop": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpinLoopFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The limit of the opt-in `spin-loop` guard. The repo layer may only lower it. Setting it does\nnot turn the guard on."
+        },
         "telemetry-log": {
           "anyOf": [
             {
@@ -524,6 +535,23 @@
             }
           ],
           "description": "Maximum time limit a shell command may request. Default `600s`."
+        }
+      },
+      "type": "object"
+    },
+    "SpinLoopFile": {
+      "additionalProperties": false,
+      "description": "The limit of the opt-in `spin-loop` guard.",
+      "properties": {
+        "max-identical-calls": {
+          "description": "How many calls with the same tool name and the same argument text the guard allows in one\nmodel pass. It refuses the next one. Default `3`.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": "object"

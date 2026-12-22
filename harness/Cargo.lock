@@ -180,6 +180,7 @@ dependencies = [
  "plugin-scan-read",
  "plugin-schema",
  "plugin-shell",
+ "plugin-spin-loop",
  "plugin-telemetry-log",
  "plugin-usage-log",
  "review-kernel",
@@ -997,6 +998,13 @@ dependencies = [
  "plugin-api",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "plugin-spin-loop"
+version = "0.2.3"
+dependencies = [
+ "plugin-api",
 ]
 
 [[package]]

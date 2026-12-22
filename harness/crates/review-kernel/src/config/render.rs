@@ -114,6 +114,14 @@ impl Config {
                 &trace.max_file_bytes.source,
             );
         }
+        // Like the trace settings, the limit prints only when a layer sets it.
+        if self.spin_loop_max_identical_calls.source != Source::Defaults {
+            line(
+                "settings.spin-loop.max-identical-calls",
+                self.spin_loop_max_identical_calls.value.to_string(),
+                &self.spin_loop_max_identical_calls.source,
+            );
+        }
         map(&mut line, "models.chains", &self.chains, |chain| {
             chain
                 .iter()

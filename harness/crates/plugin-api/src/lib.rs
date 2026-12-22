@@ -1303,7 +1303,13 @@ pub enum PlannedCall {
         is_repair: bool,
     },
     /// A tool call planned by the model.
-    ToolCall { call_id: String, tool: String },
+    ToolCall {
+        call_id: String,
+        tool: String,
+        /// How many calls with the same tool name and the same argument text the guards already
+        /// allowed in this model pass.
+        identical_calls: u32,
+    },
 }
 
 impl PlannedCall {
@@ -1316,9 +1322,20 @@ impl PlannedCall {
     }
 
     pub fn tool_call(call_id: impl Into<String>, tool: impl Into<String>) -> Self {
+        Self::counted_tool_call(call_id, tool, 0)
+    }
+
+    /// A tool call with the count of identical calls that the guards already allowed in this model
+    /// pass. [`PlannedCall::tool_call`] sets the count to 0.
+    pub fn counted_tool_call(
+        call_id: impl Into<String>,
+        tool: impl Into<String>,
+        identical_calls: u32,
+    ) -> Self {
         PlannedCall::ToolCall {
             call_id: call_id.into(),
             tool: tool.into(),
+            identical_calls,
         }
     }
 }

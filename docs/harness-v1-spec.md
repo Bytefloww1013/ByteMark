@@ -120,7 +120,7 @@ The contracts for the other four traits:
 | `Catalog` (sync) | A model name | Its wire format, base URL, key name, limits and quirks, or none | The kernel loads the rows, and any later `models-dev` refresh, and passes them in at load |
 | `ContextPack` (async) | The pull request context: resolved commits, origin-bound read handles, and the output bound | Bounded prompt text | The plugin, through the handles in its context |
 | `Profile` (sync) | The text of its Markdown files, at construction | One review pass: system prompt, skills, tool allowlist, budget, model tier | The kernel reads the files from the base commit |
-| `Guard` (sync) | A planned call at `Gate`, with the run's counters | Allow, or refuse with a reason | None |
+| `Guard` (sync) | A planned call at `Gate`, with the run's counters. A planned tool call carries how many calls with the same tool name and the same argument text the guards already allowed in this model pass | Allow, or refuse with a reason | None |
 
 The built-in `shell` Tool reaches the kernel's sandbox service only through a handle in its `ToolCtx`. The handle's trait lives in `plugin-api` ([ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#how-the-kernel-provides-the-shell)).
 
@@ -250,6 +250,7 @@ This list holds every plugin that v1 builds. Each is built in. The `markdown` Pr
 | `Profile` | `markdown` | Reads the review profiles in `workflows/*.json`, the reviewers in `agents/*.md` and the skills in `skills/` | v1 scope and [ADR-0002 invariant 6](adr/0002-harness-repo-layout.md#decision) |
 | `Profile` | subagent runner | Runs a subagent reviewer such as `docs-refuter` | [#19](https://github.com/Bytefloww1013/ByteMark/issues/19#issuecomment-7608849831) made it Must, because the replay set holds the docs workflow (changed) |
 | `Guard` | `budget` | Enforces turns, time and tokens | v1 scope |
+| `Guard` | `spin-loop` | Opt-in. Refuses a tool call when `settings.spin-loop.max-identical-calls` calls with the same tool name and the same argument text were already made in one model pass. A call counts once the guards allow it. The default is 3. It stays off by default until a replay-set run shows that it loses no finding | [#206](https://github.com/Bytefloww1013/ByteMark/issues/206) |
 | `FindingFilter` | `schema` | Checks the result block, with one repair turn | v1 scope and [#45](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372) |
 | `FindingFilter` | `in-diff` | Checks each finding against the diff | v1 scope |
 | `Sink` | `json-file` | Writes the result block and `review-body.md` | v1 scope and [#49](https://github.com/Bytefloww1013/ByteMark/issues/49#issuecomment-7641549312) |
@@ -326,6 +327,7 @@ The shell switch needs no new key. `plugins.tools.disable: [shell]` in the opera
 | `settings.refuter` | `true` runs the [`refuter` pass](#the-opt-in-refuter-pass) after the passes of every review profile. Default `false`. Never `null` | Operator layer |
 | `settings.telemetry-log.level` | The trace level of `telemetry-log`, `summary` or `full`, default `full` | Every layer. The repo layer may only lower it |
 | `settings.telemetry-log.max-file-bytes` | The trace file cap in bytes, default `20971520` (20 MiB), at least `65536` (64 KiB) | Every layer. The repo layer may only lower it |
+| `settings.spin-loop.max-identical-calls` | How many calls with the same tool name and the same argument text the opt-in `spin-loop` guard allows in one model pass. Default `3`, at least `1`. Setting it does not turn the guard on | Every layer. The repo layer may only lower it |
 | `models.chains.<tier>` | One model chain per tier | Every layer. A later layer replaces a tier's whole chain |
 | `models.retry` | `resends-per-request` (2), `resends-per-run` (6), `backoff-start` (`1s`), `backoff-max` (`20s`), `retry-after-max` (`60s`) | Every layer. The repo layer may only lower them |
 | `providers` | Each provider's `id`, `https://` `origin` and `credential-env`, the name of the variable that holds the credential. Never `null` | Operator layer |
@@ -550,7 +552,7 @@ The prior art in this repo is the Action's shell sandbox tests, its live OpenCod
 ## Out of scope
 
 - Writing v1 itself. That is [#26](https://github.com/Bytefloww1013/ByteMark/issues/26).
-- The plugins marked Later in the v1 scope: `models-dev`, `code-graph` and `spin-loop`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans the code graph and the other post-v1 plugins.
+- The plugins marked Later in the v1 scope: `models-dev` and `code-graph`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans the code graph and the other post-v1 plugins.
 - Three plugins that the plan named and that are now declined: `test-run` ([#210](https://github.com/Bytefloww1013/ByteMark/issues/210#issuecomment-7927272281)), `bytemark-scans` ([#211](https://github.com/Bytefloww1013/ByteMark/issues/211#issuecomment-7927272256)) and `github-review` ([#212](https://github.com/Bytefloww1013/ByteMark/issues/212#issuecomment-7927272215)). Each issue says why, and what would reopen it.
 - The process plugin form, the WASM form, and any `exec` or `net` grant ([#13 amendment](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748)).
 - A pre-loop test step. The model runs tests through the sandboxed shell instead.

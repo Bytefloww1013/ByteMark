@@ -64,6 +64,12 @@ fn the_schema_refuses_what_the_loader_refuses() {
         json!({"version": 1, "settings": {"budget": {"max-tool-output-bytes-per-pass": 0}}}),
         json!({"version": 1, "settings": {"budget": {"max-tool-output-bytes-per-pass": -1}}}),
         json!({"version": 1, "settings": {"budget": {"max-tool-output-bytes-per-pass": "many"}}}),
+        json!({"version": 1, "settings": {"spin-loop": {"max-identical-calls": 0}}}),
+        json!({"version": 1, "settings": {"spin-loop": {"max-identical-calls": -1}}}),
+        json!({"version": 1, "settings": {"spin-loop": {"max-identical-calls": 2.5}}}),
+        json!({"version": 1, "settings": {"spin-loop": {"max-identical-calls": "3"}}}),
+        json!({"version": 1, "settings": {"spin-loop": {"max-identical-calls": 4_294_967_296_u64}}}),
+        json!({"version": 1, "settings": {"spin-loop": {"max-calls": 3}}}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://u:p@host"}]}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:65536"}]}),
         json!({"version": 1, "providers": [{"id": "x", "origin": "https://host:065536"}]}),
@@ -87,6 +93,11 @@ fn the_schema_refuses_what_the_loader_refuses() {
         validator.is_valid(&json!({"version": 1, "plugins": {"tools": {"disable": ["shell"]}}}))
     );
     assert!(validator.is_valid(&json!({"version": 1, "settings": {"budget": {"max-turns": 30}}})));
+    for limit in [1, 3, u32::MAX] {
+        assert!(validator.is_valid(
+            &json!({"version": 1, "settings": {"spin-loop": {"max-identical-calls": limit}}})
+        ));
+    }
     assert!(validator.is_valid(
         &json!({"version": 1, "settings": {"budget": {"max-tool-output-bytes-per-pass": 262144}}})
     ));

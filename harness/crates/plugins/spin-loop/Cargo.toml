@@ -1,0 +1,11 @@
+[package]
+name = "plugin-spin-loop"
+description = "The opt-in spin-loop Guard: refuses a tool call made too often in one model pass, with no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-api.workspace = true

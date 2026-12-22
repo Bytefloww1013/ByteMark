@@ -897,12 +897,15 @@ const REQUIRED: &[(PluginKind, &str)] = &[
 /// required). The telemetry observer is the first: normal reviews pay no formatting or disk cost.
 /// The `outline` tool stays off by default until it runs in a process without the provider key
 /// and the GitHub token, because its C grammars parse files the PR author controls (#209,
-/// ADR-0003 invariant 5).
+/// ADR-0003 invariant 5). The `spin-loop` guard changes what a review reports when it refuses a
+/// call, so it stays off until a replay-set run shows that it loses no finding (#206).
 const OPT_IN_PLUGINS: &[(PluginKind, &str)] = &[
     #[cfg(feature = "telemetry-log")]
     (PluginKind::Observers, plugin_telemetry_log::ID),
     #[cfg(feature = "outline")]
     (PluginKind::Tools, plugin_outline::ID),
+    #[cfg(feature = "spin-loop")]
+    (PluginKind::Guards, plugin_spin_loop::ID),
 ];
 
 /// Optional selectable built-in plugins whose Cargo feature is not compiled into this binary.
@@ -932,6 +935,8 @@ const COMPILED_OUT_PLUGINS: &[(PluginKind, &str)] = &[
     (PluginKind::Tools, "shell"),
     #[cfg(not(feature = "outline"))]
     (PluginKind::Tools, "outline"),
+    #[cfg(not(feature = "spin-loop"))]
+    (PluginKind::Guards, "spin-loop"),
     #[cfg(not(feature = "pr-context"))]
     (PluginKind::ContextPacks, "pr-context"),
     #[cfg(not(feature = "in-diff"))]
@@ -2328,6 +2333,17 @@ fn run(
     ));
 
     let mut registry = review_kernel::active(setup.registry, &config);
+    // After `active`, so the guard joins the end of the list and the required `budget` guard,
+    // which `setup` registers, runs before it.
+    #[cfg(feature = "spin-loop")]
+    if config.is_active(PluginKind::Guards, plugin_spin_loop::ID) {
+        registry.push(Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Guard(Box::new(plugin_spin_loop::SpinLoopGuard::new(
+                config.spin_loop_max_identical_calls.value,
+            ))),
+        ));
+    }
     if !observers_on(args) {
         registry.retain(|e| e.config_kind() != Some(PluginKind::Observers));
     } else if let Some(observer) =
