@@ -350,6 +350,10 @@ pub enum Event {
         /// Only at [`Level::Full`].
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<String>,
+        /// The byte offsets in `result` where the tool cut its own text (see
+        /// [`crate::ToolOutput::cuts`]). It is for observers only and is never written.
+        #[serde(skip)]
+        cuts: Vec<usize>,
     },
     /// The final result yields a finding. The fields follow the `Finding` contract.
     #[non_exhaustive]
@@ -562,6 +566,7 @@ impl Event {
             bytes,
             bytes_cut,
             result,
+            cuts: Vec::new(),
         }
     }
 
@@ -582,7 +587,22 @@ impl Event {
             bytes,
             bytes_cut,
             result,
+            cuts: Vec::new(),
         }
+    }
+
+    /// This event with the offsets where the tool cut its own text, when it is a `tool_result`
+    /// that carries its text.
+    pub fn with_result_cuts(mut self, offsets: Vec<usize>) -> Self {
+        if let Event::ToolResult {
+            result: Some(_),
+            cuts,
+            ..
+        } = &mut self
+        {
+            *cuts = offsets;
+        }
+        self
     }
 
     /// A `finding_produced` event. With `full`, it carries the summary and evidence.
@@ -760,6 +780,7 @@ impl Event {
                 bytes: _,
                 bytes_cut: _,
                 result,
+                cuts: _,
             } => {
                 f("call", call);
                 opt("refused_by", refused_by, f);
@@ -832,7 +853,10 @@ impl Event {
         let mut event = self.clone();
         match &mut event {
             Event::ToolCalled { arguments, .. } => *arguments = None,
-            Event::ToolResult { result, .. } => *result = None,
+            Event::ToolResult { result, cuts, .. } => {
+                *result = None;
+                cuts.clear();
+            }
             Event::FindingProduced {
                 summary, evidence, ..
             } => {
@@ -1065,5 +1089,23 @@ mod tests {
             2,
             "to_summary must not change the event"
         );
+    }
+
+    /// The cuts are offsets in the result text, so they go where it goes and are never written.
+    #[test]
+    fn the_cuts_of_a_tool_result_are_kept_only_beside_its_text() {
+        let result = |event: &Event| match event {
+            Event::ToolResult { result, cuts, .. } => (result.clone(), cuts.clone()),
+            other => panic!("{other:?}"),
+        };
+        let event = |text: Option<&str>| {
+            let text = text.map(str::to_string);
+            Event::tool_result("c1", ToolStatus::Ok, 1, 7, 0, None, text).with_result_cuts(vec![4])
+        };
+        let full = event(Some("cut ..."));
+        assert_eq!(result(&full), (Some("cut ...".to_string()), vec![4]));
+        assert!(serde_json::to_value(&full).unwrap().get("cuts").is_none());
+        assert_eq!(result(&full.to_summary()), (None, vec![]));
+        assert_eq!(result(&event(None)), (None, vec![]));
     }
 }

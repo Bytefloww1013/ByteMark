@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plugin_api::{
-    API_VERSION, Answer, BoxFuture, ContextPack, ContextPackCtx, Effect, Event, FilterCtx, Finding,
-    FindingFilter, Form, Level, Manifest, MaxSeverity, Observer, Plugin, PluginError, Provider,
-    ProviderCtx, Request, Response, Review, RunEvent, RunStatus, SandboxError, SandboxExec,
-    SendError, Severity, ShellRequest, ShellResult, Sink, SinkCtx, Tool, ToolCall, ToolCtx,
-    ToolOutcome, ToolOutput, ToolStatus,
+    API_VERSION, Answer, BoxFuture, ContextPack, ContextPackCtx, EVENT_TEXT_LIMIT_BYTES, Effect,
+    Event, FilterCtx, Finding, FindingFilter, Form, Level, Manifest, MaxSeverity, Observer, Plugin,
+    PluginError, Provider, ProviderCtx, Request, Response, Review, RunEvent, RunStatus,
+    SandboxError, SandboxExec, SendError, Severity, ShellRequest, ShellResult, Sink, SinkCtx, Tool,
+    ToolCall, ToolCtx, ToolOutcome, ToolOutput, ToolStatus,
 };
 use review_kernel::config::{self, ModelCatalog, PluginIds, RepoConfigSource, Sources};
 use review_kernel::{Git, Host, LoadError, PluginSlot, Registered, Repo, RunError};
@@ -1429,6 +1429,7 @@ struct EchoTool {
     manifest: Manifest,
     payload: String,
     ask_max_bytes: Option<u64>,
+    cuts: Vec<usize>,
     fail_with_plugin_error: bool,
     seen_bound: Arc<Mutex<Option<u64>>>,
 }
@@ -1449,7 +1450,7 @@ impl Tool for EchoTool {
         if self.fail_with_plugin_error {
             return Box::pin(async { Err(PluginError::Transient("tool exploded".into())) });
         }
-        let mut out = ToolOutput::ok(self.payload.clone());
+        let mut out = ToolOutput::ok(self.payload.clone()).with_cuts(self.cuts.clone());
         if let Some(max_bytes) = self.ask_max_bytes {
             out = out.with_max_bytes(max_bytes);
         }
@@ -1512,6 +1513,66 @@ fn run_tool_case(
     (outcomes, events)
 }
 
+/// A tool's cuts reach an observer at the same place in the text, or not at all: the kernel's
+/// redaction, its output bound, its note and the event text bound all change the text.
+#[test]
+fn a_cut_that_a_tool_reports_keeps_its_place_or_is_dropped() {
+    let event_bound = EVENT_TEXT_LIMIT_BYTES;
+    let long = "é".repeat(event_bound);
+    // The payload, the cuts in it, the output bound, and the text before each cut that is left.
+    let cases: [(&str, Vec<usize>, u64, Vec<&str>); 5] = [
+        ("abc...def", vec![3], 100, vec!["abc"]),
+        // Out of order, past the end, and in a character.
+        (
+            "é...é",
+            vec![7, 2, 1, 8, usize::MAX],
+            100,
+            vec!["é...é", "é"],
+        ),
+        // The bound cuts at 6: a cut there stays, and one in the text that the note replaces goes.
+        ("abc...def", vec![3, 6, 7, 9], 6, vec!["abc", "abc..."]),
+        // The event text bound comes after the tool's bound.
+        (
+            &long,
+            vec![2, event_bound, event_bound + 2, long.len()],
+            100_000,
+            vec!["é", &long[..event_bound]],
+        ),
+        ("", vec![0, 1], 100, vec![""]),
+    ];
+    for (payload, cuts, bound, want) in cases {
+        let (outcomes, events) = run_tool_case(
+            EchoTool {
+                manifest: Manifest::new("echo", API_VERSION, []),
+                payload: payload.into(),
+                ask_max_bytes: None,
+                cuts: cuts.clone(),
+                fail_with_plugin_error: false,
+                seen_bound: Arc::default(),
+            },
+            BTreeMap::from([("echo".into(), bound)]),
+        );
+        let event = events
+            .iter()
+            .find(|event| matches!(event.event, Event::ToolResult { .. }))
+            .unwrap();
+        let Event::ToolResult {
+            result: Some(text),
+            cuts: left,
+            ..
+        } = &event.event
+        else {
+            panic!("{event:?}");
+        };
+        let before: Vec<&str> = left.iter().map(|&cut| &text[..cut]).collect();
+        assert_eq!(before, want, "{cuts:?}, bound {bound}");
+        // The list is for observers only.
+        let written = serde_json::to_value(event).unwrap();
+        assert!(written.get("cuts").is_none(), "{written}");
+        assert!(!format!("{:?}", outcomes[0]).contains("cuts"));
+    }
+}
+
 #[test]
 fn tool_output_bound_enforces_min_of_effective_and_tool_ask_and_records_bytes_cut() {
     // Effective bound 20, tool asks 100 (cannot raise it) -> cut at 20.
@@ -1521,6 +1582,7 @@ fn tool_output_bound_enforces_min_of_effective_and_tool_ask_and_records_bytes_cu
             manifest: Manifest::new("echo", API_VERSION, []),
             payload: "a".repeat(50),
             ask_max_bytes: Some(100),
+            cuts: Vec::new(),
             fail_with_plugin_error: false,
             seen_bound: Arc::clone(&seen_bound),
         },
@@ -1557,6 +1619,7 @@ fn tool_output_bound_enforces_min_of_effective_and_tool_ask_and_records_bytes_cu
             manifest: Manifest::new("echo", API_VERSION, []),
             payload: "b".repeat(25),
             ask_max_bytes: Some(10),
+            cuts: Vec::new(),
             fail_with_plugin_error: false,
             seen_bound: Arc::new(Mutex::new(None)),
         },
@@ -1581,6 +1644,7 @@ fn tool_output_bound_enforces_min_of_effective_and_tool_ask_and_records_bytes_cu
             manifest: Manifest::new("echo", API_VERSION, []),
             payload: "c".repeat(20),
             ask_max_bytes: None,
+            cuts: Vec::new(),
             fail_with_plugin_error: false,
             seen_bound: Arc::new(Mutex::new(None)),
         },
@@ -1616,6 +1680,7 @@ fn accumulated_tool_output_budget_refuses_further_calls_and_emits_events() {
                 manifest: Manifest::new("echo", API_VERSION, []),
                 payload: "a".repeat(200_000),
                 ask_max_bytes: None,
+                cuts: Vec::new(),
                 fail_with_plugin_error: false,
                 seen_bound: Arc::new(Mutex::new(None)),
             })),
@@ -1685,6 +1750,7 @@ fn tool_plugin_error_maps_to_tool_error_without_stopping_review() {
             manifest: Manifest::new("echo", API_VERSION, []),
             payload: String::new(),
             ask_max_bytes: None,
+            cuts: Vec::new(),
             fail_with_plugin_error: true,
             seen_bound: Arc::new(Mutex::new(None)),
         },
@@ -1739,6 +1805,7 @@ fn configured_tool_output_budget_warns_once_before_refusal_and_reaches_guard_cou
                 manifest: Manifest::new("echo", API_VERSION, []),
                 payload: "a".repeat(200),
                 ask_max_bytes: None,
+                cuts: Vec::new(),
                 fail_with_plugin_error: false,
                 seen_bound: Arc::new(Mutex::new(None)),
             })),
@@ -3418,6 +3485,7 @@ fn profile_slot_enforces_api_version_and_tool_allowlist() {
                 manifest: Manifest::new("allowed-tool", API_VERSION, []),
                 payload: "ok-from-allowed".into(),
                 ask_max_bytes: None,
+                cuts: Vec::new(),
                 fail_with_plugin_error: false,
                 seen_bound: Arc::clone(&allowed_bound),
             })),
@@ -3428,6 +3496,7 @@ fn profile_slot_enforces_api_version_and_tool_allowlist() {
                 manifest: Manifest::new("denied-tool", API_VERSION, []),
                 payload: "should-never-run".into(),
                 ask_max_bytes: None,
+                cuts: Vec::new(),
                 fail_with_plugin_error: false,
                 seen_bound: Arc::clone(&denied_bound),
             })),
@@ -3557,6 +3626,7 @@ fn subagent_policy_matches_across_single_and_chain_dispatch() {
                     manifest: Manifest::new("allowed-tool", API_VERSION, []),
                     payload: "allowed-ok".into(),
                     ask_max_bytes: None,
+                    cuts: Vec::new(),
                     fail_with_plugin_error: false,
                     seen_bound: Arc::clone(&allowed_hit),
                 })),
@@ -3567,6 +3637,7 @@ fn subagent_policy_matches_across_single_and_chain_dispatch() {
                     manifest: Manifest::new("denied-tool", API_VERSION, []),
                     payload: "denied-nope".into(),
                     ask_max_bytes: None,
+                    cuts: Vec::new(),
                     fail_with_plugin_error: false,
                     seen_bound: Arc::clone(&denied_hit),
                 })),
@@ -6285,6 +6356,7 @@ fn guards_see_how_many_identical_calls_they_already_allowed_in_the_pass() {
                 manifest: Manifest::new("echo", API_VERSION, []),
                 payload: "ok".to_string(),
                 ask_max_bytes: None,
+                cuts: Vec::new(),
                 fail_with_plugin_error: false,
                 seen_bound: Arc::new(Mutex::new(None)),
             })),

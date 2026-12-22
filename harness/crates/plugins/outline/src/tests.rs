@@ -406,18 +406,6 @@ fn eager_symbol_line(symbol: &Symbol) -> String {
     )
 }
 
-/// The name that `shared-syntax` gives a symbol whose name is valid UTF-8 with no whitespace:
-/// the first `MAX_NAME_CHARS` characters, then `...` when the name is longer. The `shared-syntax`
-/// tests check the whole rule.
-#[cfg(feature = "rust")]
-fn cut_name(name: &str) -> String {
-    let mut cut: String = name.chars().take(shared_syntax::MAX_NAME_CHARS).collect();
-    if cut.len() < name.len() {
-        cut.push_str("...");
-    }
-    cut
-}
-
 /// A small xorshift generator, so the differential tests are the same on every run.
 #[cfg(feature = "rust")]
 struct Rng(u64);
@@ -476,6 +464,7 @@ fn render_matches_the_eager_render_at_every_bound() {
                         .collect(),
                     start_line: line,
                     end_line: line + rng.below(50),
+                    name_truncated: false,
                     byte_range: 0..0,
                     depth,
                 }
@@ -485,11 +474,6 @@ fn render_matches_the_eager_render_at_every_bound() {
             symbols,
             has_syntax_errors: rng.below(3) == 0,
         };
-        // `shared-syntax` now cuts long names; the eager `render` cut them itself.
-        let mut cut = outline.clone();
-        for symbol in &mut cut.symbols {
-            symbol.name = cut_name(&symbol.name);
-        }
         let full_len = eager_render(&path, language, &outline, usize::MAX).len();
         let mut bounds: Vec<usize> = (0..=60)
             .chain(full_len.saturating_sub(60)..=full_len + 2)
@@ -498,7 +482,7 @@ fn render_matches_the_eager_render_at_every_bound() {
         bounds.extend((0..20).map(|_| rng.below(full_len + 1)));
         for bound in bounds {
             assert_eq!(
-                render(&path, language, &cut, bound),
+                render(&path, language, &outline, bound, None).text,
                 eager_render(&path, language, &outline, bound),
                 "case {case}, bound {bound}, full length {full_len}"
             );
@@ -516,6 +500,7 @@ fn render_never_formats_a_line_whose_indent_alone_passes_the_bound() {
         name: name.into(),
         start_line: 1,
         end_line: 1,
+        name_truncated: false,
         byte_range: 0..0,
         depth,
     };
@@ -524,7 +509,8 @@ fn render_never_formats_a_line_whose_indent_alone_passes_the_bound() {
         has_syntax_errors: false,
     };
     let path = RepoPath::new("src/a.rs").unwrap();
-    let text = render(&path, Language::for_path("a.rs").unwrap(), &outline, 1_000);
+    let language = Language::for_path("a.rs").unwrap();
+    let text = render(&path, language, &outline, 1_000, None).text;
     assert_eq!(
         text,
         "src/a.rs (Rust): 3 symbols\n1-1 module a\n[showing 1 of 3 symbols. The rest start at line 1 \

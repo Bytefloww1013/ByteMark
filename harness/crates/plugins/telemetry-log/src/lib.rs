@@ -306,18 +306,25 @@ pub fn skill_named(text: &str, skill: &str) -> bool {
 /// through a secret, so in a cut field a token that runs into the cut is redacted at any length.
 ///
 /// The kernel cuts a field at the event text bound and records it in `text_cut`. A tool's own
-/// output bound cuts its result at `bytes - bytes_cut` before the kernel adds its note. A field
-/// stays within the event text bound even when `[REDACTED]` is longer than the part it replaces,
-/// and keeps every marker whole (see [`shorten`]).
+/// output bound cuts its result at `bytes - bytes_cut` before the kernel adds its note. A tool
+/// that cuts its own text reports where, in the `cuts` of the event. A field stays within the
+/// event text bound even when `[REDACTED]` is longer than the part it replaces, and keeps every
+/// marker whole (see [`shorten`]).
 fn redact_event(event: &mut RunEvent) {
-    let tool_cut = match &event.event {
-        Event::ToolResult {
-            bytes, bytes_cut, ..
-        } if *bytes_cut > 0 => bytes
-            .checked_sub(*bytes_cut)
-            .and_then(|kept| usize::try_from(kept).ok()),
-        _ => None,
-    };
+    let mut result_cuts = Vec::new();
+    if let Event::ToolResult {
+        bytes,
+        bytes_cut,
+        cuts,
+        ..
+    } = &event.event
+    {
+        result_cuts.clone_from(cuts);
+        if *bytes_cut > 0 {
+            let kept = bytes.checked_sub(*bytes_cut);
+            result_cuts.extend(kept.and_then(|kept| usize::try_from(kept).ok()));
+        }
+    }
     let text_cut = &event.text_cut;
     event.event.for_each_text(&mut |name, text| {
         let mut cuts = Vec::new();
@@ -325,7 +332,7 @@ fn redact_event(event: &mut RunEvent) {
             cuts.push(text.len());
         }
         if name == "result" {
-            cuts.extend(tool_cut);
+            cuts.extend(&result_cuts);
         }
         if let Some(clean) = redact_at_cuts(text, &cuts) {
             *text = shorten(&clean, EVENT_TEXT_LIMIT_BYTES);
@@ -437,15 +444,23 @@ fn plain_words(body: &[u8]) -> bool {
 /// The byte span of a secret that starts its match at `i`, if any. Every span starts and ends
 /// at an ASCII byte, so it is a valid `str` range.
 ///
-/// A token body that runs into one of `cuts` may be the start of a longer secret, so it matches
-/// at any length.
+/// A cut can only make a span longer. A tool can report a wrong offset inside a whole token, and
+/// the text without the cut still matches that token.
 fn secret_at(b: &[u8], i: usize, cuts: &[usize]) -> Option<(usize, usize)> {
+    // Both spans of one shape start at the same byte, so the later end covers the other.
+    shape_at(b, i, &[]).max(shape_at(b, i, cuts))
+}
+
+/// The span of the token shape at `i`, read up to the first of `cuts` after its prefix.
+///
+/// A token body that runs into one of `cuts` may be the start of a longer secret, so it matches
+/// at any length. It ends at the cut, because the text after a cut is not part of the token.
+fn shape_at(b: &[u8], i: usize, cuts: &[usize]) -> Option<(usize, usize)> {
     let alnum = |c: u8| c.is_ascii_alphanumeric();
     let run = |from: usize, ok: &dyn Fn(u8) -> bool| {
-        b[from.min(b.len())..]
-            .iter()
-            .take_while(|&&c| ok(c))
-            .count()
+        let cut = cuts.iter().copied().filter(|&cut| cut >= from).min();
+        let end = cut.unwrap_or(b.len()).min(b.len());
+        b[from.min(end)..end].iter().take_while(|&&c| ok(c)).count()
     };
     let at = |prefix: &[u8]| b[i..].starts_with(prefix);
     let into_cut = |from: usize, n: usize| n > 0 && cuts.contains(&(from + n));
@@ -937,6 +952,51 @@ mod tests {
             capture.lines()[0]["result"],
             format!("TOKEN={REDACTED}{note}")
         );
+    }
+
+    /// The cut that a tool reports counts as a cut, also when the text goes on right after it with
+    /// characters that a token can hold.
+    #[test]
+    fn a_token_at_a_cut_that_a_tool_reports_leaves_no_part_of_its_body() {
+        let result = |text: &str, cuts: Vec<usize>| {
+            let capture = Capture::new(Level::Full, BIG);
+            capture.send([result_with("c1", text.into()).with_result_cuts(cuts)]);
+            capture.lines()[0]["result"].as_str().unwrap().to_string()
+        };
+        for start in [
+            "ghp_",
+            "github_pat_",
+            "AKIA",
+            "AIza",
+            "xoxb-",
+            "sk-",
+            "Bearer ",
+        ] {
+            for after in ["...", " [line truncated]", "\nnext line", "Z9", ""] {
+                let kept = format!("a {start}Q7");
+                let text = format!("{kept}{after}\nlast ghp_Zq7");
+                let hidden = if start == "Bearer " { "Bearer " } else { "" };
+                assert_eq!(
+                    result(&text, vec![1, kept.len()]),
+                    format!("a {hidden}{REDACTED}{after}\nlast ghp_Zq7"),
+                    "{text:?}"
+                );
+                // The same text without a reported cut holds no token.
+                assert_eq!(result(&text, vec![]), text);
+            }
+        }
+        // A cut right after the start of a shape leaves no part of a secret to hide.
+        assert_eq!(result("a ghp_... b", vec![6]), "a ghp_... b");
+        // A wrong offset inside a whole token shows no part of it.
+        let token = format!("ghp_{}", "Zq7".repeat(9));
+        for cut in 0..=token.len() + 4 {
+            let text = format!("key {token} end");
+            assert_eq!(
+                result(&text, vec![cut]),
+                format!("key {REDACTED} end"),
+                "{cut}"
+            );
+        }
     }
 
     #[test]

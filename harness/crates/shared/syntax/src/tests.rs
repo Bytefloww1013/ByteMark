@@ -502,12 +502,15 @@ fn a_name_that_holds_other_definitions_keeps_only_its_first_characters() {
     assert!(!outline.has_syntax_errors);
     assert_eq!(outline.symbols.len(), depth);
     let outer = &outline.symbols[0].name;
+    assert!(outline.symbols[0].name_truncated);
     assert!(
         outer.starts_with("T for [u8; {impl T for [u8; {impl"),
         "{outer}"
     );
-    assert!(outer.ends_with("..."), "{outer}");
-    assert_eq!(outer.chars().count(), crate::MAX_NAME_CHARS + "...".len());
+    assert_eq!(
+        outer.chars().count(),
+        crate::MAX_NAME_CHARS + crate::NAME_LOOKAHEAD_CHARS
+    );
     assert_eq!(outline.symbols[depth - 1].name, "T for [u8; { 1 }]");
 }
 
@@ -524,11 +527,12 @@ impl Rng {
 }
 
 /// `symbol_name` gives the name the tool gave when it copied the whole text first: lossy UTF-8,
-/// each run of whitespace made one space, then cut after `MAX_NAME_CHARS` characters with `...`.
+/// each run of whitespace made one space, then cut after `MAX_NAME_CHARS` and
+/// `NAME_LOOKAHEAD_CHARS` characters.
 #[test]
 fn symbol_names_match_the_whole_text_cut_after_it_is_joined() {
     use crate::NamePart::{Fixed, Source};
-    fn whole(parts: &[crate::NamePart<'_>]) -> String {
+    fn whole(parts: &[crate::NamePart<'_>]) -> (String, bool) {
         let text: String = parts
             .iter()
             .map(|part| match part {
@@ -539,11 +543,12 @@ fn symbol_names_match_the_whole_text_cut_after_it_is_joined() {
                 Fixed(text) => text.to_string(),
             })
             .collect();
-        let mut name: String = text.chars().take(crate::MAX_NAME_CHARS).collect();
-        if name.len() < text.len() {
-            name.push_str("...");
-        }
-        name
+        let name: String = text
+            .chars()
+            .take(crate::MAX_NAME_CHARS + crate::NAME_LOOKAHEAD_CHARS)
+            .collect();
+        let truncated = name.len() < text.len();
+        (name, truncated)
     }
     let pieces: [&[u8]; 15] = [
         b"a",
@@ -578,7 +583,8 @@ fn symbol_names_match_the_whole_text_cut_after_it_is_joined() {
         })
         .collect();
     // Names that end at, just before or just after the cut, with and without trailing space.
-    for n in 115..=125 {
+    let most = crate::MAX_NAME_CHARS + crate::NAME_LOOKAHEAD_CHARS;
+    for n in most - 5..=most + 5 {
         for tail in ["", " ", "  x"] {
             let a = format!("{}{tail}", "x".repeat(n)).into_bytes();
             sources.push((a.clone(), b"y".to_vec()));

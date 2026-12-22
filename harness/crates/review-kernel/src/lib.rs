@@ -2088,12 +2088,14 @@ impl KernelTurns<'_, '_> {
         started: Option<Instant>,
         refused_by: Option<String>,
         truncation_label: Option<Option<&str>>,
+        mut cuts: Vec<usize>,
     ) -> ToolOutcome {
         let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-        let redacted = self.secrets.redact(raw_text);
+        let redacted = self.secrets.redact_with_cuts(raw_text, &mut cuts);
         let bytes = redacted.len() as u64;
         let mut text = redacted.into_owned();
         let bytes_cut = bound_text(&mut text, limit_bytes);
+        cuts.retain(|&cut| cut <= text.len());
         if bytes_cut > 0
             && let Some(trusted_tool_name) = truncation_label
         {
@@ -2121,6 +2123,7 @@ impl KernelTurns<'_, '_> {
                 refused_by.clone(),
                 full.then(|| outcome.output.clone()),
             )
+            .with_result_cuts(cuts)
         });
         outcome
     }
@@ -2410,6 +2413,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
                 started,
                 Some("profile".to_string()),
                 None,
+                Vec::new(),
             );
         }
 
@@ -2488,6 +2492,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             started,
             None,
             Some(trusted_tool_name),
+            output.cuts,
         )
     }
 

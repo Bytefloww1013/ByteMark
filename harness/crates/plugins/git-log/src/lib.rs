@@ -119,11 +119,14 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         };
     }
     let mut text = trimmed.to_string();
+    let mut cut = None;
     if output.truncated {
+        // White space after the kept text means that the read cap cut no word.
+        cut = (trimmed.len() == output.text.len()).then_some(trimmed.len());
         text.push('\n');
         text.push_str(TRUNCATED_NOTICE);
     }
-    ToolOutput::ok(text)
+    ToolOutput::ok(text).with_cuts(cut)
 }
 
 #[cfg(test)]
@@ -224,6 +227,20 @@ mod tests {
             out.text,
             format!("aaaa 2026-01-01T00:00:00Z Alice | spaced\n{TRUNCATED_NOTICE}")
         );
+        assert!(
+            out.cuts.is_empty(),
+            "the cut is after a word: {:?}",
+            out.cuts
+        );
+
+        // A read that stopped inside a word reports where the kept text ends.
+        let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
+            log_text: "aaaa 2026-01-01T00:00:00Z Alice | spa".into(),
+            truncated: true,
+        }));
+        let out = run(&ctx, "{}");
+        let cuts: Vec<&str> = out.cuts.iter().map(|&cut| &out.text[..cut]).collect();
+        assert_eq!(cuts, ["aaaa 2026-01-01T00:00:00Z Alice | spa"]);
 
         let ctx = ToolCtx::new(16_384).with_history(Arc::new(MockHistory {
             log_text: " \n ".into(),

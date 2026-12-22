@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use plugin_api::{EVENT_TEXT_LIMIT_BYTES, Event, Level, Observer, RunEvent};
 
 use crate::LoadedObserver;
-use crate::secrets::{Secrets, clean_text};
+use crate::secrets::{Secrets, clean_text, clean_text_with_cuts};
 
 struct Slot<'h> {
     observer: &'h dyn Observer,
@@ -108,13 +108,24 @@ impl<'h> Bus<'h> {
     fn clean(&mut self, event: &mut RunEvent) {
         let secrets = self.secrets;
         let mut cuts = Vec::new();
+        let mut result_cuts = match &mut event.event {
+            Event::ToolResult { cuts, .. } => std::mem::take(cuts),
+            _ => Vec::new(),
+        };
         event.event.for_each_text(&mut |name, text| {
-            let (clean, cut) = clean_text(secrets, text, EVENT_TEXT_LIMIT_BYTES);
+            let (clean, cut) = if name == "result" {
+                clean_text_with_cuts(secrets, text, EVENT_TEXT_LIMIT_BYTES, &mut result_cuts)
+            } else {
+                clean_text(secrets, text, EVENT_TEXT_LIMIT_BYTES)
+            };
             *text = clean;
             if cut > 0 {
                 cuts.push((name.to_string(), cut));
             }
         });
+        if let Event::ToolResult { cuts, .. } = &mut event.event {
+            *cuts = result_cuts;
+        }
         for (name, cut) in cuts {
             self.text_fields_cut += 1;
             self.text_bytes_cut += cut;

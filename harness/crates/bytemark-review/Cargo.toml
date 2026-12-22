@@ -122,6 +122,10 @@ name = "tools"
 required-features = ["test-provider", "read", "grep", "find", "jq"]
 
 [[test]]
+name = "tool_cuts"
+required-features = ["test-provider", "telemetry-log", "scan-read", "diff", "git-log", "git-blame", "jq", "outline"]
+
+[[test]]
 name = "history_and_pr"
 required-features = ["test-provider", "diff", "git-log", "git-blame", "github-pr", "pr-context"]
 

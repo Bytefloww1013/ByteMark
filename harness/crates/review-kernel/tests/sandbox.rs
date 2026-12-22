@@ -2239,6 +2239,20 @@ fn issue_83_sandbox_redacts_timeout_prefixes_and_lossy_utf8_across_cap() {
         .unwrap();
     assert!(unrelated.timed_out, "{unrelated:?}");
     assert_eq!(unrelated.output, "unrelated partial output\n");
+    assert!(!unrelated.output_truncated, "{unrelated:?}");
+
+    // The read cap can cut the output of a command that then times out.
+    let capped_timeout = sandbox
+        .exec(&ShellRequest::new(
+            "head -c 400000 /dev/zero | tr '\\000' x; sleep 5",
+        ))
+        .unwrap();
+    assert!(capped_timeout.timed_out);
+    assert!(
+        capped_timeout.output_truncated,
+        "{}",
+        capped_timeout.output.len()
+    );
 
     // Lossy UTF-8 secret prefix at timeout (`ok\n\xffPRELUDE\xff` before `tail`).
     let lossy_timeout = sandbox
@@ -2306,6 +2320,19 @@ fn issue_83_sandbox_redacts_timeout_prefixes_and_lossy_utf8_across_cap() {
             "cap={cap}: expected redaction marker in {:?}",
             res.output
         );
+        assert!(res.output_truncated, "cap={cap}: {:?}", res.output);
+
+        let whole = capped_sandbox
+            .exec(&ShellRequest::new("printf 'whole'"))
+            .unwrap();
+        assert!(!whole.output_truncated, "cap={cap}: {:?}", whole.output);
+
+        // A signal, or a background process that keeps the output open, can end it early.
+        for command in ["printf 'early'; kill -KILL $$", "sleep 1 & printf 'early'"] {
+            let early = capped_sandbox.exec(&ShellRequest::new(command)).unwrap();
+            assert!(!early.timed_out, "{command}");
+            assert!(early.output_truncated, "{command}: {early:?}");
+        }
     }
 }
 

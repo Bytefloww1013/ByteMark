@@ -2617,6 +2617,11 @@ pub trait RepoFiles: Send + Sync {
 /// Tools that collect rendered output under an internal byte cap route their buffer through this
 /// handle so held secrets straddling that internal cap are redacted by the kernel before
 /// truncation. Implementations never expose any secret value.
+///
+/// In [`OutputRedactor::finalize_bounded`], and in the file bytes that [`RepoFiles`] returns,
+/// redaction keeps every line break, also inside a value that it replaces, so a line number stays
+/// right. [`OutputRedactor::redact_text`] replaces a whole value with one marker, and the line
+/// breaks inside that value go with it.
 pub trait OutputRedactor: Send + Sync {
     /// Extra lookahead bytes past an internal byte cap needed to detect any held secret that
     /// starts before the cap.
@@ -2624,6 +2629,11 @@ pub trait OutputRedactor: Send + Sync {
 
     /// Redacts held secrets in `bytes` up to `cap` (using `bytes[cap..]` strictly as lookahead)
     /// and returns bounded UTF-8 text of at most `cap` bytes.
+    ///
+    /// `cap` limits the input and the output. No byte from `bytes[cap..]` is returned, so the text
+    /// is shorter than `cap` when a marker is shorter than the value it replaces. A marker that is
+    /// longer than its value, or `U+FFFD` for an invalid byte, can make the text longer than `cap`.
+    /// The text is then cut again at `cap`, which can cut a marker.
     ///
     /// Set `truncated` when the producer stopped before natural end-of-output.
     fn finalize_bounded(&self, bytes: &[u8], cap: usize, truncated: bool) -> BoundedGitOutput;
@@ -2947,6 +2957,10 @@ pub struct ShellResult {
     pub exit_code: Option<i32>,
     /// Combined standard output and standard error collected up to the kernel's read cap.
     pub output: String,
+    /// True when the kernel's read cap cut `output`, or when the output of a command that did not
+    /// time out ended early: a signal ended the command, or a background process still had the
+    /// output open.
+    pub output_truncated: bool,
     /// True when the command ran past its time limit and the kernel killed its process tree.
     pub timed_out: bool,
     /// The effective time limit applied to this command, after the kernel clamps it to the
@@ -2964,9 +2978,16 @@ impl ShellResult {
         ShellResult {
             exit_code,
             output: output.into(),
+            output_truncated: false,
             timed_out,
             timeout,
         }
+    }
+
+    /// Says whether the kernel's read cap cut `output`.
+    pub fn with_output_truncated(mut self, output_truncated: bool) -> Self {
+        self.output_truncated = output_truncated;
+        self
     }
 }
 
@@ -3274,6 +3295,12 @@ pub struct ToolOutput {
     /// An optional lower byte limit requested by the tool. The kernel enforces the smaller of the
     /// effective bound and this value, so a tool can only lower the bound, never raise it.
     pub max_bytes: Option<u64>,
+    /// Where the tool cut `text` itself: each byte offset where kept text ends and the rest is
+    /// missing, before any note the tool adds. A tool that cuts nothing leaves it empty.
+    ///
+    /// The `telemetry-log` trace needs it to hide the start of a token at the cut. The kernel
+    /// never shows it to the model.
+    pub cuts: Vec<usize>,
 }
 
 impl ToolOutput {
@@ -3282,6 +3309,7 @@ impl ToolOutput {
             status,
             text: text.into(),
             max_bytes: None,
+            cuts: Vec::new(),
         }
     }
 
@@ -3295,6 +3323,12 @@ impl ToolOutput {
 
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Reports where the tool cut its own text (see [`ToolOutput::cuts`]).
+    pub fn with_cuts(mut self, cuts: impl IntoIterator<Item = usize>) -> Self {
+        self.cuts = cuts.into_iter().collect();
         self
     }
 }

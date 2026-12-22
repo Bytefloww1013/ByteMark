@@ -168,7 +168,10 @@ fn run(ctx: &ToolCtx, raw_args: &str) -> ToolOutput {
         ctx.output_bound(),
         ctx.output_redactor(),
     ) {
-        Ok(text) => ToolOutput::ok(text),
+        Ok((text, truncated)) => {
+            let cut = truncated.then_some(text.len());
+            ToolOutput::ok(text).with_cuts(cut)
+        }
         Err(message) => ToolOutput::error(message),
     }
 }
@@ -1585,13 +1588,14 @@ fn run_on_eval_worker<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, Str
     })
 }
 
+/// Runs the filter and returns its output, and whether the collection cap cut the end of it.
 fn eval_jq(
     bytes: &[u8],
     filter_src: &str,
     max_outputs: usize,
     output_bound: u64,
     redactor: Option<&dyn OutputRedactor>,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     run_on_eval_worker(move || {
         eval_jq_on_worker(
             bytes,
@@ -1612,7 +1616,7 @@ fn eval_jq_on_worker(
     output_bound: u64,
     redactor: Option<&dyn OutputRedactor>,
     #[cfg(test)] skip_recursion_check: bool,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let ParsedFilter { prefix, mut body } =
         parse_filter(filter_src).ok_or_else(|| "invalid jq filter (1 parse error)".to_string())?;
     let scope = Scope {
@@ -1773,7 +1777,7 @@ fn eval_jq_on_worker(
         }
         out.push_str(&format!("[max_outputs limit of {max_outputs} reached]"));
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 fn redact_jaq_val(val: Val, redactor: &dyn OutputRedactor) -> Result<Val, String> {
@@ -1937,6 +1941,25 @@ mod tests {
 
     fn mock_ctx() -> ToolCtx {
         mock_ctx_with_bound(16_384)
+    }
+
+    #[test]
+    fn reports_the_collection_cap_cut_at_the_end_of_the_output() {
+        let bound = 100;
+        let cap = bound as usize + KERNEL_OVERFLOW_MARGIN;
+        // The output is the string and its quotes.
+        for (len, cut) in [(cap - 2, false), (cap - 1, true), (cap * 2, true)] {
+            let files = BTreeMap::from([(
+                "a.json".into(),
+                format!("\"{}\"", "x".repeat(len)).into_bytes(),
+            )]);
+            let ctx = ToolCtx::new(bound).with_repo(Arc::new(MockRepo { files }));
+            let out = run(&ctx, r#"{"path":"a.json","filter":"."}"#);
+            assert_eq!(out.status, ToolStatus::Ok, "{}", out.text);
+            assert_eq!(out.text.len(), cap.min(len + 2));
+            let want: &[usize] = if cut { &[out.text.len()] } else { &[] };
+            assert_eq!(out.cuts, want, "{len}");
+        }
     }
 
     #[test]
@@ -2134,7 +2157,7 @@ mod tests {
         let filter = format!(".{}", "-.".repeat(255));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(eval_jq(&input, &filter, 20, 1024, None));
+            let _ = tx.send(eval_jq(&input, &filter, 20, 1024, None).map(|(text, _)| text));
         });
         let result = rx.recv_timeout(MAX_EVAL_TIME * 10).unwrap();
         assert!(
@@ -2158,7 +2181,7 @@ mod tests {
 
     #[test]
     fn preserves_bindings_and_path_semantics() {
-        let query = |filter| eval_jq(br#"{"a":2}"#, filter, 20, 1024, None);
+        let query = |filter| eval_jq(br#"{"a":2}"#, filter, 20, 1024, None).map(|(text, _)| text);
         for (filter, expected) in [
             ("module {}; def f: 1; def g: f; def f: 2; g", "1"),
             (
@@ -2266,6 +2289,7 @@ mod tests {
         run_on_eval_worker(|| {
             COUNT_STEPS.set(Some(0));
             let result = eval_jq_on_worker(input, filter, 20, 1024, None, false);
+            let result = result.map(|(text, _)| text);
             (COUNT_STEPS.get().unwrap(), result)
         })
         .unwrap()
