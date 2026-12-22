@@ -11,6 +11,8 @@ from typing import Any
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "harness"
 
+PINNED_HARNESS_TESTS_ENV = "BYTEMARK_PINNED_HARNESS_TESTS"
+
 SUPPORTED_HELP = "\n".join(
     [
         "Usage: bytemark-review --out-dir <dir>",

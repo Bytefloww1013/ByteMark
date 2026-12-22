@@ -27,9 +27,9 @@ def _mkdtemp_without_scan_leaks(suffix: Any = None, prefix: Any = None, dir: Any
     The route and scans steps leave that folder for later steps, so only a RUNNER_TEMP or SCANS_DIR that the test
     owns removes it.
     """
-    in_system_temp = dir is None or os.path.realpath(dir) == os.path.realpath(tempfile.gettempdir())
-    if in_system_temp and str(prefix).startswith("bytemark-scans"):
-        raise AssertionError("Set RUNNER_TEMP or SCANS_DIR in the test's env to a folder that the test removes.")
+    if str(prefix).startswith("bytemark-scans"):
+        if dir is None or os.path.realpath(dir) == os.path.realpath(tempfile.gettempdir()):
+            raise AssertionError("Set RUNNER_TEMP or SCANS_DIR in the test's env to a folder that the test removes.")
     return _mkdtemp(suffix, prefix, dir)
 
 

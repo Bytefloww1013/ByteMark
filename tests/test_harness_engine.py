@@ -30,6 +30,7 @@ import yaml
 from bytemark import collect_logs, common, harness, post_review, prepare_config, route, run_opencode, sandbox
 from tests.harness_stubs import (
     FIXTURE_DIR,
+    PINNED_HARNESS_TESTS_ENV,
     SUPPORTED_HELP,
     make_recording_release_server,
     stub_harness_bytes,
@@ -4365,9 +4366,6 @@ def _check_start_failures_reach_the_advice(case: unittest.TestCase, binary: Path
                 case.assertTrue(startup_error_file.is_file(), f"no {startup_error_file.name} in --out-dir:\n{proc.stderr}")
                 guidance = harness.harness_start_guidance(proc.returncode, startup_error_file, inputs)
                 case.assertEqual(guidance, advice, proc.stderr)
-
-
-PINNED_HARNESS_TESTS_ENV = "BYTEMARK_PINNED_HARNESS_TESTS"
 
 
 @unittest.skipUnless(
