@@ -345,6 +345,16 @@ Callers on the moving `@v2` tag get these changes without editing their workflow
 
 ## Upgrading from v2
 
+Change your workflow pin from `Bytefloww1013/ByteMark@v2` to `Bytefloww1013/ByteMark@v3`. A workflow that stays on `@v2` keeps its behavior. `v3.0.0` has breaking changes, so read this section before you change the pin.
+
+### The harness is the default engine
+
+`v3.0.0` changes the default of `engine` from `opencode` to `harness`. A workflow that does not set `engine` now runs the harness instead of OpenCode.
+
+Some workflows that work on OpenCode fail on the harness. The most common causes are a `google/` or `openrouter/` model, a checkout without `fetch-depth: 0`, and a `container:` job whose user does not own the checkout. Before you change the pin, check your workflow against [What the harness needs](#what-the-harness-needs). That list also covers the whole-run time limit and the inputs that have no effect. If your workflow depends on one of those inputs, such as `custom-prompt` or `opencode-config-file`, keep OpenCode.
+
+To keep OpenCode, set `engine: opencode`. [Review engines](#review-engines-opencode-and-harness) shows the setting.
+
 ### `review-mode` is empty when ByteMark skips a PR
 
 `v3.0.0` removes the skip values `skip`, `skip-same-sha`, and `skip-clean` from the `review-mode` output. When `skipped` is `"true"`, `review-mode` is now empty. `review-mode` holds only an active review mode: `initial`, `full-rereview`, `delta-rereview`, or `quick-rereview`.
@@ -366,18 +376,6 @@ These examples use `bytemark` as the `id` of the ByteMark step:
 
 - Replace `steps.bytemark.outputs.review-mode == 'skip-same-sha'` with `steps.bytemark.outputs.skip-code == 'same-sha'`.
 - To detect any skip, test `steps.bytemark.outputs.skipped == 'true'` instead of `startsWith(steps.bytemark.outputs.review-mode, 'skip')`.
-
-## Upgrading from v2
-
-Change your workflow pin from `Bytefloww1013/ByteMark@v2` to `Bytefloww1013/ByteMark@v3`. A workflow that stays on `@v2` keeps its behavior. `v3.0.0` has breaking changes, so read this section before you change the pin.
-
-### The harness is the default engine
-
-`v3.0.0` changes the default of `engine` from `opencode` to `harness`. A workflow that does not set `engine` now runs the harness instead of OpenCode.
-
-Some workflows that work on OpenCode fail on the harness. The most common causes are a `google/` or `openrouter/` model, a checkout without `fetch-depth: 0`, and a `container:` job whose user does not own the checkout. Before you change the pin, check your workflow against [What the harness needs](#what-the-harness-needs). That list also covers the whole-run time limit and the inputs that have no effect. If your workflow depends on one of those inputs, such as `custom-prompt` or `opencode-config-file`, keep OpenCode.
-
-To keep OpenCode, set `engine: opencode`. [Review engines](#review-engines-opencode-and-harness) shows the setting.
 
 ## Local verification
 
