@@ -1549,6 +1549,9 @@ class TestEngineWarningsAndKernelForwarding(unittest.TestCase):
             self.assertEqual(harness_step["env"].get(env_var), f"${{{{ inputs.{name} }}}}", name)
             self.assertEqual(route_step["env"].get(env_var), f"${{{{ inputs.{name} }}}}", name)
             self.assertEqual(default_val, all_action_inputs[name]["default"], name)
+        self.assertIn(
+            harness.OPENCODE_LAST_FALLBACK_MODEL_VALUE, all_action_inputs["last-fallback-model"]["description"]
+        )
 
     def test_harness_mode_warns_on_non_default_opencode_only_inputs_in_log_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1724,17 +1727,14 @@ class TestActionInputsYamlAndAllowBashFalse(unittest.TestCase):
                     "critical": [
                         "anthropic/claude-opus-5-5#high",
                         "opencode-go/deepseek-v4.1-flash#max",
-                        "opencode/deepseek-v4.1-flash-free#max",
                     ],
                     "default": [
                         "anthropic/claude-sonnet-5-5#high",
                         "opencode-go/deepseek-v4.1-flash#max",
-                        "opencode/deepseek-v4.1-flash-free#max",
                     ],
                     "light": [
                         "opencode-go/deepseek-v4.1-flash#max",
                         "anthropic/claude-sonnet-5-5#high",
-                        "opencode/deepseek-v4.1-flash-free#max",
                     ],
                 },
             )
@@ -1757,6 +1757,34 @@ class TestActionInputsYamlAndAllowBashFalse(unittest.TestCase):
             self.assertIsNone(catalog_path)
             self.assertNotIn("plugins", parsed)
             self.assertEqual(parsed["models"]["chains"]["default"], [go, free])
+
+    def test_the_harness_gets_an_opencode_model_only_when_the_operator_sets_one(self) -> None:
+        """#246: OpenCode refuses its free models to the harness, so no default chain may name one."""
+        action_inputs = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))["inputs"]
+        defaults = {env_var: action_inputs[name]["default"] for name, env_var, _ in harness.MODEL_INPUTS}
+        free = "opencode/deepseek-v4.1-flash-free#max"
+        for name, set_by_operator, expected in (("defaults", {}, []), ("set", {"LAST_FALLBACK_MODEL": free}, [free])):
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                route_file = tmp / "route.json"
+                route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+                stub = write_exec_bytes(tmp / "stub-bytemark-review", stub_harness_bytes())
+                env = {
+                    "ACTION_PATH": str(REPO_ROOT),
+                    "ROUTE_FILE": str(route_file),
+                    "REPO_ROOT": str(REPO_ROOT),
+                    "RUN_OUTPUT_DIR": str(tmp / "run-out"),
+                    "PATH": os.environ.get("PATH", ""),
+                    **defaults,
+                    **set_by_operator,
+                }
+                with mock.patch.object(harness, "fetch_verified", return_value=stub), redirect_stderr(io.StringIO()):
+                    self.assertEqual(harness.main_run(env=env), 0)
+                written = (tmp / "run-out" / "config" / "action-inputs.yaml").read_text(encoding="utf-8")
+                chains = yaml.safe_load(written)["models"]["chains"]
+                self.assertEqual(set(chains), {"critical", "default", "light"})
+                for tier, chain in chains.items():
+                    self.assertEqual([model for model in chain if model.startswith("opencode/")], expected, tier)
 
     def test_default_action_inputs_models_are_backed_by_pinned_tag_or_catalog(self) -> None:
         """Every default model in write_action_inputs must exist in action-inputs-catalog.yaml
@@ -4445,7 +4473,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                         "light_model": "opencode-go/deepseek-v4.1-flash#max",
                         "default_fallback": "opencode-go/deepseek-v4.1-flash#max",
                         "critical_fallback": "opencode-go/deepseek-v4.1-flash#max",
-                        "last_fallback": "opencode/deepseek-v4.1-flash-free#max",
+                        "last_fallback": "opencode/glm-5.3#max",
                     },
                     base_route,
                 ),
@@ -4479,6 +4507,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                         "HOME": str(vdir),
                         "HTTPS_PROXY": "http://127.0.0.1:1",
                         "ALL_PROXY": "http://127.0.0.1:1",
+                        "OPENCODE_API_KEY": "dummy-key",
                     }
                     if pass_gh:
                         run_env["GH_TOKEN"] = "ghs_dummy_compat_token"
@@ -4575,7 +4604,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
             cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
             proc = subprocess.run(
                 cmd,
-                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "OPENCODE_API_KEY": "dummy-key"},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -4635,7 +4664,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                 "models:\n"
                 "  chains:\n"
                 "    default:\n"
-                "      - opencode/deepseek-v4.1-flash-free\n",
+                "      - opencode/gpt-5\n",
                 encoding="utf-8",
             )
             _git(repo, "add", ".")
@@ -4707,7 +4736,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
             cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
             proc = subprocess.run(
                 cmd,
-                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "OPENCODE_API_KEY": "dummy-key"},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -4721,7 +4750,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                 line for line in proc.stderr.splitlines() if "models.chains.default:" in line
             ]
             self.assertEqual(len(default_chain_lines), 1, proc.stderr)
-            self.assertIn("opencode/deepseek-v4.1-flash-free", default_chain_lines[0])
+            self.assertIn("opencode/gpt-5", default_chain_lines[0])
             self.assertNotIn("claude-sonnet", default_chain_lines[0])
             self.assertNotIn("glm-5.3", default_chain_lines[0])
             self.assertIn("operator layer, operator file", default_chain_lines[0])
@@ -4833,12 +4862,12 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                 tmp / "inputs",
                 allow_bash=False,
                 timeout_minutes="19",
-                critical_model="opencode/deepseek-v4.1-flash-free",
-                default_model="opencode/deepseek-v4.1-flash-free",
-                light_model="opencode/deepseek-v4.1-flash-free",
-                default_fallback="opencode/deepseek-v4.1-flash-free",
-                critical_fallback="opencode/deepseek-v4.1-flash-free",
-                last_fallback="opencode/deepseek-v4.1-flash-free",
+                critical_model="opencode/gpt-5",
+                default_model="opencode/gpt-5",
+                light_model="opencode/gpt-5",
+                default_fallback="opencode/gpt-5",
+                critical_fallback="opencode/gpt-5",
+                last_fallback="opencode/gpt-5",
             )
             raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
             block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
@@ -4870,7 +4899,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                 cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
                 return subprocess.run(
                     cmd,
-                    env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                    env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "OPENCODE_API_KEY": "dummy-key"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -4980,12 +5009,12 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                 tmp / "inputs",
                 allow_bash=False,
                 timeout_minutes="25",
-                critical_model="opencode/deepseek-v4.1-flash-free",
-                default_model="opencode/deepseek-v4.1-flash-free",
-                light_model="opencode/deepseek-v4.1-flash-free",
-                default_fallback="opencode/deepseek-v4.1-flash-free",
-                critical_fallback="opencode/deepseek-v4.1-flash-free",
-                last_fallback="opencode/deepseek-v4.1-flash-free",
+                critical_model="opencode/gpt-5",
+                default_model="opencode/gpt-5",
+                light_model="opencode/gpt-5",
+                default_fallback="opencode/gpt-5",
+                critical_fallback="opencode/gpt-5",
+                last_fallback="opencode/gpt-5",
             )
             raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
             block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
@@ -5014,7 +5043,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                     cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
                     proc = subprocess.run(
                         cmd,
-                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "OPENCODE_API_KEY": "dummy-key"},
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -5120,12 +5149,12 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                 tmp / "inputs",
                 allow_bash=False,
                 timeout_minutes="25",
-                critical_model="opencode/deepseek-v4.1-flash-free",
-                default_model="opencode/deepseek-v4.1-flash-free",
-                light_model="opencode/deepseek-v4.1-flash-free",
-                default_fallback="opencode/deepseek-v4.1-flash-free",
-                critical_fallback="opencode/deepseek-v4.1-flash-free",
-                last_fallback="opencode/deepseek-v4.1-flash-free",
+                critical_model="opencode/gpt-5",
+                default_model="opencode/gpt-5",
+                light_model="opencode/gpt-5",
+                default_fallback="opencode/gpt-5",
+                critical_fallback="opencode/gpt-5",
+                last_fallback="opencode/gpt-5",
             )
             raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
             block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
@@ -5161,7 +5190,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                     cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
                     proc = subprocess.run(
                         cmd,
-                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "OPENCODE_API_KEY": "dummy-key"},
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -5228,12 +5257,12 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                 tmp / "inputs",
                 allow_bash=False,
                 timeout_minutes="25",
-                critical_model="opencode/deepseek-v4.1-flash-free",
-                default_model="opencode/deepseek-v4.1-flash-free",
-                light_model="opencode/deepseek-v4.1-flash-free",
-                default_fallback="opencode/deepseek-v4.1-flash-free",
-                critical_fallback="opencode/deepseek-v4.1-flash-free",
-                last_fallback="opencode/deepseek-v4.1-flash-free",
+                critical_model="opencode/gpt-5",
+                default_model="opencode/gpt-5",
+                light_model="opencode/gpt-5",
+                default_fallback="opencode/gpt-5",
+                critical_fallback="opencode/gpt-5",
+                last_fallback="opencode/gpt-5",
             )
             raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
             block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
@@ -5302,7 +5331,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                     cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
                     proc = subprocess.run(
                         cmd,
-                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "OPENCODE_API_KEY": "dummy-key"},
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -5351,7 +5380,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
             cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
             proc = subprocess.run(
                 cmd,
-                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "OPENCODE_API_KEY": "dummy-key"},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -5428,12 +5457,12 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                 tmp / "inputs",
                 allow_bash=False,
                 timeout_minutes="25",
-                critical_model="opencode/deepseek-v4.1-flash-free",
-                default_model="opencode/deepseek-v4.1-flash-free",
-                light_model="opencode/deepseek-v4.1-flash-free",
-                default_fallback="opencode/deepseek-v4.1-flash-free",
-                critical_fallback="opencode/deepseek-v4.1-flash-free",
-                last_fallback="opencode/deepseek-v4.1-flash-free",
+                critical_model="opencode/gpt-5",
+                default_model="opencode/gpt-5",
+                light_model="opencode/gpt-5",
+                default_fallback="opencode/gpt-5",
+                critical_fallback="opencode/gpt-5",
+                last_fallback="opencode/gpt-5",
             )
             raw_fixture = json.loads((FIXTURE_DIR / "result.json").read_text(encoding="utf-8"))
             block_only = {k: v for k, v in raw_fixture.items() if k not in ("schema_version", "shell")}
@@ -5471,7 +5500,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                     cmd.extend(["--provider", "fake", "--fake-answer", str(answer_file)])
                     proc = subprocess.run(
                         cmd,
-                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "OPENCODE_API_KEY": "dummy-key"},
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,

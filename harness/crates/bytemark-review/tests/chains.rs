@@ -774,7 +774,7 @@ providers:
     origin: https://opencode.ai/inference
 models:
   chains:
-    default: [opencode/glm-5.3, opencode/big-pickle]
+    default: [opencode/glm-5.3, opencode/gpt-5]
 "#;
     let script = json!({
         "turns": [
@@ -839,12 +839,9 @@ models:
         summary.contains("| 1 | `opencode/glm-5.3` | 1 | auth | 401 |"),
         "{summary}"
     );
+    assert!(summary.contains("moved to `opencode/gpt-5`"), "{summary}");
     assert!(
-        summary.contains("moved to `opencode/big-pickle`"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("| 1 | `opencode/big-pickle` | 1 | ok | - |"),
+        summary.contains("| 1 | `opencode/gpt-5` | 1 | ok | - |"),
         "{summary}"
     );
 
@@ -858,7 +855,7 @@ providers:
     credential-env: CUSTOM_OPENCODE_CRED
 models:
   chains:
-    default: [opencode/glm-5.3, opencode/big-pickle]
+    default: [opencode/glm-5.3, opencode/gpt-5]
 "#;
     let override_script = json!({
         "turns": [

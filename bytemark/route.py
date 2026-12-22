@@ -913,7 +913,9 @@ def route_pr(
         light_model=common.env_str(source, "LIGHT_MODEL", harness.LIGHT_MODEL_VALUE),
         default_fallback=common.env_str(source, "DEFAULT_FALLBACK_MODEL", harness.DEFAULT_FALLBACK_MODEL_VALUE),
         critical_fallback=common.env_str(source, "CRITICAL_FALLBACK_MODEL", harness.CRITICAL_FALLBACK_MODEL_VALUE),
-        last_fallback=common.env_str(source, "LAST_FALLBACK_MODEL", harness.LAST_FALLBACK_MODEL_VALUE),
+        last_fallback=common.env_str(
+            source, "LAST_FALLBACK_MODEL", harness.OPENCODE_LAST_FALLBACK_MODEL_VALUE if engine == "opencode" else ""
+        ),
         env=source,
     )
 

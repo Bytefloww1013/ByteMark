@@ -73,6 +73,7 @@ GO_CALLS = ['row("opencode-go/go-a", WireFormat::OpenAiChat, &[]),']
 HARNESS_PY = """
 DEFAULT_MODEL_VALUE = "anthropic/claude-a#high"
 LIGHT_MODEL_VALUE = "LIGHT_DEFAULT"
+OPENCODE_LAST_FALLBACK_MODEL_VALUE = "opencode/open-only#max"
 MODEL_INPUTS: tuple[tuple[str, str, str], ...] = (
     ("model", "MODEL_OVERRIDE", ""),
     ("default-model", "DEFAULT_MODEL", DEFAULT_MODEL_VALUE),
@@ -101,6 +102,7 @@ UPSTREAM = {
             "claude-x": {"id": "claude-x", "provider": {"npm": "@ai-sdk/anthropic", "api": f"{OC}/anthropic/v1"}},
             "free-a": {"id": "free-a", "provider": {"api": f"{OC}/openai/v1"}},
             "resp-a": {"id": "resp-a", "provider": {"npm": "@ai-sdk/openai"}},
+            "open-only": {"id": "open-only", "provider": {"npm": "@example/other", "api": None}},
         },
     },
     "opencode-go": {
@@ -190,7 +192,7 @@ class FindingTests(CheckTestCase):
         code, out, err = self.check()
         self.assertEqual((code, err), (0, ""), out + err)
         self.assertNotIn("- ", out)
-        self.assertIn("5 rows and 3 default models match", out)
+        self.assertIn("5 rows and 4 default models match", out)
 
     def test_the_header_counts_the_findings(self) -> None:
         del self.data["opencode"]["models"]["paid-a"]
@@ -213,6 +215,13 @@ class FindingTests(CheckTestCase):
         self.data["opencode-go"]["models"]["go-a"]["status"] = "deprecated"
         self.assert_finding(f"- opencode-go/go-a ({GO_LIB}): deprecated upstream")
         self.assert_finding("- opencode-go/go-a (bytemark/harness.py, default-fallback-model): deprecated upstream")
+
+    def test_the_default_that_only_the_opencode_program_runs(self) -> None:
+        where = "opencode/open-only (bytemark/harness.py, last-fallback-model of the OpenCode engine)"
+        self.data["opencode"]["models"]["open-only"]["status"] = "deprecated"
+        self.assert_finding(f"- {where}: deprecated upstream")
+        del self.data["opencode"]["models"]["open-only"]
+        self.assert_finding(f"- {where}: missing upstream")
 
     def test_another_wire_format_from_npm(self) -> None:
         del self.data["opencode"]["models"]["resp-a"]["provider"]
@@ -382,7 +391,7 @@ class CouldNotRunTests(CheckTestCase):
 class RealCatalogTests(unittest.TestCase):
     def test_real_lib_rs_files_give_the_rust_row_counts(self) -> None:
         # The Rust tests pin the same counts with `rows.len()`.
-        self.assertEqual(len(CHECK.read_rows(ROOT / OC_LIB)), 13)
+        self.assertEqual(len(CHECK.read_rows(ROOT / OC_LIB)), 3)
         self.assertEqual(len(CHECK.read_rows(ROOT / GO_LIB)), 5)
 
 

@@ -319,7 +319,9 @@ Each tier tries its models in order. ByteMark skips a model when its provider ke
 | `light-model` | `opencode-go/deepseek-v4.1-flash#max` | light |
 | `critical-fallback-model` | `opencode-go/deepseek-v4.1-flash#max` | critical |
 | `default-fallback-model` | `opencode-go/deepseek-v4.1-flash#max` | all tiers |
-| `last-fallback-model` | `opencode/deepseek-v4.1-flash-free#max` | all tiers |
+| `last-fallback-model` | `opencode/deepseek-v4.1-flash-free#max` under `engine: opencode`, none under `engine: harness` | all tiers |
+
+Under `engine: harness`, the default chain has no last fallback, because OpenCode serves its free `opencode/` models only to the OpenCode program. A `last-fallback-model` that you set applies under both engines. Do not set a free `opencode/` model under `engine: harness`, because OpenCode does not serve it to the harness.
 
 The text after `#` sets the reasoning effort (OpenCode calls it the model variant). Leave it out to use the provider's default effort. A model accepts only the variants listed in the OpenCode catalog for that model. For example, `opencode-go/glm-5.3` accepts `low`, `high`, and `max`, not `xhigh`. OpenCode rejects an unlisted variant with `Variant unavailable`, and ByteMark moves to the next model.
 

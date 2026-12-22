@@ -192,13 +192,27 @@ class TestRoutingPortedScenarios(unittest.TestCase):
             "default": (["bug", "two-way-door"], ["default", "default-fallback", "last-fallback"]),
             "light": (["docs"], ["light", "default-fallback", "default", "last-fallback"]),
         }
+        # An empty last fallback means OpenCode's free model in OpenCode and no model in the harness (#246).
+        self.assertEqual(defaults["last-fallback-model"], "")
+        free = "opencode/deepseek-v4.1-flash-free#max"
         # Some defaults name the same model, and the chain keeps one copy. A default fallback of
         # its own shows the light model and the critical fallback too.
-        for fallback in (None, "opencode-go/glm-5.3#max"):
-            overrides = {"DEFAULT_FALLBACK_MODEL": fallback} if fallback else {}
-            models = {**defaults, **({"default-fallback-model": fallback} if fallback else {})}
+        for engine, last, fallback in (
+            ("opencode", None, None),
+            ("opencode", None, "opencode-go/glm-5.3#max"),
+            ("opencode", "opencode/gpt-5#high", None),
+            ("harness", None, None),
+            ("harness", None, "opencode-go/glm-5.3#max"),
+            ("harness", free, None),
+        ):
+            overrides = {"ENGINE": engine}
+            models = {**defaults, "last-fallback-model": last or (free if engine == "opencode" else "")}
+            if fallback:
+                overrides["DEFAULT_FALLBACK_MODEL"] = models["default-fallback-model"] = fallback
+            if last:
+                overrides["LAST_FALLBACK_MODEL"] = last
             for tier, (labels, names) in tiers.items():
-                with self.subTest(tier=tier, fallback=fallback):
+                with self.subTest(tier=tier, engine=engine, last=last, fallback=fallback):
                     ev = _make_event(self.tmp / f"ev-{tier}.json", "update")
                     self.issues_file.write_text(
                         json.dumps([{"number": 14, "title": "Defaults", "labels": labels}]), encoding="utf-8"
@@ -211,7 +225,8 @@ class TestRoutingPortedScenarios(unittest.TestCase):
                     )
                     self.assertEqual(out["model_tier"], tier)
                     self.assertEqual(
-                        out["model_chain"], list(dict.fromkeys(models[f"{name}-model"] for name in names))
+                        out["model_chain"],
+                        [model for model in dict.fromkeys(models[f"{name}-model"] for name in names) if model],
                     )
 
     def test_04_title_fallbacks_perf_refactor_and_default(self) -> None:
