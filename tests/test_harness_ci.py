@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from tests.harness_stubs import write_exec
+from tests.test_harness_engine import PINNED_HARNESS_TESTS_ENV
 
 try:
     import yaml
@@ -585,6 +586,11 @@ class WorkflowValueTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls.count(LAYOUT), 1, calls)
         self.assertEqual(calls.count(COMPILEALL), 1, calls)
+
+    def test_verify_turns_on_the_pinned_release_tests(self) -> None:
+        """Without the variable those tests skip, so the job would pass without running the pinned release."""
+        steps = [s for s in self.workflow["jobs"]["verify"]["steps"] if s.get("run") == VERIFY_PYTHON_ONLY_RUN]
+        self.assertEqual([s.get("env") for s in steps], [{PINNED_HARNESS_TESTS_ENV: "1"}])
 
     def test_verify_sh_runs_the_harness_job_cargo_commands_with_the_same_flags(self) -> None:
         steps = {step.get("name"): step for step in self.workflow["jobs"]["harness"]["steps"]}
