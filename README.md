@@ -379,8 +379,6 @@ These examples use `bytemark` as the `id` of the ByteMark step:
 - Replace `steps.bytemark.outputs.review-mode == 'skip-same-sha'` with `steps.bytemark.outputs.skip-code == 'same-sha'`.
 - To detect any skip, test `steps.bytemark.outputs.skipped == 'true'` instead of `startsWith(steps.bytemark.outputs.review-mode, 'skip')`.
 
-## Upgrading from v2
-
 ### Repo config comes from the base commit
 
 `v3.0.0` changes the default of `repo-config-source` from `head` to `base`. ByteMark now reads `.github/bytemark.json`, or the file that `repo-config-path` names, from the pull request's base commit. Two kinds of repositories notice:
