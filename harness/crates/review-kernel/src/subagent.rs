@@ -2,7 +2,7 @@
 //! answer changes that review, and when that review is kept because the pass did not finish.
 
 use std::collections::BTreeSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use plugin_api::{
     CandidateRule, Event, Finding, PluginError, Request, Review, ReviewPass, ReviewResult,
@@ -12,7 +12,7 @@ use plugin_api::{
 use crate::bus::Bus;
 use crate::{
     Host, RunClock, RunError, Secrets, Tally, config, deadline_expired, log_warning,
-    reconcile_summary_result, stop_if_expired, tighten_clock, tighten_limit,
+    reconcile_summary_result, stop_if_expired,
 };
 
 /// Prepared request, tool restrictions, and tightened budgets for a subagent pass, shared by
@@ -134,6 +134,28 @@ impl Host {
                 "its candidates are over the {REFUTER_PAYLOAD_LIMIT_BYTES}-byte limit, so the pass did not run"
             ),
         )
+    }
+}
+
+fn tighten_clock(clock: RunClock, sub_limit: Option<Duration>) -> RunClock {
+    let Some(limit) = sub_limit else {
+        return clock;
+    };
+    let sub_deadline = Instant::now().checked_add(limit);
+    let deadline = match (clock.deadline, sub_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    RunClock {
+        start: clock.start,
+        deadline,
+    }
+}
+
+fn tighten_limit(run_limit: Option<u64>, pass_limit: Option<u64>) -> Option<u64> {
+    match (run_limit, pass_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 

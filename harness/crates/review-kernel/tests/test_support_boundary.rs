@@ -26,6 +26,17 @@ fn manifests(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 /// The `[section]` headers of `text`, each with the lines under it.
 fn sections(text: &str) -> Vec<(&str, Vec<&str>)> {
     let mut out: Vec<(&str, Vec<&str>)> = vec![("", Vec::new())];
@@ -133,12 +144,21 @@ fn github_fixture_is_gated_and_no_reader_override_exists() {
         attributes.contains(&r#"#[cfg(any(test, feature = "github-fixture"))]"#),
         "github_fixture is not gated to the fixture feature: {attributes:?}"
     );
-    assert!(
-        !source.contains("pub fn with_github_pr_reader("),
-        "Host must not expose a caller-supplied GitHubPrReader override"
-    );
-    assert!(
-        !source.contains("GitHubPrSource::Reader"),
-        "Host must not store a caller-supplied GitHubPrReader"
-    );
+    // Any module of the crate can hold an `impl Host` block, so read them all.
+    let mut sources = Vec::new();
+    rust_files(&kernel.join("src"), &mut sources);
+    assert!(sources.contains(&kernel.join("src/subagent.rs")));
+    for path in sources {
+        let source = fs::read_to_string(&path).unwrap();
+        assert!(
+            !source.contains("fn with_github_pr_reader("),
+            "Host must not expose a caller-supplied GitHubPrReader override: {}",
+            path.display()
+        );
+        assert!(
+            !source.contains("GitHubPrSource::Reader"),
+            "Host must not store a caller-supplied GitHubPrReader: {}",
+            path.display()
+        );
+    }
 }

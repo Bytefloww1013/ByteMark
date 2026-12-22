@@ -1992,28 +1992,6 @@ fn deadline_expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
 }
 
-fn tighten_clock(clock: RunClock, sub_limit: Option<Duration>) -> RunClock {
-    let Some(limit) = sub_limit else {
-        return clock;
-    };
-    let sub_deadline = Instant::now().checked_add(limit);
-    let deadline = match (clock.deadline, sub_deadline) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    RunClock {
-        start: clock.start,
-        deadline,
-    }
-}
-
-fn tighten_limit(run_limit: Option<u64>, pass_limit: Option<u64>) -> Option<u64> {
-    match (run_limit, pass_limit) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
 /// Stops the run as a spent budget when `deadline` passed before `step` could begin.
 fn stop_if_expired(deadline: Option<Instant>, step: &str) -> Result<(), RunError> {
     if deadline_expired(deadline) {
