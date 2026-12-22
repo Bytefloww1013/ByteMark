@@ -230,11 +230,11 @@ plugins:
 
 The default trace path is `<out-dir>/telemetry.jsonl`. It records skill loads, provider requests and responses, tool calls and results, findings, and run totals. The kernel removes held credentials and bounds text fields, and the observer redacts known token shapes again before it writes them. Under `settings.telemetry-log`, `level: summary` leaves out tool and finding text, and `max-file-bytes` caps the file (default 20 MiB). At the default `full` level the trace can still hold source code, model output, and pull request text, so opt in only for debugging or model comparison and treat the file as sensitive. `python3 -m bytemark.run_trace` converts an OpenCode `--format json` run to the same format and scores either trace. A path inside the reviewed checkout or an existing file or symlink is refused, and write errors only warn. See [Run telemetry](docs/run-telemetry.md) for the schema and analysis notes.
 
-`settings.telemetry-log`, the redaction of token shapes and the size cap need a harness release newer than `harness-v0.2.3`. That release rejects the setting, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs, and [Run telemetry](docs/run-telemetry.md#what-harness-v023-does-differently) lists the differences.
+`settings.telemetry-log`, the redaction of token shapes and the size cap need `harness-v0.3.0` or later, which Action `v3.1.0` is the first to run. Under `engine: harness`, older versions reject the setting, and the job fails. [Run telemetry](docs/run-telemetry.md#what-older-harness-releases-do-differently) lists the differences.
 
 ### Symbol outline (`outline`)
 
-The `outline` tool needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.
+The `outline` tool needs `harness-v0.3.0` or later, which Action `v3.1.0` is the first to run. Under `engine: harness`, older versions reject the config, and the job fails.
 
 The harness has an opt-in `outline` tool. It lists the symbols of one file in the PR head tree: the line range, kind and name of each function, method, type and module, parsed with tree-sitter. It parses Go, JavaScript, Python, Rust, TypeScript and TSX files. For any other file type, it returns a tool error that tells the model to use `read`. Its output stays inside the tool output bound. When the symbols do not fit, the output ends with a note that gives the line where the missing symbols start. If parsing and listing one file take longer than 2 seconds, the tool stops and returns a tool error that tells the model to use `read`.
 
@@ -251,7 +251,7 @@ plugins:
 
 ### Repeated tool calls (`spin-loop`)
 
-The `spin-loop` guard needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.
+The `spin-loop` guard needs `harness-v0.3.0` or later, which Action `v3.1.0` is the first to run. Under `engine: harness`, older versions reject the config, and the job fails.
 
 The harness has an opt-in `spin-loop` guard. It refuses a tool call when the same tool, with the same argument text, was already called `settings.spin-loop.max-identical-calls` times in one model pass. The default limit is 3, so the guard refuses the fourth identical call. The harness compares the argument text byte for byte, so other arguments, or the same JSON with other spacing, count separately. A call counts once the guards allow it, also when the tool fails, is unknown, or is not in the review profile. A call that a guard refused does not count. Each model pass counts from zero. So does a follow-up pass, such as the refuter pass, and the next model in a chain.
 
@@ -271,7 +271,7 @@ settings:
 
 ### Refuter pass (`settings.refuter`)
 
-This setting needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.
+This setting needs `harness-v0.3.0` or later, which Action `v3.1.0` is the first to run. Under `engine: harness`, older versions reject the config, and the job fails.
 
 The harness has an opt-in `refuter` pass that checks the findings of every review profile. After the passes of the review profile, one more model pass tries to disprove each finding against the code. The harness removes each finding that the pass does not uphold and logs each removal as a `finding_dropped` event. The pass shares the run-time deadline of the review and has its own `max-turns` limit. If it stops on a budget limit, or its provider or model gives no valid answer, the harness keeps the review. It adds `refuter did not finish (budget)` or `refuter did not finish (no valid answer)` to `not_checked` and logs the error on stderr. The harness cuts long titles, summaries and evidence before it sends the findings. If the findings are still over 50 KiB, the pass does not run, and the harness keeps the review with `refuter did not finish (candidates too large)`. It is off by default, and only the operator layer can turn it on. Repo config cannot set the key:
 
