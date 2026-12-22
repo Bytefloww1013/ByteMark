@@ -2908,7 +2908,7 @@ mod tests {
 
     #[test]
     fn kernel_source_names_no_bundled_reviewer_or_skill() {
-        let source = include_str!("lib.rs");
+        let source = concat!(include_str!("lib.rs"), include_str!("subagent.rs"));
         for forbidden in [
             concat!("docs-", "refuter"),
             concat!("docs-drift-", "review"),
