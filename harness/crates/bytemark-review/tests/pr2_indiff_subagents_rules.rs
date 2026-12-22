@@ -199,7 +199,7 @@ Refuted D2; D1 is upheld.
     );
 
     // One final result written to `json-file` holding only the reconciled D1 finding, built from
-    // the primary review with one harness-written line naming the refuted candidate.
+    // the primary review with one harness-written note naming the refuted candidate.
     let result: Value =
         serde_json::from_str(&fs::read_to_string(out_dir.join("result.json")).unwrap()).unwrap();
     let findings = result["findings"].as_array().unwrap();
@@ -213,8 +213,15 @@ Refuted D2; D1 is upheld.
         "primary review body must survive:\n{body}"
     );
     assert!(
-        body.contains("docs-refuter refuted candidate ids: D2."),
-        "refuted candidate ids line missing:\n{body}"
+        body.starts_with(concat!(
+            "> [!NOTE]\n",
+            "> A second check (`docs-refuter`) did not uphold the findings in this list. The review text below may still list them as open.\n",
+            ">\n",
+            "> - `Bogus drift claim` in `README.md:40`\n",
+            "\n",
+            "## Summary\nFound two candidate documentation mismatches.",
+        )),
+        "note on the refuted candidate missing:\n{body}"
     );
     assert!(
         !body.contains("Refuted D2; D1 is upheld."),
