@@ -426,13 +426,13 @@ def _checkout_has_path(repo_root: str, rel_cfg: str) -> bool:
 
 
 def _missing_base_warning(kind: str, base_sha: str, rel_cfg: str) -> str:
-    """Say that this run uses no repo config because the checkout lacks the base commit, and how to fix it."""
+    """Say that the checkout lacks the base commit, so this run is routed without repo config, and how to fix it."""
     if kind == "unverified_commit":
         cause = f"Base commit '{base_sha}' is not in this checkout"
     else:
         cause = f"The base commit SHA or the git repository is unavailable, so ByteMark cannot read '{rel_cfg}'"
     return (
-        f"{cause}. ByteMark uses no repo config for this run. "
+        f"{cause}. ByteMark routes this run without repo config. "
         f"To read '{rel_cfg}' from the base commit, set 'fetch-depth: 0' on the actions/checkout step."
     )
 

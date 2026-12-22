@@ -1387,7 +1387,7 @@ class TestRepoConfigSource(unittest.TestCase):
                 lines = self._warning_lines(err)
                 self.assertEqual(len(lines), 1, err)
                 self.assertIn(f"Base commit '{base_sha}' is not in this checkout.", lines[0])
-                self.assertIn("ByteMark uses no repo config for this run.", lines[0])
+                self.assertIn("ByteMark routes this run without repo config.", lines[0])
                 self.assertIn("set 'fetch-depth: 0' on the actions/checkout step", lines[0])
                 self.assertFalse(self._has_commit(work, base_sha), "route must not fetch the base commit")
 
@@ -1412,7 +1412,7 @@ class TestRepoConfigSource(unittest.TestCase):
         lines = self._warning_lines(err)
         self.assertEqual(len(lines), 1, err)
         self.assertIn("The base commit SHA or the git repository is unavailable", lines[0])
-        self.assertIn("ByteMark uses no repo config for this run.", lines[0])
+        self.assertIn("ByteMark routes this run without repo config.", lines[0])
         self.assertIn("set 'fetch-depth: 0' on the actions/checkout step", lines[0])
 
     def test_base_sha_override_keeps_the_older_missing_base_warning(self) -> None:
