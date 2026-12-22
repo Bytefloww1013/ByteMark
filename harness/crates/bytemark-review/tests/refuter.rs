@@ -242,11 +242,7 @@ fn refuter_is_off_by_default_and_leaves_the_review_unchanged() {
                 .get("refuter")
                 .is_none()
         );
-        assert!(
-            !run.body().contains("refuted candidate ids"),
-            "{}",
-            run.body()
-        );
+        assert!(!run.body().contains("did not uphold"), "{}", run.body());
     }
     assert_eq!(unset.result(), off.result());
     assert_eq!(unset.body(), off.body());
@@ -394,9 +390,17 @@ fn refuter_removes_and_logs_a_refuted_finding_and_keeps_an_upheld_one() {
     assert!(body.contains("BODY_OF_PRIMARY"), "{body}");
     assert!(!body.contains("BODY_OF_REFUTER"), "{body}");
     assert!(
-        body.contains("refuter refuted candidate ids: F2."),
+        body.starts_with(concat!(
+            "> [!NOTE]\n",
+            "> A second check (`refuter`) did not uphold the findings in this list. The review text below may still list them as open.\n",
+            ">\n",
+            "> - `REFUTED_TITLE` in `src/b.rs:7`\n",
+            "\n",
+            "## Summary\nBODY_OF_PRIMARY\n",
+        )),
         "{body}"
     );
+    assert!(!body.contains("UPHELD_TITLE"), "{body}");
 
     let dropped = run.events_named("finding_dropped");
     assert_eq!(dropped.len(), 1, "{:?}", run.events);
@@ -549,7 +553,7 @@ fn assert_kept_primary_after_refuter_stop(run: &Run, class: &str) {
     );
     let body = run.body();
     assert!(body.contains("BODY_OF_PRIMARY"), "{body}");
-    assert!(!body.contains("refuted candidate ids"), "{body}");
+    assert!(!body.contains("did not uphold"), "{body}");
 }
 
 #[test]
@@ -942,7 +946,7 @@ fn refuter_answer_without_a_findings_key_keeps_every_finding() {
     );
     assert!(run.events_named("finding_dropped").is_empty());
     assert_eq!(run.run_finished()["findings_dropped"]["refuter"], 0);
-    assert!(!run.body().contains("refuted candidate ids"));
+    assert!(!run.body().contains("did not uphold"));
 }
 
 #[test]
@@ -973,8 +977,9 @@ fn refuter_answer_with_an_empty_findings_list_refutes_every_finding() {
     assert_eq!(dropped, [&json!("F1"), &json!("F2")]);
     assert_eq!(run.run_finished()["findings_dropped"]["refuter"], 2);
     assert!(
-        run.body()
-            .contains("refuter refuted candidate ids: F1, F2."),
+        run.body().contains(
+            "> - `UPHELD_TITLE` in `src/a.rs:3`\n> - `REFUTED_TITLE` in `src/b.rs:7`\n\n## Summary\n"
+        ),
         "{}",
         run.body()
     );
@@ -1082,4 +1087,130 @@ fn refuter_drops_and_logs_on_the_model_chain_path() {
     assert_eq!(dropped[0]["filter"], "refuter");
     assert_eq!(dropped[0]["finding"], "F2");
     assert_eq!(run.run_finished()["findings_dropped"]["refuter"], 1);
+}
+
+/// Titles and paths in the note come from a model, so each one is a code span on one line, with
+/// secrets redacted before the cut.
+#[test]
+fn dropped_finding_note_shows_model_text_as_one_bounded_line_with_no_active_markdown() {
+    let (_tmp, root) = tmp_root();
+    let primary = primary_with(json!([
+        {
+            "id": "F1",
+            "file": "src/a.rs",
+            "line": 3,
+            "severity": "high",
+            "title": "**Bold** `code` <img src=x> @octocat #1 [x](https://e.test)\r\n\n# Head refuter-test-key",
+            "summary": "S",
+        },
+        {
+            "id": "F2",
+            "file": "src/@octocat/`b`.rs",
+            "severity": "low",
+            // The registered secret starts six characters before the 256-character cut.
+            "title": format!("{}refuter-test-key{}", "é".repeat(250), "b".repeat(100)),
+            "summary": "S",
+        },
+    ]));
+    let run = review(
+        &root,
+        "hostile",
+        vec![json!({"text": primary}), json!({"text": CLEAN})],
+        Some(OPERATOR_ON),
+    );
+    assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr);
+    assert!(run.finding_ids().is_empty());
+    let body = run.body();
+    let (note, text) = body.split_once("\n\n").unwrap();
+    let items: Vec<&str> = note.lines().skip(3).collect();
+    assert_eq!(
+        items,
+        [
+            "> - `**Bold** 'code' <img src=x> @octocat #1 [x](https://e.test) # Head [REDACTED]` in `src/a.rs:3`".to_string(),
+            format!(
+                "> - `{}[REDAC [truncated]` in `src/@octocat/'b'.rs`",
+                "é".repeat(250)
+            ),
+        ],
+        "{body}"
+    );
+    assert!(!text.contains("did not uphold"), "{body}");
+}
+
+#[test]
+fn refuter_that_upholds_every_finding_leaves_the_review_text_unchanged() {
+    let (_tmp, root) = tmp_root();
+    let off = review(&root, "off", vec![json!({"text": PRIMARY})], None);
+    let on = review(
+        &root,
+        "on",
+        vec![json!({"text": PRIMARY}), json!({"text": PRIMARY})],
+        Some(OPERATOR_ON),
+    );
+    assert_eq!(on.output.status.code(), Some(0), "{}", on.stderr);
+    assert_eq!(on.requests.len(), 2);
+    assert_eq!(on.finding_ids(), ["F1", "F2"]);
+    assert_eq!(on.body(), off.body());
+}
+
+/// `docs-refuter` drops D1 and then `refuter` drops F1. The later pass puts its note first and
+/// keeps the earlier note.
+#[test]
+fn both_passes_that_drop_a_finding_each_put_a_note_before_the_unchanged_text() {
+    let (_tmp, root) = tmp_root();
+    let primary = primary_with(json!([
+        {
+            "id": "D1",
+            "file": "README.md",
+            "line": 12,
+            "severity": "medium",
+            "title": "DOC_TITLE",
+            "summary": "S",
+            "evidence": ["README.md:12: old flag", "src/flags.rs:5: new flag"],
+        },
+        {
+            "id": "F1",
+            "file": "src/a.rs",
+            "line": 3,
+            "severity": "high",
+            "title": "CODE_TITLE",
+            "summary": "S",
+        },
+    ]));
+    let run = |name: &str, answer: &str| {
+        let run = review_profile(
+            &root,
+            name,
+            &repo_root(),
+            "docs",
+            "light",
+            [primary.as_str(), answer, answer]
+                .map(|text| json!({ "text": text }))
+                .to_vec(),
+            Some(OPERATOR_ON),
+        );
+        assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr);
+        assert_eq!(run.requests.len(), 3);
+        run
+    };
+    let upheld = run("both-uphold", &primary);
+    assert_eq!(upheld.finding_ids(), ["D1", "F1"]);
+    let text = upheld.body();
+    assert!(text.starts_with("## Summary\nBODY_OF_PRIMARY\n"), "{text}");
+
+    let dropped = run("both-drop", CLEAN);
+    assert!(dropped.finding_ids().is_empty());
+    let notes = concat!(
+        "> [!NOTE]\n",
+        "> A second check (`refuter`) did not uphold the findings in this list. The review text below may still list them as open.\n",
+        ">\n",
+        "> - `CODE_TITLE` in `src/a.rs:3`\n",
+        "\n",
+        "> [!NOTE]\n",
+        "> A second check (`docs-refuter`) did not uphold the findings in this list. The review text below may still list them as open.\n",
+        ">\n",
+        "> - `DOC_TITLE` in `README.md:12`\n",
+        "\n",
+    );
+    assert_eq!(dropped.body(), format!("{notes}{text}"));
 }

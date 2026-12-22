@@ -5703,8 +5703,15 @@ fn docs_refuter_sees_only_doc_candidates_and_reconciliation_keeps_primary_code_f
             "use_chain={use_chain}: primary body must survive:\n{body}"
         );
         assert!(
-            body.contains("docs-refuter refuted candidate ids: D2."),
-            "use_chain={use_chain}: refuted candidate line missing:\n{body}"
+            body.starts_with(concat!(
+                "> [!NOTE]\n",
+                "> A second check (`docs-refuter`) did not uphold the findings in this list. The review text below may still list them as open.\n",
+                ">\n",
+                "> - `DOC_TITLE_REFUTED` in `docs/guide.md:9`\n",
+                "\n",
+                "## Summary\nMixed findings.",
+            )),
+            "use_chain={use_chain}: note on the refuted candidate missing:\n{body}"
         );
         assert!(
             !body.contains("Upheld D1 and refuted D2."),

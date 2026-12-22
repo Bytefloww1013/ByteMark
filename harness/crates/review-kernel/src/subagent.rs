@@ -85,7 +85,16 @@ impl Host {
         deadline: Option<Instant>,
     ) -> Result<Review, RunError> {
         let error = match next {
-            Ok(next) => return Ok(reconcile_if_candidate_pass(bus, tally, prior, next, sub)),
+            Ok(next) => {
+                return Ok(reconcile_if_candidate_pass(
+                    bus,
+                    tally,
+                    prior,
+                    next,
+                    sub,
+                    &self.secrets,
+                ));
+            }
             Err(error) => error,
         };
         if !refutes_findings(sub) || deadline_expired(deadline) {
@@ -315,20 +324,52 @@ fn same_location(a: &Finding, b: &Finding) -> bool {
     a_file == b_file && a.line == b.line
 }
 
-fn append_refuter_line(markdown: &mut String, label: &str, refuted_ids: &[String]) {
-    if refuted_ids.is_empty() {
-        return;
+/// The most dropped findings that [`dropped_findings_note`] lists. With each title and path cut
+/// to [`CLAIM_TITLE_CHARS`], the note takes about 14,500 characters at most, so it cannot push the
+/// review out of the comment, which the Action cuts at 65,536. The notes of two passes take less
+/// than half of it.
+const NOTE_FINDINGS: usize = 25;
+
+/// `text` from a model as the content of a Markdown code span: one line, redacted and then cut to
+/// [`CLAIM_TITLE_CHARS`]. GitHub renders no Markdown, HTML, mention or issue link in a code span,
+/// and only a backtick can end one, so each backtick becomes `'`. The accepted review is already
+/// redacted, but a joined line can hold a secret that a line break split, so this redacts again.
+fn code_span_text(text: &str, secrets: &Secrets) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = secrets.redact(&line).replace('`', "'");
+    let line = bound_claim(
+        &plugin_api::escape_untrusted_json(&line),
+        CLAIM_TITLE_CHARS,
+        secrets,
+    );
+    if line.is_empty() {
+        "(blank)".to_string()
+    } else {
+        line
     }
-    if !markdown.is_empty() {
-        if !markdown.ends_with('\n') {
-            markdown.push('\n');
-        }
-        markdown.push('\n');
+}
+
+/// The note that goes before the review text when the pass `label` dropped `findings`. The text
+/// is the model's own, so it can still list them. The quote block keeps a list at the start of
+/// that text apart from the list in the note.
+fn dropped_findings_note(label: &str, findings: &[Finding], secrets: &Secrets) -> String {
+    let mut note = format!(
+        "> [!NOTE]\n> A second check (`{}`) did not uphold the findings in this list. The review text below may still list them as open.\n>\n",
+        code_span_text(label, secrets)
+    );
+    for finding in findings.iter().take(NOTE_FINDINGS) {
+        let title = code_span_text(&finding.title, secrets);
+        let file = code_span_text(&finding.file, secrets);
+        let line = finding.line.map_or(String::new(), |n| format!(":{n}"));
+        note.push_str(&format!("> - `{title}` in `{file}{line}`\n"));
     }
-    markdown.push_str(&format!(
-        "{label} refuted candidate ids: {}.\n",
-        refuted_ids.join(", ")
-    ));
+    if findings.len() > NOTE_FINDINGS {
+        note.push_str(&format!(
+            "> - and {} more\n",
+            findings.len() - NOTE_FINDINGS
+        ));
+    }
+    note
 }
 
 /// Keeps the prior review as the final review and removes only candidate findings that a
@@ -374,7 +415,6 @@ fn reconcile_candidate_pass(
             refuted.push(finding.clone());
         }
     }
-    let refuted_ids: Vec<String> = refuted.iter().map(|finding| finding.id.clone()).collect();
     let mut result = prior.result;
     let has_findings = !findings.is_empty();
     result.findings = Some(findings);
@@ -398,26 +438,31 @@ fn reconcile_candidate_pass(
             .get_or_insert_with(Vec::new)
             .push(format!("{label} returned no findings key"));
     }
-    let mut markdown = prior.markdown;
-    append_refuter_line(&mut markdown, label, &refuted_ids);
-    (Review::new(markdown, result), refuted)
+    (Review::new(prior.markdown, result), refuted)
 }
 
-/// Combines a subagent pass's review with the prior review. A `RefuteFindings` pass emits a
-/// `finding_dropped` event for each finding it removes and counts them under its reviewer name.
+/// Combines a subagent pass's review with the prior review. When a candidate-only pass removes a
+/// finding, [`dropped_findings_note`] goes before the review text. A `RefuteFindings` pass also
+/// emits a `finding_dropped` event for each finding it removes and counts them under its reviewer
+/// name.
 fn reconcile_if_candidate_pass(
     bus: &mut Bus<'_>,
     tally: &mut Tally,
     prior: Review,
     refuter: Review,
     sub: &ReviewPass,
+    secrets: &Secrets,
 ) -> Review {
     let Some(rule) = candidate_rule(sub) else {
         return refuter;
     };
     let label = subagent_label(sub);
     let refutes = refutes_findings(sub);
-    let (review, refuted) = reconcile_candidate_pass(prior, refuter, rule, label, refutes);
+    let (mut review, refuted) = reconcile_candidate_pass(prior, refuter, rule, label, refutes);
+    if !refuted.is_empty() {
+        let note = dropped_findings_note(label, &refuted, secrets);
+        review.markdown = format!("{note}\n{}", review.markdown);
+    }
     if refutes {
         for finding in &refuted {
             bus.emit(|full| Event::finding_dropped(label, finding, full));
@@ -584,5 +629,45 @@ mod tests {
             bound_claim("abcsecret-value", 5, &secrets),
             "abc[R [truncated]"
         );
+    }
+
+    #[test]
+    fn code_span_text_is_one_line_and_holds_no_secret_that_a_line_break_split() {
+        let secrets = Secrets::new(["made up secret".to_string()]);
+        for (text, expected) in [
+            ("a made\nup\u{2028}secret b", "a [REDACTED] b"),
+            ("a `b` c", "a 'b' c"),
+            ("a\u{202e}b\u{1b}c", "a\\u202eb\\u001bc"),
+            (" \r\n\t", "(blank)"),
+        ] {
+            assert_eq!(code_span_text(text, &secrets), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn dropped_findings_note_lists_25_findings_and_counts_the_rest() {
+        let long = "\u{202e}`x\n".repeat(400);
+        let mut findings: Vec<Finding> = (1..=27)
+            .map(|n| {
+                Finding::new(
+                    format!("F{n}"),
+                    long.as_str(),
+                    Severity::High,
+                    long.as_str(),
+                    "S",
+                )
+            })
+            .collect();
+        for finding in &mut findings {
+            finding.line = Some(u64::MAX);
+        }
+        let secrets = Secrets::default();
+        let note = dropped_findings_note("refuter", &findings, &secrets);
+        assert_eq!(note.matches("\n> - `").count(), 25, "{note}");
+        assert!(note.ends_with("`\n> - and 2 more\n"), "{note}");
+        assert!(note.chars().count() < 14_500, "{}", note.chars().count());
+        let note = dropped_findings_note("refuter", &findings[..25], &secrets);
+        assert_eq!(note.matches("\n> - `").count(), 25, "{note}");
+        assert!(!note.contains(" more\n"), "{note}");
     }
 }

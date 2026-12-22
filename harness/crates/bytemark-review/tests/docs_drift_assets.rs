@@ -335,8 +335,15 @@ fn docs_route_loads_references_strips_rationale_and_keeps_non_doc_findings() {
         "primary review body must survive:\n{body}"
     );
     assert!(
-        body.contains("docs-refuter refuted candidate ids: D2."),
-        "harness line must name refuted candidates:\n{body}"
+        body.starts_with(concat!(
+            "> [!NOTE]\n",
+            "> A second check (`docs-refuter`) did not uphold the findings in this list. The review text below may still list them as open.\n",
+            ">\n",
+            "> - `OTHER_TITLE` in `docs/guide.md:9`\n",
+            "\n",
+            "## Summary\nMixed findings.",
+        )),
+        "harness note must name refuted candidates before the primary body:\n{body}"
     );
     assert!(
         !body.contains("Upheld D1 and refuted D2."),
@@ -373,7 +380,7 @@ fn non_drift_markdown_finding_without_evidence_skips_the_refuter() {
     let body = fs::read_to_string(run.out_dir.join("review-body.md")).unwrap();
     assert!(body.contains("BODY_OF_PRIMARY"), "{body}");
     assert!(
-        !body.contains("refuted candidate ids"),
+        !body.contains("did not uphold"),
         "a skipped refuter adds no body line:\n{body}"
     );
 }
@@ -409,7 +416,7 @@ fn renumbered_refuter_answer_keeps_primary_candidates_and_notes_mismatch() {
     let body = fs::read_to_string(run.out_dir.join("review-body.md")).unwrap();
     assert!(body.contains("BODY_OF_PRIMARY"), "{body}");
     assert!(
-        !body.contains("refuted candidate ids"),
+        !body.contains("did not uphold"),
         "a fail-open answer must not add a refuted line:\n{body}"
     );
     assert!(!body.contains("BODY_OF_REFUTER"), "{body}");
@@ -498,7 +505,7 @@ fn primary_filters_run_before_refuter_same_as_when_refuter_is_skipped() {
     let body_a = fs::read_to_string(run_a.out_dir.join("review-body.md")).unwrap();
     assert!(body_a.contains("BODY_OF_PRIMARY"), "{body_a}");
     assert!(
-        !body_a.contains("refuted candidate ids"),
+        !body_a.contains("did not uphold"),
         "an all-upheld answer must not add a refuted line:\n{body_a}"
     );
     assert!(!body_a.contains("BODY_OF_REFUTER"), "{body_a}");
