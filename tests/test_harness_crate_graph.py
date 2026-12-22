@@ -1,8 +1,9 @@
-"""FF-0003-2 and FF-0003-3: the harness crate-graph check, with the allowlists of #223.
+"""FF-0003-2 and FF-0003-3: the harness crate-graph check, with the allowlists of #223 and the shared
+leaf crate rules of #232, and the clippy configuration that refuses I/O calls (#232).
 
-The synthetic cases run everywhere. The cases that plant a crate edge in a copy of the real
-workspace and read it with `cargo metadata` run when BYTEMARK_HARNESS_CARGO_TESTS=1, as the harness
-CI job sets it, and fail there if cargo is missing.
+The synthetic cases run everywhere. The cases that plant a crate edge or an I/O call in a copy of the
+real workspace and read it with cargo run when BYTEMARK_HARNESS_CARGO_TESTS=1, as the harness CI job
+sets it, and fail there if cargo is missing.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ CARGO_TESTS = os.environ.get("BYTEMARK_HARNESS_CARGO_TESTS") == "1"
 
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+GIT = "git+https://example.invalid/repo#0123456"
 
 
 def metadata(
@@ -43,8 +45,9 @@ def metadata(
     other than plugin-api; their manifests sit under crates/plugins/. Shared leaf crates are the
     names that start with `shared-`; their manifests sit under crates/shared/. `paths` gives the
     manifest folder under /w of any other in-repo crate, such as a nested crate or a helper crate.
-    A crate under /w has no source, as a workspace member or path crate has in Cargo, and any other
-    crate comes from the registry. A crate in `non_members` is in the repo but not a member."""
+    A crate under /w has no source, as a workspace member or path crate has in Cargo. A crate whose
+    name starts with `git-` has a git source, and any other crate comes from the registry.
+    A crate in `non_members` is in the repo but not a member."""
     paths = paths or {}
     names = set(edges) | {dep for deps in edges.values() for dep, _ in deps}
     members = members if members is not None else [
@@ -67,7 +70,7 @@ def metadata(
 
     def package(name: str) -> dict:
         path = manifest(name)
-        source = None if path.startswith("/w/") else REGISTRY
+        source = None if path.startswith("/w/") else GIT if name.startswith("git-") else REGISTRY
         return {"id": f"id:{name}", "name": name, "manifest_path": path, "source": source}
 
     return {
@@ -225,7 +228,11 @@ class SyntheticGraphTests(unittest.TestCase):
         for crate in graph.FORBIDDEN_IN_CORE:
             with self.subTest(crate=crate):
                 violations, _ = graph.check(
-                    with_edges(shared_syntax=[("wrapper", None)], wrapper=[(crate, None)])
+                    with_edges(
+                        plugin_schema=[("shared-syntax", None)],
+                        shared_syntax=[("wrapper", None)],
+                        wrapper=[(crate, None)],
+                    )
                 )
                 self.assertEqual(
                     violations,
@@ -319,7 +326,11 @@ class SyntheticGraphTests(unittest.TestCase):
         for kind in (None, "build", "dev"):
             with self.subTest(kind=kind):
                 violations, _ = graph.check(
-                    with_edges(paths={"helper": "crates/helper"}, shared_syntax=[("helper", kind)])
+                    with_edges(
+                        paths={"helper": "crates/helper"},
+                        plugin_schema=[("shared-syntax", None)],
+                        shared_syntax=[("helper", kind)],
+                    )
                 )
                 self.assertEqual(
                     violations,
@@ -411,6 +422,87 @@ class SyntheticGraphTests(unittest.TestCase):
         violations, _ = graph.check(with_edges(paths={"helper": "crates/helper"}, plugin_api=[("helper", "dev")]))
         self.assertEqual(violations, [])
 
+    # #232: the kernel rule, the git source rule and the rule that a plugin crate uses each leaf crate.
+
+    def test_kernel_or_core_to_shared_leaf_fails_for_every_kind(self) -> None:
+        for crate in ("review-kernel", "review-core"):
+            for kind in (None, "build", "dev"):
+                with self.subTest(crate=crate, kind=kind):
+                    violations, _ = graph.check(
+                        with_edges(plugin_schema=[("shared-syntax", None)], **{crate: [("shared-syntax", kind)]})
+                    )
+                    self.assertEqual(
+                        violations,
+                        [f"FF-0003-2: `{crate}` depends on shared leaf crate `shared-syntax`: {crate} -> shared-syntax"],
+                    )
+
+    def test_core_reaching_a_shared_leaf_through_plugin_api_is_reported_once(self) -> None:
+        violations, _ = graph.check(with_edges(plugin_api=[("shared-syntax", None)]))
+        self.assertEqual(
+            violations,
+            [
+                "FF-0003-2: `review-core` depends on shared leaf crate `shared-syntax`: "
+                "review-core -> plugin-api -> shared-syntax"
+            ],
+        )
+
+    def test_plugin_or_shared_leaf_to_git_source_fails_for_every_kind(self) -> None:
+        cases = {"plugin-schema": "plugin crate", "shared-syntax": "shared leaf crate"}
+        for crate, noun in cases.items():
+            for kind in (None, "build", "dev"):
+                with self.subTest(crate=crate, kind=kind):
+                    violations, _ = graph.check(
+                        with_edges(
+                            plugin_diff=[("shared-syntax", None)],
+                            **{crate: [("wrapper", kind)]},
+                            wrapper=[("git-kernel", None)],
+                        )
+                    )
+                    self.assertEqual(
+                        violations,
+                        [
+                            f"FF-0003-2: {noun} `{crate}` depends on `git-kernel`, a crate with a git source: "
+                            f"{crate} -> wrapper -> git-kernel"
+                        ],
+                    )
+
+    def test_kernel_or_core_to_git_source_fails_for_every_kind(self) -> None:
+        # A git copy of a shared leaf crate or a plugin crate lies outside the workspace folders.
+        for crate in ("review-kernel", "review-core"):
+            for kind in (None, "build", "dev"):
+                with self.subTest(crate=crate, kind=kind):
+                    violations, _ = graph.check(
+                        with_edges(**{crate: [("wrapper", kind)]}, wrapper=[("git-shared-syntax", None)])
+                    )
+                    self.assertEqual(
+                        violations,
+                        [
+                            f"FF-0003-2: `{crate}` depends on `git-shared-syntax`, a crate with a git source: "
+                            f"{crate} -> wrapper -> git-shared-syntax"
+                        ],
+                    )
+
+    def test_git_source_under_the_binary_crate_only_passes(self) -> None:
+        violations, _ = graph.check(with_edges(bin=[("git-tool", None)]))
+        self.assertEqual(violations, [])
+
+    def test_shared_leaf_that_no_plugin_uses_fails(self) -> None:
+        # A use by the binary crate, or only by the tests of another leaf crate, is no plugin's use.
+        violations, _ = graph.check(
+            with_edges(
+                bin=[("shared-lone", None)],
+                plugin_schema=[("shared-syntax", None)],
+                shared_syntax=[("shared-text", None), ("shared-fixtures", "dev")],
+            )
+        )
+        self.assertEqual(
+            violations,
+            [
+                "FF-0003-2: no plugin crate uses shared leaf crate `shared-fixtures`",
+                "FF-0003-2: no plugin crate uses shared leaf crate `shared-lone`",
+            ],
+        )
+
     def test_unreadable_metadata_is_an_error(self) -> None:
         with self.assertRaises(graph.GraphError):
             graph.check({"packages": []})
@@ -441,6 +533,55 @@ class SyntheticGraphTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stderr)
 
 
+class ClippyConfigTests(unittest.TestCase):
+    def test_the_io_rule_has_one_config_that_no_deeper_file_replaces(self) -> None:
+        # clippy reads only the nearest file, so a deeper one would turn the rule off for its crate.
+        found = {
+            path.relative_to(HARNESS / "crates").as_posix()
+            for folder in ("shared", "review-core")
+            for name in ("clippy.toml", ".clippy.toml")
+            for path in (HARNESS / "crates" / folder).rglob(name)
+        }
+        self.assertEqual(found, {"shared/clippy.toml", "review-core/clippy.toml"})
+        self.assertTrue((HARNESS / "crates/review-core/clippy.toml").samefile(HARNESS / "crates/shared/clippy.toml"))
+
+
+# A module of planted I/O calls. Clippy must report each line that ends in `// I/O`, and no other.
+PLANTED_IO = """
+pub mod planted_io {
+    use std::fs as disk;
+    use std::{fs, io};
+    // std::fs::write("x", "y") in a comment is no call.
+    pub fn function() -> io::Result<Vec<u8>> {
+        fs::read("x") // I/O
+    }
+    pub fn renamed() -> io::Result<()> {
+        disk::write("x", "y") // I/O
+    }
+    pub fn function_value() -> fn(&'static str) -> io::Result<bool> {
+        fs::exists // I/O
+    }
+    pub fn method_of_a_type() -> bool {
+        fs::File::open("x").is_ok() // I/O
+    }
+    pub fn net() -> bool {
+        std::net::TcpStream::connect("localhost:1").is_ok() // I/O
+    }
+    pub fn trait_method() -> bool {
+        use std::net::*;
+        "localhost:1".to_socket_addrs().is_ok() // I/O
+    }
+    pub fn process() -> bool {
+        std::process::Command::new("x").status().is_ok() // I/O
+    }
+    #[test]
+    fn in_a_test() {
+        assert!(fs::metadata("x").is_err()); // I/O
+    }
+}
+"""
+
+
 @unittest.skipUnless(CARGO_TESTS, "set BYTEMARK_HARNESS_CARGO_TESTS=1 to read the real workspace with cargo")
 class PlantedWorkspaceTests(unittest.TestCase):
     """Copies the real workspace manifests, plants one edge and runs the script on the copy."""
@@ -451,7 +592,8 @@ class PlantedWorkspaceTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.ws = self.tmp / "harness"
-        shutil.copytree(HARNESS, self.ws, ignore=shutil.ignore_patterns("target"))
+        # symlinks=True keeps crates/review-core/clippy.toml a link, as clippy meets it in the repo.
+        shutil.copytree(HARNESS, self.ws, symlinks=True, ignore=shutil.ignore_patterns("target"))
 
     def run_check(self, *extra_args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -659,6 +801,70 @@ class PlantedWorkspaceTests(unittest.TestCase):
         proc = self.run_check("--locked")
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertEqual(lockfile.read_bytes(), original_lock)
+
+    def test_planted_kernel_or_core_to_shared_leaf_edge_fails(self) -> None:
+        self.add_dependency("crates/review-kernel", "shared-syntax.workspace = true")
+        self.add_dependency("crates/review-core", "shared-syntax.workspace = true")
+        proc = self.run_check()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        for crate in ("review-kernel", "review-core"):
+            self.assertIn(
+                f"FF-0003-2: `{crate}` depends on shared leaf crate `shared-syntax`: {crate} -> shared-syntax",
+                proc.stderr,
+            )
+
+    def test_planted_git_source_of_the_kernel_fails(self) -> None:
+        repo = self.tmp / "repo"
+        self.make_crate(repo, "review-kernel")
+        git = ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "first"]):
+            subprocess.run([*git, *args], check=True)
+        line = f'by-git = {{ package = "review-kernel", git = "{repo.as_uri()}" }}'
+        self.add_dependency("crates/plugins/json-file", line)
+        self.add_dependency("crates/shared/syntax", line)
+        proc = self.run_check()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        for crate in ("plugin crate `plugin-json-file`", "shared leaf crate `shared-syntax`"):
+            self.assertIn(f"FF-0003-2: {crate} depends on `review-kernel`, a crate with a git source: ", proc.stderr)
+
+    def test_planted_shared_leaf_that_no_plugin_uses_fails(self) -> None:
+        self.make_crate(self.ws / "crates/shared/lone", "shared-lone")
+        proc = self.run_check()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("FF-0003-2: no plugin crate uses shared leaf crate `shared-lone`", proc.stderr)
+
+    def test_planted_io_calls_fail_clippy_in_shared_leaf_crates_and_review_core_only(self) -> None:
+        # plugin-api is the control: the same calls pass there. The build script is in a new crate, so
+        # the test also shows that a new shared leaf crate needs no configuration of its own.
+        expected = set()
+        for crate in ("shared/syntax", "review-core", "plugin-api"):
+            source = self.ws / "crates" / crate / "src/lib.rs"
+            text = source.read_text(encoding="utf-8") + PLANTED_IO
+            source.write_text(text, encoding="utf-8")
+            if crate != "plugin-api":
+                expected |= {
+                    f"crates/{crate}/src/lib.rs:{number}"
+                    for number, line in enumerate(text.splitlines(), 1)
+                    if line.endswith("// I/O")
+                }
+        self.make_crate(self.ws / "crates/shared/new", "shared-new")
+        build_script = "fn main() {\n    std::process::exit(0);\n}\n"
+        (self.ws / "crates/shared/new/build.rs").write_text(build_script, encoding="utf-8")
+        expected.add("crates/shared/new/build.rs:2")
+        packages = [arg for name in ("shared-syntax", "shared-new", "review-core", "plugin-api") for arg in ("-p", name)]
+        # The flags of the clippy step in the harness CI job and scripts/verify.sh.
+        proc = subprocess.run(
+            ["cargo", "clippy", "--manifest-path", str(self.ws / "Cargo.toml"), *packages, "--all-features"]
+            + ["--all-targets", "--keep-going", "--message-format", "short", "--", "-D", "warnings"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "CARGO_TARGET_DIR": str(self.tmp / "target")},
+        )
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        # An error in code that rustc generates has no place, and gives an empty string here.
+        found = re.findall(r"^(?:(\S+:\d+):\d+: )?error: use of a disallowed (?:method|type) ", proc.stderr, re.M)
+        self.assertEqual(set(found), expected, proc.stderr)
+        self.assertNotIn("does not refer to a reachable", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -2,12 +2,14 @@
 """Check the harness crate graph from `cargo metadata` (FF-0003-2 and FF-0003-3).
 
 FF-0003-2: a plugin crate reaches no in-repo crate other than plugin-api and shared leaf crates. A
-shared leaf crate reaches no in-repo crate other than shared leaf crates. review-kernel reaches no
-plugin crate. An in-repo crate is any package without a registry or git source, workspace member or
+shared leaf crate reaches no in-repo crate other than shared leaf crates, and at least one plugin
+crate reaches it. review-kernel reaches no plugin crate, and neither review-kernel nor review-core
+reaches a shared leaf crate. None of these four kinds of crate reaches a crate with a git source. An
+in-repo crate is any package without a registry or git source, workspace member or
 not. A plugin crate has its Cargo.toml in a folder at any depth under crates/plugins/, and a shared
 leaf crate in a folder at any depth under crates/shared/, as check_kernel_review_label.py matches.
 FF-0003-3: neither review-core nor a shared leaf crate has an HTTP, git or async crate in its
-dependency tree.
+dependency tree. Clippy checks the I/O calls of FF-0003-3, from crates/shared/clippy.toml.
 
 Both checks read the resolved graph with every feature on. A crate's own normal, build and dev
 dependencies count. The normal and build dependencies of the crates it reaches count too, but their
@@ -120,6 +122,7 @@ def check(metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
         manifests = {pid: Path(packages[pid]["manifest_path"]) for pid in packages}
         # Cargo gives a registry or git crate a source, and a workspace member or path crate none.
         local = {pid for pid in packages if packages[pid]["source"] is None}
+        git = {pid for pid in packages if (packages[pid]["source"] or "").startswith("git+")}
     except (KeyError, TypeError) as exc:
         raise GraphError(f"cargo metadata output lacks an expected field: {exc}") from exc
 
@@ -131,7 +134,7 @@ def check(metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
         raise GraphError(f"the workspace has no `{KERNEL}`, no `{CORE}` or no `{API}` crate")
     if not plugins:
         raise GraphError(f"the workspace has no plugin crate under {plugins_dir}")
-    kernel, api = by_name[KERNEL], by_name[API]
+    kernel, core, api = by_name[KERNEL], by_name[CORE], by_name[API]
 
     def chain(parent: dict[str, str | None], end: str) -> str:
         path = []
@@ -154,6 +157,8 @@ def check(metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
     for plugin in sorted(plugins, key=names.get):
 
         def describe_plugin(dep: str, plugin: str = plugin) -> str:
+            if dep in git:
+                return f"plugin crate `{names[plugin]}` depends on `{names[dep]}`, a crate with a git source"
             if dep == kernel:
                 return f"plugin crate `{names[plugin]}` depends on `{KERNEL}`"
             if dep in plugins:
@@ -163,10 +168,12 @@ def check(metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
                 f"an in-repo crate that is neither `{API}` nor a shared leaf crate"
             )
 
-        report(plugin, local - leaves - {plugin, api}, leaves, describe_plugin)
+        report(plugin, (local - leaves - {plugin, api}) | git, leaves, describe_plugin)
     for leaf in sorted(leaves, key=names.get):
 
         def describe_leaf(dep: str, leaf: str = leaf) -> str:
+            if dep in git:
+                return f"shared leaf crate `{names[leaf]}` depends on `{names[dep]}`, a crate with a git source"
             if dep in plugins:
                 return f"shared leaf crate `{names[leaf]}` depends on plugin crate `{names[dep]}`"
             if dep in (kernel, api):
@@ -176,10 +183,27 @@ def check(metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
                 "an in-repo crate that is not a shared leaf crate"
             )
 
-        report(leaf, local - leaves, leaves, describe_leaf)
-    report(kernel, plugins, set(), lambda dep: f"`{KERNEL}` depends on plugin crate `{names[dep]}`")
+        report(leaf, (local - leaves) | git, leaves, describe_leaf)
+    # review-core comes first, so an edge that review-kernel reaches through it is reported there.
+    def describe_core(dep: str) -> str:
+        if dep in git:
+            return f"`{CORE}` depends on `{names[dep]}`, a crate with a git source"
+        return f"`{CORE}` depends on shared leaf crate `{names[dep]}`"
 
-    core_reached, _ = _walk(by_name[CORE], edges)
+    report(core, leaves | git, set(), describe_core)
+
+    def describe_kernel(dep: str) -> str:
+        if dep in git:
+            return f"`{KERNEL}` depends on `{names[dep]}`, a crate with a git source"
+        kind = "plugin crate" if dep in plugins else "shared leaf crate"
+        return f"`{KERNEL}` depends on {kind} `{names[dep]}`"
+
+    report(kernel, plugins | leaves | git, set(), describe_kernel)
+    used = {pid for plugin in plugins for pid in _walk(plugin, edges)[0]}
+    for leaf in sorted(leaves - used, key=names.get):
+        violations.append(f"FF-0003-2: no plugin crate uses shared leaf crate `{names[leaf]}`")
+
+    core_reached, _ = _walk(core, edges)
     for pid in sorted(core_reached, key=names.get):
         if names[pid] in FORBIDDEN_IN_CORE:
             violations.append(
@@ -201,7 +225,10 @@ def check(metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
         f"`{API}` and shared leaf crates",
         f"FF-0003-2: checked {_count(len(leaves), 'shared leaf crate')} for in-repo crates other than "
         "shared leaf crates",
-        f"FF-0003-2: checked `{KERNEL}` for plugin crates",
+        f"FF-0003-2: checked {_count(len(leaves), 'shared leaf crate')} for a plugin crate that uses it",
+        f"FF-0003-2: checked plugin crates, shared leaf crates, `{KERNEL}` and `{CORE}` for crates with a git source",
+        f"FF-0003-2: checked `{KERNEL}` for plugin crates and shared leaf crates",
+        f"FF-0003-2: checked `{CORE}` for shared leaf crates",
         f"FF-0003-3: checked {_count(len(core_reached) - 1, 'crate')} under `{CORE}` for {forbidden_crates}",
         f"FF-0003-3: checked {_count(len(leaves), 'shared leaf crate')} for {forbidden_crates}",
     ]

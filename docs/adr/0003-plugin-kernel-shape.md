@@ -4,7 +4,7 @@ description: ADR-0003 deciding the harness kernel-plus-plugins architecture and 
 
 # A small kernel owns the safety rules, and every review feature is a plugin behind one of nine traits
 
-- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount), [Amendment 2026-12-15: Action-provisioned `rg` and bounded snapshots](#amendment-2026-12-15-action-provisioned-rg-and-bounded-snapshots), and [Amendment 2026-12-15: a read-only mount for the bundled skills directory](#amendment-2026-12-15-a-read-only-mount-for-the-bundled-skills-directory). Amended again on 2026-12-21: see [Amendment 2026-12-21: shared leaf crates](#amendment-2026-12-21-shared-leaf-crates).
+- Status: Accepted, 2026-12-12. Amended on 2026-12-12: see [Amendment 2026-12-12: a sandboxed shell tool](#amendment-2026-12-12-a-sandboxed-shell-tool). Amended again on 2026-12-14: see [Amendment 2026-12-14: kernel-owned ripgrep search for the grep tool](#amendment-2026-12-14-kernel-owned-ripgrep-search-for-the-grep-tool). Amended again on 2026-12-15: see [Amendment 2026-12-15: kernel-owned scan results handle and mount](#amendment-2026-12-15-kernel-owned-scan-results-handle-and-mount), [Amendment 2026-12-15: Action-provisioned `rg` and bounded snapshots](#amendment-2026-12-15-action-provisioned-rg-and-bounded-snapshots), and [Amendment 2026-12-15: a read-only mount for the bundled skills directory](#amendment-2026-12-15-a-read-only-mount-for-the-bundled-skills-directory). Amended again on 2026-12-21: see [Amendment 2026-12-21: shared leaf crates](#amendment-2026-12-21-shared-leaf-crates). Amended again on 2026-12-22: see [Amendment 2026-12-22: rules for shared leaf crates](#amendment-2026-12-22-rules-for-shared-leaf-crates).
 - Decides: [Accept the kernel-plus-plugins shape?](https://github.com/Bytefloww1013/ByteMark/issues/20), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Decision type: Type 1
 - Deciders: the ByteMark maintainer delegated this decision to the 2026-12-12 review run, which took it following the [recommendation on #20](https://github.com/Bytefloww1013/ByteMark/issues/20#issuecomment-7637957369); agent-drafted: yes
@@ -35,7 +35,7 @@ The harness has a kernel and plugins. These invariants hold:
 
 1. The kernel owns the run lifecycle, the plugin host, the config loader, the `Finding` contract, the event bus and four safety rules: read-only tools, secret isolation, hardened git and bounded output. Every safety rule is on by default. Only a named, narrow operator grant relaxes one. No blanket switch exists. The v1 grants are environment allowlist extensions (non-secret names by default) and per-tool output bound adjustments. A grant leaves that list only by an explicit amendment to #13. Repo config, caller-owned plugins, PR-head content and model output can only tighten a rule. Each active grant logs a warning in the job log and the step summary that names the relaxed rule and its trade-off. Untrusted PR content cannot activate, widen or suppress a grant or its warning. The kernel enforces the rules for built-in and declarative plugins. Only the built-in `shell` Tool gives the model a shell, and every command runs in the kernel's sandbox, which keeps all four rules. The shell is on by default. The operator can turn it off, and so can repo config ([amendment](#amendment-2026-12-12-a-sandboxed-shell-tool)).
 2. Every review feature is a plugin that implements exactly one of nine traits in the `plugin-api` crate: `Provider`, `Catalog`, `Tool`, `ContextPack`, `Profile`, `Guard`, `FindingFilter`, `Sink` and `Observer`.
-3. Plugin crates depend on `plugin-api` and on shared leaf crates only. A plugin crate never depends on another plugin crate or on `review-kernel`, and `review-kernel` never depends on a plugin crate. A shared leaf crate sits under `harness/crates/shared/`. It depends on no in-repo crate other than another shared leaf crate, so not on a plugin crate, `review-kernel` or `plugin-api`. It does no I/O and declares no tool ([amendment](#amendment-2026-12-21-shared-leaf-crates)). Only the binary crate (the composition root) names concrete plugins.
+3. Plugin crates depend on `plugin-api` and on shared leaf crates only. A plugin crate never depends on another plugin crate or on `review-kernel`, and `review-kernel` never depends on a plugin crate. A shared leaf crate sits under `harness/crates/shared/`. It depends on no in-repo crate other than another shared leaf crate, so not on a plugin crate, `review-kernel` or `plugin-api`. It does no I/O and declares no tool ([amendment](#amendment-2026-12-21-shared-leaf-crates)). Neither `review-kernel` nor `review-core` depends on a shared leaf crate. No plugin crate, shared leaf crate, `review-kernel` or `review-core` depends on a crate with a git source ([amendment](#amendment-2026-12-22-rules-for-shared-leaf-crates)). Only the binary crate (the composition root) names concrete plugins.
 4. The loop core is its own crate, `review-core`, and does no I/O. HTTP, git and file access live in `review-kernel` services that the loop calls through traits.
 5. A plugin comes in one of two forms in v1: built-in (compiled in) or declarative (a YAML or Markdown file read by a built-in plugin). Process (an MCP server over stdio, `Tool` only) is a later form. It needs a named operator grant for the plugin artifact and its effects. It also needs a boundary verified to enforce the approved effects and to keep provider and GitHub credentials out of the process's reach. WASM is a later form. Dynamic libraries are never a form.
 6. Each plugin has a manifest with an `api` version and declared effects from a closed set. The kernel refuses to load a plugin that declares `write`, and refuses `exec` and `net` unless a named operator grant allows them. No v1 grant allows `exec` or `net`. The kernel accepts the effect `sandboxed-exec` only from the built-in `shell` plugin, and only when sandbox setup, the probe included, passed in that run. Any other plugin that declares `sandboxed-exec` fails to load. When sandbox setup fails, the kernel does not load the `shell` plugin for that run, and the review runs without it. The declared-effect check applies to every plugin form.
@@ -91,7 +91,7 @@ Identity: tokens have one owner, the kernel's secret store, and plugins get orig
 
 ## Dependency direction
 
-`binary → {review-kernel, plugins/*}`, `plugins/* → {plugin-api, shared/*}`, and `review-kernel → review-core → plugin-api`. The arrows point at `plugin-api`, the most stable crate, and at the shared leaf crates. A shared leaf crate points at no workspace crate other than another shared leaf crate. No cycles, and no arrow between two plugin crates. The loop core and the shared leaf crates have no I/O dependency. HTTP and git clients sit in kernel service modules or in plugins, not in the loop core or a shared leaf crate. The sandbox adds no arrow: its handle trait lives in `plugin-api`, `review-kernel` implements it, and the `shell` plugin uses it. This is qualitative: no code exists to measure.
+`binary → {review-kernel, plugins/*}`, `plugins/* → {plugin-api, shared/*}`, and `review-kernel → review-core → plugin-api`. The arrows point at `plugin-api`, the most stable crate, and at the shared leaf crates. A shared leaf crate points at no workspace crate other than another shared leaf crate. No cycles, no arrow between two plugin crates, and no arrow from `review-kernel` or `review-core` to a shared leaf crate. The loop core and the shared leaf crates have no I/O dependency. HTTP and git clients sit in kernel service modules or in plugins, not in the loop core or a shared leaf crate. The sandbox adds no arrow: its handle trait lives in `plugin-api`, `review-kernel` implements it, and the `shell` plugin uses it. This is qualitative: no code exists to measure.
 
 ## Consequences
 
@@ -128,8 +128,8 @@ Type 1. The plugin API, the manifest, the config format and the trust boundary b
 | ID | Invariant | Check | Runs in |
 |---|---|---|---|
 | FF-0003-1 | No built-in tool declares `write`. No built-in tool declares `exec` or `net` without a named operator grant, and no v1 grant allows them. Only the built-in `shell` tool declares `sandboxed-exec`; only the built-in `grep` tool receives the kernel-owned ripgrep search handle, and only the built-in `scan-read` tool receives the kernel-owned read-only scan-files handle | `const` assertion over the built-in tool table, plus a `cargo test` that loads every built-in manifest and host tests asserting only built-in `grep` receives the search handle and `only_built_in_scan_read_receives_scan_files_handle` | CI |
-| FF-0003-2 | A plugin crate depends on no in-repo crate other than `plugin-api` and shared leaf crates. A shared leaf crate depends on no in-repo crate other than another shared leaf crate. `review-kernel` never depends on a plugin crate | `cargo metadata --format-version 1` read by a test script that walks the dependency graph and fails on a forbidden edge, direct or through other crates. An in-repo crate is any crate without a registry or git source, workspace member or not. The script finds plugin and shared leaf crates by folder, at any depth. It cannot see calls to `std::fs`, `std::net` or `std::process`, so review checks a shared leaf crate for those (amendment 2026-12-21) | CI |
-| FF-0003-3 | Neither the loop core nor a shared leaf crate has an HTTP, git or async crate in its dependency tree | Same script: fail if `review-core` or a shared leaf crate depends on `reqwest`, `ureq`, `hyper`, `tokio`, `gix`, `git2` or `octocrab` | CI |
+| FF-0003-2 | A plugin crate depends on no in-repo crate other than `plugin-api` and shared leaf crates. A shared leaf crate depends on no in-repo crate other than another shared leaf crate, and at least one plugin crate uses it. `review-kernel` never depends on a plugin crate, and neither `review-kernel` nor `review-core` depends on a shared leaf crate. None of these four kinds of crate depends on a crate with a git source | `cargo metadata --format-version 1` read by a test script that walks the dependency graph and fails on a forbidden edge, direct or through other crates. An in-repo crate is any crate without a registry or git source, workspace member or not. The script finds plugin and shared leaf crates by folder, at any depth (amendments 2026-12-21 and 2026-12-22) | CI |
+| FF-0003-3 | Neither the loop core nor a shared leaf crate has an HTTP, git or async crate in its dependency tree, and neither uses `std::fs`, `std::net` or `std::process` | Same script: fail if `review-core` or a shared leaf crate depends on `reqwest`, `ureq`, `hyper`, `tokio`, `gix`, `git2` or `octocrab`. Clippy, configured by `harness/crates/shared/clippy.toml`: fail on a function, type or trait of the three modules (amendment 2026-12-22) | CI |
 | FF-0003-4 | Applies once the later process form ships. A process plugin's environment holds only allowlisted names and no token | Integration test with a fixture MCP server that reports its environment | CI |
 | FF-0003-5 | Repo config, profiles, prompts and repo plugins come from the base commit. `head` takes only the config file from the PR head, and only for trusted same-repo authors | Fixture repo whose PR head edits the config, a profile and a plugin file. By default, the test asserts that every base copy applies. Under `head` with a trusted same-repo author, it asserts that only the config file comes from the PR head and that the warning lists the differing keys. For a fork or untrusted author, it asserts that the base config applies | CI |
 | FF-0003-6 | The kernel's git service runs no repository code. The `shell` Tool runs repository code inside the sandbox by design, and FF-0003-10 covers it | Fixture repo with a hook, a filter driver and `core.fsmonitor` set; the test asserts none ran | CI |
@@ -301,17 +301,70 @@ In each chain, the check reports the edge into the first in-repo crate that brea
 
 A crate's own normal, build and dev-dependencies count. For the crates it reaches, normal and build dependencies count, and dev-dependencies do not, because Cargo does not build them for it. The check used the same rule before #223. A workspace with no shared leaf crate passes.
 
-The check reads only the dependency graph. It cannot see a call to `std::fs`, `std::net` or `std::process`, and no lint or test looks for one, so review alone keeps such calls out of a shared leaf crate.
+The check reads only the dependency graph. It cannot see a call to `std::fs`, `std::net` or `std::process`. When this amendment was accepted, no lint or test looked for one, so review alone kept such calls out of a shared leaf crate. Since the [2026-12-22 amendment](#amendment-2026-12-22-rules-for-shared-leaf-crates), clippy looks for them.
 
 ### What changes
 
 This amendment changes the Status line, the Scope line, invariant 3, Dependency direction, FF-0003-2, FF-0003-3 and the FF-0003-2 and FF-0003-3 item under Implementation status. It adds connascence row 16. It also updates `docs/harness-v1-spec.md`, `docs/verification.md` and `AGENTS.md`. Invariants 1, 2 and 4 to 9, connascence rows 1 to 15 and the other fitness functions do not change. The maintainer decided the rule.
 
+## Amendment 2026-12-22: rules for shared leaf crates
+
+On 2026-12-22 the maintainer accepted both suggested answers on [#232](https://github.com/Bytefloww1013/ByteMark/issues/232). The first says that the kernel uses no shared leaf crate. The second says what a crate needs to go into `harness/crates/shared/`. The same issue adds a check for I/O calls and a check for git sources. This amendment changes no safety default, adds no operator grant, and adds no effect to any manifest.
+
+### The kernel uses no shared leaf crate
+
+`review-kernel` and `review-core` may not use a shared leaf crate, directly or through another crate, until a real case exists. The maintainer's decision has two reasons:
+
+- The `kernel-reviewed` label check (FF-0003-9) looks only at the `harness/crates/review-kernel/` folder. A kernel change made in a shared leaf crate would skip that review.
+- Cargo merges features across a build. A plugin crate could turn on a feature that changes code compiled into the kernel.
+
+`review-core` depends on `plugin-api`, so the rule also stops `plugin-api` from using a shared leaf crate, except as a dev-dependency.
+
+### What a crate needs to go into `shared/`
+
+A crate goes into `harness/crates/shared/` only when it meets all of these conditions:
+
+1. It has one named purpose. `shared-syntax` parses one source file and lists its symbols. A general helper crate has no such purpose.
+2. At least one plugin crate uses it, directly or through another shared leaf crate. A plugin crate's dev-dependency counts as a use.
+3. It has no mutable global state. With such state, one plugin could change what another plugin gets. A cache that is written once from constants is not mutable global state, so `shared-syntax` may keep its compiled queries in `OnceLock` statics.
+
+The crate-graph check enforces the second condition. A reviewer checks the first and the third, because no cheap script can decide them reliably.
+
+### What CI enforces
+
+`harness/scripts/check_crate_graph.py` also reports these cases under FF-0003-2. Each kind of dependency counts as the [2026-12-21 amendment](#what-the-crate-graph-check-enforces) says.
+
+- A plugin crate, a shared leaf crate, `review-kernel` or `review-core` that reaches a crate with a git source. The check takes such a crate for an outside crate, so without this rule a plugin crate could depend on `review-kernel`, or the kernel on a shared leaf crate, through the git URL of this repository.
+- `review-kernel` or `review-core` that reaches a shared leaf crate.
+- A shared leaf crate that no plugin crate uses.
+
+FF-0003-3 now covers I/O calls too. Clippy fails when `review-core` or a crate under `harness/crates/shared/` uses a function, type or trait of `std::fs`, `std::net` or `std::process`. For each crate, clippy looks for a configuration file in the crate's folder and then in each folder above it, and reads only the first one it finds. `harness/crates/shared/clippy.toml` therefore covers every shared leaf crate, a new one included. `harness/crates/review-core/clippy.toml` is a symbolic link to it. No other crate gets the rule. A test fails when a second configuration file under `harness/crates/shared/` would replace the first one.
+
+The clippy step of the `harness` job and of `scripts/verify.sh` runs the rule on libraries, tests and build scripts. Tests need no exception, because a caller passes these crates their data. Build scripts need none either, because a build script that reads files or starts a process makes the build depend on the computer it runs on.
+
+The rule covers whole modules, so it also refuses types that do no I/O, such as `std::net::IpAddr`. The one item it allows is `std::process::ExitCode`, because the `main` function that rustc generates for unit tests returns it.
+
+### What a reviewer still checks
+
+Clippy does not report these cases in `review-core` or in a shared leaf crate:
+
+- I/O outside the three modules: methods of `std::path::Path` such as `exists`, `std::io::stdin`, `println!`, `std::env`, and the items under `std::os`, such as `UnixStream`.
+- I/O inside a crate from a registry, apart from the crates that FF-0003-3 names.
+- Code that is compiled only for another platform, or only when a feature is off.
+- Code that clippy is told to skip. That is an `allow` attribute or a `[lints]` entry in `Cargo.toml` for `clippy::disallowed_methods`, `clippy::disallowed_types` or a group that holds them (`clippy::style`, `clippy::all`, `warnings`), `#[cfg(not(clippy))]`, and a build script that sets `CLIPPY_CONF_DIR`. No crate has one today.
+- Doctests.
+- A function or type that a Rust version after 1.100 adds, until someone adds it to `harness/crates/shared/clippy.toml`.
+- A crate that the workspace manifest excludes. The crate-graph check still covers it.
+
+### What changes
+
+This amendment changes the Status line, invariant 3, Dependency direction, FF-0003-2, FF-0003-3, the last paragraph of [What the crate-graph check enforces](#what-the-crate-graph-check-enforces) and the FF-0003-2 and FF-0003-3 item under Implementation status. It also updates `docs/verification.md`. The other invariants, the connascence rows and the other fitness functions do not change.
+
 ## Implementation status
 
 This section tracks which fitness functions run. It changes no decision above.
 
-- **FF-0003-2 and FF-0003-3** run since #57 in the `harness` job through `harness/scripts/check_crate_graph.py`, which reads `cargo metadata`. `tests/test_harness_crate_graph.py` plants each forbidden edge in a copy of the workspace. Since #223, FF-0003-2 checks plugin crates and the shared leaf crates under `harness/crates/shared/` against the lists of allowed in-repo crates in the [amendment](#what-the-crate-graph-check-enforces), and FF-0003-3 also checks shared leaf crates.
+- **FF-0003-2 and FF-0003-3** run since #57 in the `harness` job through `harness/scripts/check_crate_graph.py`, which reads `cargo metadata`. `tests/test_harness_crate_graph.py` plants each forbidden edge in a copy of the workspace. Since #223, FF-0003-2 checks plugin crates and the shared leaf crates under `harness/crates/shared/` against the lists of allowed in-repo crates in the [amendment](#what-the-crate-graph-check-enforces), and FF-0003-3 also checks shared leaf crates. Since #232, FF-0003-2 also checks for git sources, for a kernel crate that uses a shared leaf crate and for a shared leaf crate that no plugin crate uses, and FF-0003-3 has a clippy rule for I/O calls ([amendment](#amendment-2026-12-22-rules-for-shared-leaf-crates)). `tests/test_harness_crate_graph.py` plants an I/O call of each kind in a copy of the workspace.
 - **FF-0003-12** has its manifest half since #57. `harness/crates/review-kernel/tests/host.rs` loads a declarative fixture plugin that declares `sandboxed-exec` and checks that the error names the effect. No sandbox service exists yet, so the kernel refuses every `sandboxed-exec` declaration. The `ToolCtx` half starts with the `shell` Tool.
 - **FF-0003-1 grep handle check** runs since #108: `harness/crates/review-kernel/tests/host.rs` asserts that only the built-in `grep` tool receives `ctx.search()`, while every other built-in tool and any declarative plugin named `"grep"` receive `None`. `harness/crates/review-kernel/tests/search.rs` and `harness/crates/bytemark-review/tests/tools.rs` cover the hardened `rg` boundary.
 - **FF-0003-1 scan handle check** runs since #131: `harness/crates/review-kernel/tests/host.rs` asserts that only the built-in `scan-read` tool receives `ctx.scan_files()`, while other built-in tools and any declarative plugin named `"scan-read"` receive `None`. `harness/crates/review-kernel/src/scan.rs` and `harness/crates/bytemark-review/tests/scan_results.rs` cover the read path and prompt summary.
