@@ -14,15 +14,8 @@ from typing import Any
 from bytemark import common, harness, scans
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
-# Every skip code, with the deprecated review-mode value that v2 still sets for it. v3.0.0 removes those values.
-SKIP_CODES: Mapping[str, str] = {
-    "draft": "skip",
-    "fork": "skip",
-    "bot": "skip",
-    "untrusted-author": "skip",
-    "same-sha": "skip-same-sha",
-    "clean-rereview": "skip-clean",
-}
+# Every skip code that the skip-code output can hold. The skip-code description in action.yml lists the same codes.
+SKIP_CODES = frozenset({"draft", "fork", "bot", "untrusted-author", "same-sha", "clean-rereview"})
 VALID_REPO_CONFIG_SOURCES: tuple[str, ...] = ("head", "base")
 # The `repo-config-source` input is empty unless the caller sets it, so route can tell the default from an explicit value.
 DEFAULT_REPO_CONFIG_SOURCE = "head"
@@ -234,6 +227,12 @@ def fetch_prior_bodies(
             if isinstance(review, dict) and is_trusted_review_author(review):
                 trusted_bodies.append(str(review.get("body") or ""))
     return trusted_bodies
+
+
+def _require_skip_code(skip_code: str) -> None:
+    """Raise KeyError when `skip_code` is not in SKIP_CODES, so a new code cannot ship without its docs."""
+    if skip_code not in SKIP_CODES:
+        raise KeyError(f"skip code {skip_code!r} is not in SKIP_CODES")
 
 
 def check_skip(
@@ -681,6 +680,7 @@ def route_pr(
         allow_bots=common.env_bool(source, "ALLOW_BOTS", False),
     )
     if skip_code:
+        _require_skip_code(skip_code)
         return {
             "skip": True,
             "skip_code": skip_code,
@@ -692,7 +692,7 @@ def route_pr(
             "skills": [],
             "model_tier": "none",
             "model_chain": [],
-            "review_mode": SKIP_CODES[skip_code],
+            "review_mode": "",
             "prior_state": None,
         }
 
@@ -870,7 +870,8 @@ def route_pr(
             if effective_tier == "default" and not large_diff:
                 effective_tier = "light"
         if skip_code:
-            review_mode = SKIP_CODES[skip_code]
+            _require_skip_code(skip_code)
+            review_mode = ""
 
     model_chain = build_model_chain(
         effective_tier,

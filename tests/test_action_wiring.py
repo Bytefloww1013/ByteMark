@@ -777,7 +777,7 @@ class TestActionWiring(unittest.TestCase):
             self.assertEqual(res3["action_outputs"]["skipped"], "true")
             self.assertEqual(res3["action_outputs"]["skip-code"], "draft")
             self.assertEqual(res3["action_outputs"]["skip-reason"], "draft PR")
-            self.assertEqual(res3["action_outputs"]["review-mode"], "skip")
+            self.assertEqual(res3["action_outputs"]["review-mode"], "")
             self.assertFalse(logs["reviews"].exists())
             self.assertFalse(logs["statuses"].exists())
 

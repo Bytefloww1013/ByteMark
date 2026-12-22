@@ -343,27 +343,6 @@ Callers on the moving `@v2` tag get these changes without editing their workflow
 - **Plugins in a custom `opencode-config-file` are dropped while the sandbox is on.** Their `plugin` and `plugins` entries could set the shell back after ByteMark's hook runs. ByteMark logs a warning for each key it ignores.
 - **The post step uses a saved diff.** It reads the PR diff saved before OpenCode starts instead of running Git after the model ran.
 
-## Upgrading within v2: read `skip-code` instead of skip values in `review-mode`
-
-The `skip-code` output gives a fixed code for each reason ByteMark skips a PR. It is empty when `skipped` is `"false"`. `skip-reason` stays text for people to read. Some reasons contain a commit SHA or an author association, so match on `skip-code` instead.
-
-The skip values in `review-mode` are deprecated. v2 keeps them unchanged, and `v3.0.0` removes them. After that, `review-mode` holds only an active review mode: `initial`, `full-rereview`, `delta-rereview`, or `quick-rereview`. ByteMark logs no warning when a workflow reads a deprecated value, because the Action cannot tell which outputs a workflow reads.
-
-| Deprecated `review-mode` value | Why ByteMark skipped the PR | `skip-code` | `skip-reason` (example) |
-| --- | --- | --- | --- |
-| `skip` | The PR is a draft. | `draft` | `draft PR` |
-| `skip` | The PR comes from a fork. | `fork` | `PR from a fork: GitHub Actions withholds secrets and untrusted fork code is not executed` |
-| `skip` | A bot opened the PR. | `bot` | `PR opened by a bot` |
-| `skip` | The author association is not trusted. | `untrusted-author` | `author association NONE is not trusted` |
-| `skip-same-sha` | ByteMark already reviewed the head commit. | `same-sha` | `HEAD abc1234 was already reviewed` |
-| `skip-clean` | The prior review was low risk and `skip-clean-rereview` is `"true"`. | `clean-rereview` | `prior review was low risk and skip-clean-rereview is enabled` |
-
-To move off the deprecated values, update each step that reads `review-mode`. These examples use `bytemark` as the `id` of the ByteMark step:
-
-- Replace `steps.bytemark.outputs.review-mode == 'skip-same-sha'` with `steps.bytemark.outputs.skip-code == 'same-sha'`.
-- To detect any skip, test `steps.bytemark.outputs.skipped == 'true'` instead of `startsWith(steps.bytemark.outputs.review-mode, 'skip')`.
-- Comparisons with an active mode, such as `review-mode == 'quick-rereview'`, keep working in `v3.0.0`.
-
 ## Upgrading from v2
 
 Change your workflow pin from `Bytefloww1013/ByteMark@v2` to `Bytefloww1013/ByteMark@v3`. A workflow that stays on `@v2` keeps its behavior. `v3.0.0` has breaking changes, so read this section before you change the pin.
@@ -375,6 +354,28 @@ Change your workflow pin from `Bytefloww1013/ByteMark@v2` to `Bytefloww1013/Byte
 Some workflows that work on OpenCode fail on the harness. The most common causes are a `google/` or `openrouter/` model, a checkout without `fetch-depth: 0`, and a `container:` job whose user does not own the checkout. Before you change the pin, check your workflow against [What the harness needs](#what-the-harness-needs). That list also covers the whole-run time limit and the inputs that have no effect. If your workflow depends on one of those inputs, such as `custom-prompt` or `opencode-config-file`, keep OpenCode.
 
 To keep OpenCode, set `engine: opencode`. [Review engines](#review-engines-opencode-and-harness) shows the setting.
+
+### `review-mode` is empty when ByteMark skips a PR
+
+`v3.0.0` removes the skip values `skip`, `skip-same-sha`, and `skip-clean` from the `review-mode` output. When `skipped` is `"true"`, `review-mode` is now empty. `review-mode` holds only an active review mode: `initial`, `full-rereview`, `delta-rereview`, or `quick-rereview`.
+
+This affects a workflow that compares `review-mode` with a skip value. That comparison now gives the same result for every PR. For example, `review-mode != 'skip'` is always true. Comparisons with an active mode, such as `review-mode == 'quick-rereview'`, keep working.
+
+Read `skip-code` instead. It is empty when `skipped` is `"false"`. `v2.2.0` and later `v2` releases set it too, so on one of those you can change your workflow before you upgrade. This table gives the code for each removed value:
+
+| v2 `review-mode` value | Why ByteMark skipped the PR | `skip-code` | `skip-reason` (example) |
+| --- | --- | --- | --- |
+| `skip` | The PR is a draft. | `draft` | `draft PR` |
+| `skip` | The PR comes from a fork. | `fork` | `PR from a fork: GitHub Actions withholds secrets and untrusted fork code is not executed` |
+| `skip` | A bot opened the PR. | `bot` | `PR opened by a bot` |
+| `skip` | The author association is not trusted. | `untrusted-author` | `author association NONE is not trusted` |
+| `skip-same-sha` | ByteMark already reviewed the head commit. | `same-sha` | `HEAD abc1234 was already reviewed` |
+| `skip-clean` | The prior review was low risk and `skip-clean-rereview` is `"true"`. | `clean-rereview` | `prior review was low risk and skip-clean-rereview is enabled` |
+
+These examples use `bytemark` as the `id` of the ByteMark step:
+
+- Replace `steps.bytemark.outputs.review-mode == 'skip-same-sha'` with `steps.bytemark.outputs.skip-code == 'same-sha'`.
+- To detect any skip, test `steps.bytemark.outputs.skipped == 'true'` instead of `startsWith(steps.bytemark.outputs.review-mode, 'skip')`.
 
 ## Local verification
 

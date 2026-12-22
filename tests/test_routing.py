@@ -207,27 +207,57 @@ class TestRoutingPortedScenarios(unittest.TestCase):
         )
         self.assertEqual(out_def["primary_workflow"], "default")
 
-    def test_05_trust_and_draft_guards_set_skip_code(self) -> None:
+    def test_05_every_skip_cause_sets_its_skip_code_and_no_review_mode(self) -> None:
         env = self._base_env(OPENCODE_API_KEY="oc-key")
-        cases: list[tuple[str, dict[str, Any], str]] = [
-            ("draft", {"draft": True}, "draft PR"),
-            ("fork", {"fork": True, "assoc": "NONE"}, "fork"),
-            ("bot", {"user_type": "Bot"}, "bot"),
-            ("untrusted-author", {"assoc": "NONE"}, "author association NONE is not trusted"),
+        low_risk_state = json.dumps(
+            [
+                'Review body\n<!-- bytemark-state: {"reviewed_sha":"aaaa1111","merge_risk":1,'
+                '"max_severity":"none","open_findings":[]} -->'
+            ]
+        )
+        # (code, event arguments, prior reviews, extra env, exact skip-reason)
+        cases: list[tuple[str, dict[str, Any], str, dict[str, str], str]] = [
+            ("draft", {"draft": True}, "[]", {}, "draft PR"),
+            (
+                "fork",
+                {"fork": True, "assoc": "NONE"},
+                "[]",
+                {},
+                "PR from a fork: GitHub Actions withholds secrets and untrusted fork code is not executed",
+            ),
+            ("bot", {"user_type": "Bot"}, "[]", {}, "PR opened by a bot"),
+            ("untrusted-author", {"assoc": "NONE"}, "[]", {}, "author association NONE is not trusted"),
+            ("same-sha", {"sha": "aaaa1111"}, low_risk_state, {}, "HEAD aaaa111 was already reviewed"),
+            (
+                "clean-rereview",
+                {"sha": "bbbb2222"},
+                low_risk_state,
+                {"SKIP_CLEAN_REREVIEW": "true"},
+                "prior review was low risk and skip-clean-rereview is enabled",
+            ),
         ]
-        for code, event_args, reason_text in cases:
+        seen_codes: set[str] = set()
+        for code, event_args, prior, extra_env, reason in cases:
             with self.subTest(code=code):
-                ev = _make_event(self.tmp / f"ev-{code}.json", "feat: change", **event_args)
-                outputs, data = self._run_cli(ev, env)
+                self.prior_file.write_text(prior, encoding="utf-8")
+                ev = _make_event(self.tmp / f"ev-{code}.json", "feat: api change", ["feature"], **event_args)
+                outputs, data = self._run_cli(ev, {**env, **extra_env})
                 self.assertEqual(outputs["skip"], "true")
                 self.assertEqual(outputs["skip-code"], code)
-                self.assertIn(reason_text, outputs["skip-reason"])
-                self.assertEqual(outputs["review-mode"], "skip")
+                self.assertEqual(outputs["skip-reason"], reason)
+                self.assertEqual(outputs["review-mode"], "")
                 self.assertTrue(data["skip"])
                 self.assertEqual(data["skip_code"], code)
-                self.assertEqual(data["review_mode"], "skip")
+                self.assertEqual(data["review_mode"], "")
+                seen_codes.add(outputs["skip-code"])
+                # Without its entry in SKIP_CODES, the same skip stops the route step.
+                with mock.patch.object(route, "SKIP_CODES", route.SKIP_CODES - {code}):
+                    with self.assertRaises(KeyError):
+                        self._run_cli(ev, {**env, **extra_env})
+        # A code in SKIP_CODES that no skip path produces fails here.
+        self.assertEqual(seen_codes, route.SKIP_CODES)
 
-    def test_06_rereview_modes_and_same_sha_skip(self) -> None:
+    def test_06_rereview_modes(self) -> None:
         env = self._base_env(OPENCODE_API_KEY="oc-key")
         ev_re = _make_event(self.tmp / "ev-re.json", "feat: api change", ["feature"], sha="bbbb2222")
 
@@ -276,30 +306,20 @@ class TestRoutingPortedScenarios(unittest.TestCase):
         self.assertEqual(data["review_mode"], "quick-rereview")
         self.assertEqual(data["skip_code"], "")
 
-        # Risk 1 with skip-clean-rereview -> clean re-review skip
-        outputs, data = self._run_cli(ev_re, {**env, "SKIP_CLEAN_REREVIEW": "true"})
-        self.assertEqual(outputs["skip"], "true")
-        self.assertEqual(outputs["skip-code"], "clean-rereview")
-        self.assertEqual(outputs["skip-reason"], "prior review was low risk and skip-clean-rereview is enabled")
-        self.assertEqual(outputs["review-mode"], "skip-clean")
-        self.assertTrue(data["skip"])
-        self.assertEqual(data["skip_code"], "clean-rereview")
-        self.assertEqual(data["review_mode"], "skip-clean")
-
-        # Same SHA -> same-SHA skip
-        ev_same = _make_event(self.tmp / "ev-same.json", "feat: api change", ["feature"], sha="aaaa1111")
-        outputs, data = self._run_cli(ev_same, env)
-        self.assertEqual(outputs["skip"], "true")
-        self.assertEqual(outputs["skip-code"], "same-sha")
-        self.assertEqual(outputs["skip-reason"], "HEAD aaaa111 was already reviewed")
-        self.assertEqual(outputs["review-mode"], "skip-same-sha")
-        self.assertTrue(data["skip"])
-        self.assertEqual(data["skip_code"], "same-sha")
-        self.assertEqual(data["review_mode"], "skip-same-sha")
-
 
 class TestSkipCodeContract(unittest.TestCase):
-    """action.yml and the README document the codes in route.SKIP_CODES, which route.py looks up on every skip."""
+    """action.yml lists the codes in route.SKIP_CODES, which route.py checks on every skip."""
+
+    # The review-mode value that v2 set for each skip code. v3.0.0 removed these values, and the README maps them.
+    # A code added after v2 had no such value, so it does not belong here.
+    V2_REVIEW_MODE_BY_SKIP_CODE = {
+        "draft": "skip",
+        "fork": "skip",
+        "bot": "skip",
+        "untrusted-author": "skip",
+        "same-sha": "skip-same-sha",
+        "clean-rereview": "skip-clean",
+    }
 
     @staticmethod
     def _action_output(name: str) -> str:
@@ -312,25 +332,26 @@ class TestSkipCodeContract(unittest.TestCase):
         return set(re.findall(r'"([^"\s]+)"', text))
 
     def test_action_yml_lists_every_skip_code(self) -> None:
-        self.assertEqual(self._quoted(self._action_output("skip-code")) - {"false"}, set(route.SKIP_CODES))
+        self.assertEqual(self._quoted(self._action_output("skip-code")) - {"false"}, route.SKIP_CODES)
 
-    def test_action_yml_lists_every_review_mode_and_marks_the_skip_values_deprecated(self) -> None:
+    def test_action_yml_lists_only_the_active_review_modes(self) -> None:
         review_mode = self._action_output("review-mode")
         active_modes = {"initial", "full-rereview", "delta-rereview", "quick-rereview"}
-        self.assertEqual(self._quoted(review_mode) - {"true"}, active_modes | set(route.SKIP_CODES.values()))
-        self.assertIn("deprecated", review_mode)
-        self.assertIn("v3.0.0", review_mode)
-        self.assertIn("skip-code", review_mode)
+        self.assertEqual(self._quoted(review_mode) - {"true"}, active_modes)
+        self.assertIn('Empty when skipped is "true".', review_mode)
 
-    def test_readme_maps_each_deprecated_review_mode_to_its_skip_code(self) -> None:
+    def test_v2_review_mode_map_holds_only_skip_codes(self) -> None:
+        self.assertLessEqual(set(self.V2_REVIEW_MODE_BY_SKIP_CODE), route.SKIP_CODES)
+
+    def test_readme_maps_each_v2_review_mode_to_its_skip_code(self) -> None:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        _, found, rest = readme.partition("\n| Deprecated `review-mode` value |")
-        self.assertTrue(found, "the README has no upgrade table for the deprecated review-mode values")
+        _, found, rest = readme.partition("\n| v2 `review-mode` value |")
+        self.assertTrue(found, "the README has no upgrade table for the removed review-mode values")
         # The first two lines are the rest of the header row and the separator row.
         rows = [line.split("|") for line in rest.split("\n\n", 1)[0].splitlines()[2:]]
         mapping = {row[3].strip().strip("`"): row[1].strip().strip("`") for row in rows}
         self.assertEqual(len(rows), len(mapping), "a skip code appears in more than one README row")
-        self.assertEqual(mapping, dict(route.SKIP_CODES))
+        self.assertEqual(mapping, self.V2_REVIEW_MODE_BY_SKIP_CODE)
 
 
 class TestRoutingFixesAndEdgeCases(unittest.TestCase):
