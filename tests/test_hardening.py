@@ -516,7 +516,8 @@ class TestCollectLogs(unittest.TestCase):
             base_secret = "supersecret123"
             longer_secret = "supersecret123_extended_suffix"
             ghp_token = "ghp_" + ("A" * 24)
-            pat_token = "github_pat_11ABC_def456_7890"
+            # A fine-grained token has 22 or more characters after the prefix (redaction-cases.json).
+            pat_token = "github_pat_" + "11ABC" + "D" * 17 + "_def456_7890"
 
             (run_dir / "attempt-1.raw").write_text(
                 f"key={longer_secret} short={short_secret} pat={pat_token}\n", encoding="utf-8"

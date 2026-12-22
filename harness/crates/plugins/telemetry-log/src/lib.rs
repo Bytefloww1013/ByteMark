@@ -371,7 +371,7 @@ fn shorten(text: &str, limit: usize) -> String {
 /// Every shape but a key block must start a word (see [`starts_word`]). An `sk-` key or a
 /// `Bearer ` token made only of short lowercase words joined by one hyphen or two, such as a CSS
 /// class or prose, is kept. `tests/fixtures/run_trace/redaction-cases.json` holds the cases, and
-/// `bytemark/run_trace.py` passes the same table.
+/// `bytemark/token_shapes.py` passes the same table.
 pub fn redact(text: &str) -> Option<String> {
     redact_at_cuts(text, &[])
 }
@@ -776,7 +776,7 @@ mod tests {
         assert_eq!(lines[2]["error"], "failed with [REDACTED]");
     }
 
-    /// The case table that `bytemark/run_trace.py` reads too, so both redact the same text.
+    /// The case table that `bytemark/token_shapes.py` must pass too, so both redact the same text.
     const REDACTION_CASES: &str =
         include_str!("../../../../../tests/fixtures/run_trace/redaction-cases.json");
 

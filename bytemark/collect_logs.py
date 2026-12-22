@@ -14,7 +14,7 @@ import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 
-from bytemark import common
+from bytemark import common, token_shapes
 
 LOG_FILENAME_PATTERNS: tuple[str, ...] = (
     "attempt-*.raw",
@@ -29,7 +29,6 @@ OUTPUT_LOG_FILENAMES: tuple[str, ...] = (
     "review-body.md",
     "telemetry.jsonl",
 )
-GITHUB_TOKEN_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+)")
 ARTIFACT_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 MIN_SECRET_VALUE_LEN = 8
 MAX_LOG_FILE_BYTES = 20 * 1024 * 1024
@@ -127,7 +126,7 @@ def _encoded_forms(value: str) -> set[str]:
 
 
 def redact_text(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Redact secret env var values (raw and encoded forms) and GitHub token patterns from text."""
+    """Replace secret env var values (raw and encoded forms), then secrets in a known token shape, with `***`."""
     source = os.environ if env is None else env
     forms: set[str] = set()
     for secret_val in _secret_values_for_redaction(source):
@@ -136,7 +135,7 @@ def redact_text(text: str, env: Mapping[str, str] | None = None) -> str:
     for form in sorted(forms, key=len, reverse=True):
         if form in redacted:
             redacted = redacted.replace(form, "***")
-    return GITHUB_TOKEN_RE.sub("***", redacted)
+    return token_shapes.redact(redacted, "***", log=True)
 
 
 def _read_regular_fd(fd: int, label: str, *, keep_tail_jsonl: bool = False) -> str:
