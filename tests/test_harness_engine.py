@@ -16,7 +16,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
@@ -1536,6 +1538,15 @@ class TestEngineWarningsAndKernelForwarding(unittest.TestCase):
         opencode_step = next(s for s in action_doc["runs"]["steps"] if s.get("id") == "run")
         self.assertNotIn("OPERATOR_CONFIG_FILE", opencode_step.get("env") or {})
 
+        # Every model input that the start guidance names is a shared input wired into harness-run.
+        self.assertEqual(
+            {name for name, _, _ in harness.MODEL_INPUTS},
+            {name for name in harness.SHARED_INPUTS if name == "model" or name.endswith("-model")},
+        )
+        for name, env_var, default_val in harness.MODEL_INPUTS:
+            self.assertEqual(harness_step["env"].get(env_var), f"${{{{ inputs.{name} }}}}", name)
+            self.assertEqual(default_val, all_action_inputs[name]["default"], name)
+
     def test_harness_mode_warns_on_non_default_opencode_only_inputs_in_log_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             summary = Path(td) / "summary.md"
@@ -2102,6 +2113,490 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
             err_redacted = (Path(collected_dir) / "harness.err").read_text(encoding="utf-8")
             self.assertNotIn(secret_token, err_redacted)
             self.assertIn("***", err_redacted)
+
+
+class TestHarnessStartGuidance(unittest.TestCase):
+    """#238: a failed harness run names the workflow setting that fixes a known start failure."""
+
+    MISSING_BASE_LINE = "bytemark-review: invalid input: the base revision does not name a commit"
+    # The stub prints the config file path that main_run passed in place of each marker.
+    ACTION_INPUTS = "@ACTION_INPUTS@"
+    OPERATOR_CONFIG = "@OPERATOR_CONFIG@"
+    OPERATOR_FILE_ADVICE = (
+        "The harness has no model catalog that lists a model in the operator config file. Change it there to a "
+        "model that the harness supports, or set `engine: opencode`, which does not read that file."
+    )
+    BAD = "google/gemini-2.5-pro"
+
+    @staticmethod
+    def failure(status: int = 2) -> str:
+        return f"Harness binary exited with status {status}; writing no result and posting no review."
+
+    @staticmethod
+    def inputs_advice(*names: str) -> str:
+        quoted = [f"`{name}`" for name in names]
+        listed = quoted[0] if len(quoted) == 1 else ", ".join(quoted[:-1]) + f" and {quoted[-1]}"
+        several = len(names) > 1
+        return (
+            f"The harness has no model catalog that lists the model in the {listed} "
+            f"{'inputs' if several else 'input'}. Change {'them' if several else 'it'} to a model that the "
+            "harness supports, or set `engine: opencode` to run it with OpenCode."
+        )
+
+    @classmethod
+    def unknown_model_line(
+        cls,
+        tier: str = "default",
+        index: int = 0,
+        *,
+        model: str = BAD,
+        file: str | None = None,
+        layer: str = "operator layer, Action inputs",
+        hint: bool = True,
+    ) -> str:
+        """The kernel's line; `hint=False` is the shorter text that `resolve_chain` prints."""
+        return (
+            f"bytemark-review: invalid config: {cls.ACTION_INPUTS if file is None else file} ({layer}): "
+            f"models.chains.{tier}[{index}]: model `{model}` is not in any loaded model catalog"
+            + ("; check the spelling or load a catalog that defines it" if hint else "")
+        )
+
+    def _run(
+        self,
+        stderr_lines: list[str],
+        extra_env: dict[str, str] | None = None,
+        *,
+        exit_code: int = 2,
+        repo_root: Path = REPO_ROOT,
+        route: dict[str, Any] | None = None,
+        run_dir: Callable[[Path], Path] | None = None,
+    ) -> tuple[int, list[str], list[str]]:
+        """Run main_run with a stub harness that prints `stderr_lines`; return rc, ::error:: and ::warning:: lines."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            tag = "harness-v0.1.0"
+            stub_bytes = stub_harness_bytes(exit_code=exit_code, stderr_lines=stderr_lines)
+            for marker, flag in ((self.ACTION_INPUTS, "--action-inputs"), (self.OPERATOR_CONFIG, "--operator-config")):
+                stub_bytes = stub_bytes.replace(marker.encode(), f"' + sys.argv[sys.argv.index({flag!r}) + 1] + '".encode())
+            (action_copy / "bytemark" / "harness-pin.json").write_text(
+                json.dumps(
+                    {
+                        "version": "0.1.0",
+                        "tag": tag,
+                        "targets": {target_key: {"asset": asset_name, "sha256": hashlib.sha256(stub_bytes).hexdigest()}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(route or SAMPLE_ROUTE), encoding="utf-8")
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            try:
+                err_buf = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err_buf):
+                    rc = harness.main_run(
+                        env={
+                            "ACTION_PATH": str(action_copy),
+                            "ROUTE_FILE": str(route_file),
+                            "REPO_ROOT": str(repo_root),
+                            "RUN_OUTPUT_DIR": str(run_dir(tmp) if run_dir else tmp / "run-out"),
+                            "GITHUB_OUTPUT": str(tmp / "gh-out.txt"),
+                            "GITHUB_STEP_SUMMARY": str(tmp / "summary.md"),
+                            harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
+                            **(extra_env or {}),
+                        }
+                    )
+            finally:
+                server.shutdown()
+                server.server_close()
+        lines = err_buf.getvalue().splitlines()
+        return (
+            rc,
+            [line for line in lines if line.startswith("::error::")],
+            [line for line in lines if line.startswith("::warning::")],
+        )
+
+    def _advice(self, stderr_lines: list[str], extra_env: dict[str, str] | None = None, **run_args: Any) -> str:
+        """Return the text after the unchanged failure sentence in the single exit-2 annotation."""
+        rc, errors, _ = self._run(stderr_lines, extra_env, **run_args)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(errors), 1, errors)
+        lead = f"::error::{self.failure()} "
+        self.assertTrue(errors[0].startswith(lead), errors[0])
+        return errors[0][len(lead) :]
+
+    def _operator_config(self) -> Path:
+        """An operator config outside the checkout; main_run copies it and passes the copy's path."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        path = folder / "op-review.yaml"
+        path.write_text(f"version: 1\nmodels:\n  chains:\n    default:\n      - {self.BAD}\n", encoding="utf-8")
+        return path
+
+    def test_unknown_model_names_the_input_that_fills_the_slot(self) -> None:
+        cases = {
+            "default-model": ({"DEFAULT_MODEL": self.BAD}, self.unknown_model_line(), ["default-model"]),
+            "model input, resolve_chain text": (
+                {"MODEL_OVERRIDE": "openrouter/x-ai/grok-4"},
+                self.unknown_model_line("light", 0, model="openrouter/x-ai/grok-4", hint=False),
+                ["model"],
+            ),
+            "a line and column after the file": (
+                {"LIGHT_MODEL": self.BAD},
+                self.unknown_model_line("light", 0).replace(" (operator", ":4:7 (operator", 1),
+                ["light-model"],
+            ),
+            # The chain holds each input's value without surrounding blanks.
+            "two inputs with the same value": (
+                {"DEFAULT_MODEL": self.BAD, "LIGHT_MODEL": f" {self.BAD} "},
+                self.unknown_model_line("default", 0),
+                ["default-model", "light-model"],
+            ),
+            "three inputs with the same value": (
+                {"MODEL_OVERRIDE": self.BAD, "DEFAULT_MODEL": self.BAD, "CRITICAL_MODEL": self.BAD},
+                self.unknown_model_line("critical", 0),
+                ["model", "default-model", "critical-model"],
+            ),
+            "an input that holds part of the model": (
+                {"DEFAULT_MODEL": self.BAD, "LIGHT_MODEL": "google/gemini-2.5"},
+                self.unknown_model_line("default", 0),
+                ["default-model"],
+            ),
+        }
+        for name, (inputs, line, named) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._advice([line], inputs), self.inputs_advice(*named))
+
+    def test_every_slot_names_the_inputs_that_fill_it(self) -> None:
+        # Read the chains from the file that write_action_inputs writes, so the advice cannot drift from it.
+        keyword = {
+            "model": "primary_override",
+            "default-model": "default_model",
+            "critical-model": "critical_model",
+            "light-model": "light_model",
+            "default-fallback-model": "default_fallback",
+            "critical-fallback-model": "critical_fallback",
+            "last-fallback-model": "last_fallback",
+        }
+        self.assertEqual(set(keyword), {name for name, _, _ in harness.MODEL_INPUTS})
+        defaults = harness.model_inputs_from_env({})
+        with tempfile.TemporaryDirectory() as td:
+            for bad_input in keyword:
+                inputs = {**defaults, bad_input: "acme/bad-model"}
+                path, _ = harness.write_action_inputs(Path(td) / bad_input, **{keyword[k]: v for k, v in inputs.items()})
+                chains = yaml.safe_load(path.read_text(encoding="utf-8"))["models"]["chains"]
+                bad_slots = 0
+                for tier, entries in chains.items():
+                    for index, entry in enumerate(entries):
+                        bad_slots += entry == "acme/bad-model"
+                        holders = [name for name, value in inputs.items() if value == entry]
+                        with self.subTest(bad_input=bad_input, slot=f"{tier}[{index}]"):
+                            line = self.unknown_model_line(tier, index, model=entry, file=str(path))
+                            self.assertEqual(
+                                harness.harness_start_guidance(2, line, inputs, action_inputs_file=path),
+                                self.inputs_advice(*holders),
+                            )
+                self.assertGreater(bad_slots, 0, bad_input)
+
+    def test_secret_model_names_only_the_input_that_holds_it(self) -> None:
+        secret = "ghp_secretvalue1234567890abcd"
+        cases = {
+            "wholly a secret": ({"DEFAULT_MODEL": secret}, "[REDACTED]", ["default-model"]),
+            "opencode-go/<secret>": ({"DEFAULT_MODEL": f"opencode-go/{secret}"}, "opencode-go/[REDACTED]", ["default-model"]),
+            "the same secret in two inputs": (
+                {"DEFAULT_MODEL": secret, "LIGHT_MODEL": secret},
+                "***",
+                ["default-model", "light-model"],
+            ),
+        }
+        for name, (inputs, printed, named) in cases.items():
+            with self.subTest(name):
+                rc, errors, _ = self._run([self.unknown_model_line(model=printed)], {"GH_TOKEN": secret, **inputs})
+                self.assertEqual(rc, 1)
+                self.assertEqual(errors, [f"::error::{self.failure()} {self.inputs_advice(*named)}"])
+
+    def test_long_and_marker_heavy_lines_return_quickly(self) -> None:
+        path = "/runner/_temp/run/config/action-inputs.yaml"
+        inputs = {**harness.model_inputs_from_env({}), "default-model": "sec12345" * 14 + "z"}
+        lines = {
+            "14 markers": (self.unknown_model_line(model="[REDACTED]" * 14 + "z", file=path), ["default-model"]),
+            "30 markers": (self.unknown_model_line(model="***" * 30, file=path), ["default-model"]),
+            "100k spaces and parentheses": ("bytemark-review: invalid config: " + " (a" * 33000 + " end", []),
+            "100k layer labels": ("bytemark-review: invalid config: " + " (x): " * 16000 + "end", []),
+            "100k model characters": (
+                self.unknown_model_line(model="a" * 100000, file=path).replace("catalog;", "catalog!;"),
+                [],
+            ),
+        }
+        for name, (line, named) in lines.items():
+            with self.subTest(name):
+                start = time.perf_counter()
+                advice = harness.harness_start_guidance(2, line, inputs, action_inputs_file=path)
+                self.assertLess(time.perf_counter() - start, 0.1)
+                self.assertEqual(advice, self.inputs_advice(*named) if named else "")
+
+    def test_operator_file_model_points_to_that_file(self) -> None:
+        line = self.unknown_model_line(file=self.OPERATOR_CONFIG, layer="operator layer, operator file")
+        for name, inputs in {"no input holds it": {}, "an input holds it too": {"DEFAULT_MODEL": self.BAD}}.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    self._advice([line], {"OPERATOR_CONFIG_FILE": str(self._operator_config()), **inputs}),
+                    self.OPERATOR_FILE_ADVICE,
+                )
+
+    def test_config_paths_match_as_the_action_passed_them(self) -> None:
+        def behind_a_symlink(tmp: Path) -> Path:
+            (tmp / "real").mkdir()
+            (tmp / "link").symlink_to(tmp / "real", target_is_directory=True)
+            return tmp / "link" / "run"
+
+        self.assertEqual(
+            self._advice([self.unknown_model_line()], {"DEFAULT_MODEL": self.BAD}, run_dir=behind_a_symlink),
+            self.inputs_advice("default-model"),
+        )
+
+    def test_advice_holds_no_text_from_the_error_output(self) -> None:
+        rc, errors, _ = self._run(
+            [self.unknown_model_line(model="acme/modelcanary")],
+            {"DEFAULT_MODEL": "acme/modelcanary"},
+            run_dir=lambda tmp: tmp / "pathcanary (a b)" / "run",
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(errors, [f"::error::{self.failure()} {self.inputs_advice('default-model')}"])
+        self.assertNotIn("canary", errors[0])
+
+    def test_missing_base_commit_says_to_set_fetch_depth(self) -> None:
+        self.assertEqual(
+            self._advice([self.MISSING_BASE_LINE]),
+            "The checkout does not contain the pull request's base commit. "
+            "Set `fetch-depth: 0` on the `actions/checkout` step.",
+        )
+
+    def test_unrelated_harness_failure_gets_no_guidance(self) -> None:
+        for final in (
+            f"bytemark-review: invalid config: {self.ACTION_INPUTS} (operator layer, Action inputs): "
+            "models.chains.default: every model in `models.chains.default` was skipped because its credential "
+            "environment variable is not set",
+            "bytemark-review: invalid input: the head revision does not name a commit",
+        ):
+            with self.subTest(final=final):
+                rc, errors, _ = self._run([final])
+                self.assertEqual(rc, 1)
+                self.assertEqual(errors, [f"::error::{self.failure()}"])
+
+    def test_error_about_another_file_or_slot_gets_no_guidance(self) -> None:
+        # A pull request controls file paths, YAML keys and model output that reach stderr, and a review
+        # failure (exit 1) can quote them. Only an exit-2 last line about the Action's own config file and a
+        # slot that it filled chooses the advice.
+        model_line = self.unknown_model_line()
+        spoof_key = (
+            "x (operator layer, Action inputs): models.chains.default[0]: "
+            "model `attacker/spoofed` is not in any loaded model catalog"
+        )
+        cases: dict[str, tuple[int, list[str]]] = {
+            "earlier lines": (2, [self.MISSING_BASE_LINE, model_line, "bytemark-review: the model request failed: 500"]),
+            "exit 1 with the exact base line": (1, [self.MISSING_BASE_LINE]),
+            "exit 1 with the exact model line": (1, [model_line]),
+            "exit 1 review failure quoting the base text": (
+                1,
+                ["bytemark-review: the review failed: invalid input: the base revision does not name a commit"],
+            ),
+            "exit 1 review failure quoting the model text": (
+                1,
+                ["bytemark-review: the review failed: model `google/gemini-2.5-pro` is not in any loaded model catalog"],
+            ),
+            "base text in quotes": (2, ['bytemark-review: invalid input: route file "the base revision does not name a commit"']),
+            "base text after another error": (2, ["bytemark-review: invalid input: `--repo`: the base revision does not name a commit"]),
+            "model line after other text": (2, [f"bytemark-review: the review failed: {model_line}"]),
+            "model line with trailing text": (2, [f"{model_line}, says the model"]),
+            # U+2028 and a form feed end a line for str.splitlines, but not for the harness.
+            "base line after a Unicode line separator": (2, [f"bytemark-review: invalid input: x\u2028{self.MISSING_BASE_LINE}"]),
+            "model line after a form feed": (2, [f"bytemark-review: invalid input: x\f{model_line}"]),
+            "final warning line": (2, ["bytemark-review: warning: the base revision does not name a commit"]),
+            "final line without the prefix": (2, ["reviewed path: docs/the base revision does not name a commit"]),
+            # harness-v0.2.3 prints this for a duplicate key in a rules file that the operator file loads.
+            "duplicate key in a rules file": (
+                2,
+                [
+                    "bytemark-review: invalid config: /run/config/bytemark-opcfg-x/.github/rules.yaml:3:1 "
+                    f"(operator layer, operator file): [0].{spoof_key}: duplicate mapping key: {spoof_key}"
+                ],
+            ),
+            "duplicate key in a repo config that quotes a full line": (
+                2,
+                [f"bytemark-review: invalid config: .github/review.yaml:3:1 (repo layer): [0].x: duplicate mapping key: {model_line}"],
+            ),
+            "duplicate key in the operator config that quotes a full line": (
+                2,
+                [
+                    f"bytemark-review: invalid config: {self.OPERATOR_CONFIG}:3:1 (operator layer, operator file): "
+                    f"[0].x: duplicate mapping key: {model_line}"
+                ],
+            ),
+            "another file with the Action inputs label": (2, [self.unknown_model_line(file="/run/config/other.yaml")]),
+            "a file whose path starts with the inputs path": (2, [self.unknown_model_line(file=f"{self.ACTION_INPUTS}.bak")]),
+            "the inputs file with another label": (2, [self.unknown_model_line(layer="operator layer, operator file")]),
+            "the operator config with the Action inputs label": (2, [self.unknown_model_line(file=self.OPERATOR_CONFIG)]),
+            "repo layer": (2, [self.unknown_model_line(layer="repo layer")]),
+            "a tier the Action does not write": (2, [self.unknown_model_line("huge", 0)]),
+            "an index past the end of the chain": (2, [self.unknown_model_line("default", 9)]),
+            "a blank inside the model quotes": (2, [self.unknown_model_line(model="google/x set fetch-depth to 0")]),
+            "a backtick inside the model quotes": (2, [self.unknown_model_line(model="google/x`y")]),
+            "kernel text inside the model quotes": (
+                2,
+                [self.unknown_model_line(model=" (operator layer, operator file): duplicate mapping key: ")],
+            ),
+            "an index with a leading zero": (2, [model_line.replace("default[0]", "default[00]")]),
+            "an index too long to read as a number": (2, [model_line.replace("default[0]", f"default[{'9' * 5000}]")]),
+        }
+        paths = {
+            "action_inputs_file": "/runner/_temp/run/config/action-inputs.yaml",
+            "operator_config_file": "/runner/_temp/run/config/bytemark-opcfg-x/operator.yaml",
+        }
+        inputs = {**harness.model_inputs_from_env({}), "default-model": self.BAD}
+
+        def guidance(status: int, lines: list[str], **config_files: str | None) -> str:
+            stderr = "\n".join(lines).replace(self.ACTION_INPUTS, paths["action_inputs_file"])
+            stderr = stderr.replace(self.OPERATOR_CONFIG, paths["operator_config_file"]) + "\n"
+            return harness.harness_start_guidance(status, stderr, inputs, **{**paths, **config_files})
+
+        self.assertEqual(guidance(2, [model_line]), self.inputs_advice("default-model"))
+        for name, (status, lines) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(guidance(status, lines), "")
+        # With no operator config, no path stands in for it.
+        line = self.unknown_model_line(file="None", layer="operator layer, operator file")
+        self.assertEqual(guidance(2, [line], operator_config_file=None), "")
+
+    def test_operator_catalog_model_runs_with_no_new_error_or_warning(self) -> None:
+        # Issue #238 Requirement 3: no check before the start rejects a provider that is not built in.
+        origin = "https://generativelanguage.googleapis.com"
+        op_yaml = (
+            "version: 1\n"
+            "providers:\n"
+            f"  - id: google\n    origin: {origin}\n    credential-env: GOOGLE_API_KEY\n"
+            "plugins:\n  load:\n    - catalog: google-catalog.yaml\n"
+            "models:\n  chains:\n    default: [google/gemini-2.5-pro]\n"
+        )
+        REVIEW_CONFIG_VALIDATOR.validate(yaml.safe_load(op_yaml))
+        catalog = (
+            "models:\n"
+            f"  - model: google/gemini-2.5-pro\n    wire-format: openai-chat\n    origin: {origin}\n"
+            "    credential-env: GOOGLE_API_KEY\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github").mkdir(parents=True)
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.email", "op@example.invalid")
+            _git(repo, "config", "user.name", "Op")
+            (repo / ".github" / "operator-review.yaml").write_text(op_yaml, encoding="utf-8")
+            (repo / ".github" / "google-catalog.yaml").write_text(catalog, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: head")
+            rc, errors, warnings = self._run(
+                [],
+                {"OPERATOR_CONFIG_FILE": ".github/operator-review.yaml", "DEFAULT_MODEL": "google/gemini-2.5-pro"},
+                exit_code=0,
+                repo_root=repo,
+                route={**SAMPLE_ROUTE, "base_sha": base_sha, "head_sha": _git(repo, "rev-parse", "HEAD")},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+
+    def test_kernel_texts_match_the_rust_sources(self) -> None:
+        # The Action runs the pinned release, so the texts must hold at the pinned tag as well as at HEAD.
+        pin_tag = json.loads((REPO_ROOT / "bytemark" / "harness-pin.json").read_text(encoding="utf-8"))["tag"]
+        base_template = "the {what} revision does not name a commit"
+        model_template = f"model `{{model_id}}` {harness.UNKNOWN_MODEL_PHRASE}"
+        chain_path = "models.chains.{tier}[{i}]"
+        # `ConfigError::fmt` writes `<file>[:line:col] (<layer>): <key path>: <message>` with these literals.
+        display_literals = ['":{line}:{column}"', '" ({})"', '": {}"']
+        texts = {
+            "harness/crates/bytemark-review/src/main.rs": [
+                f'"{harness.KERNEL_ERROR_PREFIX}"',
+                f"EXIT_INVALID_INPUT: u8 = {harness.HARNESS_EXIT_INVALID_INPUT};",
+                "invalid input: {e}",
+                "invalid config: {e}",
+            ],
+            "harness/crates/review-kernel/src/config/mod.rs": [
+                f'"{harness.ACTION_INPUTS_LAYER}"',
+                f'"{harness.OPERATOR_FILE_LAYER}"',
+            ],
+            "harness/crates/review-kernel/src/config/merge.rs": [
+                chain_path,
+                model_template,
+                f"{model_template}{harness.UNKNOWN_MODEL_HINT}",
+            ],
+            "harness/crates/review-kernel/src/git.rs": [base_template],
+        }
+        for ref in (pin_tag, "HEAD"):
+            with self.subTest(ref=ref):
+                if ref != "HEAD":
+                    found = subprocess.run(
+                        ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if found.returncode != 0:
+                        self.skipTest(f"the pinned tag {ref} is not in this checkout; CI fetches tags before verify.sh")
+                for path, wanted in texts.items():
+                    if ref == "HEAD":
+                        source = (REPO_ROOT / path).read_text(encoding="utf-8")
+                    else:
+                        shown = subprocess.run(
+                            ["git", "-C", str(REPO_ROOT), "show", f"{ref}:{path}"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        source = shown.stdout if shown.returncode == 0 else ""
+                    checks = [(text, source) for text in wanted]
+                    if path.endswith("config/mod.rs"):
+                        # The literals must be in `ConfigError`'s Display impl, not only in its doc comment.
+                        display = source.partition("impl fmt::Display for ConfigError")[2].partition("\nimpl ")[0]
+                        checks += [(literal, display) for literal in display_literals]
+                    for text, haystack in checks:
+                        self.assertIn(
+                            text,
+                            haystack,
+                            f"{path} at {ref} no longer holds {text!r}. The Action runs the pinned release: keep "
+                            "matching the pinned text in bytemark/harness.py until the pin moves, and add the new "
+                            "text beside it.",
+                        )
+        # The lines that these texts make are the lines that the Action matches.
+        prefix = harness.KERNEL_ERROR_PREFIX
+        self.assertEqual(
+            harness.MISSING_BASE_LINE,
+            prefix + "invalid input: {e}".format(e=base_template.format(what="base")),
+        )
+        action_inputs = Path("/runner/_temp/run/config/action-inputs.yaml")
+        operator_config = Path("/runner/_temp/run/config/bytemark-opcfg-x/op.yaml")
+        inputs = {**harness.model_inputs_from_env({}), "default-model": "google/x"}
+        for layer, file, advice in (
+            (harness.ACTION_INPUTS_LAYER, action_inputs, self.inputs_advice("default-model")),
+            (harness.OPERATOR_FILE_LAYER, operator_config, self.OPERATOR_FILE_ADVICE),
+        ):
+            for location in ("", ":{line}:{column}".format(line=4, column=7)):
+                for hint in ("", harness.UNKNOWN_MODEL_HINT):
+                    config_error = (
+                        f"{file}{location} ({layer}): {chain_path.format(tier='default', i=0)}: "
+                        f"{model_template.format(model_id='google/x')}{hint}"
+                    )
+                    line = prefix + "invalid config: {e}".format(e=config_error)
+                    guidance = harness.harness_start_guidance(
+                        2, line, inputs, action_inputs_file=action_inputs, operator_config_file=operator_config
+                    )
+                    self.assertEqual(guidance, advice, line)
 
 
 class TestDownloaderRedirectAndSizeBounds(unittest.TestCase):
