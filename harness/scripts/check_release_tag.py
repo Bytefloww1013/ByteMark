@@ -8,6 +8,20 @@ ADR-0002 invariant 3 allows exactly three tag shapes in this repository:
 ADR-0002 invariant 4 requires every harness release to publish with --latest=false
 and never hold the GitHub "Latest" release mark.
 
+The v2 engine check (--mode v2-engine) fails a tag that is `v2` or starts with `v2.`
+when its action.yml sets the `engine` default to anything but exactly `opencode`. The
+harness becomes the default in v3.0.0, so a `v2` tag must keep `opencode`. Other tags
+pass without a read of action.yml. .github/workflows/action-tag-check.yml runs the
+check when such a `v2` tag is pushed. That run starts after the tag exists, so it reports the mistake and cannot
+block the tag. GitHub reads the workflow from the tagged commit, so the check runs
+only for tags on commits that contain the workflow file.
+When the check fails:
+  1. Point the moving `v2` tag back at the last good `v2.x.y` tag, so `@v2` callers
+     keep OpenCode.
+  2. Publish the `v2` fix again as a new `v2.x.y` from a commit whose action.yml keeps
+     `default: "opencode"`, and point `v2` at it.
+  3. Delete the bad `v2.x.y` tag only if no published release holds it.
+
 Exit status: 0 on pass, 1 on a policy violation, 2 on bad input or I/O failure.
 """
 
@@ -23,6 +37,7 @@ from typing import Any
 HARNESS_TAG_RE = re.compile(r"harness-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 ACTION_SEMVER_TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 ACTION_MAJOR_TAG_RE = re.compile(r"v[1-9][0-9]*")
+V2_DEFAULT_ENGINE = "opencode"
 WORKSPACE_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"\s*(?:#.*)?$')
 
 
@@ -97,6 +112,51 @@ def check_action_tag(tag: str) -> list[str]:
             f"FF-0002-3: action tag {tag!r} does not match `vX.Y.Z` or moving major `vX`"
         ]
     return []
+
+
+def is_v2_action_tag(tag: str) -> bool:
+    """Match the tags that the v2 engine workflow filters on: `v2` and `v2.**`."""
+    return tag == "v2" or tag.startswith("v2.")
+
+
+def read_engine_default(action_yml: Path) -> str:
+    """Return the `default` of the `engine` input in action.yml, exactly as written."""
+    try:
+        import yaml  # Only this check needs PyYAML; the other modes use the standard library alone.
+    except ImportError as exc:
+        raise CheckInputError("the v2 engine check needs PyYAML: run `python -m pip install pyyaml`") from exc
+    try:
+        doc = yaml.safe_load(action_yml.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise CheckInputError(f"cannot read {action_yml}: {exc}") from exc
+    except yaml.YAMLError as exc:
+        raise CheckInputError(f"cannot parse {action_yml} as YAML: {exc}") from exc
+    inputs = doc.get("inputs") if isinstance(doc, dict) else None
+    engine = inputs.get("engine") if isinstance(inputs, dict) else None
+    default = engine.get("default") if isinstance(engine, dict) else None
+    if not isinstance(default, str) or not default.strip():
+        raise CheckInputError(
+            f"{action_yml} has no string `default` for the `engine` input, "
+            "so the v2 engine check cannot tell which engine the tag ships"
+        )
+    return default
+
+
+def check_v2_engine_default(tag: str, action_yml: Path) -> tuple[list[str], str | None]:
+    """Return (violations, engine default); the default is None for a tag outside `v2` and `v2.**`."""
+    if not tag.strip() or tag.startswith("refs/"):
+        # Neither can be a tag name here, and a skip would report success for a tag nobody checked.
+        raise CheckInputError(f"--tag needs a short tag name such as `v2.1.6`, not {tag!r}")
+    if not is_v2_action_tag(tag):
+        return [], None
+    default = read_engine_default(action_yml)
+    if default != V2_DEFAULT_ENGINE:
+        return [
+            f"v2 engine check: tag {tag!r} ships {action_yml} with `engine` default {default!r}. "
+            "The harness default belongs to v3.0.0; a v2 tag must keep exactly `opencode`. "
+            "See the steps in the docstring of harness/scripts/check_release_tag.py."
+        ], default
+    return [], default
 
 
 def parse_tag_lines(text: str) -> list[str]:
@@ -317,8 +377,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--mode",
-        choices=("harness", "action", "all-tags"),
-        help="FF-0002-3 tag-shape check mode",
+        choices=("harness", "action", "all-tags", "v2-engine"),
+        help="FF-0002-3 tag-shape check mode, or v2-engine for the engine default of a v2 tag",
     )
     parser.add_argument(
         "--tag",
@@ -328,6 +388,11 @@ def main(argv: list[str] | None = None) -> int:
         "--cargo-toml",
         type=Path,
         help="optional harness/Cargo.toml path to verify workspace version matches --tag in harness mode",
+    )
+    parser.add_argument(
+        "--action-yml",
+        type=Path,
+        help="action.yml path for --mode v2-engine",
     )
     parser.add_argument(
         "--tags-file",
@@ -397,6 +462,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.tag is None:
                 parser.error("--mode action requires --tag")
             violations = check_action_tag(args.tag)
+        elif args.mode == "v2-engine":
+            if args.tag is None or args.action_yml is None:
+                parser.error("--mode v2-engine requires --tag and --action-yml")
+            violations, engine_default = check_v2_engine_default(args.tag, args.action_yml)
         else:
             tags = parse_tag_lines(_read_text_source(args.tags_file))
             violations = check_all_tags(tags)
@@ -409,7 +478,12 @@ def main(argv: list[str] | None = None) -> int:
             print(line, file=sys.stderr)
         return 1
 
-    if args.mode == "all-tags":
+    if args.mode == "v2-engine":
+        if engine_default is None:
+            print(f"v2 engine check skipped: {args.tag!r} is not `v2` and does not start with `v2.`.")
+        else:
+            print(f"v2 engine check pass: tag {args.tag!r} keeps `engine` default {engine_default!r}.")
+    elif args.mode == "all-tags":
         print(f"FF-0002-3 pass: validated {len(tags)} repository tag(s).")
     else:
         print(f"FF-0002-3 pass: {args.mode} tag {args.tag!r} is valid.")

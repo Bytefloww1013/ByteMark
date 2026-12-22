@@ -12,20 +12,20 @@ This spec collects the decisions that make the **harness** build-ready. Each dec
 
 ## Problem statement
 
-The **ByteMark Action** reviews pull requests through OpenCode, a **review engine** that ByteMark does not own. On 2026-12-11 the maintainer [made the harness the goal](https://github.com/Bytefloww1013/ByteMark/issues/12#issuecomment-7639149967). The harness is the target review engine, and OpenCode is the interim review engine and the baseline. The first replay-set run ([#22](https://github.com/Bytefloww1013/ByteMark/issues/22#issuecomment-7641559768)) showed one cost of the interim engine. In 3 strict misses, OpenCode cut a long `git diff` output, and the cut hid the bug's code.
+In `v2`, the **ByteMark Action** reviews pull requests by default through OpenCode, a **review engine** that ByteMark does not own. On 2026-12-11 the maintainer [made the harness the goal](https://github.com/Bytefloww1013/ByteMark/issues/12#issuecomment-7639149967). The harness is the target review engine and the default from `v3.0.0`. OpenCode is the interim review engine and the baseline. The first replay-set run ([#22](https://github.com/Bytefloww1013/ByteMark/issues/22#issuecomment-7641559768)) showed one cost of the interim engine. In 3 strict misses, OpenCode cut a long `git diff` output, and the cut hid the bug's code.
 
 The decisions for the harness sit in about twenty issues and three ADRs. A build ticket that starts from those comments has to find which answer is current, which one an amendment replaced, and which open points a later comment settled. The build needs one document that says what v1 is, what each part must do and how each part is tested.
 
 ## Solution
 
-Harness v1 is a Rust review engine in `harness/`, built from a small kernel and plugins ([ADR-0003](adr/0003-plugin-kernel-shape.md)). It ships as a released binary that the ByteMark Action pins by version and SHA-256 ([ADR-0002](adr/0002-harness-repo-layout.md)). An operator picks it with a new `engine` input. OpenCode stays the default until the harness meets the switch condition on the replay set.
+Harness v1 is a Rust review engine in `harness/`, built from a small kernel and plugins ([ADR-0003](adr/0003-plugin-kernel-shape.md)). It ships as a released binary that the ByteMark Action pins by version and SHA-256 ([ADR-0002](adr/0002-harness-repo-layout.md)). An operator picks it with a new `engine` input. OpenCode is the default in `v2`. The harness becomes the default in `v3.0.0`, because it met the switch condition on the replay set.
 
 For an operator, a harness review looks like an OpenCode review. The harness writes the same result block and review body. The Action normalizes the result with the same function, scores Merge Risk with the same rules and posts with the same poster. The harness differs in what it guarantees. The kernel enforces four safety rules that no repo config can relax. Repo config is data only and loads from the base commit. The model's shell runs only inside a sandbox that holds no secret and has no network.
 
 ## User stories
 
 1. As an operator, I want to pick the review engine with one `engine` input, so that I can try the harness without changing the rest of my workflow.
-2. As an operator, I want `opencode` to stay the default engine until the harness meets the switch condition, so that my reviews do not change before the harness is measured.
+2. As an operator, I want `opencode` to stay the default engine in `v2` until the harness meets the switch condition, so that my reviews do not change before the harness is measured.
 3. As an operator, I want the job to fail when the harness binary cannot run, so that a supply-chain fault never hides behind a normal review.
 4. As an operator on an unsupported runner, I want the error to name my platform and point to `engine: opencode`, so that I know how to get a review.
 5. As an operator, I want a warning for each OpenCode-only input that I set under `engine: harness`, so that I know which settings the harness ignores.
@@ -395,7 +395,13 @@ The [#50 decision](https://github.com/Bytefloww1013/ByteMark/issues/50#issuecomm
 - **No moving harness tag.** ADR-0002 invariant 3 and FF-0002-3 stay as they are.
 - **A pin-bump pull request.** The release workflow opens it with a GitHub App token, and the maintainer merges it. The pin holds the harness version and one SHA-256 per target.
 
-Each pin bump ships in an Action release. While `opencode` is the default engine, a pin bump is a patch release ([#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7641540278)). After the default flips, the release follows the harness change: a patch for fixes only, a minor for features and a major for a breaking change ([maintainer's answer on #51](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7642009310)).
+Each pin bump ships in an Action release. Before `v3.0.0`, while `opencode` was the default engine, a pin bump was a patch release ([#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7641540278)). From `v3.0.0`, where `harness` is the default, the release follows the harness change: a patch for fixes only, a minor for features and a major for a breaking change ([maintainer's answer on #51](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7642009310)).
+
+A `v2` tag must keep `opencode` as the `engine` default, because the `harness` default ships only in `v3.0.0` ([maintainer's answer on #224](https://github.com/Bytefloww1013/ByteMark/pull/224#issuecomment-7927272243)). When a tag that is `v2` or starts with `v2.` is pushed, `.github/workflows/action-tag-check.yml` runs `harness/scripts/check_release_tag.py --mode v2-engine`. The check fails when the tag's `action.yml` defaults `engine` to anything but `opencode`. It runs after the tag exists, so it reports the mistake and cannot block the tag. When it fails:
+
+1. Point the moving `v2` tag back at the last good `v2.x.y` tag, so `@v2` callers keep OpenCode.
+2. Publish the `v2` fix again as a new `v2.x.y` from a commit whose `action.yml` keeps `default: "opencode"`, and point `v2` at it.
+3. Delete the bad `v2.x.y` tag only if no published release holds it.
 
 Two setup steps fall to the maintainer before the first harness release: turn on immutable releases, and create the GitHub App token for the pin-bump workflow.
 
@@ -403,11 +409,11 @@ Two setup steps fall to the maintainer before the first harness release: turn on
 
 The [#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7641540278) and the [maintainer's answers on questions 5 to 7](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7642009310) set the `engine` input:
 
-- **The input.** `engine` takes `opencode` or `harness`, and `opencode` is the default. It ships alone, in a minor `v2` release. FF-0002-5 becomes a required check from the pull request that adds it. The operator config file input comes later, with the #48 schema.
+- **The input.** `engine` takes `opencode` or `harness`, and `opencode` is the default in `v2`. It ships alone, in a minor `v2` release. FF-0002-5 becomes a required check from the pull request that adds it. The operator config file input comes later, with the #48 schema.
 - **When the binary cannot run, the job fails.** With no asset for the runner's OS and architecture, the error names the platform and points to `engine: opencode`. A SHA-256 mismatch, or a missing release or asset, fails the job with no fallback to OpenCode.
 - **Inputs for one engine.** Under `engine: harness`, each OpenCode-only input with a non-default value gets a warning in the job log and the step summary. `allow-unsandboxed-bash` is one of them. `allow-bash` applies to both engines, and so do the log inputs `upload-logs`, `log-retention-days` and `log-artifact-name`. The same rule applies in reverse to inputs that only the harness uses.
 - **Routing config.** Under `engine: harness` in `v2`, the Action's routing also reads its repo config from the base commit, so the routing and the harness read the same commit.
-- **The default flip.** The default flips to `harness` in its own major release as soon as the switch condition holds. If `v3.0.0`, the #14 flip of `repo-config-source`, has not shipped by then, the two ship together.
+- **The default flip.** The default flips to `harness` in its own major release as soon as the switch condition holds. If `v3.0.0`, the #14 flip of `repo-config-source`, has not shipped by then, the two ship together. The condition held on `harness-v0.2.2` ([the exit-test result](#the-harness-met-the-switch-condition-on-harness-v022)), and a partial rerun on `harness-v0.2.3` kept it ([the rerun result](#a-partial-rerun-on-harness-v023-kept-the-switch-condition)). [#218](https://github.com/Bytefloww1013/ByteMark/issues/218) changes the `engine` default in `action.yml` to `harness`, and the maintainer decides what else ships with it in `v3.0.0`.
 
 ### The replay-set exit test
 
@@ -448,6 +454,32 @@ A1's strict-pair recall is under 20%, so the low-baseline rule applies today, to
 | False findings over 75 runs | 4: 7 scored, minus 3 that trace to the replay setup | At most 4. 10% more than 4 is 4.4, which rounds to 4 |
 
 The replay set itself stays outside this public repo, because it names pull requests in private repos.
+
+#### The harness met the switch condition on `harness-v0.2.2`
+
+The [#70](https://github.com/Bytefloww1013/ByteMark/issues/70) rerun ran ByteMark `v2.1.4`, which pins `harness-v0.2.2`, with `engine: harness`. It used the A1 design: the same model, and the same 25 heads with 3 runs each. The judges scored the runs by the frozen A1 rules. The [#26 results comment](https://github.com/Bytefloww1013/ByteMark/issues/26#issuecomment-7884061883) of 2026-12-20 reports the result:
+
+| Measure | The harness needs | `harness-v0.2.2` result | Verdict |
+| --- | --- | --- | --- |
+| Strict-pair recall | At least 0.67 of 40 on average (1.7%) | 1.33 of 40 on average (3.3%) | Pass |
+| All-pair recall | At least 5.67 of 53 on average (10.7%) | 6.67 of 53 on average (12.6%) | Pass |
+| False findings over 75 runs | At most 4 | 0 verified false findings | Pass |
+| Findings | Not part of the condition | 67: 37 true, 0 false and 30 unverifiable | Not applicable |
+
+This result covers `harness-v0.2.2` only. The next section covers a partial rerun on `harness-v0.2.3`.
+
+#### A partial rerun on `harness-v0.2.3` kept the switch condition
+
+`harness-v0.2.3` ships in ByteMark `v2.1.5` and carries the [#219](https://github.com/Bytefloww1013/ByteMark/issues/219) fix for [#217](https://github.com/Bytefloww1013/ByteMark/issues/217). The rerun covered 7 of the 25 heads: the heads where the docs-drift flow ran on `harness-v0.2.2`. It ran each head 3 times (21 runs) with the same model, tools, judge brief and scoring rules as the #70 rerun, and one judge scored the runs. The scores put the 7 new heads in place of the same heads in the `harness-v0.2.2` data, so the other 18 heads keep their `harness-v0.2.2` results. The [#218 rerun comment](https://github.com/Bytefloww1013/ByteMark/issues/218#issuecomment-7889581431) of 2026-12-20 reports the result:
+
+| Measure | The harness needs | Result with the 7 heads on `harness-v0.2.3` | Verdict |
+| --- | --- | --- | --- |
+| Strict-pair recall | At least 0.67 on average | 1.33 on average | Pass |
+| All-pair recall | At least 5.67 on average | 6.33 on average (6.67 on `harness-v0.2.2`) | Pass |
+| False findings | At most 4 | 0 | Pass |
+| Findings in the 21 runs | Not part of the condition | 17: 13 true and 4 unverifiable | Not applicable |
+
+On the same 21 runs, `harness-v0.2.3` made no `docs-refuter` tool calls and never said that it refuted candidates itself.
 
 ### Build details delegated to the review run
 

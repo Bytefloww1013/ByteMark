@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import http.server
@@ -723,7 +724,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
         self.assertEqual(validate_action_steps_against_review_list(self.action_doc), [])
 
         # Verify engine input default and conditional OpenCode vs harness gating.
-        self.assertEqual(self.action_doc["inputs"]["engine"]["default"], "opencode")
+        self.assertEqual(self.action_doc["inputs"]["engine"]["default"], "harness")
         steps_by_id = {s.get("id"): s for s in self.action_doc["runs"]["steps"] if s.get("id")}
         for oc_step in ("version", "cache", "install", "run"):
             self.assertIn("inputs.engine == 'opencode'", steps_by_id[oc_step]["if"])
@@ -748,6 +749,36 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
             },
         )
         self.assertTrue(validate_action_steps_against_review_list(mutated_new))
+
+    def test_every_engine_reading_step_passes_engine(self) -> None:
+        """Each step that reads `ENGINE` gets it from the `engine` input, so none falls back to `DEFAULT_ENGINE`."""
+        engine_readers = ("harness-warnings", "prepare", "route")
+        found: list[tuple[str, dict[str, Any]]] = []
+        for step in self.action_doc["runs"]["steps"]:
+            words = str(step.get("run", "")).split()
+            if words and words[-1] in engine_readers:
+                found.append((words[-1], step))
+        self.assertEqual(sorted(name for name, _ in found), sorted(engine_readers))
+        for name, step in found:
+            with self.subTest(step=name):
+                self.assertEqual((step.get("env") or {}).get("ENGINE"), "${{ inputs.engine }}")
+        # Every `engine_from_env` call is one command that reads `ENGINE`. A new call needs its step in
+        # `engine_readers`, with an `ENGINE: ${{ inputs.engine }}` line in `action.yml`.
+        calls: list[str] = []
+        for path in sorted((REPO_ROOT / "bytemark").rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+                if name == "engine_from_env":
+                    calls.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
+        self.assertEqual(
+            len(calls),
+            len(engine_readers),
+            f"`engine_from_env` is called at {calls}, but `engine_readers` lists {len(engine_readers)} commands. "
+            "Add the new command to `engine_readers` and give its action.yml step `ENGINE: ${{ inputs.engine }}`.",
+        )
 
     def test_harness_run_traced_pinned_asset_only_no_build(self) -> None:
         """Full FF-0002-5 happy path: exact pin downloaded once, verified stub launched once, all execs allowlisted."""

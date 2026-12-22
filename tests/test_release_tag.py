@@ -538,5 +538,108 @@ class LatestMarkTests(unittest.TestCase):
                 self.assertIn(expected_err, proc.stderr)
 
 
+ACTION_TAG_WORKFLOW = ROOT / ".github" / "workflows" / "action-tag-check.yml"
+ENGINE_INPUT_WITHOUT_DEFAULT = """name: test
+inputs:
+  engine:
+    description: Review engine.
+    required: false
+"""
+
+
+def write_action_yml(directory: Path, engine_default: str | None) -> Path:
+    path = directory / "action.yml"
+    if engine_default is None:
+        path.write_text(ENGINE_INPUT_WITHOUT_DEFAULT, encoding="utf-8")
+    else:
+        path.write_text(ENGINE_INPUT_WITHOUT_DEFAULT + f'    default: "{engine_default}"\n', encoding="utf-8")
+    return path
+
+
+class V2EngineModeTests(unittest.TestCase):
+    """A tag that is `v2` or starts with `v2.` must keep `opencode` as the `engine` default; v3.0.0 makes it `harness`."""
+
+    def run_check(self, tag: str, engine_default: str | None) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as td:
+            action_yml = write_action_yml(Path(td), engine_default)
+            return run_cli("--mode", "v2-engine", "--tag", tag, "--action-yml", str(action_yml))
+
+    def test_v2_tag_with_harness_default_fails(self) -> None:
+        for tag in ("v2", "v2.1.6", "v2.2.0", "v2.1/rc"):
+            with self.subTest(tag=tag):
+                proc = self.run_check(tag, "harness")
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn(f"tag {tag!r} ships", proc.stderr)
+                self.assertIn("v3.0.0", proc.stderr)
+
+    def test_v2_tag_with_opencode_default_passes(self) -> None:
+        for tag in ("v2", "v2.1.6"):
+            with self.subTest(tag=tag):
+                proc = self.run_check(tag, "opencode")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("v2 engine check pass", proc.stdout)
+
+    def test_v2_tag_with_any_default_but_exact_opencode_fails(self) -> None:
+        for default in ("Harness", "HARNESS", " harness ", "Opencode", " opencode ", "foo"):
+            with self.subTest(default=default):
+                proc = self.run_check("v2.1.6", default)
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn(f"`engine` default {default!r}", proc.stderr)
+
+    def test_empty_tag_and_full_ref_are_input_errors(self) -> None:
+        for tag in ("", " ", "refs/tags/v2", "refs/tags/v2.1.6"):
+            with self.subTest(tag=tag):
+                proc = self.run_check(tag, "harness")
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertIn("needs a short tag name", proc.stderr)
+
+    def test_v3_tag_with_harness_default_passes(self) -> None:
+        for tag in ("v3.0.0", "v3"):
+            with self.subTest(tag=tag):
+                proc = self.run_check(tag, "harness")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("v2 engine check skipped", proc.stdout)
+
+    def test_harness_release_tag_is_ignored_without_reading_action_yml(self) -> None:
+        proc = run_cli("--mode", "v2-engine", "--tag", "harness-v0.2.3", "--action-yml", "/nonexistent/action.yml")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("v2 engine check skipped", proc.stdout)
+
+    def test_v2_tag_with_no_engine_default_is_an_input_error(self) -> None:
+        proc = self.run_check("v2.1.6", None)
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertIn("has no string `default` for the `engine` input", proc.stderr)
+
+    def test_mode_requires_tag_and_action_yml(self) -> None:
+        proc = run_cli("--mode", "v2-engine", "--tag", "v2.1.6")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--mode v2-engine requires --tag and --action-yml", proc.stderr)
+
+    def test_repository_action_yml_matches_its_release(self) -> None:
+        # This branch makes `harness` the default, so it must not ship as a v2 tag.
+        action_yml = str(ROOT / "action.yml")
+        self.assertEqual(run_cli("--mode", "v2-engine", "--tag", "v2.1.6", "--action-yml", action_yml).returncode, 1)
+        self.assertEqual(run_cli("--mode", "v2-engine", "--tag", "v3.0.0", "--action-yml", action_yml).returncode, 0)
+
+    def test_workflow_runs_the_check_on_v2_tag_pushes_only(self) -> None:
+        import yaml
+
+        doc = yaml.safe_load(ACTION_TAG_WORKFLOW.read_text(encoding="utf-8"))
+        triggers = doc.get("on", doc.get(True))  # PyYAML reads the bare key `on` as True.
+        self.assertEqual(triggers, {"push": {"tags": ["v2", "v2.**"]}})
+        self.assertEqual(doc["permissions"], {"contents": "read"})
+        (job,) = doc["jobs"].values()
+        uses = [step["uses"] for step in job["steps"] if "uses" in step]
+        self.assertTrue(uses)
+        for ref in uses:
+            with self.subTest(uses=ref):
+                self.assertRegex(ref, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+        runs = "\n".join(step.get("run", "") for step in job["steps"])
+        self.assertIn(
+            'python harness/scripts/check_release_tag.py --mode v2-engine --tag "$TAG" --action-yml action.yml', runs
+        )
+        self.assertEqual(job["steps"][-1]["env"], {"TAG": "${{ github.ref_name }}"})
+
+
 if __name__ == "__main__":
     unittest.main()

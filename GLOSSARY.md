@@ -11,11 +11,11 @@ The GitHub Action that this repo publishes. It routes a PR by label, runs **scan
 _Avoid_: PR bot, bot, wrapper
 
 **Review engine**:
-The program that runs the model loop for the **ByteMark Action**: it gives the model the PR and tools, and returns **findings**. OpenCode is the review engine today.
+The program that runs the model loop for the **ByteMark Action**: it gives the model the PR and tools, and returns **findings**. The **harness** is the default review engine from `v3.0.0`, and OpenCode is the `v2` default.
 _Avoid_: runtime, agent, backend
 
 **Harness**:
-The planned Rust **review engine**, built from a small kernel and plugins. It is the target review engine of the **ByteMark Action**, and OpenCode is the interim review engine and the baseline.
+The Rust **review engine**, built from a small kernel and plugins. It is the default review engine of the **ByteMark Action** from `v3.0.0`. OpenCode is the `v2` default and the baseline on the **replay set**.
 _Avoid_: Rust bot, engine (alone), agent harness
 
 ### Routing and models

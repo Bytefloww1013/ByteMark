@@ -4,7 +4,7 @@ description: ADR-0002 deciding the two-product repository layout for the ByteMar
 
 # Harness repo layout: two products in one repo
 
-- Status: Accepted, 2026-12-11. The door is two-way while the conditions under [Why the door stays two-way](#why-the-door-stays-two-way) hold. Amended on 2026-12-11: see [Amendment 2026-12-11: the harness is the goal](#amendment-2026-12-11-the-harness-is-the-goal). Follow-up on 2026-12-12: see [Follow-up 2026-12-12: #23 is a sequencing gate](#follow-up-2026-12-12-23-is-a-sequencing-gate). Second follow-up on 2026-12-12: see [Follow-up 2026-12-12: the harness v1 spec](#follow-up-2026-12-12-the-harness-v1-spec). Third follow-up on 2026-12-12: see [Follow-up 2026-12-12: the maintainer refines the switch condition](#follow-up-2026-12-12-the-maintainer-refines-the-switch-condition). Fourth follow-up on 2026-12-12: see [Follow-up 2026-12-12: the maintainer sets the final switch condition](#follow-up-2026-12-12-the-maintainer-sets-the-final-switch-condition).
+- Status: Accepted, 2026-12-11. The door is two-way while the conditions under [Why the door stays two-way](#why-the-door-stays-two-way) hold. Amended on 2026-12-11: see [Amendment 2026-12-11: the harness is the goal](#amendment-2026-12-11-the-harness-is-the-goal). Follow-up on 2026-12-12: see [Follow-up 2026-12-12: #23 is a sequencing gate](#follow-up-2026-12-12-23-is-a-sequencing-gate). Second follow-up on 2026-12-12: see [Follow-up 2026-12-12: the harness v1 spec](#follow-up-2026-12-12-the-harness-v1-spec). Third follow-up on 2026-12-12: see [Follow-up 2026-12-12: the maintainer refines the switch condition](#follow-up-2026-12-12-the-maintainer-refines-the-switch-condition). Fourth follow-up on 2026-12-12: see [Follow-up 2026-12-12: the maintainer sets the final switch condition](#follow-up-2026-12-12-the-maintainer-sets-the-final-switch-condition). Follow-up on 2026-12-21: see [Follow-up 2026-12-21: the harness meets the switch condition](#follow-up-2026-12-21-the-harness-meets-the-switch-condition).
 - Decides: [Which repo layout holds the harness?](https://github.com/Bytefloww1013/ByteMark/issues/16), part of [Harness v1: chart the way to a build-ready spec](https://github.com/Bytefloww1013/ByteMark/issues/12).
 - Scope: `action.yml`, `harness/**`, `.github/workflows/**`, release tags and GitHub releases.
 
@@ -203,6 +203,22 @@ Applied to the #22 baseline, arm A1 found on average 0.67 of 40 strict pairs (1.
 The review run's reading in [Follow-up 2026-12-12: #23 is a sequencing gate](#follow-up-2026-12-12-23-is-a-sequencing-gate) still applies to false findings: the 10% is a relative rise in the count. Its reading of the 5-point band no longer applies, because the final condition has no such band.
 
 A review run recorded this follow-up. It changes the Status line and the #26 item under Consequences. It also adds one line under the heading of the earlier refinement section, and that section's body does not change. The layout decision, invariants 1 to 6 and FF-0002-1 to FF-0002-6 do not change. The other dated sections above stay as they were written.
+
+## Follow-up 2026-12-21: the harness meets the switch condition
+
+The first condition under [Revisit when](#revisit-when) has come: the harness meets the switch condition, and the ByteMark Action switches its review engine to it. The [maintainer's answer on #224](https://github.com/Bytefloww1013/ByteMark/pull/224#issuecomment-7927272243) asked for this record.
+
+- **The exit test.** The [#70](https://github.com/Bytefloww1013/ByteMark/issues/70) rerun ran `harness-v0.2.2` on the same 25 heads, with 3 runs each, as the #22 baseline. The harness found on average 1.33 strict pairs and 6.67 of all pairs. It needed at least 0.67 and 5.67. It had 0 verified false findings, and the limit is 4. The [#26 results comment](https://github.com/Bytefloww1013/ByteMark/issues/26#issuecomment-7884061883) reports the result.
+- **The partial rerun.** A rerun on `harness-v0.2.3`, the release that the Action pins, covered 7 of the 25 heads with 3 runs each. With those heads put in place of the same heads in the `harness-v0.2.2` data, the harness found on average 1.33 strict pairs and 6.33 of all pairs, with 0 false findings. The [#218 rerun comment](https://github.com/Bytefloww1013/ByteMark/issues/218#issuecomment-7889581431) reports the result.
+- **The switch.** [#218](https://github.com/Bytefloww1013/ByteMark/issues/218) changes the default of the `engine` input to `harness`. The change is for `v3.0.0`, a major release. Until then, `v2` releases keep `opencode` as the default, and a CI check reports a `v2` tag whose `action.yml` defaults `engine` to `harness`.
+
+These points stay in force:
+
+- `engine: opencode` stays an option. An operator sets it to keep OpenCode, and OpenCode stays the baseline on the replay set.
+- Removing the OpenCode path is still a one-way door with its own ADR, as [Revisit when](#revisit-when) says. The one-project option returns with that ADR.
+- The layout decision, invariants 1 to 6 and FF-0002-1 to FF-0002-6 do not change.
+
+An implementation run for #218 recorded this follow-up. It changes the Status line. The dated sections above stay as they were written.
 
 ## Implementation status
 

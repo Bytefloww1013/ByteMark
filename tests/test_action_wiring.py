@@ -620,6 +620,7 @@ class TestActionWiring(unittest.TestCase):
                 runner_temp=runner_temp,
                 stub_bin=stub_bin,
                 input_overrides={
+                    "engine": "opencode",
                     "github-app-id": "12345",
                     "github-app-private-key": "dummy-key",
                 },
@@ -710,6 +711,7 @@ class TestActionWiring(unittest.TestCase):
                 event_data=event,
                 runner_temp=runner_temp,
                 stub_bin=stub_bin,
+                input_overrides={"engine": "opencode"},
             )
             record_outputs(res2)
 
@@ -779,7 +781,7 @@ class TestActionWiring(unittest.TestCase):
             self.assertFalse(logs["reviews"].exists())
             self.assertFalse(logs["statuses"].exists())
 
-        # --- Case 3b: Harness happy path -> exercises harness-run and harness-normalize outputs ---
+        # --- Case 3b: Harness happy path on the default engine -> exercises harness-run and harness-normalize outputs ---
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             repo = tmp / "repo"
@@ -835,7 +837,6 @@ class TestActionWiring(unittest.TestCase):
                     event_data=event,
                     runner_temp=runner_temp,
                     stub_bin=stub_bin,
-                    input_overrides={"engine": "harness"},
                     extra_env={
                         harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
                     },
@@ -1221,7 +1222,7 @@ class TestActionWiring(unittest.TestCase):
                 event_data=event,
                 runner_temp=runner_temp,
                 stub_bin=stub_bin,
-                input_overrides={"fail-on-risk": "4", "fail-job-on-risk": "true"},
+                input_overrides={"engine": "opencode", "fail-on-risk": "4", "fail-job-on-risk": "true"},
             )
             self.assertEqual(res["job_status"], "failure")
             self.assertEqual(res["ctx"]["steps"]["post"]["outcome"], "failure")
@@ -1275,7 +1276,7 @@ class TestActionWiring(unittest.TestCase):
                 event_data=event,
                 runner_temp=runner_temp,
                 stub_bin=stub_bin,
-                input_overrides={"upload-logs": "false"},
+                input_overrides={"engine": "opencode", "upload-logs": "false"},
             )
             self.assertEqual(res["job_status"], "success", msg=str(res["step_logs"]))
             self.assertIn("collect-logs", res["skipped"])

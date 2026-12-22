@@ -762,7 +762,7 @@ def setup_shell(
     *,
     allow_bash: bool,
     allow_unsandboxed: bool,
-    engine: str = "opencode",
+    engine: str,
     run: Runner = subprocess.run,
     bwrap: str | None = None,
     python: str = sys.executable,
