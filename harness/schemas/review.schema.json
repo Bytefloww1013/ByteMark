@@ -484,6 +484,17 @@
             }
           ],
           "description": "Per-command time limits for the built-in `shell` tool. The repo layer may only lower them."
+        },
+        "telemetry-log": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TelemetryLogFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The level and the file cap of the opt-in `telemetry-log` trace. The repo layer may only\nlower them."
         }
       },
       "type": "object"
@@ -516,6 +527,48 @@
         }
       },
       "type": "object"
+    },
+    "TelemetryLogFile": {
+      "additionalProperties": false,
+      "description": "The trace that the opt-in `telemetry-log` observer writes.",
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TraceLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How much of each run event the trace keeps. Default `full`."
+        },
+        "max-file-bytes": {
+          "description": "The most bytes the trace file holds. Default 20971520 (20 MiB), at least 65536.",
+          "format": "uint64",
+          "minimum": 65536,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TraceLevel": {
+      "description": "How much of each run event the trace keeps. `summary` is the lower level.",
+      "oneOf": [
+        {
+          "const": "summary",
+          "description": "Every event without its text fields: no tool arguments or results and no finding text.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Every event with its text fields, after redaction and the text bound.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

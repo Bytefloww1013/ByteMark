@@ -363,6 +363,50 @@ pub struct SettingsFile {
     )]
     #[schemars(with = "bool")]
     pub refuter: Option<bool>,
+    /// The level and the file cap of the opt-in `telemetry-log` trace. The repo layer may only
+    /// lower them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_log: Option<TelemetryLogFile>,
+}
+
+/// The trace that the opt-in `telemetry-log` observer writes.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TelemetryLogFile {
+    /// How much of each run event the trace keeps. Default `full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<TraceLevel>,
+    /// The most bytes the trace file holds. Default 20971520 (20 MiB), at least 65536.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 65536))]
+    pub max_file_bytes: Option<u64>,
+}
+
+/// How much of each run event the trace keeps. `summary` is the lower level.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum TraceLevel {
+    /// Every event without its text fields: no tool arguments or results and no finding text.
+    Summary,
+    /// Every event with its text fields, after redaction and the text bound.
+    Full,
+}
+
+impl TraceLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TraceLevel::Summary => "summary",
+            TraceLevel::Full => "full",
+        }
+    }
+}
+
+impl fmt::Display for TraceLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// The run budget, which the `budget` Guard enforces.

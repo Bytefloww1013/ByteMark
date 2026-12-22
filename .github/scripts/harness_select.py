@@ -29,6 +29,8 @@ SHARED_FILES = (
     b"action.yml",
     b"bytemark/post_review.py",
     b"bytemark/run_opencode.py",
+    # The telemetry end-to-end test scores a fresh trace with this module (#203).
+    b"bytemark/run_trace.py",
     b"bytemark/harness.py",
     # The config loader's secret-name rule must match SECRET_ENV_VAR_PATTERN here (#59).
     b"bytemark/common.py",
@@ -42,6 +44,8 @@ SHARED_FILES = (
     b"tests/fixtures/verdict-parity.json",
     # The scan grade parity tests read this shared table (#142).
     b"tests/fixtures/scan-grade-parity.json",
+    # The telemetry-log redaction tests read this shared table (#203).
+    b"tests/fixtures/run_trace/redaction-cases.json",
 )
 
 

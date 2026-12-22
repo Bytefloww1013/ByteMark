@@ -98,6 +98,22 @@ impl Config {
             self.refuter.value.to_string(),
             &self.refuter.source,
         );
+        // The trace settings print only when a layer sets one, so a default run's summary does
+        // not mention the opt-in observer.
+        let trace = &self.telemetry_log;
+        if trace.level.source != Source::Defaults || trace.max_file_bytes.source != Source::Defaults
+        {
+            line(
+                "settings.telemetry-log.level",
+                trace.level.value.to_string(),
+                &trace.level.source,
+            );
+            line(
+                "settings.telemetry-log.max-file-bytes",
+                trace.max_file_bytes.value.to_string(),
+                &trace.max_file_bytes.source,
+            );
+        }
         map(&mut line, "models.chains", &self.chains, |chain| {
             chain
                 .iter()

@@ -91,6 +91,20 @@ def _parse_event_stream(raw_text: str) -> list[dict[str, Any]] | None:
     return None
 
 
+def error_event_message(ev: Mapping[str, Any]) -> str:
+    """The message of an OpenCode `error` event: `error.message`, else `message`, else `opencode error`.
+
+    `stream_error`, `extract_assistant_text` and `bytemark.run_trace` read an error event through
+    this, so one stream reports one error everywhere.
+    """
+    err = ev.get("error")
+    if isinstance(err, Mapping) and isinstance(err.get("message"), str) and err["message"]:
+        return common.sanitize_utf8(err["message"])
+    if isinstance(ev.get("message"), str) and ev["message"]:
+        return common.sanitize_utf8(ev["message"])
+    return "opencode error"
+
+
 def stream_error(raw_file: str | Path) -> str | None:
     """Return the message of the first error event in an OpenCode JSON stream, or None (D11)."""
     with open(raw_file, "r", encoding="utf-8", errors="replace") as fh:
@@ -100,12 +114,7 @@ def stream_error(raw_file: str | Path) -> str | None:
         return None
     for ev in events:
         if ev.get("type") == "error":
-            err_obj = ev.get("error")
-            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str) and err_obj["message"]:
-                return common.sanitize_utf8(err_obj["message"])
-            if isinstance(ev.get("message"), str) and ev["message"]:
-                return common.sanitize_utf8(ev["message"])
-            return "opencode error"
+            return error_event_message(ev)
     return None
 
 
@@ -121,13 +130,7 @@ def extract_assistant_text(raw_file: str | Path) -> str:
         for ev in events:
             ev_type = ev.get("type")
             if ev_type == "error":
-                err_obj = ev.get("error")
-                msg = (
-                    err_obj.get("message")
-                    if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str) and err_obj["message"]
-                    else (ev.get("message") if isinstance(ev.get("message"), str) and ev["message"] else "opencode error")
-                )
-                raise StreamError(common.sanitize_utf8(msg))
+                raise StreamError(error_event_message(ev))
             part = ev.get("part")
             if (
                 ev_type in ("step_start", "text")

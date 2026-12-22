@@ -80,7 +80,10 @@ fn usage() -> String {
          \x20                       to <file>. With `plugins.observers.enable: [telemetry-log]` in the\n\
          \x20                       operator config the default path is <dir>/telemetry.jsonl. Repo\n\
          \x20                       config cannot enable it and may disable it. The path must resolve\n\
-         \x20                       outside the reviewed repository and must not already exist.\n"
+         \x20                       outside the reviewed repository and must not already exist.\n\
+         \x20                       `settings.telemetry-log.level` picks `summary` or `full`, default\n\
+         \x20                       `full`. `settings.telemetry-log.max-file-bytes` caps the file,\n\
+         \x20                       default 20 MiB.\n"
     } else {
         ""
     };
@@ -780,6 +783,7 @@ fn is_opt_in_plugin(kind: PluginKind, id: &str) -> bool {
 fn open_telemetry_log(
     args: &Args,
     path: &Path,
+    settings: &config::TelemetryLogSettings,
 ) -> Result<plugin_telemetry_log::TelemetryLog, String> {
     let repo_dir = args.repo.as_ref().map(|repo_args| repo_args.dir.as_path());
     // Resolve and check both paths before any directory is created, so a symlink or `..` cannot
@@ -819,7 +823,11 @@ fn open_telemetry_log(
             path.display()
         ));
     }
-    plugin_telemetry_log::TelemetryLog::create(&resolved)
+    let level = match settings.level.value {
+        config::TraceLevel::Summary => plugin_api::Level::Summary,
+        config::TraceLevel::Full => plugin_api::Level::Full,
+    };
+    plugin_telemetry_log::TelemetryLog::create(&resolved, level, settings.max_file_bytes.value)
 }
 
 /// Builds the opt-in telemetry observer when config or `--telemetry-log` enables it and config
@@ -846,7 +854,7 @@ fn telemetry_observer_entry(
         .telemetry_log
         .clone()
         .unwrap_or_else(|| args.out_dir.join(plugin_telemetry_log::FILE_NAME));
-    match open_telemetry_log(args, &path) {
+    match open_telemetry_log(args, &path, &config.telemetry_log) {
         Ok(observer) => Some(Registered::new(
             Form::BuiltIn,
             PluginSlot::Observer(Box::new(observer)),

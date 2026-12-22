@@ -222,7 +222,7 @@ plugins:
     enable: [telemetry-log]
 ```
 
-The default trace path is `<out-dir>/telemetry.jsonl`. It records skill loads, provider requests and responses, tool calls and results, findings, and run totals; the kernel removes held credentials and bounds text fields before the observer writes them. The trace can still hold source code, model output, and pull request text, and it grows one line per event, so opt in only for debugging or model comparison and treat the file as sensitive. A path inside the reviewed checkout or an existing file or symlink is refused, and write errors only warn. See [Run telemetry](docs/run-telemetry.md) for the schema and analysis notes.
+The default trace path is `<out-dir>/telemetry.jsonl`. It records skill loads, provider requests and responses, tool calls and results, findings, and run totals. The kernel removes held credentials and bounds text fields, and the observer redacts known token shapes again before it writes them. Under `settings.telemetry-log`, `level: summary` leaves out tool and finding text, and `max-file-bytes` caps the file (default 20 MiB). At the default `full` level the trace can still hold source code, model output, and pull request text, so opt in only for debugging or model comparison and treat the file as sensitive. `python3 -m bytemark.run_trace` converts an OpenCode `--format json` run to the same format and scores either trace. A path inside the reviewed checkout or an existing file or symlink is refused, and write errors only warn. See [Run telemetry](docs/run-telemetry.md) for the schema and analysis notes.
 
 ### Symbol outline (`outline`)
 

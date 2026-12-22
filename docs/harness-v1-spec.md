@@ -191,8 +191,8 @@ The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomm
 - The kernel removes every secret value it holds from event text before an observer sees the event. It removes them from its own log lines too: the run error, observer warnings and panic messages. The kernel replaces each match with `[REDACTED]`. A secret value can still appear after that: the value can be part of the marker, or the marker and the text beside it can form a value. In that case the kernel replaces the whole field or log message with an empty string.
 - `finding_produced` carries `summary` in place of `body`, from the first schema version ([#47 decision](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomment-7641175670)).
 - Attempt and model-move fields on `response_received` are optional additions that keep `schema_version` ([#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372)).
-- v1 builds the bus, every event and `usage-log`. The `trace` plugin, its levels, its writer redaction and its file cap ship later, after their own event-schema ADR.
-- `telemetry-log` (#106) is an opt-in built-in observer at `full`. It is off by default; `plugins.observers.enable: [telemetry-log]` in the operator layer or `--telemetry-log <file>` turns it on and writes one redacted JSONL trace per run. Repo config cannot enable an opt-in plugin. See [Run telemetry](run-telemetry.md).
+- v1 builds the bus, every event and `usage-log`. [ADR-0004](adr/0004-run-event-schema.md) sets the trace format. `telemetry-log` carries the levels, the writer redaction and the file cap that the #21 decision gave to the `trace` plugin (#203).
+- `telemetry-log` (#106) is an opt-in built-in observer. It subscribes at `settings.telemetry-log.level`, `summary` or `full`, and `full` when unset. It is off by default; `plugins.observers.enable: [telemetry-log]` in the operator layer or `--telemetry-log <file>` turns it on and writes one redacted JSONL trace per run. Repo config cannot enable an opt-in plugin. See [Run telemetry](run-telemetry.md).
 
 The first build of the bus fixes these details:
 
@@ -324,6 +324,8 @@ The shell switch needs no new key. `plugins.tools.disable: [shell]` in the opera
 | `settings.budget.max-tool-output-bytes-per-pass` | The most tool-output bytes one model pass collects, default `262144` (256 KiB), at least `1` | Every layer. The repo layer may only lower it |
 | `settings.output-bounds.<tool>` | A tool's output bound in bytes | Every layer, at most the kernel bound. The repo layer may only lower it |
 | `settings.refuter` | `true` runs the [`refuter` pass](#the-opt-in-refuter-pass) after the passes of every review profile. Default `false`. Never `null` | Operator layer |
+| `settings.telemetry-log.level` | The trace level of `telemetry-log`, `summary` or `full`, default `full` | Every layer. The repo layer may only lower it |
+| `settings.telemetry-log.max-file-bytes` | The trace file cap in bytes, default `20971520` (20 MiB), at least `65536` (64 KiB) | Every layer. The repo layer may only lower it |
 | `models.chains.<tier>` | One model chain per tier | Every layer. A later layer replaces a tier's whole chain |
 | `models.retry` | `resends-per-request` (2), `resends-per-run` (6), `backoff-start` (`1s`), `backoff-max` (`20s`), `retry-after-max` (`60s`) | Every layer. The repo layer may only lower them |
 | `providers` | Each provider's `id`, `https://` `origin` and `credential-env`, the name of the variable that holds the credential. Never `null` | Operator layer |
@@ -516,7 +518,7 @@ The prior art in this repo is the Action's shell sandbox tests, its live OpenCod
 ## Out of scope
 
 - Writing v1 itself. That is [#26](https://github.com/Bytefloww1013/ByteMark/issues/26).
-- The plugins marked Later in the v1 scope: `models-dev`, `code-graph`, `spin-loop` and `trace`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans tracing, the code graph and the other post-v1 plugins.
+- The plugins marked Later in the v1 scope: `models-dev`, `code-graph` and `spin-loop`. [#27](https://github.com/Bytefloww1013/ByteMark/issues/27) plans the code graph and the other post-v1 plugins.
 - Three plugins that the plan named and that are now declined: `test-run` ([#210](https://github.com/Bytefloww1013/ByteMark/issues/210#issuecomment-7927272281)), `bytemark-scans` ([#211](https://github.com/Bytefloww1013/ByteMark/issues/211#issuecomment-7927272256)) and `github-review` ([#212](https://github.com/Bytefloww1013/ByteMark/issues/212#issuecomment-7927272215)). Each issue says why, and what would reopen it.
 - The process plugin form, the WASM form, and any `exec` or `net` grant ([#13 amendment](https://github.com/Bytefloww1013/ByteMark/issues/13#issuecomment-7639706748)).
 - A pre-loop test step. The model runs tests through the sandboxed shell instead.
@@ -531,7 +533,7 @@ The prior art in this repo is the Action's shell sandbox tests, its live OpenCod
 
 These points have no decision yet. The build tickets propose them, and the maintainer confirms:
 
-- **Event and output bounds.** The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks this spec for the bound numbers, the trace cap and the default level. The [event text limit](#run-events-and-observers) of 4 KiB is provisional. The kernel's default per-tool output bound remains open, and the built-in default is 50 KiB until a decision sets it. The trace cap and the levels ship with `trace`, after v1. With the default configuration no observer subscribes at `full`, so a default run fills no text fields on the bus; the opt-in `telemetry-log` observer subscribes at `full` only when the operator layer enables it.
+- **Event and output bounds.** The [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks this spec for the bound numbers, the trace cap and the default level. The [event text limit](#run-events-and-observers) of 4 KiB is provisional. The kernel's default per-tool output bound remains open, and the built-in default is 50 KiB until a decision sets it. The trace file cap is `settings.telemetry-log.max-file-bytes`: 20 MiB by default, and at least 64 KiB. The default trace level is `full` (#203). With the default configuration no observer subscribes at `full`, so a default run fills no text fields on the bus. The opt-in `telemetry-log` observer subscribes at `full` only when the operator layer enables it and does not set `level: summary`.
 - **Names.** The config key names other than those above, the shell-state key in the result, the pin file's path and the FF-0003-9 label are left to the build tickets.
 - **Required plugins and FF-0003-7.** The built-in defaults require `budget` and `schema`, and nothing disables a `require` entry. FF-0003-7 runs a review with each non-kernel plugin disabled. The build ticket for FF-0003-7 says how the matrix treats required plugins.
 - **`allow-bash` and the operator file.** An Action input fills only a key that the operator file leaves unset. If the operator file sets `plugins.tools.disable`, the build ticket must still apply `allow-bash: "false"` as a disable of `shell`. Otherwise the input is ignored with no warning. The maintainer confirms how a disable set from an input merges with one from the file.

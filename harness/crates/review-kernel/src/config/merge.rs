@@ -22,11 +22,12 @@ use super::catalog::PluginIds;
 use super::types::{
     BudgetFile, Duration, EnvName, GrantsFile, LoadEntry, ModelId, ModelsFile, PluginId,
     PluginKind, ProviderEntry, RepoConfigSource, RetryFile, ReviewFile, SettingsFile, ShellFile,
-    Tier,
+    TelemetryLogFile, Tier, TraceLevel,
 };
 use super::{
     ConfigError, DEFAULT_OUTPUT_BOUND, DEFAULT_SHELL_COMMAND_TIMEOUT,
-    DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, ModelCatalog, Source,
+    DEFAULT_SHELL_MAX_COMMAND_TIMEOUT, DEFAULT_TRACE_MAX_FILE_BYTES, MIN_TRACE_MAX_FILE_BYTES,
+    ModelCatalog, Source,
 };
 use crate::secrets::{Secrets, contains_bytes, normalize_origin};
 
@@ -91,6 +92,13 @@ pub struct ShellSettings {
     pub max_command_timeout: Sourced<Duration>,
 }
 
+/// The merged level and file cap of the opt-in `telemetry-log` trace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelemetryLogSettings {
+    pub level: Sourced<TraceLevel>,
+    pub max_file_bytes: Sourced<u64>,
+}
+
 /// The merged config.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +116,7 @@ pub struct Config {
     pub max_tool_output_bytes_per_pass: Sourced<u64>,
     pub shell: ShellSettings,
     pub output_bounds: BTreeMap<PluginId, Sourced<u64>>,
+    pub telemetry_log: TelemetryLogSettings,
     pub chains: BTreeMap<Tier, Sourced<Vec<ModelId>>>,
     pub retry: Retry,
     pub providers: Sourced<Vec<ProviderEntry>>,
@@ -155,6 +164,10 @@ impl Config {
                 max_command_timeout: Sourced::default(DEFAULT_SHELL_MAX_COMMAND_TIMEOUT),
             },
             output_bounds: BTreeMap::new(),
+            telemetry_log: TelemetryLogSettings {
+                level: Sourced::default(TraceLevel::Full),
+                max_file_bytes: Sourced::default(DEFAULT_TRACE_MAX_FILE_BYTES),
+            },
             chains: BTreeMap::new(),
             retry: Retry {
                 resends_per_request: Sourced::default(2),
@@ -568,10 +581,37 @@ fn apply(
         shell,
         output_bounds,
         refuter,
+        telemetry_log,
     }) = file.settings
     {
         if let Some(on) = refuter {
             config.refuter = Sourced::new(on, source);
+        }
+        if let Some(TelemetryLogFile {
+            level,
+            max_file_bytes,
+        }) = telemetry_log
+        {
+            // `summary` sorts below `full`, so repo config may lower the level and never raise it.
+            set_limit(
+                &mut config.telemetry_log.level,
+                level,
+                source,
+                "settings.telemetry-log.level",
+            )?;
+            if max_file_bytes.is_some_and(|bytes| bytes < MIN_TRACE_MAX_FILE_BYTES) {
+                return Err(ConfigError::at(
+                    source,
+                    "settings.telemetry-log.max-file-bytes",
+                    format!("the trace file cap must be at least {MIN_TRACE_MAX_FILE_BYTES} bytes"),
+                ));
+            }
+            set_limit(
+                &mut config.telemetry_log.max_file_bytes,
+                max_file_bytes,
+                source,
+                "settings.telemetry-log.max-file-bytes",
+            )?;
         }
         if let Some(BudgetFile {
             run_time,

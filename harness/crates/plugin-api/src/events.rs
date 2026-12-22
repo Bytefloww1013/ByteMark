@@ -86,6 +86,19 @@ impl RunEvent {
     pub fn name(&self) -> &'static str {
         self.event.name()
     }
+
+    /// The event as a `summary` observer sees it: without the fields that only `full` carries,
+    /// and with `text_cut` limited to the fields it keeps.
+    pub fn to_summary(&self) -> RunEvent {
+        let mut summary = self.clone();
+        summary.event = self.event.to_summary();
+        let mut kept = Vec::new();
+        summary
+            .event
+            .for_each_text(&mut |name, _| kept.push(name.to_string()));
+        summary.text_cut.retain(|name, _| kept.contains(name));
+        summary
+    }
 }
 
 /// Where a plugin or a skill came from.
@@ -326,9 +339,13 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         refused_by: Option<String>,
         duration_ms: u64,
-        /// The size of the whole result, before any bound.
+        /// The size of the whole result, before any bound. The kernel measures it after it
+        /// removes the secrets it holds. A refused call gives the size of the refusal text.
         bytes: u64,
-        /// The bytes that the tool's output bound cut from the result.
+        /// The bytes that the tool's output bound cut from the result. When it is above 0, the
+        /// kernel removed held secrets, measured `bytes`, kept the first `bytes - bytes_cut`
+        /// bytes, and only then appended its truncation note. So `result` starts with exactly
+        /// those kept bytes, until the event text bound cuts it.
         bytes_cut: u64,
         /// Only at [`Level::Full`].
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1022,5 +1039,31 @@ mod tests {
         }
         let called = serde_json::to_value(Event::tool_called("c1", "read", None)).unwrap();
         assert_eq!(called["tool"], "read");
+    }
+
+    #[test]
+    fn a_summary_event_keeps_only_the_cuts_of_the_fields_it_keeps() {
+        let mut event = RunEvent::new(
+            "run-1",
+            3,
+            "2026-12-13T00:00:00.000Z",
+            Event::tool_called("c1", "read", Some("{}".to_string())),
+        );
+        event.text_cut.insert("tool".to_string(), 5);
+        event.text_cut.insert("arguments".to_string(), 9);
+        let summary = event.to_summary();
+        assert_eq!(
+            summary.text_cut,
+            BTreeMap::from([("tool".to_string(), 5)]),
+            "{summary:?}"
+        );
+        let json = serde_json::to_value(&summary).unwrap();
+        assert!(json.get("arguments").is_none(), "{json}");
+        assert_eq!(json["seq"], 3);
+        assert_eq!(
+            event.text_cut.len(),
+            2,
+            "to_summary must not change the event"
+        );
     }
 }
