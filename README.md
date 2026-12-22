@@ -43,7 +43,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: Bytefloww1013/ByteMark@v2
+      - uses: Bytefloww1013/ByteMark@v3
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
@@ -166,12 +166,6 @@ To keep OpenCode, set `engine: opencode`:
     engine: opencode
 ```
 
-Set `engine: opencode` in these cases:
-
-- Your runner is not Linux x64 or Linux arm64. The harness fails the job on other platforms.
-- Your runner has no `rg` on `PATH`, and ByteMark cannot install ripgrep with `apt-get`. It installs only as root, or on a GitHub-hosted runner with passwordless `sudo`.
-- Your workflow sets an OpenCode-only input such as `custom-prompt` or `opencode-config-file`. The harness ignores those inputs and warns about each one, as [Per-engine input warnings](#per-engine-input-warnings) describes.
-
 ### What the harness needs
 
 Check your workflow against this list before you move from `@v2`. If your workflow does not meet one of these five needs, the job fails and posts no review. Meet the need, or set `engine: opencode`:
@@ -204,7 +198,7 @@ These parts work differently from OpenCode:
 Under `engine: harness`, set `operator-config-file` to pass an operator `review.yaml` to the harness binary:
 
 ```yaml
-- uses: Bytefloww1013/ByteMark@v2
+- uses: Bytefloww1013/ByteMark@v3
   with:
     engine: harness
     operator-config-file: .github/operator-review.yaml
@@ -312,10 +306,10 @@ GitHub does not allow overriding the `github-actions[bot]` author name or sideba
 
 1. Create a GitHub App named `ByteMark bot` with **Contents (read)**, **Issues (read)**, **Pull requests (write)**, and **Commit statuses (write)** permissions, and upload `assets/bytemark-avatar.jpg` as its avatar.
 2. Install the App on your target repositories and save its App ID and private key as repository or organization secrets.
-3. Pass them to `Bytefloww1013/ByteMark@v2`:
+3. Pass them to `Bytefloww1013/ByteMark@v3`:
 
 ```yaml
-- uses: Bytefloww1013/ByteMark@v2
+- uses: Bytefloww1013/ByteMark@v3
   with:
     github-app-id: ${{ secrets.BYTEMARK_APP_ID }}
     github-app-private-key: ${{ secrets.BYTEMARK_APP_PRIVATE_KEY }}
@@ -375,11 +369,9 @@ Change your workflow pin from `Bytefloww1013/ByteMark@v2` to `Bytefloww1013/Byte
 
 ### The harness is the default engine
 
-`v3.0.0` changes the default of `engine` from `opencode` to `harness`. A workflow that does not set `engine` now runs the harness instead of OpenCode. Check these points first:
+`v3.0.0` changes the default of `engine` from `opencode` to `harness`. A workflow that does not set `engine` now runs the harness instead of OpenCode.
 
-- **Runner.** The harness runs on Linux x64 and Linux arm64. On any other platform the job fails.
-- **ripgrep.** The harness needs `rg`. GitHub-hosted Linux runners need no change, because ByteMark installs it there. On a self-hosted runner, install `rg` yourself, unless the job runs as root and has `apt-get`. Without `rg`, the job fails.
-- **Inputs.** The harness ignores the OpenCode-only inputs, such as `custom-prompt` and `opencode-config-file`, and warns about each one. [Per-engine input warnings](#per-engine-input-warnings) lists them.
+Some workflows that work on OpenCode fail on the harness. The most common causes are a `google/` or `openrouter/` model, a checkout without `fetch-depth: 0`, and a `container:` job whose user does not own the checkout. Before you change the pin, check your workflow against [What the harness needs](#what-the-harness-needs). That list also covers the whole-run time limit and the inputs that have no effect. If your workflow depends on one of those inputs, such as `custom-prompt` or `opencode-config-file`, keep OpenCode.
 
 To keep OpenCode, set `engine: opencode`. [Review engines](#review-engines-opencode-and-harness) shows the setting.
 
