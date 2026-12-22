@@ -2751,7 +2751,7 @@ fn main() -> ExitCode {
             message,
             startup_error,
         }) => {
-            // Any warning goes first: the Action reads the last line when there is no file.
+            // Any warning goes first, so the error that stopped the run stays the last line.
             if let Some(error) = startup_error
                 && let Err(e) = write_startup_error(&args.out_dir, &error)
             {

@@ -188,7 +188,7 @@ For two startup failures, the binary exits with 2 and also writes `startup-error
 - `missing-base-commit`: the repository does not contain the base commit.
 - `unknown-model`: a `models.chains` entry from the Action inputs file or the operator file names a model that no loaded catalog lists. A bad entry from repo config or the built-in defaults writes no file. The file also holds the `source` of the chain (`action-inputs` or `operator-file`), its `tier`, and the `index` of the model in that tier's list, counted from 0.
 
-The kernel sets the kind of each error, so no text from a pull request or a model can choose a name. A review that fails later exits with 1 and writes no such file. If the binary cannot write the file, it prints a warning before the error. The binary does not remove the file on a later run, so a reader deletes an old file before it starts the binary and reads the file only after status 2. `harness-v0.2.3` does not write the file, so the Action still matches the error text for that release ([#239](https://github.com/Bytefloww1013/ByteMark/issues/239)).
+The kernel sets the kind of each error, so no text from a pull request or a model can choose a name. A review that fails later exits with 1 and writes no such file. If the binary cannot write the file, it prints a warning before the error. The binary does not remove the file on a later run, so a reader deletes an old file before it starts the binary and reads the file only after status 2.
 
 #### Run events and observers
 

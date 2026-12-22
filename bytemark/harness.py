@@ -33,18 +33,9 @@ RELEASE_BASE_URL = "https://github.com/Bytefloww1013/ByteMark/releases/download"
 TEST_RELEASE_BASE_URL_ENV = "BYTEMARK_HARNESS_RELEASE_BASE_URL"
 SUPPORTED_SCHEMA_VERSION = 1
 KERNEL_WARNING_PREFIX = "bytemark-review: warning:"
-KERNEL_ERROR_PREFIX = "bytemark-review: "
-# Two harness start failures that a workflow setting fixes. Both exit with EXIT_INVALID_INPUT.
-# test_kernel_texts_match_the_rust_sources pins each text to the Rust source at the pinned tag and
-# at HEAD. The Action runs the pinned release: if the kernel rewords a text, match both wordings until
-# the pin moves.
+# Two harness start failures that a workflow setting fixes. The harness exits with this status and names
+# the failure in a file in its output directory. The constants below are the file's name, limit and values.
 HARNESS_EXIT_INVALID_INPUT = 2
-MISSING_BASE_LINE = "bytemark-review: invalid input: the base revision does not name a commit"
-UNKNOWN_MODEL_PHRASE = "is not in any loaded model catalog"
-UNKNOWN_MODEL_HINT = "; check the spelling or load a catalog that defines it"
-ACTION_INPUTS_LAYER = "operator layer, Action inputs"
-OPERATOR_FILE_LAYER = "operator layer, operator file"
-# The file that a harness writes to its output directory when one of these two failures stops it, and its values.
 STARTUP_ERROR_FILE = "startup-error.json"
 STARTUP_ERROR_VERSION = 1
 MAX_STARTUP_ERROR_BYTES = 512
@@ -914,7 +905,7 @@ def _read_startup_error(path: str | Path) -> StartupError | None:
         if len(data) > MAX_STARTUP_ERROR_BYTES:
             return None
         raw = json.loads(data.decode("utf-8"))
-    except (OSError, ValueError):  # quiet-ok: with no usable file, the caller reads the error text
+    except (OSError, ValueError):  # quiet-ok: with no usable file, the job shows the harness error without advice
         return None
     if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != STARTUP_ERROR_VERSION:
         return None
@@ -935,63 +926,15 @@ def _read_startup_error(path: str | Path) -> StartupError | None:
     return StartupError(UNKNOWN_MODEL, source, tier, index)
 
 
-def _unknown_model_slot(final: str, config_file: str | Path | None, layer: str) -> tuple[str, int] | None:
-    """Return the `models.chains` tier and index if `final` is the kernel's unknown-model error for `config_file`."""
-    if config_file is None:
-        return None
-    match = re.fullmatch(
-        re.escape(f"{KERNEL_ERROR_PREFIX}invalid config: {config_file}")
-        + r"(?::[0-9]+:[0-9]+)?"
-        + re.escape(f" ({layer}): models.chains.")
-        + r"(?P<tier>[a-z][a-z0-9-]*)\[(?P<index>0|[1-9][0-9]{0,8})\]: model `[^`\s]*` "
-        + re.escape(UNKNOWN_MODEL_PHRASE)
-        + f"(?:{re.escape(UNKNOWN_MODEL_HINT)})?",
-        final,
-    )
-    return (match["tier"], int(match["index"])) if match else None
-
-
-# Fallback for a harness that writes no STARTUP_ERROR_FILE, as the pinned harness-v0.2.3 does. When
-# bytemark/harness-pin.json pins a release that writes the file, delete this function, _unknown_model_slot,
-# the error texts and layer names they match, and test_kernel_texts_match_the_rust_sources.
-def _startup_error_from_text(
-    stderr: str, action_inputs_file: str | Path, operator_config_file: str | Path | None
-) -> StartupError | None:
-    """Return the failure that the last line of `stderr` states, only when that whole line is the kernel's error."""
-    # The harness ends a line only with "\n"; splitlines() would also split inside a quoted value.
-    final = stderr.rstrip().rsplit("\n", 1)[-1]
-    if final == MISSING_BASE_LINE:
-        return StartupError(MISSING_BASE_COMMIT)
-    for source, config_file, layer in (
-        (OPERATOR_FILE_SOURCE, operator_config_file, OPERATOR_FILE_LAYER),
-        (ACTION_INPUTS_SOURCE, action_inputs_file, ACTION_INPUTS_LAYER),
-    ):
-        slot = _unknown_model_slot(final, config_file, layer)
-        if slot:
-            return StartupError(UNKNOWN_MODEL, source, *slot)
-    return None
-
-
-def harness_start_guidance(
-    returncode: int,
-    stderr: str,
-    model_inputs: Mapping[str, str],
-    *,
-    action_inputs_file: str | Path,
-    operator_config_file: str | Path | None = None,
-    startup_error_file: str | Path | None = None,
-) -> str:
+def harness_start_guidance(returncode: int, startup_error_file: str | Path | None, model_inputs: Mapping[str, str]) -> str:
     """Return the workflow setting to change for a known harness start failure, or "".
 
-    Only exit status 2 counts. The failure comes from `startup_error_file`, or from the last line of
-    `stderr` when that file is missing or not valid. The `models.chains` slot, not the printed model,
-    picks the inputs to name. The advice holds no text from either one.
+    Only exit status 2 counts, and only `startup_error_file` names the failure. Its `models.chains` slot
+    picks the inputs to name. The advice holds no text from the file.
     """
-    if returncode != HARNESS_EXIT_INVALID_INPUT:
+    if returncode != HARNESS_EXIT_INVALID_INPUT or startup_error_file is None:
         return ""
-    error = _read_startup_error(startup_error_file) if startup_error_file is not None else None
-    if error is None:
-        error = _startup_error_from_text(stderr, action_inputs_file, operator_config_file)
+    error = _read_startup_error(startup_error_file)
     if error is None:
         return ""
     if error.name == MISSING_BASE_COMMIT:
@@ -3230,7 +3173,6 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         safe_stdout = collect_logs.redact_text(common.sanitize_utf8(proc.stdout), env=source)
         sys.stdout.write(safe_stdout)
         sys.stdout.flush()
-    safe_stderr = ""
     if proc.stderr:
         safe_stderr = collect_logs.redact_text(common.sanitize_utf8(proc.stderr), env=source)
         try:
@@ -3253,14 +3195,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     if proc.returncode != 0:
         failure = f"Harness binary exited with status {proc.returncode}; writing no result and posting no review."
         # One annotation: the job summary shows the failure and its fix together.
-        guidance = harness_start_guidance(
-            proc.returncode,
-            safe_stderr,
-            model_inputs,
-            action_inputs_file=action_inputs_path,
-            operator_config_file=operator_config_path,
-            startup_error_file=startup_error_file,
-        )
+        guidance = harness_start_guidance(proc.returncode, startup_error_file, model_inputs)
         common.error(f"{failure} {guidance}" if guidance else failure)
         return 1
 

@@ -596,6 +596,7 @@ models:
         "operator.yaml",
         "operator layer, operator file",
         "opencode/no-such-model",
+        "is not in any loaded model catalog; check the spelling or load a catalog that defines it",
     ] {
         assert!(stderr.contains(expected), "`{stderr}` lacks `{expected}`");
     }
@@ -647,15 +648,13 @@ fn startup_error(out_dir: &Path) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// The Action reads `startup-error.json`, or this whole line from a release that writes no file, to
-/// tell the user which input to change (`harness_start_guidance` in `bytemark/harness.py`). The line
-/// needs the path as it was passed and the model's position in the list.
+/// The Action reads `startup-error.json` to tell the user which input to change
+/// (`harness_start_guidance` in `bytemark/harness.py`). It needs the source of the chain and the
+/// model's position in the list.
 #[test]
-fn an_unknown_chain_model_error_names_the_file_as_passed_and_the_position() {
+fn an_unknown_chain_model_startup_error_names_the_source_and_the_position() {
     let dir = scratch();
-    fs::create_dir(dir.join("real")).unwrap();
-    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
-    let config = dir.join("link").join("config (1).yaml");
+    let config = dir.join("config.yaml");
     fs::write(
         &config,
         r#"version: 1
@@ -668,17 +667,9 @@ models:
 "#,
     )
     .unwrap();
-    for (flag, layer, source) in [
-        (
-            "--action-inputs",
-            "operator layer, Action inputs",
-            "action-inputs",
-        ),
-        (
-            "--operator-config",
-            "operator layer, operator file",
-            "operator-file",
-        ),
+    for (flag, source) in [
+        ("--action-inputs", "action-inputs"),
+        ("--operator-config", "operator-file"),
     ] {
         let output = Command::new(BIN)
             .arg("--out-dir")
@@ -690,19 +681,6 @@ models:
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{flag}: {stderr}");
-        assert_eq!(
-            stderr.lines().last(),
-            Some(
-                format!(
-                    "bytemark-review: invalid config: {} ({layer}): models.chains.default[1]: \
-                     model `opencode/no-such-model` is not in any loaded model catalog; \
-                     check the spelling or load a catalog that defines it",
-                    config.display()
-                )
-                .as_str()
-            ),
-            "{flag}"
-        );
         assert_eq!(
             startup_error(&dir.join("out")),
             json!({
@@ -749,7 +727,7 @@ fn a_startup_error_replaces_an_old_file_and_never_writes_through_a_symlink() {
     assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
 }
 
-/// The Action then reads the error text, so that text must stay the last line.
+/// The Action then gives no advice, so the reason for the stop must stay the last line of the log.
 #[test]
 fn an_output_path_that_cannot_hold_the_startup_error_keeps_the_error_as_the_last_line() {
     let dir = scratch();
