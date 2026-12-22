@@ -175,8 +175,9 @@ Check your workflow against this list before you set `engine: harness`. If your 
 
 These parts work differently from OpenCode:
 
-- **Inputs:** The harness ignores `repo-config-source: head` and the OpenCode-only inputs, and ByteMark warns about each one. See [Per-engine input warnings](#per-engine-input-warnings).
-- **Time limit:** `timeout-minutes` limits the whole run, not each model attempt. ByteMark ignores a value that is not a whole number, with a warning, and the harness uses its own limit.
+- **Repo config:** ByteMark reads `.github/bytemark.json`, or the file that `repo-config-path` names, from the pull request's base commit. `repo-config-source` has no effect, and setting it to `head` logs a warning.
+- **OpenCode-only inputs:** They have no effect, and ByteMark warns about each one that you set. See [Per-engine input warnings](#per-engine-input-warnings).
+- **Time limit:** `timeout-minutes` limits the whole run, not each model attempt, and must be a whole number above 0. ByteMark ignores any other value, and the harness then uses its own default of 30 minutes. `0` turns the limit off only under `engine: opencode`.
 - **Outputs:** `opencode-version` is empty.
 
 ### Platform support and fail-closed verification
