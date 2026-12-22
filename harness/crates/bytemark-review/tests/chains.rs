@@ -642,9 +642,14 @@ models:
     assert!(!out_dir.exists());
 }
 
-/// The Action reads this whole line to tell the user which input to change
-/// (`harness_start_guidance` in `bytemark/harness.py`). It needs the path as it was passed and the
-/// model's position in the list.
+fn startup_error(out_dir: &Path) -> Value {
+    let text = fs::read_to_string(out_dir.join("startup-error.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The Action reads `startup-error.json`, or this whole line from a release that writes no file, to
+/// tell the user which input to change (`harness_start_guidance` in `bytemark/harness.py`). The line
+/// needs the path as it was passed and the model's position in the list.
 #[test]
 fn an_unknown_chain_model_error_names_the_file_as_passed_and_the_position() {
     let dir = scratch();
@@ -663,9 +668,17 @@ models:
 "#,
     )
     .unwrap();
-    for (flag, layer) in [
-        ("--action-inputs", "operator layer, Action inputs"),
-        ("--operator-config", "operator layer, operator file"),
+    for (flag, layer, source) in [
+        (
+            "--action-inputs",
+            "operator layer, Action inputs",
+            "action-inputs",
+        ),
+        (
+            "--operator-config",
+            "operator layer, operator file",
+            "operator-file",
+        ),
     ] {
         let output = Command::new(BIN)
             .arg("--out-dir")
@@ -690,6 +703,103 @@ models:
             ),
             "{flag}"
         );
+        assert_eq!(
+            startup_error(&dir.join("out")),
+            json!({
+                "version": 1,
+                "name": "unknown-model",
+                "source": source,
+                "tier": "default",
+                "index": 1,
+            }),
+            "{flag}"
+        );
+    }
+}
+
+const UNKNOWN_MODEL_CONFIG: &str = r#"version: 1
+providers:
+  - id: opencode
+    origin: https://opencode.ai/inference
+models:
+  chains:
+    default: [opencode/no-such-model]
+"#;
+
+#[test]
+fn a_startup_error_replaces_an_old_file_and_never_writes_through_a_symlink() {
+    let dir = scratch();
+    let config = dir.join("config.yaml");
+    fs::write(&config, UNKNOWN_MODEL_CONFIG).unwrap();
+    let out_dir = dir.join("out");
+    fs::create_dir(&out_dir).unwrap();
+    let target = dir.join("target.txt");
+    fs::write(&target, "keep").unwrap();
+    std::os::unix::fs::symlink(&target, out_dir.join("startup-error.json")).unwrap();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .args(["--provider", "fake", "--tier", "default"])
+        .arg("--action-inputs")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(startup_error(&out_dir)["name"], "unknown-model");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+}
+
+/// The Action then reads the error text, so that text must stay the last line.
+#[test]
+fn an_output_path_that_cannot_hold_the_startup_error_keeps_the_error_as_the_last_line() {
+    let dir = scratch();
+    let config = dir.join("config.yaml");
+    fs::write(&config, UNKNOWN_MODEL_CONFIG).unwrap();
+    let out_file = dir.join("out");
+    fs::write(&out_file, "not a directory").unwrap();
+    let output = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_file)
+        .args(["--provider", "fake", "--tier", "default"])
+        .arg("--action-inputs")
+        .arg(&config)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("bytemark-review: warning: could not write startup-error.json: "),
+        "{stderr}"
+    );
+    let last = stderr.lines().last().unwrap();
+    assert!(
+        last.starts_with("bytemark-review: invalid config: "),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&out_file).unwrap(), "not a directory");
+}
+
+#[test]
+fn a_review_that_fails_later_writes_no_startup_error_whatever_its_message_says() {
+    for text in [
+        "invalid input: the base revision does not name a commit",
+        "invalid config: action-inputs.yaml (operator layer, Action inputs): \
+         models.chains.default[0]: model `a/b` is not in any loaded model catalog",
+        r#"{"version":1,"name":"missing-base-commit"}"#,
+    ] {
+        let run = run_chain(
+            TWO_MODEL_CONFIG,
+            &json!({"turns": [
+                {"error": {"class": "auth", "status": 401, "message": text}},
+                {"error": {"class": "auth", "status": 401, "message": text}},
+            ]}),
+            &[("OPENCODE_API_KEY", "dummy-startup-error-key")],
+            &[],
+        );
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(text), "`{text}` not in {stderr}");
+        assert!(!run.out_dir.join("startup-error.json").exists(), "{text}");
     }
 }
 

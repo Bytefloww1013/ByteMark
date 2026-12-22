@@ -185,7 +185,7 @@ fn ff_0003_7_turning_off_any_one_plugin_leaves_a_working_review() {
 
 struct OptInRun {
     case: Case,
-    result: Result<Wrote, (u8, String)>,
+    result: Result<Wrote, Failure>,
     render: String,
     loaded: BTreeSet<String>,
 }
@@ -655,7 +655,9 @@ fn check_row(kind: PluginKind, id: &str, rows: &BTreeSet<(PluginKind, String)>) 
     let log = String::from_utf8(log).unwrap();
     let wrote = match result {
         Ok(wrote) => wrote,
-        Err((code, message)) => panic!("with `{id}` off the review failed ({code}): {message}"),
+        Err(Failure { code, message, .. }) => {
+            panic!("with `{id}` off the review failed ({code}): {message}")
+        }
     };
     let disabled = format!("  plugins.{}.disable: {id}  # ", kind.key());
     assert!(
@@ -766,7 +768,7 @@ fn check_required_row(kind: PluginKind, id: &str) {
         args.repo = repo;
         let operator = review_kernel::config::read_operator(&args.config);
         let mut secrets_slot = Arc::new(Secrets::default());
-        let Err((code, message)) = run(
+        let Err(Failure { code, message, .. }) = run(
             &args,
             operator,
             Instant::now(),

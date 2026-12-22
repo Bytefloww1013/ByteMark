@@ -12,7 +12,8 @@ use serde_saphyr::options::DuplicateKeyPolicy;
 
 use super::types::code_kind;
 use super::{
-    ConfigError, EnvName, MAX_FILE_BYTES, ModelId, Origin, ReviewFile, SUPPORTED_VERSIONS, Source,
+    ConfigError, ConfigErrorKind, EnvName, MAX_FILE_BYTES, ModelId, Origin, ReviewFile,
+    SUPPORTED_VERSIONS, Source,
 };
 
 /// The most parser events in one file. About ten times the full example config.
@@ -58,6 +59,7 @@ pub(crate) struct ParseError {
 impl ParseError {
     pub(crate) fn into_config_error(self, source: &Source) -> ConfigError {
         ConfigError {
+            kind: ConfigErrorKind::Other,
             source: source.clone(),
             path: Some(self.path),
             location: self.location,

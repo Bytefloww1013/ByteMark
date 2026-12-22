@@ -207,9 +207,22 @@ impl RepoLayer {
     }
 }
 
+/// What went wrong, for a caller that handles a failure by kind. `message` is the text for people.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigErrorKind {
+    /// No loaded catalog lists the model at `models.chains.<tier>[<index>]`. The tier is boxed to
+    /// keep [`ConfigError`] small.
+    UnknownModel {
+        tier: Box<Tier>,
+        index: usize,
+    },
+    Other,
+}
+
 /// A config error. It names the file and the layer, and the key path when one applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
+    pub kind: ConfigErrorKind,
     pub source: Source,
     /// The key path, such as `plugins.tools.disable`. `None` for an error about the whole file.
     pub path: Option<String>,
@@ -221,6 +234,7 @@ pub struct ConfigError {
 impl ConfigError {
     pub(crate) fn at(source: &Source, path: impl Into<String>, message: impl Into<String>) -> Self {
         ConfigError {
+            kind: ConfigErrorKind::Other,
             source: source.clone(),
             path: Some(path.into()),
             location: None,
@@ -228,8 +242,24 @@ impl ConfigError {
         }
     }
 
+    pub(crate) fn unknown_model(
+        source: &Source,
+        tier: &Tier,
+        index: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        ConfigError {
+            kind: ConfigErrorKind::UnknownModel {
+                tier: Box::new(tier.clone()),
+                index,
+            },
+            ..ConfigError::at(source, format!("models.chains.{tier}[{index}]"), message)
+        }
+    }
+
     pub(crate) fn file(source: &Source, message: impl Into<String>) -> Self {
         ConfigError {
+            kind: ConfigErrorKind::Other,
             source: source.clone(),
             path: None,
             location: None,
