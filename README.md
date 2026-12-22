@@ -49,6 +49,7 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           # Optional extra providers:
           # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # Only with `engine: opencode`:
           # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         with:
           fail-on-risk: "4"
