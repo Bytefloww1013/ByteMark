@@ -37,7 +37,7 @@ inputs:
   light-model:
     description: Primary provider/model[#variant] for light tier PRs (docs-only, quick re-reviews).
     required: false
-    default: "opencode-go/muse-ember-1.1-free#max"
+    default: "opencode-go/deepseek-v4.1-flash#max"
   default-fallback-model:
     description: First fallback provider/model[#variant] for default and light tiers when the primary model fails or has no key.
     required: false

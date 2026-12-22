@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import yaml
+
 from bytemark import route, scans
 from tests.harness_stubs import write_exec
 
@@ -181,6 +183,36 @@ class TestRoutingPortedScenarios(unittest.TestCase):
                 "opencode/deepseek-v4.1-flash-free#max",
             ],
         )
+
+    def test_03c_default_chains_use_the_defaults_in_action_yml(self) -> None:
+        inputs = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))["inputs"]
+        defaults = {name: spec["default"] for name, spec in inputs.items() if name.endswith("-model")}
+        tiers = {
+            "critical": (["feature", "one-way-door"], ["critical", "critical-fallback", "default-fallback", "last-fallback"]),
+            "default": (["bug", "two-way-door"], ["default", "default-fallback", "last-fallback"]),
+            "light": (["docs"], ["light", "default-fallback", "default", "last-fallback"]),
+        }
+        # Some defaults name the same model, and the chain keeps one copy. A default fallback of
+        # its own shows the light model and the critical fallback too.
+        for fallback in (None, "opencode-go/glm-5.3#max"):
+            overrides = {"DEFAULT_FALLBACK_MODEL": fallback} if fallback else {}
+            models = {**defaults, **({"default-fallback-model": fallback} if fallback else {})}
+            for tier, (labels, names) in tiers.items():
+                with self.subTest(tier=tier, fallback=fallback):
+                    ev = _make_event(self.tmp / f"ev-{tier}.json", "update")
+                    self.issues_file.write_text(
+                        json.dumps([{"number": 14, "title": "Defaults", "labels": labels}]), encoding="utf-8"
+                    )
+                    out = route.route_pr(
+                        ev,
+                        str(REPO_ROOT),
+                        str(self.tmp),
+                        env=self._base_env(ANTHROPIC_API_KEY="test-key", OPENCODE_API_KEY="oc-key", **overrides),
+                    )
+                    self.assertEqual(out["model_tier"], tier)
+                    self.assertEqual(
+                        out["model_chain"], list(dict.fromkeys(models[f"{name}-model"] for name in names))
+                    )
 
     def test_04_title_fallbacks_perf_refactor_and_default(self) -> None:
         env = self._base_env(OPENCODE_API_KEY="oc-key")
