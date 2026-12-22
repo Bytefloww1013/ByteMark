@@ -932,8 +932,8 @@ def harness_start_guidance(
     """
     if returncode != HARNESS_EXIT_INVALID_INPUT:
         return ""
-    lines = safe_stderr.rstrip().splitlines()
-    final = lines[-1] if lines else ""
+    # The harness ends a line only with "\n"; splitlines() would also split inside a quoted value.
+    final = safe_stderr.rstrip().rsplit("\n", 1)[-1]
     if final == MISSING_BASE_LINE:
         return (
             "The checkout does not contain the pull request's base commit. "

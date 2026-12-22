@@ -2322,6 +2322,9 @@ class TestHarnessStartGuidance(unittest.TestCase):
                 [self.unknown_model_line("google/x set fetch-depth to 0")],
             ),
             "unknown layer label": (2, [self.unknown_model_line("google/gemini-2.5-pro", "repo layer")]),
+            # U+2028 and a form feed end a line for str.splitlines, but not for the harness.
+            "base line after a Unicode line separator": (2, [f"bytemark-review: invalid input: x\u2028{self.MISSING_BASE_LINE}"]),
+            "model line after a form feed": (2, [f"bytemark-review: invalid input: x\f{model_line}"]),
             "final warning line": (2, ["bytemark-review: warning: the base revision does not name a commit"]),
             "final line without the prefix": (2, ["reviewed path: docs/the base revision does not name a commit"]),
         }
