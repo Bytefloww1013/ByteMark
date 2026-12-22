@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -737,6 +738,23 @@ def _write_text_nofollow(path: Path, text: str, *, mode: int = 0o600) -> None:
                 pass
 
 
+# The model inputs that fill each tier's chain in `action-inputs.yaml`, in order, after the `model` input.
+ACTION_CHAIN_INPUTS: dict[str, tuple[str, ...]] = {
+    "critical": ("critical-model", "critical-fallback-model", "default-fallback-model", "last-fallback-model"),
+    "default": ("default-model", "default-fallback-model", "last-fallback-model"),
+    "light": ("light-model", "default-fallback-model", "default-model", "last-fallback-model"),
+}
+
+
+def action_model_chains(model_inputs: Mapping[str, str]) -> dict[str, list[str]]:
+    """Return the `models.chains` that `action-inputs.yaml` holds, by tier, from the model inputs by name."""
+    chains = {
+        tier: _dedup_chain([model_inputs["model"], *(model_inputs[name] for name in names)])
+        for tier, names in ACTION_CHAIN_INPUTS.items()
+    }
+    return {tier: entries for tier, entries in chains.items() if entries}
+
+
 def write_action_inputs(
     dest_dir: str | Path,
     *,
@@ -757,13 +775,15 @@ def write_action_inputs(
     out_dir = Path(dest_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    prefix = [primary_override] if primary_override else []
-    chains: dict[str, list[str]] = {
-        "critical": _dedup_chain(prefix + [critical_model, critical_fallback, default_fallback, last_fallback]),
-        "default": _dedup_chain(prefix + [default_model, default_fallback, last_fallback]),
-        "light": _dedup_chain(prefix + [light_model, default_fallback, default_model, last_fallback]),
-    }
-    chains = {tier: entries for tier, entries in chains.items() if entries}
+    chains = action_model_chains({
+        "model": primary_override,
+        "default-model": default_model,
+        "critical-model": critical_model,
+        "light-model": light_model,
+        "default-fallback-model": default_fallback,
+        "critical-fallback-model": critical_fallback,
+        "last-fallback-model": last_fallback,
+    })
 
     # Collect origins and custom catalog rows needed for any anthropic/... or openai/... entries,
     # plus compatibility rows from ACTION_CATALOG_ROWS for defaults absent from older pinned binaries.
@@ -890,79 +910,78 @@ def forward_kernel_warnings(stderr_text: str, *, env: Mapping[str, str] | None =
     return warnings
 
 
-# A redaction marker stands for a secret: `[REDACTED]` from the harness, `***` from collect_logs.
-_REDACTION_MARKER = r"(?:\[REDACTED\]|\*\*\*)"
-# The kernel's `ConfigError` line: `invalid config: <file>[:line:col] (<layer>): <key path>: <message>`.
-# The model group holds only model ID characters and redaction markers.
-_UNKNOWN_MODEL_RE = re.compile(
-    "^"
-    + re.escape(f"{KERNEL_ERROR_PREFIX}invalid config: ")
-    + r".+ \((?P<layer>[^()]+)\): "
-    + r"models\.chains\.[a-z][a-z0-9-]*\[\d+\]: "
-    + r"model `(?P<model>(?:[A-Za-z0-9._:/#-]|" + _REDACTION_MARKER + r")+)` "
-    + re.escape(UNKNOWN_MODEL_PHRASE)
-    + "(?:" + re.escape(UNKNOWN_MODEL_HINT) + ")?$"
-)
-
-
 def model_inputs_from_env(env: Mapping[str, str]) -> dict[str, str]:
     """Return each model Action input's effective value, keyed by input name."""
     return {name: common.env_str(env, var, default) for name, var, default in MODEL_INPUTS}
 
 
-def _input_matcher(model: str) -> re.Pattern[str]:
-    """Match a redacted input value against the model the harness names; a redaction marker matches any text."""
-    parts = re.split(_REDACTION_MARKER, _strip_effort(model))
-    return re.compile(".+".join(re.escape(part) for part in parts))
+def _kernel_escape(text: str) -> str:
+    """Escape control characters as the kernel's `escape` does before it prints a config file path."""
+    named = {"\t": "\\t", "\n": "\\n", "\r": "\\r"}
+    return "".join(named.get(c, f"\\u{{{ord(c):x}}}") if unicodedata.category(c) == "Cc" else c for c in text)
+
+
+def _unknown_model_slot(final: str, config_file: str | Path | None, layer: str) -> tuple[str, int] | None:
+    """Return the `models.chains` tier and index if `final` is the kernel's unknown-model error for `config_file`."""
+    if config_file is None:
+        return None
+    match = re.fullmatch(
+        re.escape(f"{KERNEL_ERROR_PREFIX}invalid config: {_kernel_escape(str(config_file))}")
+        + r"(?::[0-9]+:[0-9]+)?"
+        + re.escape(f" ({layer}): models.chains.")
+        + r"(?P<tier>[a-z][a-z0-9-]*)\[(?P<index>0|[1-9][0-9]{0,8})\]: model `[^`\s]*` "
+        + re.escape(UNKNOWN_MODEL_PHRASE)
+        + f"(?:{re.escape(UNKNOWN_MODEL_HINT)})?",
+        final,
+    )
+    return (match["tier"], int(match["index"])) if match else None
 
 
 def harness_start_guidance(
     returncode: int,
-    safe_stderr: str,
+    stderr: str,
     model_inputs: Mapping[str, str],
     *,
-    env: Mapping[str, str] | None = None,
+    action_inputs_file: str | Path,
+    operator_config_file: str | Path | None = None,
 ) -> str:
     """Return the workflow setting to change for a known harness start failure, or "".
 
-    Only exit status 2 counts, and only when the last line of `safe_stderr` (already redacted) has
-    the exact shape of one of the two kernel errors. A pull request controls other stderr text, such
-    as file paths and model output, and must not choose the advice. Input values are compared after
-    redaction with `env` and are never printed.
+    Only exit status 2 counts, and only when the last line of `stderr` is a whole kernel error: the
+    missing base commit, or a model that no catalog lists at a `models.chains` slot of a config file
+    that the Action passed. The slot, not the printed model, picks the inputs to name. The advice holds
+    no text from `stderr`, which a pull request can partly control.
     """
     if returncode != HARNESS_EXIT_INVALID_INPUT:
         return ""
     # The harness ends a line only with "\n"; splitlines() would also split inside a quoted value.
-    final = safe_stderr.rstrip().rsplit("\n", 1)[-1]
+    final = stderr.rstrip().rsplit("\n", 1)[-1]
     if final == MISSING_BASE_LINE:
         return (
             "The checkout does not contain the pull request's base commit. "
             "Set `fetch-depth: 0` on the `actions/checkout` step."
         )
-    match = _UNKNOWN_MODEL_RE.match(final)
-    if match is None:
-        return ""
-    model, layer = match["model"], match["layer"]
-    lead = f"The harness has no model catalog that lists `{model}`"
-    if layer == OPERATOR_FILE_LAYER:
+    if _unknown_model_slot(final, operator_config_file, OPERATOR_FILE_LAYER):
         return (
-            f"{lead}, which the operator config file sets. Change it there to a model that the harness "
-            "supports, or set `engine: opencode`, which does not read that file."
+            "The harness has no model catalog that lists a model in the operator config file. Change it there "
+            "to a model that the harness supports, or set `engine: opencode`, which does not read that file."
         )
-    if layer != ACTION_INPUTS_LAYER:
+    slot = _unknown_model_slot(final, action_inputs_file, ACTION_INPUTS_LAYER)
+    if slot is None:
         return ""
-    matcher = _input_matcher(model)
-    holders = [
-        f"`{name}`"
-        for name, value in model_inputs.items()
-        if value.strip() and matcher.fullmatch(_strip_effort(collect_logs.redact_text(value.strip(), env=env)))
-    ]
-    fixes = "to a model that the harness supports, or set `engine: opencode` to run it with OpenCode."
-    if not holders:
-        return f"{lead}, which comes from one of the Action's model inputs. Change that input {fixes}"
-    names = holders[0] if len(holders) == 1 else ", ".join(holders[:-1]) + f" and {holders[-1]}"
-    noun = "input" if len(holders) == 1 else "inputs"
-    return f"{lead} (set by the {names} {noun}). Change {names} {fixes}"
+    tier, index = slot
+    chain = action_model_chains(model_inputs).get(tier, [])
+    if index >= len(chain):
+        return ""
+    holders = [f"`{name}`" for name, value in model_inputs.items() if value.strip() == chain[index]]
+    if len(holders) == 1:
+        names, noun, pronoun = holders[0], "input", "it"
+    else:
+        names, noun, pronoun = ", ".join(holders[:-1]) + f" and {holders[-1]}", "inputs", "them"
+    return (
+        f"The harness has no model catalog that lists the model in the {names} {noun}. Change {pronoun} to a "
+        "model that the harness supports, or set `engine: opencode` to run it with OpenCode."
+    )
 
 
 def shell_state_from_result(raw_shell: Any) -> sandbox.ShellState:
@@ -3194,7 +3213,13 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     if proc.returncode != 0:
         failure = f"Harness binary exited with status {proc.returncode}; writing no result and posting no review."
         # One annotation: the job summary shows the failure and its fix together.
-        guidance = harness_start_guidance(proc.returncode, safe_stderr, model_inputs, env=source)
+        guidance = harness_start_guidance(
+            proc.returncode,
+            safe_stderr,
+            model_inputs,
+            action_inputs_file=action_inputs_path,
+            operator_config_file=operator_config_path,
+        )
         common.error(f"{failure} {guidance}" if guidance else failure)
         return 1
 
