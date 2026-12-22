@@ -33,6 +33,11 @@ RELEASE_BASE_URL = "https://github.com/Bytefloww1013/ByteMark/releases/download"
 TEST_RELEASE_BASE_URL_ENV = "BYTEMARK_HARNESS_RELEASE_BASE_URL"
 SUPPORTED_SCHEMA_VERSION = 1
 KERNEL_WARNING_PREFIX = "bytemark-review: warning:"
+KERNEL_ERROR_PREFIX = "bytemark-review: "
+# Two kernel errors that a workflow setting fixes. A test pins each phrase to the Rust source that
+# prints it: harness/crates/review-kernel/src/config/merge.rs and .../review-kernel/src/git.rs.
+UNKNOWN_MODEL_PHRASE = "is not in any loaded model catalog"
+MISSING_BASE_PHRASE = "the base revision does not name a commit"
 DOWNLOAD_CHUNK_BYTES = 1 << 16
 DOWNLOAD_TIMEOUT_SECONDS = 120
 MAX_DOWNLOAD_REDIRECTS = 5
@@ -81,6 +86,16 @@ LIGHT_MODEL_VALUE = "opencode-go/muse-ember-1.1-free#max"
 DEFAULT_FALLBACK_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
 CRITICAL_FALLBACK_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
 LAST_FALLBACK_MODEL_VALUE = "opencode/deepseek-v4.1-flash-free#max"
+# (Action input, environment variable, value when the input is empty), in write_action_inputs order.
+MODEL_INPUTS: tuple[tuple[str, str, str], ...] = (
+    ("model", "MODEL_OVERRIDE", ""),
+    ("default-model", "DEFAULT_MODEL", DEFAULT_MODEL_VALUE),
+    ("critical-model", "CRITICAL_MODEL", CRITICAL_MODEL_VALUE),
+    ("light-model", "LIGHT_MODEL", LIGHT_MODEL_VALUE),
+    ("default-fallback-model", "DEFAULT_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL_VALUE),
+    ("critical-fallback-model", "CRITICAL_FALLBACK_MODEL", CRITICAL_FALLBACK_MODEL_VALUE),
+    ("last-fallback-model", "LAST_FALLBACK_MODEL", LAST_FALLBACK_MODEL_VALUE),
+)
 
 # Inputs shared by both engines (class a).
 SHARED_INPUTS: frozenset[str] = frozenset(
@@ -867,6 +882,61 @@ def forward_kernel_warnings(stderr_text: str, *, env: Mapping[str, str] | None =
         lines.append("")
         common.append_step_summary("\n".join(lines), env=env)
     return warnings
+
+
+_UNKNOWN_MODEL_RE = re.compile(r"model `([^`\s]+)` " + re.escape(UNKNOWN_MODEL_PHRASE) + r"(?:;|$)")
+
+
+def model_inputs_from_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Return each model Action input's effective value, keyed by input name."""
+    return {name: common.env_str(env, var, default) for name, var, default in MODEL_INPUTS}
+
+
+def harness_start_guidance(
+    safe_stderr: str,
+    model_inputs: Mapping[str, str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Return the workflow setting to change for a known harness start failure, or "".
+
+    `safe_stderr` must already be redacted. Only its last line counts, and only when that line is
+    the harness's own error (`bytemark-review: `, not a warning): a pull request controls other
+    stderr text, such as file paths and model output, and must not choose the advice. Input values
+    are compared after redaction with `env` and are never printed.
+    """
+    lines = safe_stderr.rstrip().splitlines()
+    final = lines[-1] if lines else ""
+    if not final.startswith(KERNEL_ERROR_PREFIX) or final.startswith(KERNEL_WARNING_PREFIX):
+        return ""
+    if final.endswith(MISSING_BASE_PHRASE):
+        return (
+            "The checkout does not contain the pull request's base commit. "
+            "Set `fetch-depth: 0` on the `actions/checkout` step."
+        )
+    match = _UNKNOWN_MODEL_RE.search(final)
+    if match is None:
+        return ""
+    model = match.group(1)
+    wanted = _strip_effort(model)
+    holders = [
+        f"`{name}`"
+        for name, value in model_inputs.items()
+        if value.strip() and _strip_effort(collect_logs.redact_text(value.strip(), env=env)) == wanted
+    ]
+    lead = f"The harness has no model catalog that lists `{model}`"
+    if not holders:
+        return (
+            f"{lead}, and no Action input sets it, so it comes from the operator config file. "
+            "Change it there to a model that the harness supports, "
+            "or set `engine: opencode`, which does not read that file."
+        )
+    names = holders[0] if len(holders) == 1 else ", ".join(holders[:-1]) + f" and {holders[-1]}"
+    noun = "input" if len(holders) == 1 else "inputs"
+    return (
+        f"{lead} (set by the {names} {noun}). Change {names} to a model that the harness supports, "
+        "or set `engine: opencode` to run it with OpenCode."
+    )
 
 
 def shell_state_from_result(raw_shell: Any) -> sandbox.ShellState:
@@ -3007,18 +3077,19 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
                     f"{probe_detail}; running without forwarded scan results."
                 )
 
+    model_inputs = model_inputs_from_env(source)
     try:
         action_inputs_path, _ = write_action_inputs(
             stage_dir,
             allow_bash=common.env_bool(source, "ALLOW_BASH", True),
             timeout_minutes=common.env_str(source, "TIMEOUT_MINUTES", "30"),
-            primary_override=common.env_str(source, "MODEL_OVERRIDE", ""),
-            default_model=common.env_str(source, "DEFAULT_MODEL", DEFAULT_MODEL_VALUE),
-            critical_model=common.env_str(source, "CRITICAL_MODEL", CRITICAL_MODEL_VALUE),
-            light_model=common.env_str(source, "LIGHT_MODEL", LIGHT_MODEL_VALUE),
-            default_fallback=common.env_str(source, "DEFAULT_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL_VALUE),
-            critical_fallback=common.env_str(source, "CRITICAL_FALLBACK_MODEL", CRITICAL_FALLBACK_MODEL_VALUE),
-            last_fallback=common.env_str(source, "LAST_FALLBACK_MODEL", LAST_FALLBACK_MODEL_VALUE),
+            primary_override=model_inputs["model"],
+            default_model=model_inputs["default-model"],
+            critical_model=model_inputs["critical-model"],
+            light_model=model_inputs["light-model"],
+            default_fallback=model_inputs["default-fallback-model"],
+            critical_fallback=model_inputs["critical-fallback-model"],
+            last_fallback=model_inputs["last-fallback-model"],
         )
     except (HarnessError, OSError) as exc:
         common.error(f"Failed to write harness Action inputs config: {exc}")
@@ -3074,6 +3145,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         safe_stdout = collect_logs.redact_text(common.sanitize_utf8(proc.stdout), env=source)
         sys.stdout.write(safe_stdout)
         sys.stdout.flush()
+    safe_stderr = ""
     if proc.stderr:
         safe_stderr = collect_logs.redact_text(common.sanitize_utf8(proc.stderr), env=source)
         try:
@@ -3094,7 +3166,10 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
             common.append_step_summary(summary_md if summary_md.endswith("\n") else summary_md + "\n", env=source)
 
     if proc.returncode != 0:
-        common.error(f"Harness binary exited with status {proc.returncode}; writing no result and posting no review.")
+        failure = f"Harness binary exited with status {proc.returncode}; writing no result and posting no review."
+        # One annotation: the job summary shows the failure and its fix together.
+        guidance = harness_start_guidance(safe_stderr, model_inputs, env=source)
+        common.error(f"{failure} {guidance}" if guidance else failure)
         return 1
 
     result_path = out_dir / "result.json"

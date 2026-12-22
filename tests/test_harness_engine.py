@@ -2104,6 +2104,162 @@ class TestFailedHarnessRunAndLogs(unittest.TestCase):
             self.assertIn("***", err_redacted)
 
 
+class TestHarnessStartGuidance(unittest.TestCase):
+    """#238: a failed harness run names the workflow setting that fixes a known start failure."""
+
+    FAILURE = "Harness binary exited with status 2; writing no result and posting no review."
+    MISSING_BASE_LINE = "bytemark-review: invalid input: the base revision does not name a commit"
+
+    @staticmethod
+    def unknown_model_line(model: str) -> str:
+        return (
+            "bytemark-review: invalid config: /run/config/action-inputs.yaml (operator layer, Action inputs): "
+            f"models.chains.default[0]: model `{model}` is not in any loaded model catalog; "
+            "check the spelling or load a catalog that defines it"
+        )
+
+    def _run(self, stderr_lines: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, list[str]]:
+        """Run main_run with a stub harness that prints `stderr_lines` and exits 2; return the ::error:: lines."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            action_copy = tmp / "action"
+            _copy_action_tree(action_copy)
+            target_key = harness.platform_target()
+            asset_name = f"bytemark-review-{target_key}"
+            tag = "harness-v0.1.0"
+            stub_bytes = stub_harness_bytes(exit_code=2, stderr_lines=stderr_lines)
+            (action_copy / "bytemark" / "harness-pin.json").write_text(
+                json.dumps(
+                    {
+                        "version": "0.1.0",
+                        "tag": tag,
+                        "targets": {target_key: {"asset": asset_name, "sha256": hashlib.sha256(stub_bytes).hexdigest()}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            route_file = tmp / "route.json"
+            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+            try:
+                err_buf = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err_buf):
+                    rc = harness.main_run(
+                        env={
+                            "ACTION_PATH": str(action_copy),
+                            "ROUTE_FILE": str(route_file),
+                            "REPO_ROOT": str(REPO_ROOT),
+                            "RUN_OUTPUT_DIR": str(tmp / "run-out"),
+                            "GITHUB_OUTPUT": str(tmp / "gh-out.txt"),
+                            "GITHUB_STEP_SUMMARY": str(tmp / "summary.md"),
+                            harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
+                            **(extra_env or {}),
+                        }
+                    )
+            finally:
+                server.shutdown()
+                server.server_close()
+        return rc, [line for line in err_buf.getvalue().splitlines() if line.startswith("::error::")]
+
+    def _assert_one_error(self, rc: int, errors: list[str]) -> str:
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith(f"::error::{self.FAILURE}"), errors[0])
+        return errors[0]
+
+    def test_unknown_model_names_the_input_and_both_fixes(self) -> None:
+        cases = {
+            # The kernel names the chain entry with its effort suffix; inputs compare without it.
+            "two inputs": (
+                {"DEFAULT_MODEL": "google/gemini-2.5-pro#high", "LIGHT_MODEL": "google/gemini-2.5-pro"},
+                "google/gemini-2.5-pro#high",
+                "(set by the `default-model` and `light-model` inputs). Change `default-model` and `light-model` to",
+            ),
+            "model input": (
+                {"MODEL_OVERRIDE": "openrouter/x-ai/grok-4"},
+                "openrouter/x-ai/grok-4",
+                "(set by the `model` input). Change `model` to",
+            ),
+        }
+        for name, (inputs, model, named) in cases.items():
+            with self.subTest(name):
+                error = self._assert_one_error(*self._run([self.unknown_model_line(model)], inputs))
+                self.assertIn(f"The harness has no model catalog that lists `{model}` {named}", error)
+                self.assertIn("a model that the harness supports, or set `engine: opencode`", error)
+                self.assertNotIn("operator config", error)
+                self.assertNotIn("fetch-depth", error)
+
+    def test_unknown_model_from_the_operator_config_names_no_input(self) -> None:
+        error = self._assert_one_error(*self._run([self.unknown_model_line("acme/private-model")]))
+        self.assertIn(
+            "lists `acme/private-model`, and no Action input sets it, so it comes from the operator config file.", error
+        )
+        self.assertIn("or set `engine: opencode`", error)
+        for input_name, _, _ in harness.MODEL_INPUTS:
+            self.assertNotIn(f"`{input_name}`", error)
+
+    def test_guidance_matches_redacted_input_values_and_prints_no_secret(self) -> None:
+        secret = "sk-ant-secret-value-12345678"
+        rc, errors = self._run(
+            [self.unknown_model_line(f"google/{secret}")],
+            {"ANTHROPIC_API_KEY": secret, "DEFAULT_MODEL": f"google/{secret}"},
+        )
+        error = self._assert_one_error(rc, errors)
+        self.assertIn("lists `google/***` (set by the `default-model` input)", error)
+        self.assertNotIn(secret, error)
+
+    def test_missing_base_commit_says_to_set_fetch_depth(self) -> None:
+        error = self._assert_one_error(*self._run([self.MISSING_BASE_LINE]))
+        self.assertEqual(
+            error,
+            f"::error::{self.FAILURE} The checkout does not contain the pull request's base commit. "
+            "Set `fetch-depth: 0` on the `actions/checkout` step.",
+        )
+
+    def test_unrelated_harness_failure_gets_no_guidance(self) -> None:
+        for final in (
+            "bytemark-review: every model in `models.chains.default` was skipped because its credential "
+            "environment variable is not set",
+            "bytemark-review: invalid input: the head revision does not name a commit",
+        ):
+            with self.subTest(final=final):
+                rc, errors = self._run([final])
+                self.assertEqual(rc, 1)
+                self.assertEqual(errors, [f"::error::{self.FAILURE}"])
+
+    def test_known_text_outside_the_harness_final_error_gets_no_guidance(self) -> None:
+        # A pull request controls file paths and model output that reach stderr; only the harness's
+        # own last line may choose the advice.
+        cases = {
+            "earlier lines": [
+                self.MISSING_BASE_LINE,
+                self.unknown_model_line("google/gemini-2.5-pro"),
+                "bytemark-review: the model request failed: provider returned status 500",
+            ],
+            "final line without the prefix": ["reviewed path: docs/the base revision does not name a commit"],
+            "final unknown-model text without the prefix": [
+                "model output: model `google/gemini-2.5-pro` is not in any loaded model catalog"
+            ],
+            "final warning line": ["bytemark-review: warning: the base revision does not name a commit"],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                rc, errors = self._run(lines, {"DEFAULT_MODEL": "google/gemini-2.5-pro"})
+                self.assertEqual(rc, 1)
+                self.assertEqual(errors, [f"::error::{self.FAILURE}"])
+
+    def test_kernel_phrases_match_the_rust_sources(self) -> None:
+        crates = REPO_ROOT / "harness" / "crates"
+        merge_rs = (crates / "review-kernel" / "src" / "config" / "merge.rs").read_text(encoding="utf-8")
+        git_rs = (crates / "review-kernel" / "src" / "git.rs").read_text(encoding="utf-8")
+        main_rs = (crates / "bytemark-review" / "src" / "main.rs").read_text(encoding="utf-8")
+        reworded = "A reworded kernel message drops the guidance; update the phrase in bytemark/harness.py."
+        self.assertIn(f"model `{{model_id}}` {harness.UNKNOWN_MODEL_PHRASE}", merge_rs, reworded)
+        self.assertIn(harness.MISSING_BASE_PHRASE.replace("base", "{what}", 1), git_rs, reworded)
+        self.assertIn('git.resolve("base", base)', git_rs, reworded)
+        self.assertIn(f'"{harness.KERNEL_ERROR_PREFIX}", &message);', main_rs, reworded)
+
+
 class TestDownloaderRedirectAndSizeBounds(unittest.TestCase):
     """Findings 3 & 4: per-hop redirect validation and bounded download size with cleanup."""
 
