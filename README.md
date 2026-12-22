@@ -152,7 +152,7 @@ Pass additional options directly under `with:` in your workflow (see [action.yml
 
 Use the `engine` input to choose which review engine runs:
 
-- `opencode` (default): installs and runs OpenCode as before.
+- `opencode` (the `v2` default): installs and runs OpenCode as before.
 - `harness` (opt-in): downloads the pinned `bytemark-review` binary named in `bytemark/harness-pin.json` from its exact `harness-vX.Y.Z` GitHub Release, verifies its SHA-256 digest before executing it, normalizes its result through the shared Merge Risk normalizer, and posts with the same review poster. The Action never builds the harness from source.
 
 ```yaml
@@ -160,6 +160,25 @@ Use the `engine` input to choose which review engine runs:
   with:
     engine: harness
 ```
+
+In `v3.0.0` the default changes to `harness`. A workflow that stays on `@v2` keeps OpenCode. To try the new default now, set `engine: harness`. To keep OpenCode after you move to `@v3`, set `engine: opencode`.
+
+### What the harness needs
+
+Check your workflow against this list before you set `engine: harness`. If your workflow does not meet one of these five needs, the job fails and posts no review:
+
+- **Runner:** Linux x64 or Linux arm64.
+- **Models:** Every model input names an `anthropic/` model, an `openai/` model, or an `opencode/` or `opencode-go/` model that the harness lists. Any other model, such as a `google/` or `openrouter/` model, fails every run, even if the run does not use that model's tier. The lists are in `harness/crates/plugins/opencode/src/lib.rs` and `harness/crates/plugins/opencode-go/src/lib.rs`, at the release tag that `bytemark/harness-pin.json` names. To use another OpenAI-compatible or Anthropic-compatible provider, set it up in an [operator config file](#operator-config-file-operator-config-file).
+- **Base commit:** The checkout contains the pull request's base commit, as `fetch-depth: 0` in the quick start does. The `actions/checkout` default, `fetch-depth: 1`, leaves it out.
+- **Checkout owner:** The user that runs ByteMark owns the checkout. In a `container:` job, the owner can be a different user. Git's `safe.directory` setting does not help, because the harness ignores it.
+- **ripgrep:** `rg` is on `PATH`, outside the checkout. If it is missing, ByteMark installs it with `apt-get`, but only as root or on a GitHub-hosted runner with passwordless `sudo`.
+
+These parts work differently from OpenCode:
+
+- **Repo config:** ByteMark reads `.github/bytemark.json`, or the file that `repo-config-path` names, from the pull request's base commit. `repo-config-source` has no effect, and setting it to `head` logs a warning.
+- **OpenCode-only inputs:** They have no effect, and ByteMark warns about each one that you set. See [Per-engine input warnings](#per-engine-input-warnings).
+- **Time limit:** `timeout-minutes` limits the whole run, not each model attempt, and must be a whole number above 0. ByteMark ignores any other value, and the harness then uses its own default of 30 minutes. `0` turns the limit off only under `engine: opencode`.
+- **Outputs:** `opencode-version` is empty.
 
 ### Platform support and fail-closed verification
 
@@ -207,6 +226,8 @@ The default trace path is `<out-dir>/telemetry.jsonl`. It records skill loads, p
 
 ### Symbol outline (`outline`)
 
+The `outline` tool needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.
+
 The harness has an opt-in `outline` tool. It lists the symbols of one file in the PR head tree: the line range, kind and name of each function, method, type and module, parsed with tree-sitter. It parses Go, JavaScript, Python, Rust, TypeScript and TSX files. For any other file type, it returns a tool error that tells the model to use `read`. Its output stays inside the tool output bound. When the symbols do not fit, the output ends with a note that gives the line where the missing symbols start. If parsing and listing one file take longer than 2 seconds, the tool stops and returns a tool error that tells the model to use `read`.
 
 The tree-sitter grammars are C code. When `outline` is on, they parse files that the PR author controls, inside the review process, which holds the provider key and, for a PR review, the GitHub token. An operator who enables `outline` accepts that exposure.
@@ -221,6 +242,8 @@ plugins:
 ```
 
 ### Refuter pass (`settings.refuter`)
+
+This setting needs a harness release newer than `harness-v0.2.3`. That release and older ones reject the config, and the job fails. `bytemark/harness-pin.json` names the harness release that your version of the Action runs.
 
 The harness has an opt-in `refuter` pass that checks the findings of every review profile. After the passes of the review profile, one more model pass tries to disprove each finding against the code. The harness removes each finding that the pass does not uphold and logs each removal as a `finding_dropped` event. The pass shares the run-time deadline of the review and has its own `max-turns` limit. If it stops on a budget limit, or its provider or model gives no valid answer, the harness keeps the review. It adds `refuter did not finish (budget)` or `refuter did not finish (no valid answer)` to `not_checked` and logs the error on stderr. The harness cuts long titles, summaries and evidence before it sends the findings. If the findings are still over 50 KiB, the pass does not run, and the harness keeps the review with `refuter did not finish (candidates too large)`. It is off by default, and only the operator layer can turn it on. Repo config cannot set the key:
 

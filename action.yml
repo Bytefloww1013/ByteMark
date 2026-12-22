@@ -6,7 +6,7 @@ branding:
 
 inputs:
   engine:
-    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode". Under "harness", the Action installs ripgrep (`rg`) with apt-get on GitHub-hosted runners or as root when `rg` is missing or sits outside the directories the shell sandbox mounts. If `rg` is on PATH outside those mounts and no install runs, the step warns that the sandboxed shell cannot see `rg` and continues. It fails the step when PATH holds no usable `rg`.
+    description: Review engine to run ("opencode" or "harness"). Defaults to "opencode". In v3.0.0 the default changes to "harness". Under "harness", the Action installs ripgrep (`rg`) with apt-get on GitHub-hosted runners or as root when `rg` is missing or sits outside the directories the shell sandbox mounts. If `rg` is on PATH outside those mounts and no install runs, the step warns that the sandboxed shell cannot see `rg` and continues. It fails the step when PATH holds no usable `rg`.
     required: false
     default: "opencode"
   opencode-version:
@@ -194,7 +194,7 @@ inputs:
     required: false
     default: ""
   timeout-minutes:
-    description: Maximum minutes allowed per model tier attempt.
+    description: Maximum minutes. Under engine "opencode" the limit applies to each model attempt. Under engine "harness" it applies to the whole run, and the value must be a whole number above 0.
     required: false
     default: "30"
   github-token:
