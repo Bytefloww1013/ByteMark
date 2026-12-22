@@ -4636,7 +4636,11 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
-                        timeout=30,
+                        # The proxy is dead, so each model with a key resends twice after random waits.
+                        # Only `builtin_only` has three such models. Its waits add up to at most
+                        # 1 + 2 + 4 + 8 + 16 + 20 = 51 seconds under the `models.retry` defaults, and
+                        # those of the other variants to 3.
+                        timeout=90,
                         check=False,
                     )
                     self.assertNotEqual(
