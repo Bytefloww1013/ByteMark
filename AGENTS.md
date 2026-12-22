@@ -46,6 +46,6 @@ When `.codegraph/` exists at the repo root, use the `codegraph_explore` MCP tool
 - `docs/adr/0001-safe-by-default-operator-opt-in.md` — Read before changing security defaults or adding high-trust **operator** options.
 - `docs/adr/0002-harness-repo-layout.md` — Read before changing repository layout, release workflows, tag shapes, or harness binary pinning.
 - `docs/adr/0003-plugin-kernel-shape.md` — Read before adding harness plugins, changing `plugin-api` or `review-kernel` boundaries, or altering sandbox rules.
-- `docs/adr/0004-run-event-schema.md` — Read before changing run events, the `telemetry-log` trace and its redaction, or the `bytemark/run_trace.py` converter and scorer.
+- `docs/adr/0004-run-event-schema.md` — Read before changing run events, the `telemetry-log` trace and its redaction, the token rules in `bytemark/token_shapes.py`, or the `bytemark/run_trace.py` converter and scorer.
 - `docs/harness-v1-spec.md` — Read when working on harness v1 config, sink format, `engine` input routing, or CI fitness functions.
 - `.byte-stack/playbooks/sliced-port-with-oracle.md` — Follow when porting or rewriting the ByteMark Action runtime in another language.

@@ -223,6 +223,7 @@ class SelectorTests(unittest.TestCase):
                 "bytemark/post_review.py",
                 "bytemark/run_opencode.py",
                 "bytemark/run_trace.py",
+                "bytemark/token_shapes.py",
                 "bytemark/harness.py",
                 "bytemark/common.py",
                 "bytemark/sandbox.py",

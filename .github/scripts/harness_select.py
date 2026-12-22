@@ -31,6 +31,8 @@ SHARED_FILES = (
     b"bytemark/run_opencode.py",
     # The telemetry end-to-end test scores a fresh trace with this module (#203).
     b"bytemark/run_trace.py",
+    # run_trace.py imports its redaction rules from this module (#233).
+    b"bytemark/token_shapes.py",
     b"bytemark/harness.py",
     # The config loader's secret-name rule must match SECRET_ENV_VAR_PATTERN here (#59).
     b"bytemark/common.py",

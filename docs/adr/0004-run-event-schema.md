@@ -8,7 +8,7 @@ description: ADR-0004 deciding the run-event schema that harness traces and conv
 - Decides: the event-schema ADR that the [#21 decision](https://github.com/Bytefloww1013/ByteMark/issues/21#issuecomment-7640077887) asks for before a scorer reads the trace format, as part of [#203](https://github.com/Bytefloww1013/ByteMark/issues/203) for [#27](https://github.com/Bytefloww1013/ByteMark/issues/27).
 - Decision type: Type 1. A scorer that reads the trace makes the format a one-way door.
 - Deciders: the ByteMark maintainer; agent-drafted: yes.
-- Scope: the run events in `harness/crates/plugin-api/src/events.rs`, the `telemetry-log` observer in `harness/crates/plugins/telemetry-log/`, the `settings.telemetry-log` block of `review.yaml`, and the converter and scorer in `bytemark/run_trace.py`.
+- Scope: the run events in `harness/crates/plugin-api/src/events.rs`, the `telemetry-log` observer in `harness/crates/plugins/telemetry-log/`, the `settings.telemetry-log` block of `review.yaml`, the converter and scorer in `bytemark/run_trace.py`, and the token rules in `bytemark/token_shapes.py`.
 - Supersedes: none.
 
 ## Context and forces
@@ -66,7 +66,7 @@ A capped trace can have gaps in `seq`, where the cap dropped events, and events 
 
 The kernel removes every secret value it holds before an observer sees an event. Before it writes a line, `telemetry-log` also replaces each secret in a known token shape with `[REDACTED]`:
 
-- GitHub tokens: `ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_` followed by 20 or more letters and digits, and `github_pat_` followed by 22 or more letters, digits or `_`. `collect-logs` matches `github_pat_` with any one character after it, so the uploaded copy gets the broader check. Issue #233 tracks one set of token rules for both.
+- GitHub tokens: `ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_` followed by 20 or more letters and digits, and `github_pat_` followed by 22 or more letters, digits or `_`.
 - AWS access key ids: `AKIA` or `ASIA` followed by 16 capitals or digits, with no letter, digit, `_` or `-` right after.
 - Google API keys: `AIza` followed by 35 letters, digits, `_` or `-`.
 - Slack tokens: `xoxa-`, `xoxb-`, `xoxo-`, `xoxp-`, `xoxr-` and `xoxs-` followed by 10 or more characters.
@@ -79,6 +79,19 @@ Each shape except a key block must start a word, so `my-sk-...` and `notghp_...`
 An `sk-` key or a `Bearer ` token made only of lowercase words of at most 16 letters, joined by one hyphen or two with none at either end, is CSS or prose and stays: `sk-cube-grid-spinner-animation-large`, the BEM class `sk-spinner-container--extra-large-modifier` and `Bearer authentication-schemes-are-described-in-the-spec.` are three examples. A digit, a capital, another sign or a longer run makes it a token. Where a case could go either way, the writer redacts it.
 
 `tests/fixtures/run_trace/redaction-cases.json` holds the cases, each with its exact result, and the converter passes the same table as the writer.
+
+In Python, these rules live in one place, `bytemark/token_shapes.py`. The converter uses them as they are. `collect-logs` uses them on the run logs it uploads, after it removes the secret values in its environment, and writes `***` for each secret, the marker GitHub Actions uses. A log has no 4 KiB field bound and can hold 20 MiB, so two rules differ there.
+
+First, a log does not look for where a private key ends, because tools print a key in too many layouts: with line numbers, diff marks or `git blame` headers, in quotes, in nested JSON, or split over string literals. After a private BEGIN label, a log hides each run of base64 text close by as one `***`, and keeps the rest, the labels included. A run is made of `A-Z`, `a-z`, `0-9`, `+`, `/` and `=`, where `\/` counts as `/`, and an escape such as `\n` or `\u0041` ends it. The scan reads 512 characters after the label, 512 more after each run of 40 and 64 more after a shorter run of key text, and stops at the next BEGIN or END label of any kind or at `bytemark-review:`. A run of 40 or more is key text, and so is a run of 16 to 39 with a digit or a `+`, but not a run of hex digits in one case, such as a commit SHA or a digest, the end of a float such as `1.7976931348623157e+308`, or a run of `=`, `+` and `/` only. When a private END label stops the scan after key text with a digit or a `+`, the other runs since the last run of 40 are hidden too, except a number, `true`, `false` and `null`, which JSON writes outside a string.
+
+Second, a GitHub token is hidden after any character, as the log rule before #233 did, because a log can hold one right after a color code or URL-encoded text. Every row of the table passes through `collect-logs` too, with `***`. In a private key row, the labels stay and each run of key text becomes `***`. The two rows for a GitHub token after a letter hide the token, where a trace keeps it. The log rule before #233 also hid `github_pat_` with fewer than 22 characters after it. Such a text is an identifier or a piece of a token, and it now stays readable, as in a trace.
+
+These are known limits:
+
+- With no END label, a line of fewer than 40 characters with no digit and no `+` stays, wherever it is in the key, and so does a last line of fewer than 16 characters.
+- A key in another encoding, such as percent, hex or `\u002b` for `+`, or a key in lines of fewer than 16 characters, is not found.
+- A key line is not found after 512 or more characters of other text, or after 64 or more when the last line that counted as key text has fewer than 40 characters. A line of fewer than 40 with no digit and no `+` does not count there. In a key wrapped below 40 columns behind a line prefix, such as a timestamp, such a line can end the scan, and the lines after it stay readable even with an END label. A log with one long JSON record for each key line also leaves the key readable.
+- In the text that the scan reads, a name of 16 or more characters with a digit is hidden, and so is a path of 40 or more letters and `/`.
 
 The kernel bounds each text field to 4 KiB before an observer sees it, so the writer cannot redact before that bound. A token that straddles the cut would reach the writer as a prefix too short for any shape. So in a field that a bound cut, a token that runs into the cut is redacted at any length. The field's `text_cut` entry marks the kernel's cut. For `tool_result.result`, `bytes - bytes_cut` marks the cut that the kernel makes at the tool's output bound. The kernel removes the secrets it holds, measures `bytes`, cuts, and only then appends its truncation note, so the offset holds in the text the writer receives. When `[REDACTED]` is longer than the part it replaces, the writer shortens the field so it stays within 4 KiB. A marker that the bound would split moves left over the text before it, so the field keeps one whole marker for each secret it held. The cap drops whole text fields after redaction, so it never cuts a secret. The converter owns its bound, redacts each field before it bounds it, and keeps each marker whole the same way.
 
@@ -173,7 +186,7 @@ OpenCode writes 0 for a token count that the provider did not report, so a conve
 - A scorer can compare a harness run with an OpenCode run on tokens and tool use without knowing which produced the trace.
 - An operator can keep a trace for every run at `summary` with little risk, and turn on `full` only for runs they need to read.
 - The trace format is now a contract. A change that renames or removes a field needs a new `schema_version`, and the scorer and converter must change with it.
-- The redaction rules must stay the same in `telemetry-log` and in `bytemark/run_trace.py`. Both test suites read the same case table.
+- The redaction rules must stay the same in `telemetry-log` and in `bytemark/token_shapes.py`. Both test suites read the same case table.
 - `skills_applied` can be wrong in both directions. It says `false` for a skill that the model followed without naming it, or named only past the 4 KiB text bound. It says `true` when tool arguments or finding text name the skill in passing, for example in a path. Read it as evidence to check, not as a count of skills applied.
 - Trace levels needed a kernel change, unlike ADR-0003's expectation that tracing would attach to the event bus with no kernel change. The kernel's config types now hold `settings.telemetry-log`, as they hold `settings.budget` and `settings.shell`. The kernel still depends on no plugin crate.
 
@@ -187,7 +200,10 @@ The settings keys and the two new fields are additions. Removing them later woul
 - A review gives the same findings with the trace off, at `summary` and at `full` (`findings_are_the_same_with_the_trace_off_at_summary_and_at_full`).
 - A trace never passes its cap and counts what it dropped (`the_trace_file_stays_within_its_cap_and_counts_what_it_dropped`, and `the_file_never_passes_its_cap` in the `telemetry-log` unit tests).
 - A secret that the kernel never held does not reach the trace file (`a_secret_the_kernel_never_held_is_redacted_in_the_trace_file`).
-- The writer and the converter give the exact result of every row in `tests/fixtures/run_trace/redaction-cases.json` (`redaction_gives_every_result_in_the_shared_case_table` in the `telemetry-log` unit tests, `TestSharedRedactionCases` in `tests/test_run_trace.py`).
+- The writer and the converter give the exact result of every row in `tests/fixtures/run_trace/redaction-cases.json` (`redaction_gives_every_result_in_the_shared_case_table` in the `telemetry-log` unit tests, `TestSharedRedactionCases` in `tests/test_run_trace.py`). `collect-logs` gives the same results with `***`, apart from the log rules above (`TestSharedTableInALog` in `tests/test_log_redaction.py`).
+- In a log, no line of a key in a grid of 21 layouts is left, the text before its BEGIN label and after the key stays, and the JSON still parses (`TestPrivateKeyGridInALog` in `tests/test_log_redaction.py`). The grid covers RSA, PGP and encrypted keys, whole and cut keys, LF and CRLF, and raw text and JSON at depth 1 to 3. The layouts include `cat -n`, diff marks, `rg -n` and `rg --column`, an email quote, `git blame`, color codes, and keys split over Python, Rust and shell string literals.
+- In a log, each rule of the key scan is tested at its limit: 512 characters after the label and after a run of 40, runs of 39 and 40, runs of 15 and 16 with a digit or a `+`, each kind of run that is no key text, each stop, the escapes, and the runs before a private END label (`TestKeyRunsInALog` and `TestKeyLabelsInALog`). `TestKnownLimitsInALog` pins the known limits above.
+- In a log, each key that the #233 reviews saw leak is hidden, each ordinary text that they saw hidden stays, and the JSON still parses (`TestReviewCasesInALog`).
 - A token that the 4 KiB text bound cuts leaves no part of its body in the trace (`a_token_the_event_text_bound_cuts_leaves_no_part_of_its_body_in_the_trace`, and `test_a_token_across_the_text_bound_is_redacted_before_the_cut` for the converter).
 - The scorer reports the same token and tool fields for a harness trace and a converted OpenCode run (`tests/test_run_trace.py`).
 - A token that a lowered tool output bound cuts, after a secret the kernel held, leaves no part of its body in the trace (`a_token_a_lowered_output_bound_cuts_after_a_held_secret_leaves_no_part_of_its_body`).

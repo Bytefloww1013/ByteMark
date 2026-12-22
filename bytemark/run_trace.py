@@ -17,14 +17,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from bytemark import common, run_opencode
+from bytemark import common, run_opencode, token_shapes
 
 SCHEMA_VERSION = 1
 LEVELS = ("summary", "full")
@@ -43,23 +42,6 @@ PROVIDER = "opencode"
 # Cost sums are rounded to this many decimal places, so float sums print without noise.
 COST_DIGITS = 10
 
-# The token shapes the harness trace writer redacts (telemetry-log `redact`), in the same order.
-# `tests/fixtures/run_trace/redaction-cases.json` holds the cases both must pass. The character
-# sets are ASCII only, as in the writer: a letter outside ASCII never joins a token.
-_DIGITS = frozenset("0123456789")
-_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
-_UPPER = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-_ALNUM = _DIGITS | _LOWER | _UPPER
-_KEY_CHARS = _ALNUM | frozenset("_-")
-_PAT_CHARS = _ALNUM | frozenset("_")
-_SLACK_CHARS = _ALNUM | frozenset("-")
-_BEARER_CHARS = _ALNUM | frozenset("._~+/=-")
-_AWS_CHARS = _UPPER | _DIGITS
-_HEX = _DIGITS | frozenset("abcdefABCDEF")
-_GITHUB_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
-# Where a shape can start. The writer tries every byte; only these starts can match.
-_PREFIX_RE = re.compile(r"-----BEGIN |gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[abopsr]-|sk-|Bearer ")
-
 # The fields of a converted event that hold free text, which the converter redacts and bounds.
 _TEXT_FIELDS = ("provider", "model", "call", "tool", "arguments", "result", "error")
 
@@ -69,99 +51,8 @@ class TraceError(ValueError):
 
 
 def redact(text: str) -> str:
-    """Replace each secret in a token shape the harness trace writer knows with `[REDACTED]`.
-
-    A port of telemetry-log `redact`: the same shapes, word starts and exemptions. The converter
-    redacts each field before it bounds it, so no shape here needs the writer's rule for a cut.
-    """
-    out: list[str] = []
-    copied = 0
-    pos = 0
-    while (found := _PREFIX_RE.search(text, pos)) is not None:
-        span = _secret_at(text, found.start())
-        if span is None:
-            pos = found.start() + 1
-            continue
-        start, end = span
-        out += [text[copied:start], REDACTED]
-        copied = pos = end
-    if not copied:
-        return text
-    out.append(text[copied:])
-    return "".join(out)
-
-
-def _secret_at(text: str, i: int) -> tuple[int, int] | None:
-    """The span of a secret that starts its match at `i`, as telemetry-log `secret_at` finds it."""
-    if text.startswith("-----BEGIN ", i):
-        # The label has at most 40 characters. Only a private key label counts: PEM ends it with
-        # `PRIVATE KEY`, PGP with `PRIVATE KEY BLOCK`. The block ends after its END line, or at the
-        # end of the text when a bound cut it.
-        label_end = text.find("-----", i + 11)
-        label = text[i + 11 : label_end]
-        if label_end < 0 or len(label) > 40 or not label.endswith(("PRIVATE KEY", "PRIVATE KEY BLOCK")):
-            return None
-        end = len(text)
-        footer = text.find("-----END ", label_end + 5)
-        if footer >= 0:
-            close = text.find("-----", footer + 9)
-            if close >= 0:
-                end = close + 5
-        return i, end
-    if not _starts_word(text, i):
-        return None
-    if text.startswith(_GITHUB_PREFIXES, i):
-        n = _run(text, i + 4, _ALNUM)
-        return (i, i + 4 + n) if n >= 20 else None
-    if text.startswith("github_pat_", i):
-        n = _run(text, i + 11, _PAT_CHARS)
-        return (i, i + 11 + n) if n >= 22 else None
-    if text.startswith(("AKIA", "ASIA"), i):
-        n = _run(text, i + 4, _AWS_CHARS)
-        after = text[i + 20 : i + 21]
-        return (i, i + 20) if n == 16 and not (after and after in _KEY_CHARS) else None
-    if text.startswith("AIza", i):
-        n = _run(text, i + 4, _KEY_CHARS)
-        return (i, i + 39) if n == 35 else None
-    if text.startswith("xox", i) and text[i + 3 : i + 4] in tuple("abopsr") and text[i + 4 : i + 5] == "-":
-        n = _run(text, i + 5, _SLACK_CHARS)
-        return (i, i + 5 + n) if n >= 10 else None
-    if text.startswith("sk-", i):
-        n = _run(text, i + 3, _KEY_CHARS)
-        return (i, i + 3 + n) if n >= 20 and not _plain_words(text[i + 3 : i + 3 + n]) else None
-    if text.startswith("Bearer ", i):
-        # A period after the token ends a sentence, so it is not part of the token.
-        n = len(text[i + 7 : i + 7 + _run(text, i + 7, _BEARER_CHARS)].rstrip("."))
-        return (i + 7, i + 7 + n) if n >= 20 and not _plain_words(text[i + 7 : i + 7 + n]) else None
-    return None
-
-
-def _starts_word(text: str, i: int) -> bool:
-    """Whether a token can start at `i`, as telemetry-log `starts_word` decides.
-
-    At the start of the text, after a character that cannot be part of a token, or right after a
-    JSON escape (`\\n`, `\\t`, `\\r`, `\\b`, `\\f` or any `\\uXXXX`) after any number of backslashes.
-    """
-    if i == 0 or text[i - 1] not in _KEY_CHARS:
-        return True
-    short = i >= 2 and text[i - 1] in "ntrbf" and text[i - 2] == "\\"
-    unicode = i >= 6 and text[i - 5] == "u" and all(c in _HEX for c in text[i - 4 : i]) and text[i - 6] == "\\"
-    return short or unicode
-
-
-def _plain_words(body: str) -> bool:
-    """Whether `body` is lowercase words of at most 16 letters joined by one hyphen or two."""
-    if body.startswith("-") or body.endswith("-") or "---" in body:
-        return False
-    return all(len(word) <= 16 and all(c in _LOWER for c in word) for word in body.split("-"))
-
-
-def _run(text: str, start: int, allowed: frozenset[str]) -> int:
-    """The number of characters from `start` that are in `allowed`."""
-    end = start
-    while end < len(text) and text[end] in allowed:
-        end += 1
-    return end - start
+    """Replace each secret in a token shape the harness trace writer knows with `[REDACTED]`, as it does."""
+    return token_shapes.redact(text, REDACTED, log=False)
 
 
 def bound(text: str) -> tuple[str, int]:
