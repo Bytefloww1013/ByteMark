@@ -88,7 +88,7 @@ inputs:
     required: false
     default: "true"
   repo-config-source:
-    description: Which commit ByteMark reads repo-config-path from, "base" (the default) or "head". "base" reads the pull request's base commit. A checkout without that commit, such as actions/checkout's default fetch-depth 1, gets no repo config. If the checkout has a file at repo-config-path, a warning says to set fetch-depth 0. "head" reads the checked-out pull request, but only for a trusted author on a same-repo pull request. Any other pull request gets the base commit's copy and a warning. Empty means "base". Under engine "harness" this input has no effect. ByteMark reads the base commit, and the Action does not pass this input to the harness, whose own repo-config-source key is set in operator-config-file. Any other value fails the route step.
+    description: Which commit ByteMark reads repo-config-path from, "base" (the default) or "head". "base" reads the pull request's base commit. A checkout without that commit, such as actions/checkout's default fetch-depth 1, gets no repo config. If the checkout has a file at repo-config-path, a warning says to set fetch-depth 0. "head" reads the checked-out pull request, but only for a trusted author on a same-repo pull request. Any other pull request gets the base commit's copy and a warning. Empty means "base". Under engine "harness" this input has no effect. ByteMark reads the base commit, a checkout without that commit fails the job, and the Action does not pass this input to the harness, whose own repo-config-source key is set in operator-config-file. Any other value fails the route step.
     required: false
     default: "base"
   custom-prompt:
