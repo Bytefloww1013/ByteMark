@@ -6,6 +6,15 @@ description: Opt-in run telemetry observer plugin (telemetry-log) for recording 
 
 The harness has an opt-in built-in `Observer` plugin, `telemetry-log`, that writes one JSON Lines trace file per review run. Use it to compare how models explore a repository, choose tools, load skills, retry, and spend budget. It is **off by default**: a normal review does not load the observer, does not build the event text fields that only the `full` level carries, and writes no trace file.
 
+## What `harness-v0.2.3` does differently
+
+This page describes the harness on `main`. `bytemark/harness-pin.json` names the harness release that your version of the Action runs. `harness-v0.2.3` differs in these ways:
+
+- **Settings:** it rejects `settings.telemetry-log` in every config layer, and the job fails. The trace always has the `full` level.
+- **Redaction:** the harness removes the credentials it holds, but `telemetry-log` does not look for other tokens, such as one in the reviewed code. Read a trace before you share it.
+- **Size:** the trace file has no size cap, so it has no `trace_capped` line and no gaps in `seq`. `collect-logs` still uploads only the last 20 MiB of a larger trace.
+- **Content:** `run_finished` has no `skills_applied`, and the trace does not show the findings that a refuter pass dropped.
+
 ## Opt in
 
 Only the operator layer can opt in. Enable the observer in an operator `review.yaml` (the file passed with `--operator-config`, or `operator-config-file` under `engine: harness`):
