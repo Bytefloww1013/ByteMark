@@ -78,6 +78,7 @@ class TestRoutingPortedScenarios(unittest.TestCase):
             "PATH": os.environ.get("PATH", ""),
             "OA_PRIOR_REVIEWS_FILE": str(self.prior_file),
             "OA_LINKED_ISSUES_FILE": str(self.issues_file),
+            "RUNNER_TEMP": str(self.tmp / "runner"),
         }
         env.update(extra)
         return env
@@ -770,6 +771,20 @@ print(json.dumps(reviews))
             )
             self.assertIn("docs/guide.md", published)
 
+    def test_a_route_without_runner_temp_fails_instead_of_leaving_a_scan_folder(self) -> None:
+        """#262: the guard in tests/__init__.py stops a test whose scan folder would stay in the temp folder."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "none.json").write_text("[]", encoding="utf-8")
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "OA_PRIOR_REVIEWS_FILE": str(tmp / "none.json"),
+                "OA_LINKED_ISSUES_FILE": str(tmp / "none.json"),
+            }
+            event = _make_event(tmp / "ev.json", "feat: add cache", ["feature"])
+            with self.assertRaisesRegex(AssertionError, "RUNNER_TEMP"):
+                route.route_pr(event, str(REPO_ROOT), str(tmp), env=env)
+
     def test_route_overrides_bot_skip_and_repo_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -784,6 +799,7 @@ print(json.dumps(reviews))
                 "PATH": os.environ.get("PATH", ""),
                 "OA_PRIOR_REVIEWS_FILE": str(prior_file),
                 "OA_LINKED_ISSUES_FILE": str(issues_file),
+                "RUNNER_TEMP": str(tmp / "runner"),
                 "OPENCODE_API_KEY": "oc-key",
             }
             out_skip = route.route_pr(ev_bot, str(REPO_ROOT), str(tmp), env=base_env)
@@ -838,6 +854,7 @@ print(json.dumps(reviews))
                 "GITHUB_STEP_SUMMARY": str(summary),
                 "OA_PRIOR_REVIEWS_FILE": str(prior_file),
                 "OA_LINKED_ISSUES_FILE": str(issues_file),
+                "RUNNER_TEMP": str(tmp / "runner"),
                 "OPENCODE_API_KEY": "oc-key",
             }
             self.assertEqual(route.main(env), 0)
@@ -862,6 +879,7 @@ print(json.dumps(reviews))
                 "PATH": os.environ.get("PATH", ""),
                 "OA_PRIOR_REVIEWS_FILE": str(prior_file),
                 "OA_LINKED_ISSUES_FILE": str(issues_file),
+                "RUNNER_TEMP": str(tmp / "runner"),
                 "OPENCODE_API_KEY": "oc-key",
             }
 

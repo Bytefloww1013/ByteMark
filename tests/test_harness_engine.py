@@ -30,6 +30,7 @@ import yaml
 from bytemark import collect_logs, common, harness, post_review, prepare_config, route, run_opencode, sandbox
 from tests.harness_stubs import (
     FIXTURE_DIR,
+    PINNED_HARNESS_TESTS_ENV,
     SUPPORTED_HELP,
     make_recording_release_server,
     stub_harness_bytes,
@@ -4307,6 +4308,80 @@ class TestScanForwarding(unittest.TestCase):
                     self.assertIn(expected, stderr.getvalue(), label)
 
 
+def _check_start_failures_reach_the_advice(case: unittest.TestCase, binary: Path) -> None:
+    """Start `binary` with the Action's own command line and make it fail before any model call.
+
+    Each failure must exit with status 2 and write startup-error.json, and the Action must turn that file into
+    the advice for that failure.
+    """
+    texts = TestHarnessStartGuidance
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        repo = tmp / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "start@example.invalid")
+        _git(repo, "config", "user.name", "Start")
+        for text in ("x = 1\n", "x = 2\n"):
+            (repo / "app.py").write_text(text, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "chore: change")
+        route = {**SAMPLE_ROUTE, "base_sha": _git(repo, "rev-parse", "HEAD~1"), "head_sha": _git(repo, "rev-parse", "HEAD")}
+        route_file = tmp / "route.json"
+        route_file.write_text(json.dumps(route), encoding="utf-8")
+        shallow = tmp / "shallow"
+        _git(tmp, "clone", "-q", "--depth", "1", repo.as_uri(), str(shallow))
+        operator_config = tmp / "operator.yaml"
+        operator_config.write_text(f"version: 1\nmodels:\n  chains:\n    default: [{texts.BAD}]\n", encoding="utf-8")
+        bad_default = {"DEFAULT_MODEL": texts.BAD}
+        for name, checkout, env, operator_file, advice in (
+            ("missing base", shallow, {}, None, texts.MISSING_BASE_ADVICE),
+            ("unknown input model", repo, bad_default, None, texts.inputs_advice("default-model")),
+            ("unknown operator model", repo, {}, operator_config, texts.OPERATOR_FILE_ADVICE),
+        ):
+            with case.subTest(name):
+                inputs = harness.model_inputs_from_env(env)
+                inputs_path, _ = harness.write_action_inputs(tmp / name / "cfg", default_model=inputs["default-model"])
+                cmd, _ = harness.build_harness_command(
+                    binary,
+                    route_file=route_file,
+                    action_path=REPO_ROOT,
+                    action_inputs_file=inputs_path,
+                    out_dir=tmp / name / "out",
+                    attempt_summary_file=tmp / name / "attempt-summary.md",
+                    repo_root=checkout,
+                    route_data=route,
+                    operator_config_file=operator_file,
+                )
+                proc = subprocess.run(
+                    cmd,
+                    env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                case.assertEqual(proc.returncode, 2, proc.stderr)
+                startup_error_file = tmp / name / "out" / harness.STARTUP_ERROR_FILE
+                case.assertTrue(startup_error_file.is_file(), f"no {startup_error_file.name} in --out-dir:\n{proc.stderr}")
+                guidance = harness.harness_start_guidance(proc.returncode, startup_error_file, inputs)
+                case.assertEqual(guidance, advice, proc.stderr)
+
+
+@unittest.skipUnless(
+    os.environ.get(PINNED_HARNESS_TESTS_ENV) == "1",
+    f"Set {PINNED_HARNESS_TESTS_ENV}=1 to download and run the harness release in bytemark/harness-pin.json",
+)
+class TestPinnedReleaseStartFailures(unittest.TestCase):
+    """#262: the Action takes its start-failure advice only from a file that the pinned release must write."""
+
+    def test_start_failures_of_the_pinned_release_reach_the_advice(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # The empty env keeps a loopback release URL in the caller's environment out of the download.
+            binary = harness.fetch_verified(REPO_ROOT, td, env={})
+            _check_start_failures_reach_the_advice(self, binary)
+
+
 @unittest.skipUnless(
     os.environ.get("BYTEMARK_HARNESS_CARGO_TESTS") == "1",
     "Set BYTEMARK_HARNESS_CARGO_TESTS=1 to build and verify real bytemark-review binaries",
@@ -4453,56 +4528,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
             text=True,
         )
         built_bin = self._cargo_target_dir() / "debug" / "bytemark-review"
-        texts = TestHarnessStartGuidance
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            repo = tmp / "repo"
-            repo.mkdir()
-            _git(repo, "init", "-q", "-b", "main")
-            _git(repo, "config", "user.email", "start@example.invalid")
-            _git(repo, "config", "user.name", "Start")
-            for text in ("x = 1\n", "x = 2\n"):
-                (repo / "app.py").write_text(text, encoding="utf-8")
-                _git(repo, "add", ".")
-                _git(repo, "commit", "-q", "-m", "chore: change")
-            route = {**SAMPLE_ROUTE, "base_sha": _git(repo, "rev-parse", "HEAD~1"), "head_sha": _git(repo, "rev-parse", "HEAD")}
-            route_file = tmp / "route.json"
-            route_file.write_text(json.dumps(route), encoding="utf-8")
-            shallow = tmp / "shallow"
-            _git(tmp, "clone", "-q", "--depth", "1", repo.as_uri(), str(shallow))
-            operator_config = tmp / "operator.yaml"
-            operator_config.write_text(f"version: 1\nmodels:\n  chains:\n    default: [{texts.BAD}]\n", encoding="utf-8")
-            bad_default = {"DEFAULT_MODEL": texts.BAD}
-            for name, checkout, env, operator_file, advice in (
-                ("missing base", shallow, {}, None, texts.MISSING_BASE_ADVICE),
-                ("unknown input model", repo, bad_default, None, texts.inputs_advice("default-model")),
-                ("unknown operator model", repo, {}, operator_config, texts.OPERATOR_FILE_ADVICE),
-            ):
-                with self.subTest(name):
-                    inputs = harness.model_inputs_from_env(env)
-                    inputs_path, _ = harness.write_action_inputs(tmp / name / "cfg", default_model=inputs["default-model"])
-                    cmd, _ = harness.build_harness_command(
-                        built_bin,
-                        route_file=route_file,
-                        action_path=REPO_ROOT,
-                        action_inputs_file=inputs_path,
-                        out_dir=tmp / name / "out",
-                        attempt_summary_file=tmp / name / "attempt-summary.md",
-                        repo_root=checkout,
-                        route_data=route,
-                        operator_config_file=operator_file,
-                    )
-                    proc = subprocess.run(
-                        cmd,
-                        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp)},
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(proc.returncode, 2, proc.stderr)
-                    startup_error_file = tmp / name / "out" / harness.STARTUP_ERROR_FILE
-                    guidance = harness.harness_start_guidance(proc.returncode, startup_error_file, inputs)
-                    self.assertEqual(guidance, advice, proc.stderr)
+        _check_start_failures_reach_the_advice(self, built_bin)
 
     def test_test_provider_allow_bash_false_records_operator_denial_and_normalizes_to_risk_3(self) -> None:
         cargo_env = dict(os.environ)

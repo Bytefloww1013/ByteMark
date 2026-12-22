@@ -935,15 +935,15 @@ impl Host {
     }
 
     /// Resolves the GitHub PR reader for one review run, building a live [`GitHubPrHandle`] from
-    /// this host's own [`Secrets`] store when configured via [`Host::with_github_pr`].
+    /// this host's own [`Secrets`] store when configured via [`Host::with_github_pr`]. The reader
+    /// removes the secrets in that store from the pull request text before a plugin gets it.
     fn build_github_pr(&self) -> Option<Arc<dyn GitHubPrReader>> {
-        match self.github_pr.as_ref()? {
-            GitHubPrSource::Live(config) => {
-                Some(Arc::new(GitHubPrHandle::new(config, &self.secrets)) as Arc<dyn GitHubPrReader>)
-            }
+        let reader: Arc<dyn GitHubPrReader> = match self.github_pr.as_ref()? {
+            GitHubPrSource::Live(config) => Arc::new(GitHubPrHandle::new(config, &self.secrets)),
             #[cfg(any(test, feature = "github-fixture"))]
-            GitHubPrSource::Fixture(fixture) => Some(github_fixture::reader(Arc::clone(fixture))),
-        }
+            GitHubPrSource::Fixture(fixture) => github_fixture::reader(Arc::clone(fixture)),
+        };
+        Some(github::redact_pull_request(reader, self.secrets.clone()))
     }
 
     /// Overrides the HTTP transport handed to providers in [`ProviderCtx`] (for tests). When

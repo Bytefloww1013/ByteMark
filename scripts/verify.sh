@@ -30,6 +30,9 @@ These checks run only in CI (.github/workflows/ci.yml), not in this script:
   - The harness job's cargo tree checks of the default build.
   - The harness job's crate-edge and real-binary suites. Set BYTEMARK_HARNESS_CARGO_TESTS=1
     to add them to the Python unit tests.
+  - The pinned-release test, which downloads the harness release in bytemark/harness-pin.json.
+    The verify job sets BYTEMARK_PINNED_HARNESS_TESTS=1. Set it here to add that test to the
+    Python unit tests.
   - The live-opencode and probe-rg jobs, which install OpenCode or build a probe binary.
 EOF
   exit 0

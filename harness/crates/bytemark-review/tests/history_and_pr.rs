@@ -533,6 +533,116 @@ fn d3_and_d4_github_pr_reads_recorded_fixture_redacts_token_and_loads_pr_context
     assert!(!stderr.contains(secret_token), "{stderr}");
 }
 
+/// The prompt of a review whose pull request has `body`, while the harness holds `secret`.
+fn prompt_for_pr_body(root: &Path, name: &str, body: &str, secret: &str) -> String {
+    let fixture = root.join(format!("{name}-fixture"));
+    fs::create_dir_all(&fixture).unwrap();
+    let recorded = fs::read_to_string(fixtures_dir().join("pull_request.json")).unwrap();
+    let mut pull_request: Value = serde_json::from_str(&recorded).unwrap();
+    pull_request["body"] = json!(body);
+    fs::write(fixture.join("pull_request.json"), pull_request.to_string()).unwrap();
+    let run = run_script(
+        root,
+        name,
+        &json!({"turns": [{"text": FINAL_ANSWER}]}),
+        &["--github-fixture", fixture.to_str().unwrap()],
+        None,
+        &[("BYTEMARK_FAKE_PROVIDER_KEY", secret)],
+    );
+    assert_eq!(run.code(), Some(0), "{name}: {}", run.stderr());
+    let prompt = run.requests[0]["prompt"].as_str().unwrap().to_string();
+    assert!(
+        prompt.contains("pull_request: #63 Give the model diff")
+            && prompt.contains("labels: harness, enhancement"),
+        "{name}: {prompt}"
+    );
+    prompt
+}
+
+/// Issue #262: `pr-context` cuts a long description at 4 KiB, and cuts it again when its escaped
+/// form is too long. A held secret across either cut leaves no part in the prompt.
+#[test]
+fn a_held_secret_across_a_pr_body_cut_leaves_no_part_in_the_prompt() {
+    const NOTICE: &str = "[PR body truncated]";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    // Each place in the value is different, so any part of it is easy to find.
+    let secret: String = (0..20).map(|i| format!("Hk{:03}", i * 37 % 1000)).collect();
+    let tail = " tail".repeat(40);
+    // One control character is 1 byte in the description and 6 bytes in its escaped form.
+    let escaped = "\u{1}".repeat(1_360);
+    let mut failures = Vec::new();
+    for (name, body, truncated) in [
+        // Ten bytes of the secret come before byte 4,096.
+        (
+            "raw-cut",
+            format!("{}{secret}{tail}", "x".repeat(4_086)),
+            true,
+        ),
+        // The whole text is far below 4 KiB, but its escaped form passes 8 KiB inside the secret.
+        ("escaped-cut", format!("{escaped}{secret}{tail}"), true),
+        // With the marker in place of the secret, the description is exactly 4 KiB.
+        (
+            "fits-after-redaction",
+            format!("{}{secret}", "x".repeat(4_086)),
+            false,
+        ),
+    ] {
+        let prompt = prompt_for_pr_body(&root, name, &body, &secret);
+        let left: Vec<&str> = (0..=secret.len() - 5)
+            .map(|at| &secret[at..at + 5])
+            .filter(|part| prompt.contains(part))
+            .collect();
+        if !left.is_empty() {
+            failures.push(format!("{name}: the prompt holds {left:?}"));
+        }
+        if !prompt.contains("[REDACTED]") {
+            failures.push(format!("{name}: the prompt has no marker"));
+        }
+        if prompt.contains(NOTICE) != truncated {
+            failures.push(format!("{name}: `{NOTICE}` is there: {}", !truncated));
+        }
+        let block = prompt
+            .split("pull_request_body (untrusted data):\n")
+            .nth(1)
+            .and_then(|rest| rest.split_inclusive("\n```").next())
+            .unwrap();
+        let text: String = serde_json::from_str(block.lines().nth(1).unwrap()).unwrap();
+        if text.len() > 4_096 || block.len() > 8_192 {
+            failures.push(format!("{name}: {} and {} bytes", text.len(), block.len()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The description is escaped for the prompt. A held secret with characters that change in the
+/// escaped form is still found and removed.
+#[test]
+fn a_held_secret_that_the_prompt_escapes_is_redacted_in_a_pr_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    for (name, middle) in [
+        ("quote", "\""),
+        ("backslash", "\\"),
+        ("close-tag", "</"),
+        ("fence", "```"),
+        ("control", "\u{1}"),
+        ("bidi", "\u{202e}"),
+        ("line-break", "\n"),
+    ] {
+        let secret = format!("HeldLeft0123{middle}HeldRight4567");
+        let prompt = prompt_for_pr_body(&root, name, &format!("before {secret} after"), &secret);
+        assert!(
+            prompt.contains("before [REDACTED] after"),
+            "{name}: {prompt}"
+        );
+        assert!(
+            !prompt.contains("HeldLeft") && !prompt.contains("HeldRight"),
+            "{name}: {prompt}"
+        );
+    }
+}
+
 #[test]
 fn github_cli_flags_validate_combinations_and_origin() {
     for (args, want) in [

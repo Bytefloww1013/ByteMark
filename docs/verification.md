@@ -87,6 +87,12 @@ These environment variables add tests that a plain run skips:
   BYTEMARK_HARNESS_CARGO_TESTS=1 python3 -m unittest tests.test_harness_crate_graph tests.test_harness_engine.TestRealBinaryCompatibility -v
   ```
 
+- `BYTEMARK_PINNED_HARNESS_TESTS=1` adds the pinned-release suite. It downloads the harness release that `bytemark/harness-pin.json` names, checks its SHA-256 digest, and runs it with settings that stop it at start. The suite needs a network connection but no API key, and a failed download fails it. The CI `verify` job sets this variable, so every pull request runs the suite, a pin-bump pull request included. To run only this suite:
+
+  ```bash
+  BYTEMARK_PINNED_HARNESS_TESTS=1 python3 -m unittest tests.test_harness_engine.TestPinnedReleaseStartFailures -v
+  ```
+
 - `BYTEMARK_REQUIRE_SANDBOX=1` makes the sandbox tests fail, not skip, when `bwrap` cannot start. It applies to `tests.test_shell_sandbox` and to the harness tests for FF-0003-10 and FF-0003-11.
 - `BYTEMARK_OPENCODE_BIN` names an OpenCode binary. The live tests in `tests.test_hardening` and `tests.test_shell_sandbox` run only when it is set. The CI `live-opencode` job sets it after it installs OpenCode at the default pin from `action.yml`.
 

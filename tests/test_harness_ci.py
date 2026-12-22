@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from tests.harness_stubs import write_exec
+from tests.harness_stubs import PINNED_HARNESS_TESTS_ENV, write_exec
 
 try:
     import yaml
@@ -586,6 +586,11 @@ class WorkflowValueTests(unittest.TestCase):
         self.assertEqual(calls.count(LAYOUT), 1, calls)
         self.assertEqual(calls.count(COMPILEALL), 1, calls)
 
+    def test_verify_turns_on_the_pinned_release_tests(self) -> None:
+        """Without the variable those tests skip, so the job would pass without running the pinned release."""
+        steps = [s for s in self.workflow["jobs"]["verify"]["steps"] if s.get("run") == VERIFY_PYTHON_ONLY_RUN]
+        self.assertEqual([s.get("env") for s in steps], [{PINNED_HARNESS_TESTS_ENV: "1"}])
+
     def test_verify_sh_runs_the_harness_job_cargo_commands_with_the_same_flags(self) -> None:
         steps = {step.get("name"): step for step in self.workflow["jobs"]["harness"]["steps"]}
         expected = [
@@ -711,6 +716,7 @@ class VerifyScriptTests(unittest.TestCase):
             "BYTEMARK_REQUIRE_SANDBOX=1": 'BYTEMARK_REQUIRE_SANDBOX: "1"',
             "tests.test_shell_sandbox": "tests.test_shell_sandbox",
             "BYTEMARK_HARNESS_CARGO_TESTS=1": 'BYTEMARK_HARNESS_CARGO_TESTS: "1"',
+            f"{PINNED_HARNESS_TESTS_ENV}=1": f'{PINNED_HARNESS_TESTS_ENV}: "1"',
             "(1 passed)": "test result: ok. 1 passed",
             "cargo tree": "cargo tree --manifest-path harness/Cargo.toml -p bytemark-review",
         }

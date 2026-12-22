@@ -64,6 +64,9 @@ jobs:
 
       # verify.sh runs compileall and the layout check, so no other step in this job runs them.
       - name: Run repository verification and the layout check (FF-0002-1, FF-0002-2)
+        env:
+          # Runs the tests that download the pinned harness release. A failed download fails the job.
+          BYTEMARK_PINNED_HARNESS_TESTS: "1"
         run: bash scripts/verify.sh --python-only
 
   probe-rg:

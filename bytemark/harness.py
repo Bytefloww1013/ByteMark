@@ -168,8 +168,8 @@ HARNESS_ONLY_INPUTS: dict[str, tuple[str, str]] = {
 }
 
 # Provider origins for action-inputs model chains.
-# Built-in opencode/opencode-go entries omit credential-env, so each catalog row keeps its own
-# (OPENCODE_API_KEY). The free opencode/ rows of harness-v0.2.3 stay keyless.
+# The opencode and opencode-go entries omit credential-env, so each row of the harness catalog keeps its own.
+# CREDENTIAL_ENV in harness/crates/plugins/opencode and harness/crates/plugins/opencode-go names that variable.
 PROVIDER_SPECS: dict[str, dict[str, str]] = {
     "anthropic": {
         "id": "anthropic",

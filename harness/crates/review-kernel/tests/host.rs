@@ -5079,7 +5079,13 @@ fn host_builds_live_github_handle_from_own_secrets_and_redacts_sent_token() {
                     .github_pr()
                     .ok_or_else(|| PluginError::Config("missing github_pr handle".into()))?
                     .pull_request()?;
-                Ok(format!("PR #{}: {}\n{}", pr.number, pr.title, pr.body))
+                // This pack cuts the body inside the token, as `pr-context` can.
+                let cut: String = pr
+                    .body
+                    .chars()
+                    .take("PR body leaks wire=".len() + 5)
+                    .collect();
+                Ok(format!("PR #{}: {}\n{cut}", pr.number, pr.title))
             })
         }
     }
@@ -5114,8 +5120,21 @@ fn host_builds_live_github_handle_from_own_secrets_and_redacts_sent_token() {
                 let issues = gh.issue_comments(1)?;
                 let reviews = gh.review_comments(1)?;
                 let checks = gh.check_runs(1)?;
+                let run = &checks.runs.items[0];
+                // This tool cuts each text inside the token.
+                let cut = [
+                    ("Issue comment", Some(&issues.items[0].body)),
+                    ("Review comment", Some(&reviews.items[0].body)),
+                    ("Check title", run.title.as_ref()),
+                    ("Check summary", run.summary.as_ref()),
+                ]
+                .map(|(name, text)| {
+                    let shown = name.len() + " leaks wire=".len() + 5;
+                    text.unwrap().chars().take(shown).collect::<String>()
+                })
+                .join("\n");
                 let text = format!(
-                    "pr_title={}\npr_body={}\nissue={}\nreview={}\ncheck_title={}\ncheck_summary={}",
+                    "{cut}\npr_title={}\npr_body={}\nissue={}\nreview={}\ncheck_title={}\ncheck_summary={}",
                     pr.title,
                     pr.body,
                     issues.items[0].body,
@@ -5393,6 +5412,11 @@ fn host_builds_live_github_handle_from_own_secrets_and_redacts_sent_token() {
             "context pack prompt missing redacted PR payload: {}",
             model_reqs[0].prompt
         );
+        assert!(
+            model_reqs[0].prompt.contains("PR body leaks wire=[REDA"),
+            "the pack cut a body that still held the token: {}",
+            model_reqs[0].prompt
+        );
         let primary_tool_outcome = &model_reqs[1].history[0].tool_results[0].output;
         assert!(
             primary_tool_outcome.contains("issue=Issue comment leaks wire=[REDACTED]")
@@ -5401,6 +5425,11 @@ fn host_builds_live_github_handle_from_own_secrets_and_redacts_sent_token() {
                 && primary_tool_outcome
                     .contains("check_summary=Check summary leaks wire=[REDACTED]"),
             "tool outcome missing redacted GitHub fields: {primary_tool_outcome}"
+        );
+        assert_eq!(
+            primary_tool_outcome.matches("leaks wire=[REDA\n").count(),
+            4,
+            "the tool cut a text that still held the token: {primary_tool_outcome}"
         );
 
         // 3. Verify full-detail observer events and sink output also never contain the token.
