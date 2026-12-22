@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -17,8 +18,8 @@ TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 # Every skip code that the skip-code output can hold. The skip-code description in action.yml lists the same codes.
 SKIP_CODES = frozenset({"draft", "fork", "bot", "untrusted-author", "same-sha", "clean-rereview"})
 VALID_REPO_CONFIG_SOURCES: tuple[str, ...] = ("head", "base")
-# The `repo-config-source` input is empty unless the caller sets it, so route can tell the default from an explicit value.
-DEFAULT_REPO_CONFIG_SOURCE = "head"
+# An unset or empty `REPO_CONFIG_SOURCE` means this default, for callers that do not pass the input.
+DEFAULT_REPO_CONFIG_SOURCE = "base"
 # Bounds for the PR-controlled key names that the head repo config notice prints.
 NOTICE_MAX_KEYS = 10
 NOTICE_MAX_KEY_CHARS = 40
@@ -369,12 +370,25 @@ def _read_repo_config_from_commit(
     base_sha: str,
     rel_cfg: str,
     source: Mapping[str, str],
+    *,
+    guide_missing_base: bool = False,
+    base_announced: bool = False,
 ) -> dict[str, Any] | None:
-    """Read repo config from `base_sha` for routing, warning about every failure except a missing file."""
+    """Read repo config from `base_sha` for routing, warning about every failure except a missing file.
+
+    With `guide_missing_base`, a checkout without the base commit (a shallow `actions/checkout`) gets a warning
+    that says how to fix it. That warning is left out when the checkout has nothing at `rel_cfg` either, so a repo
+    without repo config prints nothing. `base_announced` means an earlier warning already said ByteMark reads the
+    base commit's copy, so the warning always prints and the log does not claim a read that never happened.
+    """
     try:
         return _load_repo_config_at_commit(repo_root, base_sha, rel_cfg, source)
     except common.GitBlobError as exc:
         if exc.kind == "not_found":
+            return None
+        if guide_missing_base and exc.kind in ("unavailable", "unverified_commit"):
+            if base_announced or _checkout_has_path(repo_root, rel_cfg):
+                common.warn(_missing_base_warning(exc.kind, base_sha, rel_cfg))
             return None
         if exc.kind == "invalid_path":
             common.warn(f"Ignoring invalid repo-config-path '{rel_cfg}'.")
@@ -397,24 +411,50 @@ def _read_repo_config_from_commit(
         return None
 
 
-def repo_config_source_from_env(env: Mapping[str, str]) -> tuple[str, bool]:
-    """Read and strictly validate `REPO_CONFIG_SOURCE`; return (source, explicit). Unset or empty is the default."""
+def _checkout_has_path(repo_root: str, rel_cfg: str) -> bool:
+    """Say whether the checkout has anything at `rel_cfg`, a dangling symlink included, inside `repo_root`.
+
+    The path is normalized as the git read normalizes it. A parent directory that resolves outside the repo
+    counts as absent, so the check never looks outside `repo_root`.
+    """
+    posix = common.sanitize_git_rel_path(rel_cfg)
+    if not posix:
+        return False
+    parent, name = posixpath.split(posix)
+    parent_real = common.resolve_in_repo(repo_root, parent) if parent else os.path.realpath(repo_root)
+    return bool(parent_real) and os.path.lexists(os.path.join(parent_real, name))
+
+
+def _missing_base_warning(kind: str, base_sha: str, rel_cfg: str) -> str:
+    """Say that the checkout lacks the base commit, so this run is routed without repo config, and how to fix it."""
+    if kind == "unverified_commit":
+        cause = f"Base commit '{base_sha}' is not in this checkout"
+    else:
+        cause = f"The base commit SHA or the git repository is unavailable, so ByteMark cannot read '{rel_cfg}'"
+    return (
+        f"{cause}. ByteMark routes this run without repo config. "
+        f"To read '{rel_cfg}' from the base commit, set 'fetch-depth: 0' on the actions/checkout step."
+    )
+
+
+def repo_config_source_from_env(env: Mapping[str, str]) -> str:
+    """Read and strictly validate `REPO_CONFIG_SOURCE`. Unset or empty is the default, `base`."""
     raw = env.get("REPO_CONFIG_SOURCE")
     if not raw:
-        return DEFAULT_REPO_CONFIG_SOURCE, False
+        return DEFAULT_REPO_CONFIG_SOURCE
     if raw not in VALID_REPO_CONFIG_SOURCES:
         raise ValueError(
             f"Invalid repo-config-source {raw!r}. Expected one of: {', '.join(VALID_REPO_CONFIG_SOURCES)}."
         )
-    return raw, True
+    return raw
 
 
-def harness_ignored_source_warning(*, engine: str, config_source: str, explicit: bool) -> str:
-    """Return the warning for an explicit `repo-config-source: head` under engine 'harness', else ''.
+def harness_ignored_source_warning(*, engine: str, config_source: str) -> str:
+    """Return the warning for `repo-config-source: head` under engine 'harness', else ''.
 
     The Action never passes this input to the harness, and route reads the base commit under the harness.
     """
-    if engine != "harness" or not explicit or config_source != "head":
+    if engine != "harness" or config_source != "head":
         return ""
     return (
         "Input 'repo-config-source: head' has no effect when engine is 'harness'. "
@@ -476,7 +516,7 @@ def _notice_key_name(key: str) -> str:
     return f"'{clipped}...'" if len(key) > NOTICE_MAX_KEY_CHARS else f"'{clipped}'"
 
 
-def format_head_config_notice(rel_cfg: str, keys: list[str], *, explicit: bool, head_found: bool) -> str:
+def format_head_config_notice(rel_cfg: str, keys: list[str], *, head_found: bool) -> str:
     """Build the head repo config notice from bounded, sanitised key names (never values).
 
     `head_found` is False when the PR head checkout has no usable file at `rel_cfg`: it is absent, or it resolves
@@ -490,23 +530,12 @@ def format_head_config_notice(rel_cfg: str, keys: list[str], *, explicit: bool, 
             f"ByteMark found no usable repo config '{rel_cfg}' in the PR head and routed without one. "
             f"The base commit's copy sets these top-level keys: {shown}. "
         )
-    elif explicit:
+    else:
         lead = (
             f"ByteMark read repo config '{rel_cfg}' from the PR head because 'repo-config-source' is 'head', "
             f"and these top-level keys differ from the base commit: {shown}. "
         )
-    else:
-        lead = (
-            f"ByteMark read repo config '{rel_cfg}' from the PR head, "
-            f"and these top-level keys differ from the base commit: {shown}. "
-        )
-    if explicit:
-        return lead + "To read the base commit instead, set 'repo-config-source: base'."
-    return lead + (
-        "In v3.0.0 the default of 'repo-config-source' changes from 'head' to 'base'. "
-        "To keep reading the PR head, set 'repo-config-source: head'. "
-        "To read the base commit now, set 'repo-config-source: base'."
-    )
+    return lead + "To read the base commit instead, set 'repo-config-source: base'."
 
 
 def _read_head_config_for_compare(head_file: str) -> dict[str, Any] | None:
@@ -541,8 +570,6 @@ def head_config_notice(
     rel_cfg: str,
     head_file: str,
     source: Mapping[str, str],
-    *,
-    explicit: bool,
 ) -> str:
     """Return the notice when the head repo config's top-level keys differ from the base commit's, else ''.
 
@@ -557,7 +584,7 @@ def head_config_notice(
     keys = differing_top_level_keys(head_cfg, base_cfg)
     if not keys:
         return ""
-    return format_head_config_notice(rel_cfg, keys, explicit=explicit, head_found=bool(head_file))
+    return format_head_config_notice(rel_cfg, keys, head_found=bool(head_file))
 
 
 def load_workflows(
@@ -670,7 +697,7 @@ def route_pr(
     """Compute the complete routing decision for a pull request event JSON file."""
     source = os.environ if env is None else env
     engine = harness.engine_from_env(source)
-    config_source, config_source_explicit = repo_config_source_from_env(source)
+    config_source = repo_config_source_from_env(source)
     event = common.read_json_file(event_file)
 
     skip_code, skip_reason = check_skip(
@@ -751,15 +778,14 @@ def route_pr(
     rel_cfg = common.env_str(source, "REPO_CONFIG_PATH", ".github/bytemark.json")
     compare_head_config = False
     if common.env_bool(source, "ALLOW_REPO_CONFIG", True):
-        ignored_warning = harness_ignored_source_warning(
-            engine=engine, config_source=config_source, explicit=config_source_explicit
-        )
+        ignored_warning = harness_ignored_source_warning(engine=engine, config_source=config_source)
         if ignored_warning:
             harness.report_engine_warnings(engine, [ignored_warning], env=source)
+        base_sha_override = bool(common.env_str(source, "REPO_CONFIG_BASE_SHA", ""))
         side, side_warning = choose_repo_config_side(
             engine=engine,
             config_source=config_source,
-            base_sha_override=bool(common.env_str(source, "REPO_CONFIG_BASE_SHA", "")),
+            base_sha_override=base_sha_override,
             pr_author=pr_author,
             pr_from=pr_from,
             assoc=assoc,
@@ -767,7 +793,15 @@ def route_pr(
         if side_warning:
             common.warn(side_warning)
         if side == "base":
-            repo_override_data = _read_repo_config_from_commit(repo_root, pr_base_sha, rel_cfg, source)
+            # Only the undocumented REPO_CONFIG_BASE_SHA override keeps the older missing-base warning.
+            repo_override_data = _read_repo_config_from_commit(
+                repo_root,
+                pr_base_sha,
+                rel_cfg,
+                source,
+                guide_missing_base=not base_sha_override,
+                base_announced=bool(side_warning or ignored_warning),
+            )
         else:
             resolved_cfg = common.resolve_in_repo(repo_root, rel_cfg)
             if resolved_cfg and os.path.isfile(resolved_cfg):
@@ -776,9 +810,7 @@ def route_pr(
 
     workflows = load_workflows(action_path, repo_override, repo_override_data=repo_override_data)
     if compare_head_config:
-        notice = head_config_notice(
-            repo_root, pr_base_sha, rel_cfg, repo_override, source, explicit=config_source_explicit
-        )
+        notice = head_config_notice(repo_root, pr_base_sha, rel_cfg, repo_override, source)
         if notice:
             common.warn(notice)
     sorted_wfs = sorted(

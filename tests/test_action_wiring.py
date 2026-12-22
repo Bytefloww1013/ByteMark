@@ -915,9 +915,9 @@ class TestActionWiring(unittest.TestCase):
         route_env = route_step.get("env") or {}
         self.assertEqual(route_env.get("SCAN_TIMEOUT_SECONDS"), "${{ inputs.scan-timeout-seconds }}")
 
-    def test_route_step_wires_repo_config_source_with_an_empty_default(self) -> None:
-        """Issue #221: an empty default lets route tell the implicit `head` default from an explicit value."""
-        self.assertEqual(self.action_doc["inputs"]["repo-config-source"]["default"], "")
+    def test_route_step_wires_repo_config_source_with_the_base_default(self) -> None:
+        """Issue #221: `base` is the default from v3.0.0, and only the route step reads the input."""
+        self.assertEqual(self.action_doc["inputs"]["repo-config-source"]["default"], "base")
         steps = self.action_doc["runs"]["steps"]
         route_step = next(s for s in steps if s.get("id") == "route")
         route_env = route_step.get("env") or {}

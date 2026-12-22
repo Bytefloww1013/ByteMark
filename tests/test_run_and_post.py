@@ -1555,6 +1555,8 @@ print(json.dumps({{"html_url": "https://github.com/Bytefloww1013/demo/pull/7#pul
                 "OA_LINKED_ISSUES_FILE": str(fixtures),
                 "OA_PRIOR_REVIEWS_FILE": str(fixtures),
                 "RUNNER_TEMP": str(tmp),
+                # The fixture folder is not a git repo, so only the checkout copy (`head`) can be read.
+                "REPO_CONFIG_SOURCE": "head",
             }
             routed = route.route_pr(str(event_file), str(REPO_ROOT), str(repo), env=route_env)
             # Routing and prompt construction must retain the complete lists.
