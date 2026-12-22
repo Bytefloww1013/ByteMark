@@ -5,7 +5,7 @@
 //! choose a URL or HTTP method, and cannot write to GitHub.
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plugin_api::{
@@ -587,6 +587,52 @@ impl GitHubPrReader for GitHubPrHandle {
         let url = self.endpoint(&format!("/commits/{sha}/check-runs?per_page=100"));
         let runs = self.fetch_pages(url, max_pages, parse_check_runs_json)?;
         Ok(CheckRuns::new(sha, runs))
+    }
+}
+
+/// Wraps `inner` so that the text of its pull request holds no secret in `secrets`. A context pack
+/// or a tool can cut that text before the kernel sees its output, and a cut through a secret would
+/// leave a part that no later redaction finds.
+pub(crate) fn redact_pull_request(
+    inner: Arc<dyn GitHubPrReader>,
+    secrets: Secrets,
+) -> Arc<dyn GitHubPrReader> {
+    Arc::new(RedactedPullRequest { inner, secrets })
+}
+
+struct RedactedPullRequest {
+    inner: Arc<dyn GitHubPrReader>,
+    secrets: Secrets,
+}
+
+impl GitHubPrReader for RedactedPullRequest {
+    fn pull_request(&self) -> Result<PullRequestInfo, PluginError> {
+        let mut info = self.inner.pull_request()?;
+        for text in [
+            &mut info.title,
+            &mut info.body,
+            &mut info.author,
+            &mut info.base_ref,
+            &mut info.head_ref,
+        ]
+        .into_iter()
+        .chain(&mut info.labels)
+        {
+            *text = self.secrets.redact(text).into_owned();
+        }
+        Ok(info)
+    }
+
+    fn issue_comments(&self, max_pages: u32) -> Result<PagedList<PrIssueComment>, PluginError> {
+        self.inner.issue_comments(max_pages)
+    }
+
+    fn review_comments(&self, max_pages: u32) -> Result<PagedList<PrReviewComment>, PluginError> {
+        self.inner.review_comments(max_pages)
+    }
+
+    fn check_runs(&self, max_pages: u32) -> Result<CheckRuns, PluginError> {
+        self.inner.check_runs(max_pages)
     }
 }
 

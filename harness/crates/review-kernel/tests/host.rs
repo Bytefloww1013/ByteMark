@@ -5079,7 +5079,13 @@ fn host_builds_live_github_handle_from_own_secrets_and_redacts_sent_token() {
                     .github_pr()
                     .ok_or_else(|| PluginError::Config("missing github_pr handle".into()))?
                     .pull_request()?;
-                Ok(format!("PR #{}: {}\n{}", pr.number, pr.title, pr.body))
+                // This pack cuts the body inside the token, as `pr-context` can.
+                let cut: String = pr
+                    .body
+                    .chars()
+                    .take("PR body leaks wire=".len() + 5)
+                    .collect();
+                Ok(format!("PR #{}: {}\n{cut}", pr.number, pr.title))
             })
         }
     }
@@ -5391,6 +5397,11 @@ fn host_builds_live_github_handle_from_own_secrets_and_redacts_sent_token() {
                 .prompt
                 .contains("PR #42: PR title leaks wire=[REDACTED]"),
             "context pack prompt missing redacted PR payload: {}",
+            model_reqs[0].prompt
+        );
+        assert!(
+            model_reqs[0].prompt.contains("PR body leaks wire=[REDA"),
+            "the pack cut a body that still held the token: {}",
             model_reqs[0].prompt
         );
         let primary_tool_outcome = &model_reqs[1].history[0].tool_results[0].output;
