@@ -59,11 +59,7 @@ pub use http::KernelHttpTransport;
 pub use sandbox::{Sandbox, SandboxConfig, SetupError, SetupFailureKind};
 pub use search::HeadSearch;
 pub use secrets::{BoundedRedactedText, REDACTED, Secrets, StreamEnd, bound_text, clean_text};
-use subagent::{
-    REFUTER_PAYLOAD_LIMIT_BYTES, append_prior_pass_context, candidate_rule, prior_pass_payload,
-    reconcile_if_candidate_pass, refuter_stop_class, refutes_findings, result_has_candidates,
-    subagent_label, subagent_runs_all_filters,
-};
+use subagent::{candidate_rule, result_has_candidates, subagent_runs_all_filters};
 pub use summary::{AttemptRecord, render_attempt_table};
 use totals::{UsageTotals, attempt_usage};
 
@@ -544,17 +540,6 @@ pub struct Host {
 struct RunClock {
     start: Instant,
     deadline: Option<Instant>,
-}
-
-/// Prepared request, tool restrictions, and tightened budgets for a subagent pass, shared by
-/// single-provider and model-chain execution.
-struct PreparedSubagentPass {
-    request: Request,
-    allowlist: Option<BTreeSet<String>>,
-    denylist: BTreeSet<String>,
-    clock: RunClock,
-    token_limit: Option<u64>,
-    run_all_filters: bool,
 }
 
 /// The commits that `run_started` names.
@@ -1146,73 +1131,6 @@ impl Host {
         }
     }
 
-    /// The review after the subagent pass `sub` returned `next`, on either dispatch path. A
-    /// pass that answered is reconciled with `prior`. A `RefuteFindings` pass that failed keeps
-    /// `prior` as the final review when [`refuter_stop_class`] gives a class and the run deadline
-    /// has not passed. After the deadline the run fails anyway, because no `Sink` writes then, so
-    /// the original error is returned and no warning says the review was kept. Any other error
-    /// is returned too.
-    fn finish_subagent_pass<'a>(
-        &'a self,
-        bus: &mut Bus<'a>,
-        tally: &mut Tally,
-        prior: Review,
-        next: Result<Review, RunError>,
-        sub: &ReviewPass,
-        deadline: Option<Instant>,
-    ) -> Result<Review, RunError> {
-        let error = match next {
-            Ok(next) => return Ok(reconcile_if_candidate_pass(bus, tally, prior, next, sub)),
-            Err(error) => error,
-        };
-        if !refutes_findings(sub) || deadline_expired(deadline) {
-            return Err(error);
-        }
-        let is_provider =
-            |plugin: &str| self.providers.iter().any(|provider| provider.id == plugin);
-        let Some(class) = refuter_stop_class(&error, is_provider) else {
-            return Err(error);
-        };
-        Ok(self.keep_prior_review(prior, sub, class, &error.to_string()))
-    }
-
-    /// `prior`, kept as the final review because the `RefuteFindings` pass `sub` did not finish.
-    /// The kernel logs a warning with `detail` after secret redaction, and adds `<label> did not
-    /// finish (<class>)` to `not_checked`, never `detail`, because `not_checked` is posted in the
-    /// review body.
-    fn keep_prior_review(
-        &self,
-        mut prior: Review,
-        sub: &ReviewPass,
-        class: &str,
-        detail: &str,
-    ) -> Review {
-        let label = subagent_label(sub);
-        log_warning(
-            &self.secrets,
-            &format!("{label} did not finish, so the primary review was kept: {detail}"),
-        );
-        prior
-            .result
-            .not_checked
-            .get_or_insert_with(Vec::new)
-            .push(format!("{label} did not finish ({class})"));
-        prior
-    }
-
-    /// `prior`, kept because the candidates of the `RefuteFindings` pass `sub` are over
-    /// [`REFUTER_PAYLOAD_LIMIT_BYTES`], so the pass is never sent.
-    fn keep_prior_over_payload_limit(&self, prior: Review, sub: &ReviewPass) -> Review {
-        self.keep_prior_review(
-            prior,
-            sub,
-            "candidates too large",
-            &format!(
-                "its candidates are over the {REFUTER_PAYLOAD_LIMIT_BYTES}-byte limit, so the pass did not run"
-            ),
-        )
-    }
-
     fn find_provider(&self, id: &str) -> Result<&LoadedProvider, RunError> {
         self.providers
             .iter()
@@ -1357,48 +1275,6 @@ impl Host {
             }
         }
         Some(diff_lines)
-    }
-
-    fn prepare_subagent_pass<'a>(
-        &'a self,
-        bus: &mut Bus<'a>,
-        clock: RunClock,
-        sub: &ReviewPass,
-        prior: &Review,
-        pack_texts: &[String],
-        run_all_filters: bool,
-    ) -> Result<Option<PreparedSubagentPass>, RunError> {
-        let sub_name = sub.reviewer.as_deref().unwrap_or(sub.profile.as_str());
-        stop_if_expired(
-            clock.deadline,
-            &format!("starting subagent pass `{sub_name}`"),
-        )?;
-        let rule = candidate_rule(sub);
-        let claims = refutes_findings(sub);
-        let payload = prior_pass_payload(prior, &self.secrets, rule, claims);
-        if claims && payload.len() > REFUTER_PAYLOAD_LIMIT_BYTES {
-            return Ok(None);
-        }
-        let mut sub_req = sub.to_request();
-        append_prior_pass_context(&mut sub_req, &payload, rule, claims);
-        Self::emit_skills(bus, &sub_req);
-        let allowlist: Option<BTreeSet<String>> = sub
-            .tool_allowlist
-            .as_ref()
-            .map(|list| list.iter().cloned().collect());
-        let denylist: BTreeSet<String> = sub.tool_denylist.iter().cloned().collect();
-        let sub_clock = tighten_clock(clock, sub.budget.run_time);
-        let token_limit = tighten_limit(self.token_limit, sub.budget.token_limit);
-        let request =
-            self.prepare_pass_request(&sub_req, pack_texts, allowlist.as_ref(), &denylist);
-        Ok(Some(PreparedSubagentPass {
-            request,
-            allowlist,
-            denylist,
-            clock: sub_clock,
-            token_limit,
-            run_all_filters,
-        }))
     }
 
     #[allow(clippy::too_many_arguments)]

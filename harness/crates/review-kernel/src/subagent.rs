@@ -2,6 +2,7 @@
 //! answer changes that review, and when that review is kept because the pass did not finish.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use plugin_api::{
     CandidateRule, Event, Finding, PluginError, Request, Review, ReviewPass, ReviewResult,
@@ -9,7 +10,132 @@ use plugin_api::{
 };
 
 use crate::bus::Bus;
-use crate::{RunError, Secrets, Tally, config, reconcile_summary_result};
+use crate::{
+    Host, RunClock, RunError, Secrets, Tally, config, deadline_expired, log_warning,
+    reconcile_summary_result, stop_if_expired, tighten_clock, tighten_limit,
+};
+
+/// Prepared request, tool restrictions, and tightened budgets for a subagent pass, shared by
+/// single-provider and model-chain execution.
+pub(super) struct PreparedSubagentPass {
+    pub(super) request: Request,
+    pub(super) allowlist: Option<BTreeSet<String>>,
+    pub(super) denylist: BTreeSet<String>,
+    pub(super) clock: RunClock,
+    pub(super) token_limit: Option<u64>,
+    pub(super) run_all_filters: bool,
+}
+
+impl Host {
+    pub(super) fn prepare_subagent_pass<'a>(
+        &'a self,
+        bus: &mut Bus<'a>,
+        clock: RunClock,
+        sub: &ReviewPass,
+        prior: &Review,
+        pack_texts: &[String],
+        run_all_filters: bool,
+    ) -> Result<Option<PreparedSubagentPass>, RunError> {
+        let sub_name = sub.reviewer.as_deref().unwrap_or(sub.profile.as_str());
+        stop_if_expired(
+            clock.deadline,
+            &format!("starting subagent pass `{sub_name}`"),
+        )?;
+        let rule = candidate_rule(sub);
+        let claims = refutes_findings(sub);
+        let payload = prior_pass_payload(prior, &self.secrets, rule, claims);
+        if claims && payload.len() > REFUTER_PAYLOAD_LIMIT_BYTES {
+            return Ok(None);
+        }
+        let mut sub_req = sub.to_request();
+        append_prior_pass_context(&mut sub_req, &payload, rule, claims);
+        Self::emit_skills(bus, &sub_req);
+        let allowlist: Option<BTreeSet<String>> = sub
+            .tool_allowlist
+            .as_ref()
+            .map(|list| list.iter().cloned().collect());
+        let denylist: BTreeSet<String> = sub.tool_denylist.iter().cloned().collect();
+        let sub_clock = tighten_clock(clock, sub.budget.run_time);
+        let token_limit = tighten_limit(self.token_limit, sub.budget.token_limit);
+        let request =
+            self.prepare_pass_request(&sub_req, pack_texts, allowlist.as_ref(), &denylist);
+        Ok(Some(PreparedSubagentPass {
+            request,
+            allowlist,
+            denylist,
+            clock: sub_clock,
+            token_limit,
+            run_all_filters,
+        }))
+    }
+
+    /// The review after the subagent pass `sub` returned `next`, on either dispatch path. A
+    /// pass that answered is reconciled with `prior`. A `RefuteFindings` pass that failed keeps
+    /// `prior` as the final review when [`refuter_stop_class`] gives a class and the run deadline
+    /// has not passed. After the deadline the run fails anyway, because no `Sink` writes then, so
+    /// the original error is returned and no warning says the review was kept. Any other error
+    /// is returned too.
+    pub(super) fn finish_subagent_pass<'a>(
+        &'a self,
+        bus: &mut Bus<'a>,
+        tally: &mut Tally,
+        prior: Review,
+        next: Result<Review, RunError>,
+        sub: &ReviewPass,
+        deadline: Option<Instant>,
+    ) -> Result<Review, RunError> {
+        let error = match next {
+            Ok(next) => return Ok(reconcile_if_candidate_pass(bus, tally, prior, next, sub)),
+            Err(error) => error,
+        };
+        if !refutes_findings(sub) || deadline_expired(deadline) {
+            return Err(error);
+        }
+        let is_provider =
+            |plugin: &str| self.providers.iter().any(|provider| provider.id == plugin);
+        let Some(class) = refuter_stop_class(&error, is_provider) else {
+            return Err(error);
+        };
+        Ok(self.keep_prior_review(prior, sub, class, &error.to_string()))
+    }
+
+    /// `prior`, kept as the final review because the `RefuteFindings` pass `sub` did not finish.
+    /// The kernel logs a warning with `detail` after secret redaction, and adds `<label> did not
+    /// finish (<class>)` to `not_checked`, never `detail`, because `not_checked` is posted in the
+    /// review body.
+    fn keep_prior_review(
+        &self,
+        mut prior: Review,
+        sub: &ReviewPass,
+        class: &str,
+        detail: &str,
+    ) -> Review {
+        let label = subagent_label(sub);
+        log_warning(
+            &self.secrets,
+            &format!("{label} did not finish, so the primary review was kept: {detail}"),
+        );
+        prior
+            .result
+            .not_checked
+            .get_or_insert_with(Vec::new)
+            .push(format!("{label} did not finish ({class})"));
+        prior
+    }
+
+    /// `prior`, kept because the candidates of the `RefuteFindings` pass `sub` are over
+    /// [`REFUTER_PAYLOAD_LIMIT_BYTES`], so the pass is never sent.
+    pub(super) fn keep_prior_over_payload_limit(&self, prior: Review, sub: &ReviewPass) -> Review {
+        self.keep_prior_review(
+            prior,
+            sub,
+            "candidates too large",
+            &format!(
+                "its candidates are over the {REFUTER_PAYLOAD_LIMIT_BYTES}-byte limit, so the pass did not run"
+            ),
+        )
+    }
+}
 
 pub(super) fn candidate_rule(sub: &ReviewPass) -> Option<&CandidateRule> {
     match &sub.subagent_strategy {
@@ -22,7 +148,7 @@ pub(super) fn candidate_rule(sub: &ReviewPass) -> Option<&CandidateRule> {
 }
 
 /// Whether `sub` sees each candidate's claim and reports the findings it removes.
-pub(super) fn refutes_findings(sub: &ReviewPass) -> bool {
+fn refutes_findings(sub: &ReviewPass) -> bool {
     matches!(sub.subagent_strategy, SubagentStrategy::RefuteFindings(_))
 }
 
@@ -32,7 +158,7 @@ pub(super) fn refutes_findings(sub: &ReviewPass) -> bool {
 /// `BadResult`, whichever filter returns it, because the final check counts it as a repairable
 /// model answer and the model chain turns it into `AllModelsFailed`. `is_provider` says whether
 /// a plugin id names a provider. Any other filter plugin error is `None`.
-pub(super) fn refuter_stop_class(
+fn refuter_stop_class(
     error: &RunError,
     is_provider: impl Fn(&str) -> bool,
 ) -> Option<&'static str> {
@@ -52,7 +178,7 @@ pub(super) fn refuter_stop_class(
     }
 }
 
-pub(super) fn subagent_label(sub: &ReviewPass) -> &str {
+fn subagent_label(sub: &ReviewPass) -> &str {
     sub.reviewer.as_deref().unwrap_or(&sub.profile)
 }
 
@@ -71,7 +197,7 @@ pub(super) fn subagent_runs_all_filters(sub: &ReviewPass, later: &[ReviewPass]) 
 
 /// The largest prior pass payload, in bytes after escaping and redaction, that a
 /// `RefuteFindings` pass is sent. A larger payload skips the pass and keeps the primary review.
-pub(super) const REFUTER_PAYLOAD_LIMIT_BYTES: usize = config::DEFAULT_OUTPUT_BOUND as usize;
+const REFUTER_PAYLOAD_LIMIT_BYTES: usize = config::DEFAULT_OUTPUT_BOUND as usize;
 
 /// The most characters of a finding's title that a `RefuteFindings` pass receives.
 const CLAIM_TITLE_CHARS: usize = 256;
@@ -257,7 +383,7 @@ fn reconcile_candidate_pass(
 
 /// Combines a subagent pass's review with the prior review. A `RefuteFindings` pass emits a
 /// `finding_dropped` event for each finding it removes and counts them under its reviewer name.
-pub(super) fn reconcile_if_candidate_pass(
+fn reconcile_if_candidate_pass(
     bus: &mut Bus<'_>,
     tally: &mut Tally,
     prior: Review,
@@ -283,7 +409,7 @@ pub(super) fn reconcile_if_candidate_pass(
 /// pass, or else the whole prior result. Every backtick becomes `\u0060`, and
 /// [`plugin_api::escape_untrusted_json`] escapes control characters, U+2028, U+2029 and `</`, so
 /// no value can end the fence or the line. Registered secrets are then redacted.
-pub(super) fn prior_pass_payload(
+fn prior_pass_payload(
     prior: &Review,
     secrets: &Secrets,
     rule: Option<&CandidateRule>,
@@ -299,7 +425,7 @@ pub(super) fn prior_pass_payload(
     secrets.redact(&payload).into_owned()
 }
 
-pub(super) fn append_prior_pass_context(
+fn append_prior_pass_context(
     request: &mut Request,
     payload: &str,
     rule: Option<&CandidateRule>,
