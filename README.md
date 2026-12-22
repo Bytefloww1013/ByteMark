@@ -295,8 +295,8 @@ Each tier tries its models in order. ByteMark skips a model when its provider ke
 | Input | Default | Tried by |
 | --- | --- | --- |
 | `critical-model` | `anthropic/claude-opus-5-5#high` | critical |
-| `default-model` | `anthropic/claude-sonnet-5-5#high` | default, light (third) |
-| `light-model` | `opencode-go/muse-ember-1.1-free#max` | light |
+| `default-model` | `anthropic/claude-sonnet-5-5#high` | default, light (after `default-fallback-model`) |
+| `light-model` | `opencode-go/deepseek-v4.1-flash#max` | light |
 | `critical-fallback-model` | `opencode-go/deepseek-v4.1-flash#max` | critical |
 | `default-fallback-model` | `opencode-go/deepseek-v4.1-flash#max` | all tiers |
 | `last-fallback-model` | `opencode/deepseek-v4.1-flash-free#max` | all tiers |

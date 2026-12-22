@@ -88,7 +88,7 @@ TARGET_MAP: dict[tuple[str, str], str] = {
 # Built-in Action model defaults (kept in step with action.yml).
 DEFAULT_MODEL_VALUE = "anthropic/claude-sonnet-5-5#high"
 CRITICAL_MODEL_VALUE = "anthropic/claude-opus-5-5#high"
-LIGHT_MODEL_VALUE = "opencode-go/muse-ember-1.1-free#max"
+LIGHT_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
 DEFAULT_FALLBACK_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
 CRITICAL_FALLBACK_MODEL_VALUE = "opencode-go/deepseek-v4.1-flash#max"
 LAST_FALLBACK_MODEL_VALUE = "opencode/deepseek-v4.1-flash-free#max"

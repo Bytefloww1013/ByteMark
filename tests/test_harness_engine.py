@@ -1538,13 +1538,16 @@ class TestEngineWarningsAndKernelForwarding(unittest.TestCase):
         opencode_step = next(s for s in action_doc["runs"]["steps"] if s.get("id") == "run")
         self.assertNotIn("OPERATOR_CONFIG_FILE", opencode_step.get("env") or {})
 
-        # Every model input that the start guidance names is a shared input wired into harness-run.
+        # Every model input that the start guidance names is a shared input wired into harness-run
+        # and into route, which builds the OpenCode engine's chain.
+        route_step = next(s for s in action_doc["runs"]["steps"] if s.get("id") == "route")
         self.assertEqual(
             {name for name, _, _ in harness.MODEL_INPUTS},
             {name for name in harness.SHARED_INPUTS if name == "model" or name.endswith("-model")},
         )
         for name, env_var, default_val in harness.MODEL_INPUTS:
             self.assertEqual(harness_step["env"].get(env_var), f"${{{{ inputs.{name} }}}}", name)
+            self.assertEqual(route_step["env"].get(env_var), f"${{{{ inputs.{name} }}}}", name)
             self.assertEqual(default_val, all_action_inputs[name]["default"], name)
 
     def test_harness_mode_warns_on_non_default_opencode_only_inputs_in_log_and_summary(self) -> None:
@@ -1729,7 +1732,6 @@ class TestActionInputsYamlAndAllowBashFalse(unittest.TestCase):
                         "opencode/deepseek-v4.1-flash-free#max",
                     ],
                     "light": [
-                        "opencode-go/muse-ember-1.1-free#max",
                         "opencode-go/deepseek-v4.1-flash#max",
                         "anthropic/claude-sonnet-5-5#high",
                         "opencode/deepseek-v4.1-flash-free#max",
@@ -4440,7 +4442,7 @@ class TestRealBinaryCompatibility(unittest.TestCase):
                         "allow_bash": True,
                         "default_model": "opencode-go/glm-5.3#max",
                         "critical_model": "opencode-go/glm-5.3#max",
-                        "light_model": "opencode-go/muse-ember-1.1-free#max",
+                        "light_model": "opencode-go/deepseek-v4.1-flash#max",
                         "default_fallback": "opencode-go/deepseek-v4.1-flash#max",
                         "critical_fallback": "opencode-go/deepseek-v4.1-flash#max",
                         "last_fallback": "opencode/deepseek-v4.1-flash-free#max",

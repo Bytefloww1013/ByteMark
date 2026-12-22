@@ -908,14 +908,12 @@ def route_pr(
     model_chain = build_model_chain(
         effective_tier,
         primary_override=common.env_str(source, "MODEL_OVERRIDE", ""),
-        default_model=common.env_str(source, "DEFAULT_MODEL", "anthropic/claude-sonnet-5-5#high"),
-        critical_model=common.env_str(source, "CRITICAL_MODEL", "anthropic/claude-opus-5-5#high"),
-        light_model=common.env_str(source, "LIGHT_MODEL", "opencode-go/muse-ember-1.1-free#max"),
-        default_fallback=common.env_str(
-            source, "DEFAULT_FALLBACK_MODEL", "opencode-go/deepseek-v4.1-flash#max"
-        ),
-        critical_fallback=common.env_str(source, "CRITICAL_FALLBACK_MODEL", "opencode-go/deepseek-v4.1-flash#max"),
-        last_fallback=common.env_str(source, "LAST_FALLBACK_MODEL", "opencode/deepseek-v4.1-flash-free#max"),
+        default_model=common.env_str(source, "DEFAULT_MODEL", harness.DEFAULT_MODEL_VALUE),
+        critical_model=common.env_str(source, "CRITICAL_MODEL", harness.CRITICAL_MODEL_VALUE),
+        light_model=common.env_str(source, "LIGHT_MODEL", harness.LIGHT_MODEL_VALUE),
+        default_fallback=common.env_str(source, "DEFAULT_FALLBACK_MODEL", harness.DEFAULT_FALLBACK_MODEL_VALUE),
+        critical_fallback=common.env_str(source, "CRITICAL_FALLBACK_MODEL", harness.CRITICAL_FALLBACK_MODEL_VALUE),
+        last_fallback=common.env_str(source, "LAST_FALLBACK_MODEL", harness.LAST_FALLBACK_MODEL_VALUE),
         env=source,
     )
 
