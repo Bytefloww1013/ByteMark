@@ -663,7 +663,11 @@ class ExecutionTests(unittest.TestCase):
             self._commit_file(repo, "fix.txt")
             self._git(repo, "push", "origin", "old-v2")
 
+        def main_commit_before_last_release(repo: Path, _origin: Path) -> None:
+            self._git(repo, "checkout", "--detach", "v3.0.0~1")
+
         cases = [
+            (main_commit_before_last_release, "3.0.1", "does not descend from v3.0.0"),
             (unmerged_pushed_branch, "3.0.1", "HEAD is not on origin/main"),
             (unmerged_pushed_branch, "4.0.0", "HEAD is not on origin/main"),
             (stale_origin_main, "3.0.1", "HEAD is not on origin/main"),

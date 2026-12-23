@@ -409,7 +409,7 @@ Each pin bump ships in an Action release. Before `v3.0.0`, while `opencode` was 
 `harness/scripts/release_harness.py --tag-action` publishes an Action release from the checked-out commit. It creates or pushes a tag only after these checks pass:
 
 - The new version is higher than every release of its major on `origin`.
-- For the newest major, or a new one, the commit is on a freshly fetched `origin/main`.
+- For the newest major, or a new one, the commit is on a freshly fetched `origin/main`. For the newest major, it also descends from the last release of that major, so a release cannot move the major tag back to older code.
 - For an older major, the commit is on an `origin` branch and descends from the last release of that major. It does not have to be on `origin/main`, because `v2` fixes come from a commit that keeps `default: "opencode"`.
 - A `v2` release passes the `v2` engine check (`check_release_tag.py --mode v2-engine`).
 

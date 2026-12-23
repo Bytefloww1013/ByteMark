@@ -1375,33 +1375,34 @@ def _check_action_commit_on_release_line(
     version: tuple[int, int, int],
     releases: dict[tuple[int, int, int], str],
 ) -> None:
-    """Newest major: HEAD is on origin/main. Older major: HEAD is pushed and follows its last release."""
+    """HEAD follows the last release of its major, and is on origin/main (newest major) or pushed (older major)."""
     tag = _format_action_tag(version)
     major = version[0]
     _fetch_origin_branches(repo_root)
+    same_major = [released for released in releases if released[0] == major]
     if all(major >= released[0] for released in releases):
         if not _is_ancestor(repo_root, "HEAD", "refs/remotes/origin/main"):
             raise ReleaseError(
                 f"cannot release {tag}: HEAD is not on origin/main. "
                 "Merge the commit, then check out origin/main and run --tag-action again"
             )
-        return
-
-    same_major = [released for released in releases if released[0] == major]
-    if not same_major:
-        raise ReleaseError(
-            f"cannot release {tag}: v{major} is older than the newest major, "
-            f"and origin has no v{major}.x.y release for the commit to follow"
-        )
-    pushed = _run_cmd(
-        ["git", "for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/remotes/origin"],
-        cwd=repo_root,
-    ).stdout.strip()
-    if not pushed:
-        raise ReleaseError(
-            f"cannot release {tag}: HEAD is not on any origin branch. "
-            "Push its branch, then run --tag-action again"
-        )
+        if not same_major:
+            return
+    else:
+        if not same_major:
+            raise ReleaseError(
+                f"cannot release {tag}: v{major} is older than the newest major, "
+                f"and origin has no v{major}.x.y release for the commit to follow"
+            )
+        pushed = _run_cmd(
+            ["git", "for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/remotes/origin"],
+            cwd=repo_root,
+        ).stdout.strip()
+        if not pushed:
+            raise ReleaseError(
+                f"cannot release {tag}: HEAD is not on any origin branch. "
+                "Push its branch, then run --tag-action again"
+            )
     last = max(same_major)
     last_tag = _format_action_tag(last)
     # Fetch the objects only: the release may be on no branch, and a local tag may differ from origin's.
