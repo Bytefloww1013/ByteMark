@@ -305,11 +305,14 @@ def code_span(value: str, *, max_chars: int | None = None, table_cell: bool = Fa
     """Show an untrusted value as one inert Markdown code span with a fence that the value cannot close.
 
     Each unprintable character becomes `?`, and `max_chars` cuts a longer value. `table_cell` escapes `|`, which
-    GitHub reads as a cell border even inside a code span.
+    GitHub reads as a cell border even inside a code span. An empty value gives a span that holds one space.
     """
     shown = "".join(char if char.isprintable() else "?" for char in value[:max_chars])
     if max_chars is not None and len(value) > max_chars:
         shown += "..."
+    if not shown:
+        # Two backticks with nothing between them are not a span: they would close the span of a later value.
+        return "` `"
     fence = "`" * (max((len(run) for run in re.findall(r"`+", shown)), default=0) + 1)
     # Markdown removes one space from each end of a span that has a space at both ends and is not all spaces.
     loses_spaces = shown.startswith(" ") and shown.endswith(" ") and shown.strip(" ") != ""

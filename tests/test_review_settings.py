@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -14,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from bytemark import common, post_review, route
+from bytemark import post_review, route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETTING_WARNING = "::warning::Input `"
@@ -213,7 +214,24 @@ class TestReviewSettings(unittest.TestCase):
         self.assertIn("- **Model tier:** `default` (candidates: `opencode-go/a#max` -> `opencode-go/b` -> "
                       "`opencode-go/c`)\n", summary)
         self.assertEqual(self._render_header(), "| **Workflow** | `bug` (matched: `bug, feature`) |")
-        self.assertEqual(common.code_span(""), "``")
+
+    def test_an_empty_name_does_not_open_the_next_code_span(self) -> None:
+        # Two bare backticks for the empty name would pair with the fence of the name after it.
+        bad = "zz`<h1>Injected</h1> @someone"
+        base = self._commit_config({"workflows": {
+            "": {"labels": ["x"], "priority": 200, "skills": ["", bad], "agent": "general-reviewer"},
+            bad: {"labels": ["x"], "priority": 100},
+        }})
+        got = self._route(base_sha=base, labels=("x",), WORKFLOW_OVERRIDE="typo")
+        lines = got["summary"].splitlines()
+        shown = [line for line in lines if line.startswith(("- **Workflow:**", "- **Skills:**", "- Input `workflow`"))]
+        self.assertEqual(len(shown), 3, got["summary"])
+        for line in (*shown, self._render_header()):
+            with self.subTest(line=line):
+                self.assertIn(bad, line)
+                # Remove the code spans as Markdown finds them: a run of backticks pairs with the next equal run.
+                outside = re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", "", line)
+                self.assertNotRegex(outside, r"[`<@]")
 
     def test_a_repo_profile_with_no_name_routes_under_its_key(self) -> None:
         profiles: dict[str, Any] = {
