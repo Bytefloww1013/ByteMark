@@ -141,7 +141,7 @@ Add an optional `.github/bytemark.json` in a target repository to extend or over
 }
 ```
 
-Each key under `workflows` names a workflow. If a new workflow has no `name` field, ByteMark uses its key as the name.
+Each key under `workflows` names a workflow. If a new workflow has no `name`, or its `name` is blank or not a string, ByteMark uses its key as the name.
 
 ByteMark reads this file, or the file that `repo-config-path` names, from the commit that the `repo-config-source` input selects:
 

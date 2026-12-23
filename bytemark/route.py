@@ -622,21 +622,12 @@ def load_workflows(
         for wf_name, wf_override in override_wfs.items():
             if isinstance(wf_override, dict):
                 merged = common.deep_merge(bundled.get(wf_name, {}), wf_override)
-                if merged.get("name") in (None, ""):
+                name = merged.get("name")
+                if not isinstance(name, str) or not name.strip():
                     merged = {**merged, "name": wf_name}
                 bundled[wf_name] = merged
 
     return bundled
-
-
-def _code_span(value: str) -> str:
-    """Show an untrusted value as one inert Markdown code span: printable, clipped, with a fence it cannot close."""
-    shown = "".join(char if char.isprintable() else "?" for char in value[:SETTING_MAX_CHARS])
-    if len(value) > SETTING_MAX_CHARS:
-        shown += "..."
-    fence = "`" * (max((len(run) for run in re.findall(r"`+", shown)), default=0) + 1)
-    pad = " " if len(fence) > 1 or not shown.strip() else ""
-    return f"{fence}{pad}{shown}{pad}{fence}"
 
 
 def check_review_settings(source: Mapping[str, str], workflows: Mapping[str, Any]) -> tuple[str, list[str]]:
@@ -650,7 +641,7 @@ def check_review_settings(source: Mapping[str, str], workflows: Mapping[str, Any
     forced_workflow = common.env_str(source, "WORKFLOW_OVERRIDE", "")
     if forced_workflow and forced_workflow not in workflows:
         names = sorted(workflows)
-        allowed = ", ".join(_code_span(name) for name in names[:SETTING_MAX_NAMES])
+        allowed = ", ".join(common.code_span(name, max_chars=SETTING_MAX_CHARS) for name in names[:SETTING_MAX_NAMES])
         if len(names) > SETTING_MAX_NAMES:
             allowed += f" and {len(names) - SETTING_MAX_NAMES} more"
         problems.append((
@@ -661,7 +652,7 @@ def check_review_settings(source: Mapping[str, str], workflows: Mapping[str, Any
     event_mode = common.env_str(source, "REVIEW_EVENT_MODE", "auto")
     if event_mode not in VALID_REVIEW_EVENT_MODES:
         problems.append((
-            "review-event-mode", event_mode, ", ".join(_code_span(mode) for mode in VALID_REVIEW_EVENT_MODES),
+            "review-event-mode", event_mode, ", ".join(common.code_span(mode) for mode in VALID_REVIEW_EVENT_MODES),
             f"ByteMark uses `{FALLBACK_REVIEW_EVENT_MODE}` instead, so it never requests changes.",
         ))
         event_mode = FALLBACK_REVIEW_EVENT_MODE
@@ -687,7 +678,8 @@ def check_review_settings(source: Mapping[str, str], workflows: Mapping[str, Any
         problems.append(("fail-on-risk", raw_risk, "whole numbers from `1` to `5`", risk_effect))
 
     return event_mode, [
-        f"Input `{name}` has the invalid value {_code_span(value)}. Allowed values: {allowed}. {effect} "
+        f"Input `{name}` has the invalid value {common.code_span(value, max_chars=SETTING_MAX_CHARS)}. "
+        f"Allowed values: {allowed}. {effect} "
         "The next major release will make this value an error."
         for name, value, allowed, effect in problems
     ]
@@ -1116,15 +1108,15 @@ def _format_step_summary(route: Mapping[str, Any]) -> str:
     if route.get("skip"):
         lines.append(f"- **Skipped:** {route.get('skip_reason', '')}")
     else:
-        matched_fmt = ", ".join(f"`{w}`" for w in (route.get("matched_workflows") or []))
-        skills_fmt = ", ".join(f"`{s}`" for s in (route.get("skills") or []))
-        chain_fmt = " -> ".join(f"`{m}`" for m in (route.get("model_chain") or []))
-        lines.append(f"- **Workflow:** `{route['primary_workflow']}` (matched: {matched_fmt})")
+        matched_fmt = ", ".join(common.code_span(w) for w in (route.get("matched_workflows") or []))
+        skills_fmt = ", ".join(common.code_span(s) for s in (route.get("skills") or []))
+        chain_fmt = " -> ".join(common.code_span(m) for m in (route.get("model_chain") or []))
+        lines.append(f"- **Workflow:** {common.code_span(route['primary_workflow'])} (matched: {matched_fmt})")
         lines.append(f"- **Door:** `{route['door']}`")
         lines.append(f"- **Review mode:** `{route['review_mode']}`")
-        lines.append(f"- **Agent:** `{route['agent']}`")
+        lines.append(f"- **Agent:** {common.code_span(route['agent'])}")
         lines.append(f"- **Skills:** {skills_fmt}")
-        lines.append(f"- **Model tier:** `{route['model_tier']}` (candidates: {chain_fmt})")
+        lines.append(f"- **Model tier:** {common.code_span(route['model_tier'])} (candidates: {chain_fmt})")
     lines.append("")
     lines.append("")
     return "\n".join(lines)

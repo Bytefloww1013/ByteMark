@@ -14,11 +14,14 @@ from typing import Any
 
 import yaml
 
-from bytemark import post_review, route
+from bytemark import common, post_review, route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETTING_WARNING = "::warning::Input `"
 SUMMARY_HEADING = "### ByteMark setting warnings"
+# A name that tries to leave its code span, start a heading, add HTML and mention a user, and how it must look.
+BAD_NAME = "`**x**\n# H <img src=x> @someone ``|y`"
+BAD_SPAN = "``` `**x**?# H <img src=x> @someone ``|y` ```"
 BUNDLED = ("architecture", "bug", "default", "docs", "feature", "performance", "refactor")
 
 
@@ -81,7 +84,7 @@ class TestReviewSettings(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         return {
             "route": json.loads((self.tmp / "route.json").read_text(encoding="utf-8")),
-            "outputs": dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines()),
+            "outputs": dict(line.partition("=")[::2] for line in out.read_text(encoding="utf-8").splitlines()),
             "warnings": [line for line in err.getvalue().splitlines() if line.startswith(SETTING_WARNING)],
             "log": err.getvalue(),
             "summary": summary.read_text(encoding="utf-8"),
@@ -103,8 +106,10 @@ class TestReviewSettings(unittest.TestCase):
 
     def test_unknown_event_mode_warns_and_keeps_the_comment_event(self) -> None:
         got = self._route(REVIEW_EVENT_MODE="Auto")
-        self._assert_one_warning(got, "`review-event-mode`", "`Auto`", "`auto`", "`comment`", "`approve-clean`")
+        self._assert_one_warning(got, "`review-event-mode`", "`Auto`", "`auto`", "`comment`", "`approve-clean`",
+                                 "uses `comment` instead", "never requests changes")
         mode = got["outputs"]["review-event-mode"]
+        self.assertEqual(mode, "comment")
         self.assertEqual([post_review.determine_review_event(risk, 4, mode) for risk in range(1, 6)], ["COMMENT"] * 5)
 
     def test_fail_on_risk_outside_the_range_warns(self) -> None:
@@ -155,15 +160,73 @@ class TestReviewSettings(unittest.TestCase):
         self.assertEqual(len(got["warnings"]), 1)
         self.assertLess(len(got["warnings"][0]), 1000)
 
+    def test_a_warning_shows_the_exact_value(self) -> None:
+        for value, span in ((" auto ", "`  auto  `"), (" auto", "` auto`"), ("auto ", "`auto `"), ("   ", "`   `"),
+                            ("`x", "`` `x ``"), ("x`", "`` x` ``"), ("`**x**`", "`` `**x**` ``")):
+            with self.subTest(value=value):
+                got = self._route(REVIEW_EVENT_MODE=value)
+                self._assert_one_warning(got, f"has the invalid value {span}. Allowed")
+
+    def _render_header(self) -> str:
+        """Render the review for the last route and return its workflow row."""
+        result = {"merge_risk": 1, "max_severity": "none", "verdict": "SAFE_TO_MERGE", "findings": [],
+                  "blast_radius": {"reach": "local", "safety_fact": "ok", "proof_step": 4, "proven": True}}
+        (self.tmp / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        (self.tmp / "body.md").write_text("Text.\n", encoding="utf-8")
+        files = [str(self.tmp / name) for name in ("route.json", "result.json", "body.md")]
+        rendered = post_review.render_review_markdown(*files, "opencode/x", env={})
+        rows = [line for line in rendered.splitlines() if line.startswith("| **Workflow** |")]
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def test_repo_config_names_stay_inside_code_spans(self) -> None:
+        long_name = "n" * 5000
+        base = self._commit_config({"workflows": {
+            BAD_NAME: {"labels": ["bad"], "priority": 200, "skills": [BAD_NAME], "agent": BAD_NAME,
+                       "model_tier": BAD_NAME},
+            long_name: {"labels": ["long"]},
+        }})
+        warned = self._route(base_sha=base, WORKFLOW_OVERRIDE="typo")
+        self._assert_one_warning(warned, f"Allowed values: {BAD_SPAN}, `architecture`", f", `{'n' * 100}...`, ")
+
+        got = self._route(base_sha=base, labels=("bad",), DEFAULT_MODEL="opencode-go/`<b>")
+        lines = got["summary"].splitlines()
+        self.assertIn(f"- **Workflow:** {BAD_SPAN} (matched: {BAD_SPAN})", lines)
+        self.assertIn(f"- **Agent:** {BAD_SPAN}", lines)
+        self.assertEqual([line.count(BAD_SPAN) for line in lines if line.startswith("- **Skills:**")], [1])
+        tier = [line for line in lines if line.startswith("- **Model tier:**")]
+        self.assertEqual(len(tier), 1)
+        self.assertTrue(tier[0].startswith(f"- **Model tier:** {BAD_SPAN} (candidates: "), tier[0])
+        self.assertIn("`` opencode-go/`<b> ``", tier[0])
+
+        # The review replaces the line break with a space, and a table cell needs `|` escaped.
+        cell = "``` `**x** # H <img src=x> @someone ``\\|y` ```"
+        self.assertEqual(self._render_header(), f"| **Workflow** | {cell} (matched: {cell}) |")
+
+    def test_normal_names_look_the_same_as_before(self) -> None:
+        got = self._route(labels=("bug", "feature"), DEFAULT_MODEL="opencode-go/a#max",
+                          DEFAULT_FALLBACK_MODEL="opencode-go/b", LAST_FALLBACK_MODEL="opencode-go/c")
+        summary = got["summary"]
+        self.assertIn("- **Workflow:** `bug` (matched: `bug`, `feature`)\n", summary)
+        self.assertIn("- **Agent:** `bug-reviewer`\n", summary)
+        self.assertIn("- **Skills:** `blast-radius`, `bug-design-review`, ", summary)
+        self.assertIn("- **Model tier:** `default` (candidates: `opencode-go/a#max` -> `opencode-go/b` -> "
+                      "`opencode-go/c`)\n", summary)
+        self.assertEqual(self._render_header(), "| **Workflow** | `bug` (matched: `bug, feature`) |")
+        self.assertEqual(common.code_span(""), "``")
+
     def test_a_repo_profile_with_no_name_routes_under_its_key(self) -> None:
-        profiles = {
+        profiles: dict[str, Any] = {
             "security": {"labels": ["sec"], "priority": 200, "agent": "general-reviewer"},
-            "nullname": {"name": None, "labels": ["nil"], "priority": 200},
             "keyed": {"name": "own-name", "labels": ["named"], "priority": 200},
             "bug": {"skills": ["bug-design-review"]},
         }
+        cases = [("sec", "security"), ("named", "own-name"), ("bug", "bug")]
+        for i, bad in enumerate((None, "", "   ", 123, True, [], ["x"])):
+            profiles[f"key{i}"] = {"name": bad, "labels": [f"label{i}"], "priority": 200}
+            cases.append((f"label{i}", f"key{i}"))
         base = self._commit_config({"workflows": profiles})
-        for label, name in (("sec", "security"), ("nil", "nullname"), ("named", "own-name"), ("bug", "bug")):
+        for label, name in cases:
             with self.subTest(label=label):
                 got = self._route(base_sha=base, labels=(label,))
                 self.assertEqual(got["outputs"]["workflow"], name)

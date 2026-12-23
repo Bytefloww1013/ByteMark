@@ -301,6 +301,23 @@ def escape_annotation(msg: str) -> str:
     return sanitize_utf8(msg).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def code_span(value: str, *, max_chars: int | None = None, table_cell: bool = False) -> str:
+    """Show an untrusted value as one inert Markdown code span with a fence that the value cannot close.
+
+    Each unprintable character becomes `?`, and `max_chars` cuts a longer value. `table_cell` escapes `|`, which
+    GitHub reads as a cell border even inside a code span.
+    """
+    shown = "".join(char if char.isprintable() else "?" for char in value[:max_chars])
+    if max_chars is not None and len(value) > max_chars:
+        shown += "..."
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", shown)), default=0) + 1)
+    # Markdown removes one space from each end of a span that has a space at both ends and is not all spaces.
+    loses_spaces = shown.startswith(" ") and shown.endswith(" ") and shown.strip(" ") != ""
+    pad = " " if len(fence) > 1 or loses_spaces else ""
+    span = f"{fence}{pad}{shown}{pad}{fence}"
+    return span.replace("|", "\\|") if table_cell else span
+
+
 def error(msg: str) -> None:
     """Emit a GitHub Actions error annotation to stderr."""
     sys.stderr.write(f"::error::{escape_annotation(msg)}\n")
