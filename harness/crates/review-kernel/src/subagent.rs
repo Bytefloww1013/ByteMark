@@ -529,9 +529,108 @@ fn append_prior_pass_context(
 
 #[cfg(test)]
 mod tests {
-    use plugin_api::Severity;
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use plugin_api::{
+        API_VERSION, BoxFuture, CatalogRow, Door, Form, Manifest, Plugin, Provider, ProviderCtx,
+        Response, SendError, Severity, WireFormat,
+    };
+    use review_core::RetryLimits;
 
     use super::*;
+    use crate::{PluginSlot, Registered};
+
+    /// Answers with the next scripted text, or fails with a transient error on `None`.
+    struct ScriptedProvider {
+        manifest: Manifest,
+        script: Arc<Mutex<VecDeque<Option<&'static str>>>>,
+    }
+
+    impl Plugin for ScriptedProvider {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+
+    impl Provider for ScriptedProvider {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            _req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            let next = self.script.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move {
+                next.map(|text| Response::new(text.to_string()))
+                    .ok_or_else(|| SendError::new(PluginError::Transient("reset".into())))
+            })
+        }
+    }
+
+    #[test]
+    fn resends_in_a_failed_pass_count_toward_the_next_pass() {
+        const PRIMARY: &str = "Body.\n\n```opencode-review-result\n{\"merge_risk\": 4, \"max_severity\": \"high\", \"verdict\": \"FIX_BEFORE_MERGE\", \"findings\": [{\"id\": \"F1\", \"file\": \"a.rs\", \"line\": 1, \"severity\": \"high\", \"title\": \"T\", \"summary\": \"S\"}]}\n```\n";
+        let row = CatalogRow::new(
+            "test/model-1",
+            WireFormat::OpenAiChat,
+            "https://api.example.test",
+        );
+        let refuter = |name: &str| {
+            ReviewPass::new("default", "sys", "Verify.", "default", Door::TwoWayDoor)
+                .with_reviewer(name)
+                .with_subagent_strategy(SubagentStrategy::RefuteFindings(CandidateRule::new(
+                    Vec::<String>::new(),
+                    false,
+                )))
+        };
+        for use_chain in [false, true] {
+            // The first refuter spends the run's one resend and fails, so the second gets none.
+            let script = Arc::new(Mutex::new(VecDeque::from([
+                Some(PRIMARY),
+                None,
+                None,
+                None,
+                None,
+            ])));
+            let host = Host::load(vec![Registered::new(
+                Form::BuiltIn,
+                PluginSlot::Provider(Box::new(ScriptedProvider {
+                    manifest: Manifest::new("scripted", API_VERSION, []),
+                    script: Arc::clone(&script),
+                })),
+            )])
+            .unwrap()
+            .with_retry_limits(RetryLimits::new(
+                1,
+                1,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+            ));
+            let request = Request::new("Review.");
+            let passes = [refuter("first"), refuter("second")];
+            let out_dir = Path::new("unused");
+            let result = if use_chain {
+                host.review_chain_with_subagents(
+                    std::slice::from_ref(&row),
+                    Some("scripted"),
+                    &request,
+                    &passes,
+                    out_dir,
+                )
+            } else {
+                host.review_with_subagents("scripted", &request, &passes, out_dir)
+            }
+            .unwrap();
+            assert_eq!(result.findings().len(), 1, "use_chain={use_chain}");
+            assert_eq!(
+                script.lock().unwrap().len(),
+                1,
+                "use_chain={use_chain}: the second refuter must send one request"
+            );
+        }
+    }
 
     #[test]
     fn refuter_stop_class_keeps_the_review_only_for_a_budget_stop_or_no_valid_answer() {
