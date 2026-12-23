@@ -870,14 +870,16 @@ def _ends_with_review_state(body: Any) -> bool:
 
 
 def _list_own_reviews(pull: str, login: str, env: Mapping[str, str]) -> list[dict[str, Any]]:
-    """Return the pull request's reviews by login that end with a review state. Raise ValueError on a failed read."""
+    """Return the pull request's reviews by login that end with a review state. Raise ValueError on a bad read."""
     pages = _gh_api_json(["--paginate", f"{pull}/reviews?per_page=100"], env)
+    if not pages or not all(isinstance(page, list) and all(isinstance(r, dict) for r in page) for page in pages):
+        raise ValueError("GitHub's response is not a list of reviews")
     return [
         review
         for page in pages
-        for review in (page if isinstance(page, list) else [page])
-        if isinstance(review, dict)
-        and isinstance(review.get("id"), int)
+        for review in page
+        if isinstance(review.get("id"), int)
+        and isinstance(review.get("state"), str)
         and _review_login(review) == login
         and _ends_with_review_state(review.get("body"))
     ]

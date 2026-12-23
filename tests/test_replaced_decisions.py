@@ -52,11 +52,13 @@ args = sys.argv[1:]
 with open(STORE, encoding="utf-8") as fh:
     db = json.load(fh)
 
-def finish(value, *more):
+def save():
     with open(STORE, "w", encoding="utf-8") as fh:
         json.dump(db, fh)
-    for item in (value, *more):
-        sys.stdout.write(json.dumps(item))
+
+def finish(value, *more, raw=None):
+    save()
+    sys.stdout.write("".join(json.dumps(item) for item in (value, *more)) if raw is None else raw)
     raise SystemExit(0)
 
 def refuse(text):
@@ -77,16 +79,18 @@ if "/statuses/" in path:
     finish({{}})
 if path == "repos/o/r/pulls/9":
     if db["deny_head"]:
+        if db["deny_head"] == "once":
+            db["deny_head"] = False
+            save()
         refuse("Server Error (HTTP 502)")
-    finish({{"head": {{"sha": db["head"]}}}})
+    finish({{"head": {{"sha": db["head"]}}}}, raw=db["raw_head"])
 if dismissal and method == "PUT":
     if db["deny_dismissal"]:
         refuse(db["deny_dismissal"])
     review = next(r for r in db["reviews"] if r["id"] == int(dismissal.group(1)))
     if db["dismissed_by_other_run"]:
         review["state"] = "DISMISSED"
-        with open(STORE, "w", encoding="utf-8") as fh:
-            json.dump(db, fh)
+        save()
     if review["state"] not in ("APPROVED", "CHANGES_REQUESTED"):
         refuse("Validation Failed (HTTP 422)")
     review["state"] = "DISMISSED"
@@ -99,7 +103,7 @@ if path.split("?")[0] == "repos/o/r/pulls/9/reviews" and method == "GET":
         refuse("Server Error (HTTP 502)")
     if "--paginate" not in args:
         finish(db["reviews"][:1])
-    finish(db["reviews"][:1], db["reviews"][1:])
+    finish(db["reviews"][:1], db["reviews"][1:], raw=db["raw_list"])
 if path == "repos/o/r/pulls/9/reviews" and method == "POST":
     if db["deny_post"] or body["event"] in db["deny_events"]:
         refuse(db["post_error"])
@@ -113,7 +117,7 @@ if path == "repos/o/r/pulls/9/reviews" and method == "POST":
     db["head"] = db["head_after_post"] or db["head"]
     if db["anonymous_response"]:
         finish({{"html_url": review["html_url"]}})
-    finish(review)
+    finish(review, raw=db["raw_post"])
 refuse("Unexpected call: " + repr(args))
 """
 
@@ -169,6 +173,9 @@ class TestReplacedDecisions(unittest.TestCase):
             "deny_post": False,
             "deny_events": [],
             "anonymous_response": False,
+            "raw_head": None,
+            "raw_list": None,
+            "raw_post": None,
         }
         self.store.write_text(json.dumps({**db, **changes}), encoding="utf-8")
 
@@ -449,6 +456,64 @@ class TestReplacedDecisions(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(self.states(), {50: "CHANGES_REQUESTED", 100: "COMMENTED"})
                 self.assertIn("::warning::", log)
+
+    def test_malformed_review_list_warns_and_removes_no_block(self) -> None:
+        for raw in ("", "null", "{}", "[null]"):
+            with self.subTest(raw):
+                self.seed(old_review(50, "CHANGES_REQUESTED"), raw_list=raw)
+                code, log = self.post(1)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.states(), {50: "CHANGES_REQUESTED", 100: "COMMENTED"})
+                self.assertIn("::warning::", log)
+                log = self.late_run(old_review(60, "APPROVED", commit_id=NEWER_HEAD), risk=4, raw_list=raw)
+                self.assertEqual(self.decision(), "CHANGES_REQUESTED")
+                self.assertIn("::warning::", log)
+
+    def test_review_without_a_usable_state_or_body_is_left_alone(self) -> None:
+        odd = (
+            {**old_review(50, ""), "state": []},
+            {**old_review(50, ""), "state": {}},
+            old_review(50, "CHANGES_REQUESTED", body=""),
+        )
+        for review in odd:
+            for risk, event in ((1, "APPROVE"), (3, "COMMENT"), (4, "REQUEST_CHANGES")):
+                with self.subTest(state=review["state"], event=event):
+                    self.seed(review)
+                    code, _ = self.post(risk, APPROVE_CLEAN)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(self.states()[50], review["state"])
+                    self.assertEqual(self.posted_event(), event)
+
+    def test_malformed_head_counts_as_a_failed_read(self) -> None:
+        for raw in ("", "[]", '{"head": {"sha": ""}}', '{"head": {"sha": 5}}'):
+            with self.subTest(raw):
+                self.seed(old_review(50, "CHANGES_REQUESTED"), raw_head=raw)
+                code, log = self.post(1, APPROVE_CLEAN)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.states(), {50: "CHANGES_REQUESTED", 100: "COMMENTED"})
+                self.assertIn("Could not read the head", log)
+
+    def test_malformed_post_response_warns_and_dismisses_nothing(self) -> None:
+        for raw in ("null", "[]", json.dumps({"user": {"login": BOT}})):
+            with self.subTest(raw):
+                self.seed(old_review(50, "CHANGES_REQUESTED"), raw_post=raw)
+                code, log = self.post(1)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.states(), {50: "CHANGES_REQUESTED", 100: "COMMENTED"})
+                self.assertIn("::warning::", log)
+
+    def test_late_run_does_not_look_for_decisions_to_dismiss(self) -> None:
+        self.late_run(old_review(50, "CHANGES_REQUESTED"), risk=1, mode=APPROVE_CLEAN)
+        pull = "repos/o/r/pulls/9"
+        self.assertEqual(
+            self.github()["calls"], [f"GET {pull}", f"POST {pull}/reviews", f"POST repos/o/r/statuses/{HEAD}"]
+        )
+
+    def test_head_that_is_readable_again_still_ends_the_old_block(self) -> None:
+        self.seed(old_review(50, "CHANGES_REQUESTED"), deny_head="once")
+        code, _ = self.post(1, APPROVE_CLEAN)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.states(), {50: "DISMISSED", 100: "COMMENTED"})
 
     def test_failed_post_dismisses_nothing(self) -> None:
         self.seed(old_review(50, "CHANGES_REQUESTED"), deny_post=True)
