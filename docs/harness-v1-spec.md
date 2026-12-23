@@ -160,6 +160,8 @@ The [#47 decision](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomm
 
 Rust field names match the JSON keys, so the body field is `summary`, not `body`. `ReviewResult` in `plugin-api` types the result block as the model writes it, with the review-level keys beside `findings`: `merge_risk`, `max_severity`, `verdict`, `blast_radius`, `risk_breakdown`, `resolved_findings`, `cleared` and `not_checked`. The model's block carries no `schema_version`. The `json-file` sink adds it.
 
+The sink also adds the optional string key `accepted_model`, the catalog model whose review was accepted. A pass that only refutes findings, such as `refuter`, does not change it. A subagent pass that replaces the review does. The key is absent when the run has no catalog model. The ByteMark Action reads `model-used` from this key. For a harness release that does not write it, the Action takes the last `ok` row of the attempt summary.
+
 #### One version per boundary
 
 The [#47 decision](https://github.com/Bytefloww1013/ByteMark/issues/47#issuecomment-7641175670) took option A for versioning:
