@@ -102,6 +102,8 @@ def started_review(harness_body: str) -> Iterator[Started]:
                 stdout=log,
                 stderr=log,
                 start_new_session=True,
+                # A test runner in the background of a shell script ignores SIGINT, and a child would inherit that.
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
             )
         try:
             yield Started(process, tmp / "run", job_log, tmp / "outputs", env)
