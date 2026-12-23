@@ -13,12 +13,16 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from bytemark import common, scans
+from bytemark import common, harness, scans
 
 MAX_REVIEW_BODY_CHARS = 65536
 TRUNCATION_NOTICE = "\n\n*(Review body truncated to fit GitHub's 65,536-character limit.)*"
 FIELD_TRUNCATION_MARKER = "... [truncated]"
+HUNK_RANGES_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 HUNK_NEW_RANGE_RE = re.compile(r"\+(\d+)(?:,(\d+))?")
+# Files that prepare saves beside OpenCode's diff: the diff that ends at the PR head, and head-to-checkout hunks.
+HEAD_DIFF_SUFFIX = ".head"
+LINE_MAP_SUFFIX = ".lines"
 SINGLE_LINE_RE = re.compile(r"[\r\n]+")
 
 # Per-field bounds for model-supplied values placed into fixed review sections.
@@ -447,8 +451,41 @@ def _match_diff_stream(
     return matched
 
 
-def trusted_diff_command(repo_root: str, base_ref: str) -> list[str]:
-    """Return the zero-context three-dot diff command with hooks, external diff and textconv off."""
+def _head_line(line_no: int, hunks: Iterable[tuple[int, int, int, int]]) -> int | None:
+    """Map a line of the checked-out file to its line at the PR head, or None when the head has no such line."""
+    offset = 0
+    for old_start, old_count, new_start, new_count in hunks:
+        # With a count of 0, git gives the line before the gap, so the next line starts one later.
+        new_next = new_start + (new_count or 1)
+        if line_no < (new_start if new_count else new_next):
+            break
+        if line_no < new_next:
+            return None
+        offset = old_start + (old_count or 1) - new_next
+    return line_no + offset
+
+
+def _lines_at_head(lines: Iterable[str], wanted_by_file: Mapping[str, set[int]]) -> dict[tuple[str, int], int]:
+    """Map each wanted (file, line) of the checkout to its PR head line, from a zero-context head-to-checkout diff."""
+    hunks_by_file: dict[str, list[tuple[int, int, int, int]]] = {}
+    current_file = ""
+    for raw_line in lines:
+        if raw_line.startswith("+++ "):
+            current_file = raw_line[6:].rstrip("\r\n") if raw_line.startswith("+++ b/") else ""
+        elif current_file in wanted_by_file and (match := HUNK_RANGES_RE.match(raw_line)):
+            old_start, old_count, new_start, new_count = (int(group or 1) for group in match.groups())
+            hunks_by_file.setdefault(current_file, []).append((old_start, old_count, new_start, new_count))
+    mapped: dict[tuple[str, int], int] = {}
+    for path, wanted in wanted_by_file.items():
+        for line_no in wanted:
+            head_line = _head_line(line_no, hunks_by_file.get(path, []))
+            if head_line is not None:
+                mapped[(path, line_no)] = head_line
+    return mapped
+
+
+def trusted_diff_command(repo_root: str, *revisions: str) -> list[str]:
+    """Return the zero-context diff command for revisions with hooks, external diff and textconv off."""
     return [
         "git",
         "-C",
@@ -459,21 +496,72 @@ def trusted_diff_command(repo_root: str, base_ref: str) -> list[str]:
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
-        f"origin/{base_ref}...HEAD",
+        *revisions,
+        "--",
     ]
 
 
+def _has_commit(repo_root: str, sha: str, env: Mapping[str, str]) -> bool:
+    """Return True when the checkout holds the commit, or warn that the review gets no inline comments."""
+    command = ["git", "-C", repo_root, *common.GIT_SAFE_FLAGS, "rev-parse", "--verify", "--quiet"]
+    try:
+        proc = subprocess.run(
+            [*command, "--end-of-options", f"{sha}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=common.trusted_git_env(env),
+            check=False,
+        )
+    except OSError as exc:
+        common.warn(f"Could not look up the head commit ({exc}), so the review will have no inline comments.")
+        return False
+    if proc.returncode != 0:
+        common.warn(
+            f"The checkout does not contain the pull request's head commit {sha[:12]}, so the review will have no "
+            "inline comments. Set `fetch-depth: 0` on the `actions/checkout` step."
+        )
+    return proc.returncode == 0
+
+
 def precompute_diff(repo_root: str, base_ref: str, out_path: str, env: Mapping[str, str] | None = None) -> bool:
-    """Save the inline-comment diff before OpenCode starts, so the post step never runs git after the model shell."""
+    """Save the inline-comment diff before OpenCode starts, so the post step never runs git after the model shell.
+
+    The harness reads files at the PR head, so its diff ends at the route's head SHA. OpenCode reads the checked-out
+    files, which are the merge commit in the quick start. Its out_path keeps the diff of those files, because a
+    review without bash reads it as the PR patch. Two files beside it hold the diff that ends at the head SHA and the
+    diff that maps checkout lines to head lines.
+    """
     source = os.environ if env is None else env
     if not os.path.exists(os.path.join(repo_root, ".git")):
         common.warn(f"'{repo_root}' is not a git checkout, so the review will have no inline comments.")
         return False
+    route_file = common.env_str(source, "ROUTE_FILE")
+    head_sha = str(common.read_json_file(route_file).get("head_sha") or "") if route_file else ""
+    if not head_sha:
+        return _save_diff(repo_root, [f"origin/{base_ref}...HEAD"], out_path, source)
+    head_range = f"origin/{base_ref}...{head_sha}"
+    if harness.engine_from_env(source) == "harness":
+        return _has_commit(repo_root, head_sha, source) and _save_diff(repo_root, [head_range], out_path, source)
+    if not _save_diff(repo_root, [f"origin/{base_ref}...HEAD"], out_path, source):
+        return False
+    head_diff = out_path + HEAD_DIFF_SUFFIX
+    if not (
+        _has_commit(repo_root, head_sha, source)
+        and _save_diff(repo_root, ["--no-renames", head_sha, "HEAD"], out_path + LINE_MAP_SUFFIX, source)
+        and _save_diff(repo_root, [head_range], head_diff, source)
+    ):
+        # An empty head diff matches no finding, and OpenCode still gets its patch.
+        Path(head_diff).write_bytes(b"")
+    return True
+
+
+def _save_diff(repo_root: str, revisions: Sequence[str], out_path: str, source: Mapping[str, str]) -> bool:
+    """Write one trusted diff to out_path, or warn and return False."""
     tmp_path = f"{out_path}.partial"
     try:
         with open(tmp_path, "wb") as out_fh:
             proc = subprocess.run(
-                trusted_diff_command(repo_root, base_ref),
+                trusted_diff_command(repo_root, *revisions),
                 stdout=out_fh,
                 stderr=subprocess.PIPE,
                 env=common.trusted_git_env(source),
@@ -499,6 +587,7 @@ def build_inline_comments(
     base_ref: str = "main",
     repo_root: str = ".",
     *,
+    head_sha: str = "HEAD",
     env: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build inline PR comments by streaming the diff against wanted finding lines (D5)."""
@@ -531,6 +620,21 @@ def build_inline_comments(
         return []
 
     diff_file = common.env_str(source, "OA_DIFF_FILE", "")
+    if diff_file and os.path.isfile(diff_file + HEAD_DIFF_SUFFIX):
+        if not os.path.getsize(diff_file + HEAD_DIFF_SUFFIX):
+            return []
+        # OpenCode reports lines of the checked-out files. Move them to the PR head, the review's commit_id.
+        with open(diff_file + LINE_MAP_SUFFIX, "r", encoding="utf-8", errors="replace") as fh:
+            head_lines = _lines_at_head(fh, wanted_by_file)
+        diff_file += HEAD_DIFF_SUFFIX
+        candidates = [
+            (path, head_lines[(path, line_no)], finding)
+            for path, line_no, finding in candidates
+            if (path, line_no) in head_lines
+        ]
+        wanted_by_file = {}
+        for path, line_no, _ in candidates:
+            wanted_by_file.setdefault(path, set()).add(line_no)
     if diff_file and os.path.isfile(diff_file):
         with open(diff_file, "r", encoding="utf-8", errors="replace") as fh:
             valid_pairs = _match_diff_stream(fh, wanted_by_file)
@@ -540,8 +644,10 @@ def build_inline_comments(
         return []
     elif os.path.exists(os.path.join(repo_root, ".git")):
         # Only for callers outside the action, which pass neither OA_DIFF_FILE nor OA_DIFF_REQUIRED.
+        if head_sha != "HEAD" and not _has_commit(repo_root, head_sha, source):
+            return []
         with subprocess.Popen(
-            trusted_diff_command(repo_root, base_ref),
+            trusted_diff_command(repo_root, f"origin/{base_ref}...{head_sha}"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -675,7 +781,9 @@ def post_review(
     if post_inline_comments:
         repo_root = common.env_str(source, "REPO_ROOT", ".")
         try:
-            inline_comments = build_inline_comments(result_file, base_ref, repo_root, env=source)
+            inline_comments = build_inline_comments(
+                result_file, base_ref, repo_root, head_sha=head_sha, env=source
+            )
         except Exception as exc:
             common.warn(f"Could not build inline comments ({exc}); posting review without inline comments.")
             inline_comments = []
