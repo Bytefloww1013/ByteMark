@@ -108,6 +108,9 @@ pub struct Attempt {
     pub resends_in_run: u32,
     /// Whether this model has already used its one repair turn.
     pub repair_used: bool,
+    /// Turns left in this pass after the current one, or `None` when the loop knows no limit. A
+    /// repair takes one.
+    pub turns_left: Option<u32>,
     /// Wait hint parsed from the provider's `retry-after` header, if any.
     pub retry_after: Option<Duration>,
     /// Explicit retry hint from `x-should-retry`, if any.
@@ -129,6 +132,7 @@ impl Attempt {
             attempt: 1,
             resends_in_run: 0,
             repair_used: false,
+            turns_left: None,
             retry_after: None,
             should_retry: None,
             is_quota_code: false,
@@ -150,6 +154,11 @@ impl Attempt {
 
     pub fn with_repair_used(mut self, repair_used: bool) -> Self {
         self.repair_used = repair_used;
+        self
+    }
+
+    pub fn with_turns_left(mut self, turns_left: u32) -> Self {
+        self.turns_left = Some(turns_left);
         self
     }
 
@@ -221,7 +230,7 @@ pub fn decide(attempt: &Attempt, limits: &RetryLimits) -> Decision {
         return Decision::Stop(StopReason::BudgetSpent);
     }
     if attempt.class == FailureClass::BadResult {
-        return if !attempt.repair_used {
+        return if !attempt.repair_used && attempt.turns_left != Some(0) {
             Decision::Repair
         } else {
             move_or_exhausted(attempt.has_next_model)
@@ -438,6 +447,7 @@ pub async fn run(
     let model_name = ctx.model.as_ref().map(|m| m.model.clone());
 
     'turns: for turn in 1u32.. {
+        let turns_left = turns.max_turns().map(|max| max.saturating_sub(turn));
         if let Some(max_turns) = turns.max_turns()
             && max_turns >= 2
             && turn == max_turns - 1
@@ -500,6 +510,7 @@ pub async fn run(
                 attempt,
                 resends_in_run,
                 repair_used,
+                turns_left,
                 retry_after: failure.detail().and_then(|d| d.retry_after),
                 should_retry: failure.detail().and_then(|d| d.should_retry),
                 is_quota_code: turns.is_quota_code(&failure)
@@ -551,7 +562,10 @@ pub async fn run(
             }
         };
 
-        if !response.tool_calls.is_empty() {
+        // Tool results need another turn. With none left this model can give no final result, so the
+        // next model gets its pass. The last model runs on into the guard's turn-budget refusal.
+        let out_of_turns = has_next_model && turns_left == Some(0);
+        if !response.tool_calls.is_empty() && !out_of_turns {
             turns.response_received(attempt, false, &Ok(response.clone()));
             let mut outcomes = Vec::with_capacity(response.tool_calls.len());
             for call in &response.tool_calls {
@@ -590,7 +604,14 @@ pub async fn run(
             continue;
         }
 
-        match turns.check_final(&response.text) {
+        let check = if response.tool_calls.is_empty() {
+            turns.check_final(&response.text)
+        } else {
+            FinalCheck::Repairable(format!(
+                "no final result: the model called tools on turn {turn}, the last turn of its pass"
+            ))
+        };
+        match check {
             FinalCheck::Accepted => {
                 if turns.remaining_budget().is_zero() {
                     return stop_budget_spent(
@@ -624,6 +645,7 @@ pub async fn run(
                     attempt,
                     resends_in_run,
                     repair_used,
+                    turns_left,
                     retry_after: None,
                     should_retry: None,
                     is_quota_code: false,
@@ -643,6 +665,9 @@ pub async fn run(
                     unreachable!()
                 };
                 turns.on_failure(attempt, &failure, &decision);
+                for call in &response.tool_calls {
+                    turns.refuse_tool_call(call, failure.error.message());
+                }
                 match decision {
                     Decision::Repair => {
                         repair_used = true;
@@ -766,6 +791,35 @@ mod tests {
                 &limits
             ),
             Decision::Stop(StopReason::ChainExhausted)
+        );
+
+        // bad-result with no turn left for a repair -> Move/Stop on the 1st failure
+        for (turns_left, has_next_model, expected) in [
+            (1, true, Decision::Repair),
+            (1, false, Decision::Repair),
+            (0, true, Decision::Move),
+            (0, false, Decision::Stop(StopReason::ChainExhausted)),
+        ] {
+            assert_eq!(
+                decide(
+                    &Attempt::new(FailureClass::BadResult, budget())
+                        .with_turns_left(turns_left)
+                        .with_next_model(has_next_model),
+                    &limits
+                ),
+                expected,
+                "{turns_left} turns left, next model: {has_next_model}"
+            );
+        }
+        assert!(
+            matches!(
+                decide(
+                    &Attempt::new(FailureClass::Transient, budget()).with_turns_left(0),
+                    &limits
+                ),
+                Decision::Resend { .. }
+            ),
+            "a resend takes no turn"
         );
 
         // config -> Stop(ConfigError) immediately even when next model exists
@@ -1034,7 +1088,9 @@ mod tests {
         );
         assert_eq!(
             decide(
-                &Attempt::new(FailureClass::BadResult, Duration::ZERO).with_next_model(true),
+                &Attempt::new(FailureClass::BadResult, Duration::ZERO)
+                    .with_turns_left(0)
+                    .with_next_model(true),
                 &limits
             ),
             Decision::Stop(StopReason::BudgetSpent)

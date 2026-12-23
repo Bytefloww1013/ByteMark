@@ -177,9 +177,11 @@ An added optional field keeps a version. A rename, a removal, or a change of typ
 The [#45 decision](https://github.com/Bytefloww1013/ByteMark/issues/45#issuecomment-7640385372) sorts each failure into one of six classes: `transient`, `quota`, `auth`, `request`, `bad-result` and `config`. The kernel applies one policy:
 
 - It resends a `transient` request at most 2 times per request and at most 6 times per run.
-- It gives a failed final result one repair turn on the same model.
+- It gives a failed final result one repair turn on the same model. The repair turn counts toward `settings.budget.max-turns`.
+- With no turn left in the pass for a repair, a failed final result is `bad-result` at once. The run moves to the next model. With no next model, the run fails with the `bad-result` reason.
+- A model that calls tools on the last turn of its pass gives no final result. #45 counts a missing final result as `bad-result`, so the run moves to the next model. With no next model, the `budget` Guard stops the run as `budget-spent`.
 - It moves to the next model in the model chain on any other provider error, or on a result that still fails.
-- It stops the run with a visible failure when the chain or the run's time budget runs out. The default budget is 30 minutes for the whole run. The budget counts from the start of the binary, so setup time is part of it. The shell sandbox and the review stop at the same deadline. A step that ends after the deadline fails the run, the last sink included. Past the deadline the `json-file` sink publishes no file.
+- It stops the run with a visible failure when the chain or the run's time budget runs out. A spent token limit also stops the run, before the next model gets a request. The default budget is 30 minutes for the whole run. The budget counts from the start of the binary, so setup time is part of it. The shell sandbox and the review stop at the same deadline. A step that ends after the deadline fails the run, the last sink included. Past the deadline the `json-file` sink publishes no file.
 
 The decision function lives in `review-core` and does no I/O. The binary exits with 0 after it writes the review, 1 if the review fails, and 2 for invalid input or config. A failed review writes no result and runs no `Sink`.
 

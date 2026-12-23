@@ -5,8 +5,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use plugin_api::{
+    API_VERSION, BoxFuture, CatalogRow, Form, Manifest, Plugin, Provider, ProviderCtx, Request,
+    Response, SendError, ToolCall, Usage, WireFormat,
+};
+use review_kernel::{Host, PluginSlot, Registered, RunError};
 use serde_json::{Value, json};
 
 #[path = "../../review-kernel/tests/support/git_fixture.rs"]
@@ -306,6 +312,167 @@ fn schema_failure_gets_one_repair_turn_and_second_failure_moves_to_next_model() 
         "{}",
         run.stderr()
     );
+}
+
+/// `TWO_MODEL_CONFIG` with a turn limit for each model pass.
+fn two_model_config_with_max_turns(max_turns: u32) -> String {
+    format!("{TWO_MODEL_CONFIG}settings:\n  budget:\n    max-turns: {max_turns}\n")
+}
+
+/// Runs both models with `max_turns` and returns the run with its `response_received` events.
+fn run_two_models(max_turns: u32, first: Value, second: Value) -> (Run, Vec<Value>) {
+    let run = run_chain(
+        &two_model_config_with_max_turns(max_turns),
+        &json!({"models": {"opencode/glm-5.3": first, "opencode-go/glm-5.3": second}}),
+        &[("OPENCODE_API_KEY", "dummy-key-61")],
+        &[],
+    );
+    let mut responses = run.events();
+    responses.retain(|e| e["event"] == "response_received");
+    (run, responses)
+}
+
+fn read_call() -> Value {
+    json!({"tool_calls": [{"id": "c1", "tool": "read", "arguments": "{}"}]})
+}
+
+/// A model with no turn left for a repair, or for any final result, hands over to the next model.
+#[test]
+fn no_final_result_by_the_last_turn_moves_to_the_next_model() {
+    let bad = json!({"text": BAD_SCHEMA_ANSWER, "expect_repair": false});
+    let bad_repair = json!({"text": BAD_SCHEMA_ANSWER, "expect_repair": true});
+    let good = json!([{"text": GOOD_ANSWER, "expect_repair": false}]);
+    for (name, max_turns, first) in [
+        ("bad answer on the only turn", 1, json!([bad])),
+        ("tool call, then a bad answer", 2, json!([read_call(), bad])),
+        (
+            "the repair takes the last turn",
+            2,
+            json!([bad, bad_repair]),
+        ),
+        (
+            "tool calls on every turn",
+            2,
+            json!([read_call(), read_call()]),
+        ),
+    ] {
+        let (run, responses) = run_two_models(max_turns, first, good.clone());
+        let stderr = run.stderr();
+        assert_eq!(run.code(), Some(0), "{name}: {stderr}");
+        assert!(run.out_dir.join("result.json").is_file(), "{name}");
+        assert_eq!(responses.len(), max_turns as usize + 1, "{name}");
+        let last_of_first = &responses[max_turns as usize - 1];
+        assert_eq!(last_of_first["error"]["class"], "bad-result", "{name}");
+        assert_eq!(last_of_first["moved_to"], "opencode-go/glm-5.3", "{name}");
+        assert_eq!(
+            responses[max_turns as usize]["model"], "opencode-go/glm-5.3",
+            "{name}"
+        );
+    }
+}
+
+/// With no next model, a bad answer on the last turn fails as `bad-result`. Tool calls on every
+/// turn still stop on the turn budget.
+#[test]
+fn last_model_out_of_turns_reports_why_it_failed() {
+    let bad = json!({"text": BAD_SCHEMA_ANSWER});
+    let (run, responses) = run_two_models(1, json!([bad]), json!([bad]));
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(1), "{stderr}");
+    run.assert_wrote_nothing();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[1]["error"]["class"], "bad-result");
+    assert_eq!(
+        run.events().last().unwrap()["status"],
+        "all-models-failed",
+        "{stderr}"
+    );
+    assert!(!stderr.contains("turn budget"), "{stderr}");
+
+    let (run, responses) = run_two_models(1, json!([read_call()]), json!([read_call()]));
+    assert_eq!(run.code(), Some(1), "{}", run.stderr());
+    run.assert_wrote_nothing();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(run.events().last().unwrap()["status"], "budget-spent");
+    assert!(run.stderr().contains("turn budget"), "{}", run.stderr());
+}
+
+/// A token limit spent on the last turn stops the run before the next model gets a request.
+#[test]
+fn token_limit_stops_the_run_before_the_next_model_is_called() {
+    struct OneTurn {
+        manifest: Manifest,
+        answer: Response,
+        sent: Arc<AtomicUsize>,
+    }
+    impl Plugin for OneTurn {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+    }
+    impl Provider for OneTurn {
+        fn send<'a>(
+            &'a self,
+            _ctx: &'a ProviderCtx,
+            _req: &'a Request,
+        ) -> BoxFuture<'a, Result<Response, SendError>> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            let answer = self.answer.clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    let chain = ["test/first", "test/second"]
+        .map(|model| CatalogRow::new(model, WireFormat::OpenAiChat, "https://api.example.test"));
+    let bad_answer = Response::new(
+        "```opencode-review-result\n{\"merge_risk\": 1, \"findings\": [{\"id\": \"\", \"file\": \"\"}]}\n```\n",
+    );
+    let tool_call = Response::new("").with_tool_calls(vec![ToolCall::new("c1", "read", "{}")]);
+    for (name, answer) in [("bad answer", bad_answer), ("tool call", tool_call)] {
+        for (token_limit, expected_requests) in [(None, 2), (Some(100), 1)] {
+            let sent = Arc::new(AtomicUsize::new(0));
+            let provider = OneTurn {
+                manifest: Manifest::new("one-turn", API_VERSION, []),
+                answer: answer
+                    .clone()
+                    .with_usage(Usage::new(Some(100), Some(1), None)),
+                sent: Arc::clone(&sent),
+            };
+            let host = Host::load(vec![
+                Registered::new(Form::BuiltIn, PluginSlot::Provider(Box::new(provider))),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::Guard(Box::new(plugin_budget::BudgetGuard::new())),
+                ),
+                Registered::new(
+                    Form::BuiltIn,
+                    PluginSlot::FindingFilter(Box::new(plugin_schema::SchemaFilter::new())),
+                ),
+            ])
+            .unwrap()
+            .with_max_turns(1)
+            .with_token_limit(token_limit);
+            let error = host
+                .review_chain(
+                    &chain,
+                    Some("one-turn"),
+                    &Request::new("review"),
+                    Path::new("unused"),
+                )
+                .unwrap_err();
+            assert_eq!(
+                sent.load(Ordering::SeqCst),
+                expected_requests,
+                "{name}, limit {token_limit:?}: {error}"
+            );
+            if token_limit.is_some() {
+                assert!(
+                    matches!(&error, RunError::BudgetSpent(m) if m.contains("token budget")),
+                    "{name}: {error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
