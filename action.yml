@@ -485,6 +485,7 @@ runs:
         FAIL_JOB_ON_RISK: ${{ inputs.fail-job-on-risk }}
         SCAN_STATUSES: ${{ steps.scans.outputs.statuses }}
         SCAN_PHASE: ${{ steps.scans.outputs.phase }}
+        ENGINE: ${{ inputs.engine }}
         OA_DIFF_FILE: ${{ steps.prepare.outputs.diff-file }}
         OA_DIFF_REQUIRED: "true"
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" post

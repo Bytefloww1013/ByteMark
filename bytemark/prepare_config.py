@@ -324,7 +324,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
             extra_skills_dir=extra_skills_dir if engine != "harness" else "",
             extra_agents_dir=extra_agents_dir if engine != "harness" else "",
         )
-        diff_file = _save_trusted_diff(route_file, repo_root, iso_home, source)
+        diff_file = _save_trusted_diff(route_file, repo_root, iso_home, engine, source)
         mode, wrapper = sandbox.setup_shell(
             action_path,
             iso_home,
@@ -379,9 +379,14 @@ def _share_patch_without_bash(diff_file: str, skills_dir: str) -> None:
         )
 
 
-def _save_trusted_diff(route_file: str, repo_root: str, isolated_home: str, env: Mapping[str, str]) -> str:
+def _save_trusted_diff(
+    route_file: str, repo_root: str, isolated_home: str, engine: str, env: Mapping[str, str]
+) -> str:
     """Save the inline-comment diff now, before any model shell runs; return its path or '' when it failed."""
     route = common.read_json_file(route_file)
     base_ref = str(route.get("base_ref") or "main")
     diff_path = os.path.join(isolated_home, TRUSTED_DIFF_FILENAME)
-    return diff_path if post_review.precompute_diff(repo_root, base_ref, diff_path, env) else ""
+    saved = post_review.precompute_diff(
+        repo_root, base_ref, diff_path, env, head_sha=str(route.get("head_sha") or ""), engine=engine
+    )
+    return diff_path if saved else ""

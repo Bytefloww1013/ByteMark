@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from bytemark import collect_logs, common, prepare_config, run_opencode, sandbox
-from tests import patch_unprepared_shell_state, prepare_home_via_main, prepare_main_env
+from tests import patch_unprepared_shell_state, prepare_git_repo, prepare_home_via_main, prepare_main_env
 from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -76,7 +76,8 @@ class TestPrepareConfigHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             route_file = tmp / "route.json"
-            route_file.write_text(json.dumps(SAMPLE_ROUTE), encoding="utf-8")
+            head_sha = subprocess.check_output(["git", "-C", prepare_git_repo(), "rev-parse", "HEAD"], text=True).strip()
+            route_file.write_text(json.dumps({**SAMPLE_ROUTE, "head_sha": head_sha}), encoding="utf-8")
             iso_home = tmp / "iso"
 
             env = prepare_main_env(str(REPO_ROOT), str(route_file), str(iso_home))
