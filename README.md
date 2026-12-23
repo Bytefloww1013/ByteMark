@@ -110,9 +110,9 @@ Deterministic guardrails in `bytemark/run_opencode.py` enforce these floors:
 
 GitHub keeps an approval or a change request in force until the same author posts another one or someone dismisses it. A later comment does not end it. After ByteMark posts a review, it dismisses its own earlier approvals and change requests that the new score does not repeat. For example, a pull request that goes from Merge Risk `4` to `1` no longer shows "Changes requested" from ByteMark. The dismissal message links the new review.
 
-- **Reviews it dismisses.** ByteMark dismisses only an older review that has the same author as the new one and ends with ByteMark's hidden review state. It leaves reviews from people and other bots alone.
+- **Reviews it dismisses.** ByteMark dismisses only an approval or a change request that is older than the new review, has the same author, and ends with ByteMark's hidden review state. It leaves reviews from people and other bots alone.
 - **Several ByteMark workflows.** If two workflows run ByteMark on one pull request with the same token, each one can dismiss the other's decision.
-- **Late runs.** If the pull request got a newer push while the run was in progress, the run leaves earlier reviews alone. If ByteMark has already reviewed the newer push and did not reach the same decision, the late run dismisses its own new approval or change request. If ByteMark has not reviewed the newer push yet, the late decision stays until it does.
+- **Late runs.** If the pull request got a newer push while the run was in progress, the run dismisses nothing. It posts a comment where it would have posted an approval. It still requests changes, unless ByteMark has already reviewed the newer push and that review does not request changes. In that case, the late review is also a comment.
 - **Token permission.** `pull-requests: write`, which ByteMark already needs to post a review, is enough. The exception is a branch protection rule that restricts who can dismiss reviews: GitHub can then refuse the call.
 - **Failures.** If a dismissal fails, ByteMark shows a warning with a link to the review, and the review result does not change. You can then dismiss that review by hand.
 

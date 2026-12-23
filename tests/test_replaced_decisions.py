@@ -64,13 +64,20 @@ def refuse(text):
     raise SystemExit(1)
 
 method = args[args.index("--method") + 1] if "--method" in args else "GET"
-path = next(a for a in args if a.startswith("repos/"))
+path = "graphql" if args[1] == "graphql" else next(a for a in args if a.startswith("repos/"))
 body = json.loads(sys.stdin.read()) if "--input" in args else None
+db["calls"].append(method + " " + path.split("?")[0])
+if path == "graphql":
+    if db["deny_viewer"]:
+        refuse("Bad credentials (HTTP 401)")
+    finish({{"data": {{"viewer": {{"login": {bot!r}}}}}}})
 dismissal = re.fullmatch(r"repos/o/r/pulls/9/reviews/(\\d+)/dismissals", path)
 single = re.fullmatch(r"repos/o/r/pulls/9/reviews/(\\d+)", path)
 if "/statuses/" in path:
     finish({{}})
 if path == "repos/o/r/pulls/9":
+    if db["deny_head"]:
+        refuse("Server Error (HTTP 502)")
     finish({{"head": {{"sha": db["head"]}}}})
 if dismissal and method == "PUT":
     if db["deny_dismissal"]:
@@ -103,6 +110,7 @@ if path == "repos/o/r/pulls/9/reviews" and method == "POST":
     review["html_url"] = "https://github.com/o/r/pull/9#pullrequestreview-" + str(review["id"])
     db["reviews"].append(review)
     db["next_id"] += 1
+    db["head"] = db["head_after_post"] or db["head"]
     if db["anonymous_response"]:
         finish({{"html_url": review["html_url"]}})
     finish(review)
@@ -150,6 +158,10 @@ class TestReplacedDecisions(unittest.TestCase):
             "next_id": 100,
             "head": HEAD,
             "messages": [],
+            "calls": [],
+            "head_after_post": "",
+            "deny_head": False,
+            "deny_viewer": False,
             "deny_dismissal": "",
             "dismissed_by_other_run": False,
             "post_error": "Unprocessable Entity (HTTP 422)",
@@ -165,6 +177,20 @@ class TestReplacedDecisions(unittest.TestCase):
 
     def states(self) -> dict[int, str]:
         return {review["id"]: review["state"] for review in self.github()["reviews"]}
+
+    def decision(self) -> str:
+        """Return ByteMark's decision in force: GitHub counts the author's newest review that is not a comment.
+
+        A dismissed newest one leaves no decision, and an older one does not count again (measured on GitHub).
+        """
+        decisive = [r for r in self.github()["reviews"] if r["user"]["login"] == BOT and r["state"] != "COMMENTED"]
+        state = max(decisive, key=lambda r: r["id"])["state"] if decisive else ""
+        return "" if state == "DISMISSED" else state
+
+    def posted_event(self) -> str:
+        """Return the last review-event output."""
+        lines = (self.tmp / "output.txt").read_text(encoding="utf-8").splitlines()
+        return [line.split("=", 1)[1] for line in lines if line.startswith("review-event=")][-1]
 
     def post(self, merge_risk: int, mode: str = "auto") -> tuple[int, str]:
         """Post a review with the given Merge Risk. Return the exit code and the annotations."""
@@ -192,6 +218,7 @@ class TestReplacedDecisions(unittest.TestCase):
             "PATH": f"{self.tmp / 'bin'}:{os.environ.get('PATH', '')}",
             "GH_TOKEN": TOKEN,
             "RUNNER_TEMP": str(self.tmp),
+            "GITHUB_OUTPUT": str(self.tmp / "output.txt"),
             "ROUTE_FILE": str(self.tmp / "route.json"),
             "RESULT_FILE": str(self.tmp / "result.json"),
             "REVIEW_BODY_FILE": str(self.tmp / "body.md"),
@@ -199,10 +226,10 @@ class TestReplacedDecisions(unittest.TestCase):
             "FAIL_JOB_ON_RISK": "false",
             "POST_INLINE_COMMENTS": "false",
         }
-        stderr = io.StringIO()
-        with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+        log = io.StringIO()
+        with redirect_stderr(log), redirect_stdout(log):
             code = post_review.main(env)
-        return code, stderr.getvalue()
+        return code, log.getvalue()
 
     def test_risk_4_then_1_ends_the_change_request(self) -> None:
         self.post(4)
@@ -211,6 +238,7 @@ class TestReplacedDecisions(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("::warning::", log)
         self.assertEqual(self.states(), {100: "DISMISSED", 101: "COMMENTED"})
+        self.assertEqual(self.decision(), "")
         self.assertIn("https://github.com/o/r/pull/9#pullrequestreview-101", self.github()["messages"][0])
 
     def test_approve_clean_risk_1_then_3_ends_the_approval(self) -> None:
@@ -218,6 +246,7 @@ class TestReplacedDecisions(unittest.TestCase):
         self.assertEqual(self.states(), {100: "APPROVED"})
         self.post(3, APPROVE_CLEAN)
         self.assertEqual(self.states(), {100: "DISMISSED", 101: "COMMENTED"})
+        self.assertEqual(self.decision(), "")
 
     def test_approval_and_change_request_replace_each_other(self) -> None:
         self.post(4, APPROVE_CLEAN)
@@ -225,6 +254,7 @@ class TestReplacedDecisions(unittest.TestCase):
         self.assertEqual(self.states(), {100: "DISMISSED", 101: "APPROVED"})
         self.post(4, APPROVE_CLEAN)
         self.assertEqual(self.states(), {100: "DISMISSED", 101: "DISMISSED", 102: "CHANGES_REQUESTED"})
+        self.assertEqual(self.decision(), "CHANGES_REQUESTED")
 
     def test_same_decision_again_is_left_alone(self) -> None:
         self.post(4)
@@ -271,68 +301,118 @@ class TestReplacedDecisions(unittest.TestCase):
         self.post(1)
         self.assertEqual(self.states(), {50: "DISMISSED", 150: "CHANGES_REQUESTED", 100: "COMMENTED"})
 
-    def late_run(self, newer_state: str, newer_risk: int, late_risk: int, mode: str = "auto") -> dict[int, str]:
-        """Post a late review of HEAD after ByteMark's review 60 of NEWER_HEAD. Return the final states."""
-        body = f"Newer review\n\n{state_line(newer_risk)}"
-        self.seed(
-            old_review(50, "CHANGES_REQUESTED"),
-            old_review(60, newer_state, body=body, commit_id=NEWER_HEAD),
-            head=NEWER_HEAD,
-        )
-        code, log = self.post(late_risk, mode)
+    def late_run(self, *newer: dict[str, Any], risk: int, mode: str = "auto", **changes: Any) -> str:
+        """Post a late review of HEAD to a pull request whose head is NEWER_HEAD. Return the log."""
+        self.seed(*newer, head=NEWER_HEAD, **changes)
+        before = self.states()
+        code, log = self.post(risk, mode)
         self.assertEqual(code, 0)
+        after = self.states()
+        posted = after.pop(100)
+        self.assertEqual(after, before, "a late run must leave every earlier review alone")
+        self.assertNotEqual(posted, "DISMISSED", "a late run must not take its own review back")
+        states = {"COMMENT": "COMMENTED", "APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}
+        self.assertEqual(states[self.posted_event()], posted, "the output must name the posted event")
+        return log
+
+    def test_late_approval_keeps_the_block_on_the_newer_push(self) -> None:
+        log = self.late_run(old_review(60, "CHANGES_REQUESTED", commit_id=NEWER_HEAD), risk=1, mode=APPROVE_CLEAN)
+        self.assertEqual(self.decision(), "CHANGES_REQUESTED")
+        self.assertIn("::notice::", log)
         self.assertNotIn("::warning::", log)
-        states = self.states()
-        self.assertEqual(states.pop(50), "CHANGES_REQUESTED", "a late run must not dismiss an earlier review")
-        self.assertEqual(states.pop(60), newer_state, "a late run must not dismiss the newer review")
-        return states
 
-    def test_late_decision_is_dismissed_when_the_newer_review_does_not_make_it(self) -> None:
-        for newer_state, newer_risk, late_risk, mode in (
-            ("COMMENTED", 1, 4, "auto"),
-            ("CHANGES_REQUESTED", 4, 1, APPROVE_CLEAN),
-            ("APPROVED", 1, 4, APPROVE_CLEAN),
-            ("DISMISSED", 4, 4, "auto"),
-        ):
-            with self.subTest(newer_state=newer_state, late_risk=late_risk):
-                self.assertEqual(self.late_run(newer_state, newer_risk, late_risk, mode), {100: "DISMISSED"})
-                self.assertIn("https://github.com/o/r/pull/9#pullrequestreview-60", self.github()["messages"][0])
+    def test_late_approval_keeps_an_older_block_when_the_newer_push_has_no_review(self) -> None:
+        self.late_run(old_review(50, "CHANGES_REQUESTED"), risk=1, mode=APPROVE_CLEAN)
+        self.assertEqual(self.decision(), "CHANGES_REQUESTED")
 
-    def test_late_decision_stays_when_the_newer_review_makes_it_too(self) -> None:
-        self.assertEqual(self.late_run("CHANGES_REQUESTED", 5, 4), {100: "CHANGES_REQUESTED"})
-        self.assertEqual(self.late_run("APPROVED", 1, 2, APPROVE_CLEAN), {100: "APPROVED"})
+    def test_late_approval_is_a_comment_even_when_the_newer_push_is_approved(self) -> None:
+        self.late_run(old_review(60, "APPROVED", commit_id=NEWER_HEAD), risk=1, mode=APPROVE_CLEAN)
+        self.assertEqual(self.states()[100], "COMMENTED")
+        self.assertEqual(self.decision(), "APPROVED")
 
-    def test_late_decision_stays_when_github_rejected_the_same_event_on_the_newer_review(self) -> None:
-        self.assertEqual(self.late_run("COMMENTED", 4, 4), {100: "CHANGES_REQUESTED"})
+    def test_late_change_request_does_not_block_a_push_that_bytemark_cleared(self) -> None:
+        for state, decision in (("APPROVED", "APPROVED"), ("COMMENTED", ""), ("DISMISSED", "")):
+            with self.subTest(state):
+                log = self.late_run(old_review(60, state, commit_id=NEWER_HEAD), risk=4, mode=APPROVE_CLEAN)
+                self.assertEqual(self.decision(), decision)
+                self.assertIn("::notice::", log)
+                self.assertNotIn("::warning::", log)
+
+    def test_late_change_request_uses_the_real_state_and_not_the_settings(self) -> None:
+        # The newer review scored 4 but is a comment, for example because fail-on-risk was 5 at that time.
+        body = f"Newer review\n\n{state_line(4)}"
+        self.late_run(old_review(60, "COMMENTED", body=body, commit_id=NEWER_HEAD), risk=4)
+        self.assertEqual(self.decision(), "")
+
+    def test_late_change_request_blocks_when_bytemark_did_not_clear_the_newer_push(self) -> None:
+        for name, reviews in {
+            "no review": [],
+            "older push only": [old_review(50, "APPROVED")],
+            "same decision": [old_review(60, "CHANGES_REQUESTED", commit_id=NEWER_HEAD)],
+            "other authors": [
+                old_review(60, "APPROVED", login="a-person", commit_id=NEWER_HEAD),
+                old_review(61, "COMMENTED", body="Another action.", commit_id=NEWER_HEAD),
+            ],
+        }.items():
+            with self.subTest(name):
+                log = self.late_run(*reviews, risk=4)
+                self.assertEqual(self.states()[100], "CHANGES_REQUESTED")
+                self.assertEqual(self.decision(), "CHANGES_REQUESTED")
+                self.assertIn("::notice::", log)
+
+    def test_late_change_request_follows_the_last_review_of_the_newer_push(self) -> None:
+        self.late_run(
+            old_review(60, "DISMISSED", commit_id=NEWER_HEAD),
+            old_review(61, "CHANGES_REQUESTED", commit_id=NEWER_HEAD),
+            risk=4,
+        )
+        self.assertEqual(self.states()[100], "CHANGES_REQUESTED")
+        self.late_run(
+            old_review(60, "CHANGES_REQUESTED", commit_id=NEWER_HEAD),
+            old_review(61, "COMMENTED", commit_id=NEWER_HEAD),
+            risk=4,
+        )
+        self.assertEqual(self.states()[100], "COMMENTED")
 
     def test_late_comment_changes_nothing(self) -> None:
-        self.assertEqual(self.late_run("CHANGES_REQUESTED", 4, 1), {100: "COMMENTED"})
+        self.late_run(old_review(60, "CHANGES_REQUESTED", commit_id=NEWER_HEAD), risk=1)
+        self.assertEqual(self.decision(), "CHANGES_REQUESTED")
 
-    def test_late_decision_stays_without_a_bytemark_review_of_the_newer_head(self) -> None:
-        self.seed(
-            old_review(50, "APPROVED"),
-            old_review(60, "COMMENTED", login="a-person", commit_id=NEWER_HEAD),
-            old_review(61, "COMMENTED", body="Another action.", commit_id=NEWER_HEAD),
-            head=NEWER_HEAD,
-        )
-        self.post(4)
-        self.assertEqual(
-            self.states(), {50: "APPROVED", 60: "COMMENTED", 61: "COMMENTED", 100: "CHANGES_REQUESTED"}
-        )
+    def test_failed_read_before_an_approval_posts_a_comment(self) -> None:
+        self.seed(old_review(50, "CHANGES_REQUESTED"), deny_head=True)
+        code, log = self.post(1, APPROVE_CLEAN)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.states(), {50: "CHANGES_REQUESTED", 100: "COMMENTED"})
+        self.assertEqual(self.posted_event(), "COMMENT")
+        self.assertIn("::warning::", log)
 
-    def test_late_decision_follows_the_last_review_of_the_newer_head(self) -> None:
-        self.seed(
-            old_review(60, "CHANGES_REQUESTED", commit_id=NEWER_HEAD),
-            old_review(61, "COMMENTED", body=state_line(1), commit_id=NEWER_HEAD),
-            head=NEWER_HEAD,
-        )
-        self.post(4)
-        self.assertEqual(self.states(), {60: "CHANGES_REQUESTED", 61: "COMMENTED", 100: "DISMISSED"})
+    def test_failed_read_before_a_change_request_still_blocks(self) -> None:
+        cleared = old_review(60, "APPROVED", commit_id=NEWER_HEAD)
+        for change in ("deny_head", "deny_list", "deny_viewer"):
+            with self.subTest(change):
+                log = self.late_run(cleared, risk=4, **{change: True})
+                self.assertEqual(self.decision(), "CHANGES_REQUESTED")
+                self.assertIn("::warning::", log)
+
+    def test_push_right_after_the_post_leaves_earlier_decisions_alone(self) -> None:
+        self.seed(old_review(50, "APPROVED"), head_after_post=NEWER_HEAD)
+        self.post(4, APPROVE_CLEAN)
+        self.assertEqual(self.states(), {50: "APPROVED", 100: "CHANGES_REQUESTED"})
+        self.assertEqual(self.decision(), "CHANGES_REQUESTED")
+
+    def test_comment_needs_no_read_before_the_post(self) -> None:
+        self.post(1)
+        reviews = "repos/o/r/pulls/9/reviews"
+        calls = self.github()["calls"]
+        self.assertEqual(calls[0], f"POST {reviews}")
+        self.assertCountEqual(calls, [f"POST {reviews}", f"POST repos/o/r/statuses/{HEAD}", f"GET {reviews}"])
 
     def test_rejected_event_posted_as_a_comment_keeps_the_same_decision(self) -> None:
         self.seed(old_review(50, "APPROVED"), old_review(51, "CHANGES_REQUESTED"), deny_events=["REQUEST_CHANGES"])
         self.post(4)
         self.assertEqual(self.states(), {50: "DISMISSED", 51: "CHANGES_REQUESTED", 100: "COMMENTED"})
+        self.assertEqual(self.decision(), "CHANGES_REQUESTED")
+        self.assertEqual(self.posted_event(), "COMMENT")
 
     def test_failed_dismissal_warns_and_keeps_the_review(self) -> None:
         self.seed(old_review(50, "CHANGES_REQUESTED"), deny_dismissal=FORBIDDEN)
