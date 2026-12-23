@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from bytemark import common, harness, scans
+from bytemark import common, scans
 
 MAX_REVIEW_BODY_CHARS = 65536
 TRUNCATION_NOTICE = "\n\n*(Review body truncated to fit GitHub's 65,536-character limit.)*"
@@ -523,25 +523,37 @@ def _has_commit(repo_root: str, sha: str, env: Mapping[str, str]) -> bool:
     return proc.returncode == 0
 
 
-def precompute_diff(repo_root: str, base_ref: str, out_path: str, env: Mapping[str, str] | None = None) -> bool:
+def precompute_diff(
+    repo_root: str,
+    base_ref: str,
+    out_path: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    head_sha: str = "",
+    engine: str = "opencode",
+) -> bool:
     """Save the inline-comment diff before OpenCode starts, so the post step never runs git after the model shell.
 
-    The harness reads files at the PR head, so its diff ends at the route's head SHA. OpenCode reads the checked-out
+    The harness reads files at the PR head, so its diff ends at head_sha. OpenCode reads the checked-out
     files, which are the merge commit in the quick start. Its out_path keeps the diff of those files, because a
     review without bash reads it as the PR patch. Two files beside it hold the diff that ends at the head SHA and the
     diff that maps checkout lines to head lines.
+
+    When the checkout lacks the head commit, this function warns and saves an empty filter diff. That diff matches no
+    finding, so the post step adds no second warning.
     """
     source = os.environ if env is None else env
     if not os.path.exists(os.path.join(repo_root, ".git")):
         common.warn(f"'{repo_root}' is not a git checkout, so the review will have no inline comments.")
         return False
-    route_file = common.env_str(source, "ROUTE_FILE")
-    head_sha = str(common.read_json_file(route_file).get("head_sha") or "") if route_file else ""
     if not head_sha:
         return _save_diff(repo_root, [f"origin/{base_ref}...HEAD"], out_path, source)
     head_range = f"origin/{base_ref}...{head_sha}"
-    if harness.engine_from_env(source) == "harness":
-        return _has_commit(repo_root, head_sha, source) and _save_diff(repo_root, [head_range], out_path, source)
+    if engine == "harness":
+        if _has_commit(repo_root, head_sha, source):
+            return _save_diff(repo_root, [head_range], out_path, source)
+        Path(out_path).write_bytes(b"")
+        return True
     if not _save_diff(repo_root, [f"origin/{base_ref}...HEAD"], out_path, source):
         return False
     head_diff = out_path + HEAD_DIFF_SUFFIX
@@ -550,7 +562,7 @@ def precompute_diff(repo_root: str, base_ref: str, out_path: str, env: Mapping[s
         and _save_diff(repo_root, ["--no-renames", head_sha, "HEAD"], out_path + LINE_MAP_SUFFIX, source)
         and _save_diff(repo_root, [head_range], head_diff, source)
     ):
-        # An empty head diff matches no finding, and OpenCode still gets its patch.
+        # OpenCode still gets its patch from out_path.
         Path(head_diff).write_bytes(b"")
     return True
 

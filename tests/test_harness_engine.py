@@ -754,8 +754,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
 
     def test_every_engine_reading_step_passes_engine(self) -> None:
         """Each step that reads `ENGINE` gets it from the `engine` input, so none falls back to `DEFAULT_ENGINE`."""
-        # Command to its number of `engine_from_env` calls. `prepare` also reads it in `post_review.precompute_diff`.
-        engine_readers = {"harness-warnings": 1, "prepare": 2, "route": 1}
+        engine_readers = ("harness-warnings", "prepare", "route")
         found: list[tuple[str, dict[str, Any]]] = []
         for step in self.action_doc["runs"]["steps"]:
             words = str(step.get("run", "")).split()
@@ -765,7 +764,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
         for name, step in found:
             with self.subTest(step=name):
                 self.assertEqual((step.get("env") or {}).get("ENGINE"), "${{ inputs.engine }}")
-        # Every `engine_from_env` call belongs to a command that reads `ENGINE`. A new call needs its step and count in
+        # Every `engine_from_env` call is one command that reads `ENGINE`. A new call needs its step in
         # `engine_readers`, with an `ENGINE: ${{ inputs.engine }}` line in `action.yml`.
         calls: list[str] = []
         for path in sorted((REPO_ROOT / "bytemark").rglob("*.py")):
@@ -778,8 +777,8 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
                     calls.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
         self.assertEqual(
             len(calls),
-            sum(engine_readers.values()),
-            f"`engine_from_env` is called at {calls}, but `engine_readers` lists {sum(engine_readers.values())} calls. "
+            len(engine_readers),
+            f"`engine_from_env` is called at {calls}, but `engine_readers` lists {len(engine_readers)} commands. "
             "Add the new command to `engine_readers` and give its action.yml step `ENGINE: ${{ inputs.engine }}`.",
         )
 

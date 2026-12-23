@@ -74,7 +74,9 @@ class TestInlineCommentLines(unittest.TestCase):
         merged = (self.repo / "app.py").read_text(encoding="utf-8").splitlines()
         self.assertEqual((merged[59], merged[94]), ("PR change A", "PR change B"))
 
-    def _review(self, engine: str, lines: list[int], head_sha: str = "") -> tuple[dict[str, object], str]:
+    def _review(
+        self, engine: str, lines: list[int], head_sha: str = "", break_line_map: str = ""
+    ) -> tuple[dict[str, object], str]:
         """Run prepare and post for one engine; return the review payload that GitHub receives and the log."""
         run = Path(tempfile.mkdtemp(dir=self.tmp))
         route = {**SAMPLE_ROUTE, "head_sha": head_sha or self.head, "base_ref": "main"}
@@ -112,6 +114,11 @@ class TestInlineCommentLines(unittest.TestCase):
         with redirect_stdout(log), redirect_stderr(log):
             self.assertEqual(prepare_config.main(env), 0)
             diff_file = run / "iso" / prepare_config.TRUSTED_DIFF_FILENAME
+            if break_line_map:
+                line_map = Path(f"{diff_file}{post_review.LINE_MAP_SUFFIX}")
+                line_map.unlink()
+                if break_line_map == "unreadable":
+                    line_map.mkdir()  # A folder fails to open for every user, root included.
             post_env = {
                 **env,
                 "RESULT_FILE": str(run / "result.json"),
@@ -153,13 +160,27 @@ class TestInlineCommentLines(unittest.TestCase):
                 payload, _ = self._review(engine, [50, 60, 90])
                 self.assertEqual(self._comments(payload), [("50", 50), ("90", 90)])
 
-    def test_missing_head_commit_warns_and_posts_without_inline_comments(self) -> None:
-        for engine in ("harness", "opencode"):
-            with self.subTest(engine=engine):
-                payload, log = self._review(engine, [50, 60], head_sha="f" * 40)
-                self.assertEqual(payload["commit_id"], "f" * 40)
+    def _assert_missing_head_warns_once(self, engine: str) -> None:
+        payload, log = self._review(engine, [50, 60], head_sha="f" * 40)
+        self.assertEqual(payload["commit_id"], "f" * 40)
+        self.assertNotIn("comments", payload)
+        warnings = [line for line in log.splitlines() if line.startswith("::warning::") and "inline comments" in line]
+        self.assertEqual(len(warnings), 1, log)
+        self.assertIn("head commit", warnings[0])
+
+    def test_harness_missing_head_commit_warns_once_and_posts_without_inline_comments(self) -> None:
+        self._assert_missing_head_warns_once("harness")
+
+    def test_opencode_missing_head_commit_warns_once_and_posts_without_inline_comments(self) -> None:
+        self._assert_missing_head_warns_once("opencode")
+
+    def test_missing_or_unreadable_line_map_still_posts_the_review(self) -> None:
+        for case in ("missing", "unreadable"):
+            with self.subTest(case=case):
+                payload, log = self._review("opencode", [60], break_line_map=case)
+                self.assertEqual(payload["commit_id"], self.head)
                 self.assertNotIn("comments", payload)
-                self.assertRegex(log, r"::warning::.*head commit")
+                self.assertRegex(log, r"::warning::.*without inline comments")
 
     def test_post_outside_the_action_uses_head_lines(self) -> None:
         result = self.tmp / "result.json"
