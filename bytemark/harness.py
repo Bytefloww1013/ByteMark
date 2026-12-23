@@ -33,6 +33,8 @@ RELEASE_BASE_URL = "https://github.com/Bytefloww1013/ByteMark/releases/download"
 TEST_RELEASE_BASE_URL_ENV = "BYTEMARK_HARNESS_RELEASE_BASE_URL"
 SUPPORTED_SCHEMA_VERSION = 1
 KERNEL_WARNING_PREFIX = "bytemark-review: warning:"
+# The harness prints this only when it recorded a model attempt.
+SUMMARY_NOT_WRITTEN_WARNING = f"{KERNEL_WARNING_PREFIX} could not write attempt summary"
 # Two harness start failures that a workflow setting fixes. The harness exits with this status and names
 # the failure in a file in its output directory. The constants below are the file's name, limit and values.
 HARNESS_EXIT_INVALID_INPUT = 2
@@ -3179,9 +3181,13 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error(f"Failed to launch pinned harness binary '{binary_path}': {exc}")
         return 1
 
-    # The harness appends to the attempt summary only when it recorded a model attempt, whatever its exit
-    # status. Status 2 alone proves nothing: a sink that fails after the review also exits with 2.
-    if _attempt_summary_size(attempt_summary_path) > summary_size_before:
+    # The harness appends to the attempt summary, or warns that it could not, only when it recorded a model
+    # attempt, whatever its exit status. Status 2 alone proves nothing: a sink that fails after the review
+    # also exits with 2.
+    if (
+        _attempt_summary_size(attempt_summary_path) > summary_size_before
+        or SUMMARY_NOT_WRITTEN_WARNING in proc.stderr
+    ):
         common.set_output("review-started", "true", env=source)
     elif proc.returncode != HARNESS_EXIT_INVALID_INPUT:
         # The harness ran and then failed or was killed, so a model call can be missing from the summary.

@@ -870,6 +870,8 @@ class TestActionWiring(unittest.TestCase):
         start_failure = "ByteMark review engine could not start. See the job log."
         chain_failure = "ByteMark review failed across all model tiers."
         no_attempt = "ByteMark review engine stopped before it recorded a model attempt. See the job log."
+        # The harness prints this only after a model attempt, and it keeps its exit status.
+        summary_warning = "bytemark-review: warning: could not write attempt summary to summary.md: Permission denied"
         # case: (harness exit status, attempt recorded, pinned digest matches, expected launches, expected description)
         cases = {
             "checksum mismatch": (0, False, False, 0, start_failure),
@@ -877,6 +879,8 @@ class TestActionWiring(unittest.TestCase):
             "config error after an attempt": (2, True, True, 1, chain_failure),
             "exhausted chain": (1, True, True, 1, chain_failure),
             "failure before an attempt": (1, False, True, 1, no_attempt),
+            "config error, attempt summary not written": (2, False, True, 1, chain_failure),
+            "exhausted chain, attempt summary not written": (1, False, True, 1, chain_failure),
         }
         target_key = harness.platform_target()
         asset_name = f"bytemark-review-{target_key}"
@@ -899,6 +903,7 @@ class TestActionWiring(unittest.TestCase):
                     help_text=SUPPORTED_HELP,
                     exit_code=exit_code,
                     records_attempt=records_attempt,
+                    stderr_lines=[summary_warning] if case.endswith("summary not written") else None,
                     launch_log=launch_log,
                 )
                 digest = hashlib.sha256(stub_bytes).hexdigest() if digest_matches else "0" * 64
