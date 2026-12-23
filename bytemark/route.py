@@ -23,6 +23,12 @@ DEFAULT_REPO_CONFIG_SOURCE = "base"
 # Bounds for the PR-controlled key names that the head repo config notice prints.
 NOTICE_MAX_KEYS = 10
 NOTICE_MAX_KEY_CHARS = 40
+VALID_REVIEW_EVENT_MODES: tuple[str, ...] = ("auto", "comment", "approve-clean")
+# The mode that ByteMark uses for an unknown `review-event-mode`: it never requests changes and never approves.
+FALLBACK_REVIEW_EVENT_MODE = "comment"
+# Bounds for the setting values and workflow names that a review setting warning prints.
+SETTING_MAX_CHARS = 100
+SETTING_MAX_NAMES = 30
 _NOTICE_UNSAFE_KEY_CHAR_RE = re.compile(r"[^A-Za-z0-9_.-]")
 STATE_COMMENT_RE = re.compile(r"<!-- (?:bytemark|opencode-action)-state: (\{[^\n]*?\}) -->")
 
@@ -615,9 +621,86 @@ def load_workflows(
     if isinstance(override_wfs, Mapping):
         for wf_name, wf_override in override_wfs.items():
             if isinstance(wf_override, dict):
-                bundled[wf_name] = common.deep_merge(bundled.get(wf_name, {}), wf_override)
+                merged = common.deep_merge(bundled.get(wf_name, {}), wf_override)
+                if merged.get("name") in (None, ""):
+                    merged = {**merged, "name": wf_name}
+                bundled[wf_name] = merged
 
     return bundled
+
+
+def _code_span(value: str) -> str:
+    """Show an untrusted value as one inert Markdown code span: printable, clipped, with a fence it cannot close."""
+    shown = "".join(char if char.isprintable() else "?" for char in value[:SETTING_MAX_CHARS])
+    if len(value) > SETTING_MAX_CHARS:
+        shown += "..."
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", shown)), default=0) + 1)
+    pad = " " if len(fence) > 1 or not shown.strip() else ""
+    return f"{fence}{pad}{shown}{pad}{fence}"
+
+
+def check_review_settings(source: Mapping[str, str], workflows: Mapping[str, Any]) -> tuple[str, list[str]]:
+    """Check `workflow`, `review-event-mode` and `fail-on-risk`.
+
+    Return the review event mode that the post step uses, and one warning for each invalid value. An empty value
+    means the default and is valid.
+    """
+    problems: list[tuple[str, str, str, str]] = []
+
+    forced_workflow = common.env_str(source, "WORKFLOW_OVERRIDE", "")
+    if forced_workflow and forced_workflow not in workflows:
+        names = sorted(workflows)
+        allowed = ", ".join(_code_span(name) for name in names[:SETTING_MAX_NAMES])
+        if len(names) > SETTING_MAX_NAMES:
+            allowed += f" and {len(names) - SETTING_MAX_NAMES} more"
+        problems.append((
+            "workflow", forced_workflow, allowed,
+            "ByteMark ignores this value and chooses the workflow from the labels and the PR title.",
+        ))
+
+    event_mode = common.env_str(source, "REVIEW_EVENT_MODE", "auto")
+    if event_mode not in VALID_REVIEW_EVENT_MODES:
+        problems.append((
+            "review-event-mode", event_mode, ", ".join(_code_span(mode) for mode in VALID_REVIEW_EVENT_MODES),
+            f"ByteMark uses `{FALLBACK_REVIEW_EVENT_MODE}` instead, so it never requests changes.",
+        ))
+        event_mode = FALLBACK_REVIEW_EVENT_MODE
+
+    raw_risk = common.env_str(source, "FAIL_ON_RISK", "4")
+    risk_effect = ""
+    try:
+        fail_on_risk = int(raw_risk)
+    except ValueError:  # quiet-ok: the warning below reports the value
+        risk_effect = "ByteMark cannot read this value as a whole number, so the job fails and posts no review."
+    else:
+        if fail_on_risk > 5:
+            risk_effect = (
+                "ByteMark uses this value as it is. No Merge Risk reaches it, so ByteMark never requests changes "
+                "and the commit status never fails because of Merge Risk."
+            )
+        elif fail_on_risk < 1:
+            risk_effect = (
+                "ByteMark uses this value as it is. Every Merge Risk reaches it, so the commit status of every "
+                "review is a failure."
+            )
+    if risk_effect:
+        problems.append(("fail-on-risk", raw_risk, "whole numbers from `1` to `5`", risk_effect))
+
+    return event_mode, [
+        f"Input `{name}` has the invalid value {_code_span(value)}. Allowed values: {allowed}. {effect} "
+        "The next major release will make this value an error."
+        for name, value, allowed, effect in problems
+    ]
+
+
+def _report_setting_warnings(warnings: list[str], env: Mapping[str, str]) -> None:
+    """Write each warning to the job log, and list them all in one step summary section."""
+    if not warnings:
+        return
+    for warning in warnings:
+        common.warn(warning)
+    items = "".join(f"- {warning}\n" for warning in warnings)
+    common.append_step_summary(f"### ByteMark setting warnings\n\n{items}\n", env=env)
 
 
 def _wf_matches(wf: Mapping[str, Any], labels_set: set[str], title_type: str) -> bool:
@@ -722,6 +805,7 @@ def route_pr(
             "model_tier": "none",
             "model_chain": [],
             "review_mode": "",
+            "review_event_mode": "",
             "prior_state": None,
         }
 
@@ -815,6 +899,8 @@ def route_pr(
         notice = head_config_notice(repo_root, pr_base_sha, rel_cfg, repo_override, source)
         if notice:
             common.warn(notice)
+    review_event_mode, setting_warnings = check_review_settings(source, workflows)
+    _report_setting_warnings(setting_warnings, source)
     sorted_wfs = sorted(
         (workflows[k] for k in sorted(workflows.keys())),
         key=lambda w: -(w.get("priority") or 0),
@@ -1019,6 +1105,7 @@ def route_pr(
         "model_tier": effective_tier,
         "model_chain": model_chain,
         "review_mode": review_mode,
+        "review_event_mode": review_event_mode,
         "prior_state": prior_state,
         "scans_dir": scans_dir,
     }
@@ -1072,6 +1159,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
     common.set_output("workflow", str(route["primary_workflow"]), env=source)
     common.set_output("door", str(route["door"]), env=source)
     common.set_output("review-mode", str(route["review_mode"]), env=source)
+    common.set_output("review-event-mode", str(route["review_event_mode"]), env=source)
     common.set_output("agent", str(route["agent"]), env=source)
     common.set_output("model-tier", str(route["model_tier"]), env=source)
 

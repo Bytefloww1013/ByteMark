@@ -770,9 +770,10 @@ def build_inline_comments(
 
 
 def determine_review_event(merge_risk: int, fail_on_risk: int = 4, event_mode: str = "auto") -> str:
-    """Choose the GitHub PR review event (COMMENT, REQUEST_CHANGES, or APPROVE)."""
-    if event_mode == "comment":
-        return "COMMENT"
+    """Choose the GitHub PR review event (COMMENT, REQUEST_CHANGES, or APPROVE).
+
+    The route step checks `review-event-mode`. It warns about an unknown value and passes `comment` instead.
+    """
     if event_mode == "auto":
         return "REQUEST_CHANGES" if merge_risk >= fail_on_risk else "COMMENT"
     if event_mode == "approve-clean":

@@ -52,7 +52,7 @@ inputs:
     default: ""
 
   workflow:
-    description: Optional workflow name override (architecture, docs, bug, feature, refactor, performance, default).
+    description: Optional workflow name override (architecture, docs, bug, feature, refactor, performance, default, or a workflow that repo config adds). Empty means that ByteMark chooses from the labels and the PR title. With any other value, ByteMark chooses the same way and warns. The next major release makes such a value an error.
     required: false
     default: ""
   agent:
@@ -105,7 +105,7 @@ inputs:
     default: "120"
 
   fail-on-risk:
-    description: Merge Risk threshold (1-5) at or above which status becomes failure and REQUEST_CHANGES is posted.
+    description: Merge Risk threshold, a whole number from 1 to 5, at or above which status becomes failure and REQUEST_CHANGES is posted. ByteMark warns about any other value. Above 5, no Merge Risk reaches the threshold. Below 1, every Merge Risk does. The next major release makes such a value an error.
     required: false
     default: "4"
   fail-job-on-risk:
@@ -125,7 +125,7 @@ inputs:
     required: false
     default: ""
   review-event-mode:
-    description: GitHub PR review event mode ("auto" posts REQUEST_CHANGES at >= fail-on-risk else COMMENT, "comment" always posts COMMENT, "approve-clean" approves <= 2).
+    description: GitHub PR review event mode ("auto" posts REQUEST_CHANGES at >= fail-on-risk else COMMENT, "comment" always posts COMMENT, "approve-clean" approves <= 2). With any other value, ByteMark warns and uses "comment". The next major release makes such a value an error.
     required: false
     default: "auto"
   post-pr-review:
@@ -284,6 +284,8 @@ runs:
         GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
         REPO_ROOT: ${{ github.workspace }}
         WORKFLOW_OVERRIDE: ${{ inputs.workflow }}
+        FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
+        REVIEW_EVENT_MODE: ${{ inputs.review-event-mode }}
         AGENT_OVERRIDE: ${{ inputs.agent }}
         EXTRA_SKILLS: ${{ inputs.extra-skills }}
         MODEL_OVERRIDE: ${{ inputs.model }}
@@ -479,7 +481,7 @@ runs:
         STATUS_CONTEXT: ${{ inputs.status-context }}
         BOT_NAME: ${{ inputs.bot-name }}
         BOT_AVATAR_URL: ${{ inputs.bot-avatar-url }}
-        REVIEW_EVENT_MODE: ${{ inputs.review-event-mode }}
+        REVIEW_EVENT_MODE: ${{ steps.route.outputs.review-event-mode }}
         POST_PR_REVIEW: ${{ inputs.post-pr-review }}
         POST_INLINE_COMMENTS: ${{ inputs.post-inline-comments }}
         FAIL_JOB_ON_RISK: ${{ inputs.fail-job-on-risk }}
