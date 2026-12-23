@@ -413,13 +413,16 @@ Each pin bump ships in an Action release. Before `v3.0.0`, while `opencode` was 
 - The new version is higher than every release of its major on `origin`. This check does not apply when `origin` already has the version tag on the checked-out commit.
 - If the version tag exists, in the clone or on `origin`, it points at the checked-out commit.
 - GitHub has no draft release for the version.
+- The major tag on `origin` is missing, or points at the checked-out commit or one of its ancestors. If a higher version of the same major is tagged, the major tag can point anywhere, and the script leaves it in place unless it can move it forward.
 - For the newest major, or a new one, the commit is on a freshly fetched `origin/main`. For the newest major, it also descends from the last release of that major, so a release cannot move the major tag back to older code.
 - For an older major, the commit is on an `origin` branch and descends from the last release of that major. It does not have to be on `origin/main`, because `v2` fixes come from a commit that keeps `default: "opencode"`.
 - A `v2` release passes the `v2` engine check (`check_release_tag.py --mode v2-engine`).
 
 The script then pushes the version tag, creates the GitHub release, and moves the major tag. The major tag moves last, so `@v3` never points at a version that has no release.
 
-If a step fails, check out the same commit and run the same command again. The script reads the tags on `origin` and the releases on GitHub, and runs only the missing steps. When no step is missing, it changes nothing and exits with 0. If a higher version of the same major is already tagged, the script creates the missing release without the "Latest" mark, and moves the major tag only forward.
+If a step fails, check out the same commit and run the same command again. The script reads the tags on `origin` and the releases on GitHub, and runs only the missing steps. When no step is missing, it changes nothing and exits with 0, even if the release branch is gone from `origin`.
+
+A new release takes the "Latest" mark, also for an older major. A release whose version tag was already on `origin` does not take the mark when a higher version of any major is tagged there.
 
 The copy of the script in the `v2.2.0` code does not have these checks. To release a `v2` fix, run the script from a checkout of `main` and pass the `v2` checkout as `--repo-root`.
 

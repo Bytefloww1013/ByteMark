@@ -1378,7 +1378,10 @@ def _read_local_tag(repo_root: Path, tag: str) -> str | None:
 def _is_action_release_published(repo_root: Path, action_semver_tag: str, repo_slug: str | None) -> bool:
     proc = _run_cmd(_build_action_release_list_cmd(repo_slug), cwd=repo_root)
     try:
-        drafts = {release["tagName"]: release["isDraft"] for release in json.loads(proc.stdout or "[]")}
+        releases = json.loads(proc.stdout)
+        if not isinstance(releases, list):
+            raise TypeError("expected a list")
+        drafts = {release["tagName"]: release["isDraft"] for release in releases}
     except (ValueError, TypeError, KeyError) as exc:
         raise ToolError(f"gh release list returned unexpected JSON: {exc!r}") from exc
     if drafts.get(action_semver_tag):
@@ -1395,13 +1398,12 @@ def _should_move_major_tag(
     action_major_tag: str,
     major_commit: str | None,
     head: str,
-    superseded: bool,
 ) -> bool:
+    """Whether HEAD is ahead of the major tag on origin. The tag moves only forward."""
+    if major_commit is None:
+        return True
     if major_commit == head:
         return False
-    if major_commit is None or not superseded:
-        return True
-    # A higher version is tagged, so the major tag may already be past HEAD. Move it only forward.
     _run_cmd(["git", "fetch", "--no-tags", "origin", f"refs/tags/{action_major_tag}"], cwd=repo_root)
     return _is_ancestor(repo_root, major_commit, head)
 
@@ -1497,7 +1499,7 @@ class ActionReleaseState:
     tag_is_local: bool
     tag_on_origin: bool
     release_published: bool
-    superseded: bool
+    mark_latest: bool
     move_major_tag: bool
 
     @property
@@ -1570,24 +1572,36 @@ def _verify_action_release_preconditions(
     releases = _action_releases(origin_tags)
     if origin_commit is None:
         _check_action_version_is_highest(version, releases)
-    _check_action_commit_on_release_line(repo_root, version, releases)
     _check_v2_engine(repo_root, action_semver_tag)
 
-    superseded = any(released[0] == version[0] and released > version for released in releases)
-    return ActionReleaseState(
+    major_commit = origin_tags.get(action_major_tag) if action_major_tag is not None else None
+    state = ActionReleaseState(
         tag_is_local=local_commit is not None,
         tag_on_origin=origin_commit is not None,
         release_published=_is_action_release_published(repo_root, action_semver_tag, repo_slug),
-        superseded=superseded,
+        # "Latest" covers every major, so a resumed release must not take it from a higher version.
+        mark_latest=origin_commit is None or version == max(releases),
         move_major_tag=action_major_tag is not None
         and _should_move_major_tag(
             repo_root,
             action_major_tag=action_major_tag,
-            major_commit=origin_tags.get(action_major_tag),
+            major_commit=major_commit,
             head=head,
-            superseded=superseded,
         ),
     )
+    # A finished release has nothing left to guard, and its branch may be gone.
+    if not state.is_complete:
+        _check_action_commit_on_release_line(repo_root, version, releases)
+
+    has_higher_in_major = any(released[0] == version[0] and released > version for released in releases)
+    if major_commit not in (None, head) and not state.move_major_tag and not has_higher_in_major:
+        raise ReleaseError(
+            f"the major tag {action_major_tag!r} on origin points at {major_commit}, "
+            f"which is not an ancestor of HEAD ({head}), so the script cannot move it forward. "
+            f"Release a commit that descends from {major_commit}, "
+            f"or point {action_major_tag!r} back at the last good release, then run --tag-action again"
+        )
+    return state
 
 
 def _execute_action_release(
@@ -1626,7 +1640,7 @@ def _execute_action_release(
                 repo_slug=repo_slug,
                 tag=tag,
                 selection=selection,
-                latest=not state.superseded,
+                latest=state.mark_latest,
             ),
             cwd=repo_root,
         )

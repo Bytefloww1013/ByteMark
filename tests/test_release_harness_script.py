@@ -631,7 +631,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn(error, proc.stderr)
         self.assertEqual(self._git(origin, "show-ref", "--tags"), origin_tags)
         self.assertEqual(self._git(repo, "show-ref", "--tags"), local_tags)
-        self.assertFalse((tmp_path / "gh.jsonl").exists())
+        self.assertEqual(self._gh_creates(tmp_path), [])
 
     def _assert_released(self, tmp_path: Path, repo: Path, origin: Path, action_version: str) -> None:
         proc = self._tag_action(tmp_path, repo, action_version)
@@ -741,8 +741,9 @@ class ExecutionTests(unittest.TestCase):
             f"releases = pathlib.Path({str(gh_log.with_name('releases.json'))!r})\n"
             f"fail_create = pathlib.Path({str(gh_log.with_name('fail-create'))!r})\n"
             "published = json.loads(releases.read_text()) if releases.exists() else []\n"
+            f"list_output = pathlib.Path({str(gh_log.with_name('list-output'))!r})\n"
             "if sys.argv[1:3] == ['release', 'list']:\n"
-            "    print(json.dumps(published))\n"
+            "    sys.stdout.write(list_output.read_text() if list_output.exists() else json.dumps(published))\n"
             "    raise SystemExit(0)\n"
             "if sys.argv[1:3] == ['release', 'create']:\n"
             "    if fail_create.exists():\n"
@@ -756,7 +757,10 @@ class ExecutionTests(unittest.TestCase):
         )
 
     def _gh_creates(self, tmp_path: Path) -> list[list[str]]:
-        calls = [json.loads(line) for line in (tmp_path / "gh.jsonl").read_text(encoding="utf-8").splitlines()]
+        gh_log = tmp_path / "gh.jsonl"
+        if not gh_log.exists():
+            return []
+        calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
         return [call for call in calls if call[:2] == ["release", "create"]]
 
     def _reject_next_push(self, origin: Path, tag: str) -> None:
@@ -861,6 +865,81 @@ class ExecutionTests(unittest.TestCase):
                 self.assertEqual(create[2], "v3.0.1")
                 self.assertIn("--latest=false", create)
                 self._assert_already_complete(tmp_path, repo, origin, "3.0.1")
+
+    def test_tag_action_refuses_a_major_tag_that_is_not_behind_head(self) -> None:
+        def ahead(repo: Path) -> str:
+            self._commit_file(repo, "ahead.txt")
+            self._git(repo, "push", "origin", "main")
+            return self._git(repo, "rev-parse", "HEAD")
+
+        def unrelated(repo: Path) -> str:
+            tree = self._git(repo, "rev-parse", "HEAD^{tree}")
+            return self._git(repo, "commit-tree", tree, "-m", "unrelated")
+
+        for place in (ahead, unrelated):
+            for resumed in (False, True):
+                with self.subTest(place=place.__name__, resumed=resumed), tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    repo, origin = self._init_release_lines(tmp_path)
+                    self._commit_file(repo, "fix.txt")
+                    self._git(repo, "push", "origin", "main")
+                    released = self._git(repo, "rev-parse", "HEAD")
+                    if resumed:
+                        self._git(repo, "tag", "-a", "v3.0.1", "-m", "v3.0.1")
+                        self._git(repo, "push", "origin", "v3.0.1")
+                    major_commit = place(repo)
+                    self._git(repo, "push", "--force", "origin", f"{major_commit}:refs/tags/v3")
+                    self._git(repo, "checkout", "--detach", released)
+                    self._assert_refused(
+                        tmp_path, repo, origin, "3.0.1", f"the major tag 'v3' on origin points at {major_commit}"
+                    )
+
+    def test_tag_action_marks_latest_unless_a_resumed_release_has_a_higher_version(self) -> None:
+        for resumed, latest in ((True, "--latest=false"), (False, "--latest=true")):
+            with self.subTest(resumed=resumed), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                self._git(repo, "checkout", "v2-fixes")
+                self._commit_file(repo, "fix.txt")
+                self._git(repo, "push", "origin", "v2-fixes")
+                if resumed:
+                    self._git(repo, "tag", "-a", "v2.10.1", "-m", "v2.10.1")
+                    self._git(repo, "push", "origin", "v2.10.1")
+                self._assert_released(tmp_path, repo, origin, "2.10.1")
+                (create,) = self._gh_creates(tmp_path)
+                self.assertIn(latest, create)
+
+    def test_tag_action_finished_release_is_complete_after_its_branch_is_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, origin = self._init_release_lines(tmp_path)
+            self._git(repo, "checkout", "v2-fixes")
+            self._commit_file(repo, "fix.txt")
+            self._git(repo, "push", "origin", "v2-fixes")
+            self._assert_released(tmp_path, repo, origin, "2.10.1")
+            self._git(origin, "update-ref", "-d", "refs/heads/v2-fixes")
+            self._assert_already_complete(tmp_path, repo, origin, "2.10.1")
+
+            # Another commit is still refused, although the release is finished.
+            self._commit_file(repo, "later.txt")
+            before = self._git(origin, "show-ref", "--tags")
+            proc = self._tag_action(tmp_path, repo, "2.10.1")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("already exists on origin at", proc.stderr)
+            self.assertEqual(self._git(origin, "show-ref", "--tags"), before)
+
+    def test_tag_action_stops_when_the_release_list_is_not_a_json_list(self) -> None:
+        for output in ("", "{}"):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                (tmp_path / "list-output").write_text(output, encoding="utf-8")
+                before = self._git(origin, "show-ref", "--tags")
+                proc = self._tag_action(tmp_path, repo, "3.0.1")
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("gh release list returned unexpected JSON", proc.stderr)
+                self.assertEqual(self._git(origin, "show-ref", "--tags"), before)
+                self.assertEqual(self._gh_creates(tmp_path), [])
 
     def test_tag_action_refuses_resuming_a_tag_off_the_release_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
