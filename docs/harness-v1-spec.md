@@ -398,11 +398,11 @@ When the shell is denied, the proof step stays capped at 3 and never counts as p
 
 The [#50 decision](https://github.com/Bytefloww1013/ByteMark/issues/50#issuecomment-7641207861) settles what ADR-0002 left open:
 
-- **One hand-written release workflow**, started by `workflow_dispatch` with a version. In order, it checks the tag shape, builds each target, creates a draft release, uploads the assets and the checksum file, attests, publishes with `--latest=false` and checks the "Latest" mark.
+- **One hand-written release workflow**, started by `workflow_dispatch` with a version. In order, it checks the tag shape, builds each target, creates a draft release, uploads the assets and the checksum file, attests and publishes with `--latest=false`. After that, one job checks the "Latest" mark and another opens the pin-bump pull request. Neither job waits for the other.
 - **Two targets.** Linux x64 and Linux arm64, as static musl builds on `ubuntu-24.04` and `ubuntu-24.04-arm`. Each release has one bare executable per target, a `SHA256SUMS` asset and `actions/attest` build provenance on each asset.
 - **Immutable releases**, turned on for the repo before the first harness release.
 - **No moving harness tag.** ADR-0002 invariant 3 and FF-0002-3 stay as they are.
-- **A pin-bump pull request.** The release workflow opens it with a GitHub App token, and the maintainer merges it. The pin holds the harness version and one SHA-256 per target.
+- **A pin-bump pull request.** The release workflow takes the digests from the release's own `SHA256SUMS` asset and opens the pull request with a GitHub App token, and the maintainer merges it. The pin holds the harness version and one SHA-256 per target.
 
 Each pin bump ships in an Action release. Before `v3.0.0`, while `opencode` was the default engine, a pin bump was a patch release ([#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7641540278)). From `v3.0.0`, where `harness` is the default, the release follows the harness change: a patch for fixes only, a minor for features and a major for a breaking change ([maintainer's answer on #51](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7642009310)).
 
@@ -422,6 +422,22 @@ A `v2` tag must keep `opencode` as the `engine` default, because the `harness` d
 3. Delete the bad `v2.x.y` tag only if no published release holds it.
 
 Two setup steps fall to the maintainer before the first harness release: turn on immutable releases, and create the GitHub App token for the pin-bump workflow.
+
+#### Recover a stopped release
+
+Harness tags never move, so a normal new run for a published tag stops at the tag check. To continue a stopped release, open its run and select **Re-run failed jobs**. GitHub allows a re-run for 30 days after the first run.
+
+- **The "Latest" check failed.** The run shows as failed, but the pin-bump pull request still opens. Set "Latest" back to the Action release that held it, then re-run the failed jobs. If a newer Action release correctly holds "Latest", leave the mark alone. A re-run then fails again, because the check expects the release that was "Latest" before the harness release.
+- **The pin-bump job failed.** Re-run the failed jobs. The job reuses its branch when the branch changes only `bytemark/harness-pin.json` and holds the same pin, and it reuses an open pull request from that branch. If the branch differs, the job stops and names it. Check the branch, delete it, then re-run the failed jobs. The job also stops if `main` pins a newer harness version, so a late re-run of an older release cannot downgrade the pin.
+- **A draft release is left over.** The publish job stops before it creates another draft and prints the URL of the draft. Delete the draft, then re-run the failed jobs.
+
+A re-run cannot continue the release after 30 days, or when the publish job failed although the release is published. In both cases, start the workflow again on `main` with the release's tag and `pin_bump_only` turned on:
+
+```bash
+gh workflow run harness-release.yml --ref main -f tag=harness-vX.Y.Z -f pin_bump_only=true
+```
+
+This run skips the build, the publish job and the "Latest" check. It opens the pin-bump pull request from the release's own `SHA256SUMS`, and it reuses a branch or pull request as a re-run does. The run stops if the tag does not exist, if the release is a draft or a prerelease, if the release has no `SHA256SUMS` asset, or if `main` pins a newer harness version. The pull request lists the compiled plugins only if the release notes record them.
 
 ### The `engine` input
 
