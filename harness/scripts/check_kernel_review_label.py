@@ -6,8 +6,14 @@ Before a published (non-draft) `harness-v0.1.0` release exists in the base repos
 this check logs a notice and exits 0 unless `--enforce` is passed. Lookup errors fail
 with exit status 2 rather than silently skipping.
 
-Exit status: 0 on pass or pre-activation skip, 1 when the required label is missing,
-2 on git, release-lookup, or input parsing errors.
+The label covers the kernel files as they were when it was added. The check reads the time of the
+label from the pull request's events, and the head branch's commit at that time from the head
+repository's activity log. GitHub sets both times. Commit dates are never read, because the author
+sets them. The check fails when `review-kernel` differs between that commit and the head. A reopened
+pull request or a changed base branch also needs the label again.
+
+Exit status: 0 on pass or pre-activation skip, 1 when the label is missing or no longer covers the head,
+2 on git, GitHub API, or input parsing errors.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +37,123 @@ DEFAULT_API_URL = "https://api.github.com"
 NEW_PLUGIN_MANIFEST_RE = re.compile(r"^harness/crates/plugins/(.+)/Cargo\.toml$")
 REPO_SLUG_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
 KERNEL_PREFIX = "harness/crates/review-kernel/"
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+MAX_API_PAGES = 50
+# After these events the reviewer may not have seen the head, or the base it is compared with.
+LABEL_RESET_EVENTS = frozenset({"unlabeled", "reopened", "base_ref_changed", "automatic_base_change_succeeded"})
 
 
 class GateError(Exception):
-    """Raised when git inspection, release lookup, or label parsing fails."""
+    """Raised when git inspection, a GitHub API lookup, or label parsing fails."""
+
+
+class NotFoundError(GateError):
+    """Raised when the GitHub API answers HTTP 404."""
+
+
+def api_get(url: str, *, what: str, token: str | None = None, timeout: float = 15.0) -> tuple[Any, str]:
+    """Return the decoded JSON body and the `Link` header of a GitHub REST API response."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "bytemark-ff-0003-9",
+    }
+    resolved_token = token if token is not None else (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+    if resolved_token:
+        headers["Authorization"] = f"Bearer {resolved_token}"
+
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", "replace")
+            link = response.headers.get("Link") or ""
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace").strip()
+        except OSError:
+            pass
+        suffix = f": {detail}" if detail else ""
+        error = NotFoundError if exc.code == 404 else GateError
+        raise error(f"GitHub {what} failed with HTTP {exc.code}{suffix}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise GateError(f"GitHub {what} failed: {exc}") from exc
+
+    try:
+        return json.loads(body), link
+    except ValueError as exc:
+        raise GateError(f"invalid JSON from GitHub {what}: {exc}") from exc
+
+
+def api_list(url: str, *, what: str) -> Iterator[dict[str, Any]]:
+    """Yield each object of a paginated GitHub REST API list, in the order the API returns them."""
+    for _ in range(MAX_API_PAGES):
+        payload, link = api_get(url, what=what)
+        if not isinstance(payload, list) or not all(isinstance(item, dict) for item in payload):
+            raise GateError(f"GitHub {what} did not return a list of objects")
+        yield from payload
+        following = NEXT_LINK_RE.search(link)
+        if following is None:
+            return
+        url = following.group(1)
+    raise GateError(f"GitHub {what} returned more than {MAX_API_PAGES} pages")
+
+
+def parse_timestamp(value: Any, *, what: str) -> str:
+    """Return a GitHub UTC timestamp, which sorts as text in time order."""
+    if not isinstance(value, str) or TIMESTAMP_RE.fullmatch(value) is None:
+        raise GateError(f"{what} has an unexpected timestamp {value!r}")
+    return value
+
+
+def find_label_time(api_url: str, repo: str, pr_number: str, label: str) -> str | None:
+    """Return when `label` was last added, or None when a later event ended the review."""
+    if not REPO_SLUG_RE.fullmatch(repo):
+        raise GateError(f"invalid repository slug {repo!r}: expected `owner/repo`")
+    if not pr_number.isdecimal():
+        raise GateError("--pr-number or PR_NUMBER must be the pull request number")
+    labeled_at: str | None = None
+    for event in api_list(
+        f"{api_url}/repos/{repo}/issues/{pr_number}/events?per_page=100",
+        what=f"event lookup for {repo}#{pr_number}",
+    ):
+        kind = event.get("event")
+        if kind in ("labeled", "unlabeled"):
+            details = event.get("label")
+            if not isinstance(details, dict) or not isinstance(details.get("name"), str):
+                raise GateError(f"{kind} event on {repo}#{pr_number} names no label")
+            if details["name"] != label:
+                continue
+        if kind == "labeled":
+            labeled_at = parse_timestamp(event.get("created_at"), what=f"label event on {repo}#{pr_number}")
+        elif kind in LABEL_RESET_EVENTS:
+            labeled_at = None
+    return labeled_at
+
+
+def find_head_at(api_url: str, head_repo: str, head_ref: str, when: str) -> str:
+    """Return the commit that `head_ref` pointed to just before `when`, from the activity log.
+
+    A push in the same second as `when` counts as later, because its order is unknown.
+    """
+    if not REPO_SLUG_RE.fullmatch(head_repo) or not head_ref:
+        raise GateError("the head repository and branch are required (PR_HEAD_REPO, PR_HEAD_REF)")
+    query = urllib.parse.urlencode({"ref": f"refs/heads/{head_ref}", "direction": "desc", "per_page": 100})
+    for activity in api_list(
+        f"{api_url}/repos/{head_repo}/activity?{query}",
+        what=f"activity lookup for {head_repo}",
+    ):
+        if activity.get("ref") != f"refs/heads/{head_ref}":
+            raise GateError(f"activity lookup for {head_repo} returned another branch")
+        if parse_timestamp(activity.get("timestamp"), what=f"activity in {head_repo}") >= when:
+            continue
+        sha = activity.get("after")
+        if not isinstance(sha, str) or SHA_RE.fullmatch(sha) is None or set(sha) == {"0"}:
+            raise GateError(f"activity in {head_repo} names no commit for the time of the label")
+        return sha
+    raise GateError(f"activity in {head_repo} has no push before the label was added")
 
 
 def parse_release_published(payload: Any, *, activation_tag: str) -> bool:
@@ -71,40 +191,12 @@ def is_release_published(
     quoted_tag = urllib.parse.quote(activation_tag, safe="")
     url = f"{base_url}/repos/{repo}/releases/tags/{quoted_tag}"
 
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "bytemark-ff-0003-9",
-    }
-    resolved_token = token if token is not None else (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
-    if resolved_token:
-        headers["Authorization"] = f"Bearer {resolved_token}"
-
-    request = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return False
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", "replace").strip()
-        except OSError:
-            pass
-        suffix = f": {detail}" if detail else ""
-        raise GateError(
-            f"GitHub release lookup for {repo}@{activation_tag} failed with HTTP {exc.code}{suffix}"
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise GateError(
-            f"GitHub release lookup for {repo}@{activation_tag} failed: {exc}"
-        ) from exc
-
-    try:
-        payload = json.loads(body)
-    except ValueError as exc:
-        raise GateError(f"invalid JSON from GitHub release lookup: {exc}") from exc
+        payload, _ = api_get(
+            url, what=f"release lookup for {repo}@{activation_tag}", token=token, timeout=timeout
+        )
+    except NotFoundError:
+        return False
 
     return parse_release_published(payload, activation_tag=activation_tag)
 
@@ -162,6 +254,43 @@ def read_git_diff(base_ref: str, head_ref: str, cwd: Path | None = None) -> list
     return parse_name_status_z(proc.stdout)
 
 
+def kernel_changed_between(reviewed_sha: str, head_ref: str, cwd: Path | None = None) -> bool:
+    """Return True if any `review-kernel` file differs between the reviewed commit and the head."""
+    git = ["git", "-c", "core.hooksPath=/dev/null"]
+    commit = f"{reviewed_sha}^{{commit}}"
+    if subprocess.run([*git, "cat-file", "-e", commit], cwd=cwd, capture_output=True, check=False).returncode:
+        # A force-push can drop the reviewed commit from the pull request's history.
+        fetch = subprocess.run(
+            [*git, "fetch", "--no-recurse-submodules", "--no-tags", "origin", reviewed_sha],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+        )
+        if fetch.returncode != 0:
+            stderr = fetch.stderr.decode("utf-8", "replace").strip()
+            raise GateError(f"git fetch of reviewed commit {reviewed_sha} failed ({fetch.returncode}): {stderr}")
+    proc = subprocess.run(
+        [
+            *git,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--quiet",
+            commit,
+            f"{head_ref}^{{commit}}",
+            "--",
+            KERNEL_PREFIX,
+        ],
+        cwd=cwd,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode not in (0, 1):
+        stderr = proc.stderr.decode("utf-8", "replace").strip()
+        raise GateError(f"git diff {reviewed_sha} {head_ref} failed ({proc.returncode}): {stderr}")
+    return proc.returncode == 1
+
+
 def parse_labels_json(raw: str) -> set[str]:
     if not raw.strip():
         return set()
@@ -186,8 +315,10 @@ def evaluate_diff(
     changes: list[tuple[str, str]],
     labels: set[str],
     *,
+    find_stale_reason: Callable[[], str | None],
     required_label: str = DEFAULT_LABEL,
 ) -> tuple[bool, str]:
+    """Decide the gate. `find_stale_reason` says why a present label no longer covers the head, or None."""
     new_plugins: list[str] = []
     kernel_changes: list[str] = []
 
@@ -207,10 +338,17 @@ def evaluate_diff(
         )
 
     if required_label in labels:
+        stale_reason = find_stale_reason()
+        if stale_reason is not None:
+            return (
+                False,
+                f"FF-0003-9 fail: {stale_reason} Review the `{KERNEL_PREFIX}` changes, then remove the "
+                f"`{required_label}` label and add it again.",
+            )
         return (
             True,
-            f"FF-0003-9 pass: label `{required_label}` is present for new plugin crate(s) "
-            f"{', '.join(sorted(new_plugins))} with review-kernel changes.",
+            f"FF-0003-9 pass: label `{required_label}` covers the current review-kernel files for new "
+            f"plugin crate(s) {', '.join(sorted(new_plugins))}.",
         )
 
     return (
@@ -230,6 +368,21 @@ def main(argv: list[str] | None = None) -> int:
         "--repo",
         default=os.environ.get("GITHUB_REPOSITORY", ""),
         help="GitHub repository slug `owner/repo` for release lookup (default: GITHUB_REPOSITORY)",
+    )
+    parser.add_argument(
+        "--pr-number",
+        default=os.environ.get("PR_NUMBER", ""),
+        help="pull request number, to find when the label was added (default: PR_NUMBER)",
+    )
+    parser.add_argument(
+        "--head-repo",
+        default=os.environ.get("PR_HEAD_REPO", ""),
+        help="repository slug that holds the pull request's head branch (default: PR_HEAD_REPO)",
+    )
+    parser.add_argument(
+        "--head-ref",
+        default=os.environ.get("PR_HEAD_REF", ""),
+        help="name of the pull request's head branch (default: PR_HEAD_REF)",
     )
     parser.add_argument(
         "--api-url",
@@ -255,6 +408,19 @@ def main(argv: list[str] | None = None) -> int:
         help="enforce even if the activation release is not published yet",
     )
     args = parser.parse_args(argv)
+
+    def find_stale_reason() -> str | None:
+        api_url = args.api_url.rstrip("/")
+        labeled_at = find_label_time(api_url, args.repo, args.pr_number, args.label)
+        if labeled_at is None:
+            return (
+                f"the `{args.label}` label was removed, or the pull request was reopened or changed its "
+                "base branch after the label was added."
+            )
+        reviewed_sha = find_head_at(api_url, args.head_repo, args.head_ref, labeled_at)
+        if kernel_changed_between(reviewed_sha, args.head):
+            return f"review-kernel changed after the `{args.label}` label was added at commit {reviewed_sha}."
+        return None
 
     try:
         if not args.enforce:
@@ -286,11 +452,13 @@ def main(argv: list[str] | None = None) -> int:
 
         labels = set(args.pr_label)
         labels |= parse_labels_json(os.environ.get("PR_LABELS_JSON", ""))
+        passed, message = evaluate_diff(
+            changes, labels, find_stale_reason=find_stale_reason, required_label=args.label
+        )
     except (GateError, OSError) as exc:
         print(f"check_kernel_review_label: {exc}", file=sys.stderr)
         return 2
 
-    passed, message = evaluate_diff(changes, labels, required_label=args.label)
     stream = sys.stdout if passed else sys.stderr
     print(message, file=stream)
     return 0 if passed else 1
