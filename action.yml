@@ -162,7 +162,7 @@ inputs:
     required: false
     default: "false"
   allow-bots:
-    description: Whether to review PRs opened by bot accounts.
+    description: Whether to review PRs that bot accounts open from a branch in the same repository. These PRs do not need allow-untrusted. Fork PRs are always skipped.
     required: false
     default: "false"
   allow-bash:

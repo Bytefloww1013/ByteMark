@@ -251,8 +251,10 @@ def check_skip(
         return "draft", "draft PR"
     if not head_repo or head_repo != base_repo:
         return "fork", "PR from a fork: GitHub Actions withholds secrets and untrusted fork code is not executed"
-    if ((pr.get("user") or {}).get("type") or "") == "Bot" and not allow_bots:
-        return "bot", "PR opened by a bot"
+    if ((pr.get("user") or {}).get("type") or "") == "Bot":
+        # GitHub reports bots such as Dependabot as CONTRIBUTOR, so the author association can't vouch for one.
+        # The fork check above already limits this to accounts that can push to the repo.
+        return ("", "") if allow_bots else ("bot", "PR opened by a bot")
     assoc = str(pr.get("author_association") or "")
     if not allow_untrusted and assoc not in TRUSTED_ASSOCIATIONS:
         return "untrusted-author", f"author association {assoc or 'NONE'} is not trusted"
