@@ -71,6 +71,7 @@ def stub_harness_bytes(
     help_exit_code: int = 0,
     launch_log: Path | None = None,
     exit_code: int = 0,
+    records_attempt: bool = True,
     stdout_lines: list[str] | None = None,
     stderr_lines: list[str] | None = None,
     harmless_cargo_comment: bool = False,
@@ -81,7 +82,8 @@ def stub_harness_bytes(
 
     The script answers `--help`, appends each launch's argv to `launch_log` when given, writes the
     attempt summary to `--attempt-summary`, which every run must pass, and writes the fixture
-    `result.json` and `review-body.md` to `--out-dir`.
+    `result.json` and `review-body.md` to `--out-dir`. With `records_attempt=False` it writes no
+    attempt summary, as the harness does when it records no model attempt.
 
     `help_text` replaces the generated usage, so `supports_scan_flags` then has no effect. The
     summary row names no accepted model, so `harness.parse_accepted_model` finds none and
@@ -140,7 +142,8 @@ def stub_harness_bytes(
         f"{extra_stdout}"
         f"{extra_stderr}"
         "summary = pathlib.Path(args[args.index('--attempt-summary') + 1])\n"
-        "summary.write_text('| Attempt | Model |\\n| --- | --- |\\n| 1 | stub |\\n', encoding='utf-8')\n"
+        f"if {records_attempt}:\n"
+        "    summary.write_text('| Attempt | Model |\\n| --- | --- |\\n| 1 | stub |\\n', encoding='utf-8')\n"
         f"if {exit_code} != 0:\n"
         f"    raise SystemExit({exit_code})\n"
         "out_dir = pathlib.Path(args[args.index('--out-dir') + 1])\n"

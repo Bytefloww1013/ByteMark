@@ -865,6 +865,99 @@ class TestActionWiring(unittest.TestCase):
             f"action.yml references step outputs never written in any simulated case: {missing_refs}",
         )
 
+    def test_harness_failure_status_follows_the_evidence_of_a_model_attempt(self) -> None:
+        """Issue #281: the error status blames the model tiers only when the harness recorded a model attempt."""
+        start_failure = "ByteMark review engine could not start. See the job log."
+        chain_failure = "ByteMark review failed across all model tiers."
+        no_attempt = "ByteMark review engine stopped before it recorded a model attempt. See the job log."
+        # The harness prints this only after a model attempt, and it keeps its exit status.
+        summary_warning = "bytemark-review: warning: could not write attempt summary to summary.md: Permission denied"
+        # case: (harness exit status, attempt recorded, pinned digest matches, expected launches, expected description)
+        cases = {
+            "checksum mismatch": (0, False, False, 0, start_failure),
+            "config error": (2, False, True, 1, start_failure),
+            "config error after an attempt": (2, True, True, 1, chain_failure),
+            "exhausted chain": (1, True, True, 1, chain_failure),
+            "failure before an attempt": (1, False, True, 1, no_attempt),
+            "config error, attempt summary not written": (2, False, True, 1, chain_failure),
+            "exhausted chain, attempt summary not written": (1, False, True, 1, chain_failure),
+        }
+        target_key = harness.platform_target()
+        asset_name = f"bytemark-review-{target_key}"
+        tag = "harness-v0.1.0"
+        for case, (exit_code, records_attempt, digest_matches, launches, description) in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                repo = tmp / "repo"
+                base_sha, head_sha = _create_sample_repo(repo)
+                stub_bin = tmp / "bin"
+                logs = _make_stub_bin(stub_bin, tmp / "state", opencode_fail=False)
+                runner_temp = tmp / "runner-temp"
+                runner_temp.mkdir()
+                action_copy = tmp / "action-copy"
+                for sub in ("bytemark", "scripts", "workflows", "agents", "skills", "schemas", "opencode-plugins"):
+                    shutil.copytree(REPO_ROOT / sub, action_copy / sub)
+
+                launch_log = tmp / "launches.jsonl"
+                stub_bytes = stub_harness_bytes(
+                    help_text=SUPPORTED_HELP,
+                    exit_code=exit_code,
+                    records_attempt=records_attempt,
+                    stderr_lines=[summary_warning] if case.endswith("summary not written") else None,
+                    launch_log=launch_log,
+                )
+                digest = hashlib.sha256(stub_bytes).hexdigest() if digest_matches else "0" * 64
+                (action_copy / "bytemark" / "harness-pin.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "0.1.0",
+                            "tag": tag,
+                            "targets": {target_key: {"asset": asset_name, "sha256": digest}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                event = {
+                    "action": "opened",
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {
+                        "number": 281,
+                        "title": "feat: harness failure",
+                        "draft": False,
+                        "author_association": "OWNER",
+                        "additions": 1,
+                        "deletions": 1,
+                        "changed_files": 1,
+                        "user": {"type": "User"},
+                        "labels": [{"name": "feature"}, {"name": "two-way-door"}],
+                        "base": {"ref": "main", "sha": base_sha},
+                        "head": {"sha": head_sha, "repo": {"full_name": "o/r"}},
+                    },
+                }
+                server, _ = make_recording_release_server({f"/{tag}/{asset_name}": stub_bytes})
+                try:
+                    res = _run_composite_action(
+                        self.action_doc,
+                        repo=repo,
+                        event_data=event,
+                        runner_temp=runner_temp,
+                        stub_bin=stub_bin,
+                        extra_env={
+                            harness.TEST_RELEASE_BASE_URL_ENV: f"http://127.0.0.1:{server.server_address[1]}",
+                        },
+                        action_path=action_copy,
+                    )
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+                self.assertEqual(res["ctx"]["steps"]["harness-run"]["outcome"], "failure")
+                launched = launch_log.read_text(encoding="utf-8").splitlines() if launch_log.exists() else []
+                self.assertEqual(len(launched), launches, res["step_logs"]["harness-run"]["stderr"])
+                statuses = [json.loads(x) for x in logs["statuses"].read_text(encoding="utf-8").splitlines() if x.strip()]
+                self.assertEqual([s["state"] for s in statuses], ["pending", "error"])
+                self.assertEqual(statuses[-1]["description"], description)
+
     def test_python_check_and_quote_check_use_isolated_mode(self) -> None:
         """Codex F1 / Gemini F9: python-check, all launcher steps, and quote_check.py docs use python3 -I."""
         steps = self.action_doc["runs"]["steps"]

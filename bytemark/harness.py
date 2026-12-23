@@ -33,6 +33,8 @@ RELEASE_BASE_URL = "https://github.com/Bytefloww1013/ByteMark/releases/download"
 TEST_RELEASE_BASE_URL_ENV = "BYTEMARK_HARNESS_RELEASE_BASE_URL"
 SUPPORTED_SCHEMA_VERSION = 1
 KERNEL_WARNING_PREFIX = "bytemark-review: warning:"
+# The harness prints this only when it recorded a model attempt.
+SUMMARY_NOT_WRITTEN_WARNING = f"{KERNEL_WARNING_PREFIX} could not write attempt summary"
 # Two harness start failures that a workflow setting fixes. The harness exits with this status and names
 # the failure in a file in its output directory. The constants below are the file's name, limit and values.
 HARNESS_EXIT_INVALID_INPUT = 2
@@ -1006,6 +1008,15 @@ def normalize_harness_result(
 
     block = {k: v for k, v in raw_result.items() if k not in ("schema_version", "shell")}
     return run_opencode.validate_and_normalize_result(block, door=door, shell_state=shell_state)
+
+
+def _attempt_summary_size(path: Path) -> int:
+    """Return the size of the attempt summary at `path`, or 0 when it is not a regular file."""
+    try:
+        st = os.lstat(path)
+    except OSError:  # quiet-ok: the harness creates the file only when it records a model attempt
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
 
 
 def parse_accepted_model(summary_text: str) -> str | None:
@@ -3154,6 +3165,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     except OSError:  # quiet-ok: a file that an earlier run left and that stays is not read
         startup_error_file = None
 
+    summary_size_before = _attempt_summary_size(attempt_summary_path)
     try:
         proc = subprocess.run(
             cmd,
@@ -3168,6 +3180,18 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     except OSError as exc:
         common.error(f"Failed to launch pinned harness binary '{binary_path}': {exc}")
         return 1
+
+    # The harness appends to the attempt summary, or warns that it could not, only when it recorded a model
+    # attempt, whatever its exit status. Status 2 alone proves nothing: a sink that fails after the review
+    # also exits with 2.
+    if (
+        _attempt_summary_size(attempt_summary_path) > summary_size_before
+        or SUMMARY_NOT_WRITTEN_WARNING in proc.stderr
+    ):
+        common.set_output("review-started", "true", env=source)
+    elif proc.returncode != HARNESS_EXIT_INVALID_INPUT:
+        # The harness ran and then failed or was killed, so a model call can be missing from the summary.
+        common.set_output("review-started", "unknown", env=source)
 
     if proc.stdout:
         safe_stdout = collect_logs.redact_text(common.sanitize_utf8(proc.stdout), env=source)
