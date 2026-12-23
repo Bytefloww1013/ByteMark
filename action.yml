@@ -501,6 +501,8 @@ runs:
         ROUTE_SKIP: ${{ steps.route.outputs.skip }}
         POST_STATUS_SET: ${{ steps.post.outputs.status-set }}
         RUN_OUTCOME: ${{ inputs.engine == 'harness' && steps.harness-run.outcome || steps.run.outcome }}
+        ENGINE: ${{ inputs.engine }}
+        REVIEW_STARTED: ${{ steps.harness-run.outputs.review-started }}
         POST_OUTCOME: ${{ steps.post.outcome }}
         JOB_STATUS: ${{ job.status }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" finalize

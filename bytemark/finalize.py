@@ -24,6 +24,8 @@ def finalize_status(
     route_skip: bool,
     post_status_set: bool,
     run_outcome: str = "",
+    engine: str = "",
+    review_started: bool = False,
     post_outcome: str = "",
     job_status: str = "",
     status_context: str = "bytemark/review",
@@ -35,7 +37,10 @@ def finalize_status(
     if route_skip or post_status_set:
         return True
 
-    if run_outcome == "failure":
+    if run_outcome == "failure" and engine == "harness" and not review_started:
+        # Only the harness step reports `review-started`, so other engines keep the text below.
+        description = "ByteMark review engine could not start. See the job log."
+    elif run_outcome == "failure":
         description = "ByteMark review failed across all model tiers."
     elif post_outcome == "failure":
         description = "ByteMark review finished but failed while posting the review."
@@ -64,6 +69,8 @@ def main(env: Mapping[str, str] | None = None) -> int:
         route_skip=common.env_bool(source, "ROUTE_SKIP", False),
         post_status_set=common.env_bool(source, "POST_STATUS_SET", False),
         run_outcome=common.env_str(source, "RUN_OUTCOME", ""),
+        engine=common.env_str(source, "ENGINE", ""),
+        review_started=common.env_bool(source, "REVIEW_STARTED", False),
         post_outcome=common.env_str(source, "POST_OUTCOME", ""),
         job_status=common.env_str(source, "JOB_STATUS", ""),
         status_context=common.env_str(source, "STATUS_CONTEXT", "bytemark/review"),

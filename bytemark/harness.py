@@ -3169,6 +3169,10 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error(f"Failed to launch pinned harness binary '{binary_path}': {exc}")
         return 1
 
+    # Status 2 means that the harness rejected its input or config before the review started.
+    if proc.returncode != HARNESS_EXIT_INVALID_INPUT:
+        common.set_output("review-started", "true", env=source)
+
     if proc.stdout:
         safe_stdout = collect_logs.redact_text(common.sanitize_utf8(proc.stdout), env=source)
         sys.stdout.write(safe_stdout)
