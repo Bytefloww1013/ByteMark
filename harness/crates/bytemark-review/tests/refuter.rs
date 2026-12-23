@@ -637,6 +637,56 @@ fn refuter_whose_provider_fails_keeps_the_primary_review() {
     }
 }
 
+/// #278: `resends-per-run` covers the whole run, so resends in an accepted primary pass leave
+/// fewer for the refuter pass.
+#[test]
+fn resends_in_an_accepted_primary_pass_count_toward_the_refuter_pass() {
+    let (_tmp, root) = tmp_root();
+    let transient =
+        || json!({"error": {"class": "transient", "message": "upstream reset", "status": 503}});
+    let turns = vec![
+        transient(),
+        transient(),
+        json!({"text": PRIMARY}),
+        transient(),
+        transient(),
+        json!({"text": REFUTER}),
+    ];
+    for (name, operator) in [
+        ("cap-single", "version: 1\nmodels:\n".to_string()),
+        (
+            "cap-chain",
+            CHAIN_OPERATOR_ON.replace("settings:\n  refuter: true\n", ""),
+        ),
+    ] {
+        let run_with_cap = |cap: u32| {
+            review(
+                &root,
+                &format!("{name}-{cap}"),
+                turns.clone(),
+                Some(&format!(
+                    "{operator}  retry:\n    resends-per-run: {cap}\n    backoff-start: 1ms\n    backoff-max: 5ms\nsettings:\n  refuter: true\n"
+                )),
+            )
+        };
+        let resends = |run: &Run| run.stderr.matches("action=resend(").count();
+
+        let capped = run_with_cap(2);
+        assert_eq!(resends(&capped), 2, "{name}: {}", capped.stderr);
+        assert_eq!(
+            capped.events_named("request_sent").len(),
+            4,
+            "{name}: three primary requests and one refuter request:\n{}",
+            capped.stderr
+        );
+        assert_kept_primary_after_refuter_stop(&capped, "no valid answer");
+
+        let roomy = run_with_cap(4);
+        assert_eq!(resends(&roomy), 4, "{name}: {}", roomy.stderr);
+        assert_eq!(roomy.finding_ids(), ["F1"], "{name}: {}", roomy.stderr);
+    }
+}
+
 /// A refuter answer with no result block is a `BadResult` from the `schema` filter on the
 /// single-provider path and a failed model on the model chain. Both keep the primary review.
 #[test]

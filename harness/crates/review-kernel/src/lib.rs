@@ -1291,6 +1291,7 @@ impl Host {
         Self::emit_skills(bus, request);
         let provider = self.find_provider(provider_id)?;
         let mut requests = 0u64;
+        let mut resends_in_run = 0u32;
         let mut rng_state = seed_rng();
         let github_pr = self.build_github_pr();
         stop_if_expired(clock.deadline, "collecting context")?;
@@ -1316,6 +1317,7 @@ impl Host {
             github_pr.as_ref(),
             primary_runs_all_filters,
             &mut requests,
+            &mut resends_in_run,
             &mut rng_state,
         )?;
         for (idx, sub) in subagents.iter().enumerate() {
@@ -1351,6 +1353,7 @@ impl Host {
                 github_pr.as_ref(),
                 prepared.run_all_filters,
                 &mut requests,
+                &mut resends_in_run,
                 &mut rng_state,
             );
             review =
@@ -1375,6 +1378,7 @@ impl Host {
         github_pr: Option<&Arc<dyn GitHubPrReader>>,
         run_all_filters: bool,
         requests: &mut u64,
+        resends_in_run: &mut u32,
         rng_state: &mut u64,
     ) -> Result<Review, RunError> {
         let RunClock {
@@ -1401,6 +1405,7 @@ impl Host {
             ctx = ctx.with_transport(Arc::new(transport));
         }
 
+        let resends_before_pass = *resends_in_run;
         let mut turns = KernelTurns {
             bus,
             usage: &mut tally.usage,
@@ -1440,7 +1445,7 @@ impl Host {
             max_tool_output_bytes_per_pass: self.max_tool_output_bytes_per_pass,
             token_limit,
             turns_completed: 0,
-            resends_in_run: 0,
+            resends_in_run,
             rng_state,
             accepted_review: None,
             last_run_error: None,
@@ -1454,7 +1459,7 @@ impl Host {
                 packed_request,
                 &self.retry_limits,
                 false,
-                0,
+                resends_before_pass,
                 &mut turns,
             ),
             deadline,
@@ -1647,6 +1652,7 @@ impl Host {
             }
             let wire_format = row.wire_format.as_str();
 
+            let resends_before_pass = *resends_in_run;
             let mut turns = KernelTurns {
                 bus,
                 usage: &mut tally.usage,
@@ -1686,7 +1692,7 @@ impl Host {
                 max_tool_output_bytes_per_pass: self.max_tool_output_bytes_per_pass,
                 token_limit,
                 turns_completed: 0,
-                resends_in_run: *resends_in_run,
+                resends_in_run,
                 rng_state,
                 accepted_review: None,
                 last_run_error: None,
@@ -1702,7 +1708,7 @@ impl Host {
                     packed_request,
                     &self.retry_limits,
                     has_next_model,
-                    *resends_in_run,
+                    resends_before_pass,
                     &mut turns,
                 ),
                 deadline,
@@ -1725,11 +1731,7 @@ impl Host {
                     }
                     return turns.accepted_review.take().ok_or(RunError::NoResult);
                 }
-                PassOutcome::Move {
-                    error,
-                    resends_in_run: used,
-                } => {
-                    *resends_in_run = used;
+                PassOutcome::Move { error, .. } => {
                     last_error = turns
                         .last_run_error
                         .take()
@@ -2046,7 +2048,8 @@ pub(crate) struct KernelTurns<'a, 'h> {
     pub(crate) max_tool_output_bytes_per_pass: usize,
     pub(crate) token_limit: Option<u64>,
     pub(crate) turns_completed: u32,
-    pub(crate) resends_in_run: u32,
+    /// The run's resend counter, shared by every pass, so no pass outcome can lose a count.
+    pub(crate) resends_in_run: &'a mut u32,
     pub(crate) rng_state: &'a mut u64,
     pub(crate) accepted_review: Option<Review>,
     pub(crate) last_run_error: Option<RunError>,
@@ -2159,7 +2162,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
             .with_max_tool_output_bytes_per_pass(Some(
                 u64::try_from(self.max_tool_output_bytes_per_pass).unwrap_or(u64::MAX),
             ))
-            .with_resends(self.resends_in_run);
+            .with_resends(*self.resends_in_run);
 
         if self.guards.is_empty() {
             if elapsed >= self.run_time_limit {
@@ -2301,7 +2304,7 @@ impl review_core::Turns for KernelTurns<'_, '_> {
 
     fn on_failure(&mut self, attempt: u32, error: &SendError, decision: &Decision) {
         if matches!(decision, Decision::Resend { .. }) {
-            self.resends_in_run = self.resends_in_run.saturating_add(1);
+            *self.resends_in_run = self.resends_in_run.saturating_add(1);
         }
         if matches!(decision, Decision::Repair) {
             self.last_run_error = None;

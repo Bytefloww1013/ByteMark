@@ -1649,6 +1649,42 @@ mod tests {
     }
 
     #[test]
+    fn backoff_keeps_growing_in_a_pass_that_starts_with_earlier_resends() {
+        let transient = || Err(SendError::new(PluginError::Transient("503".into())));
+        let provider = Scripted::new(vec![
+            transient(),
+            transient(),
+            Ok(Response::new("primary answer")),
+            transient(),
+            Ok(Response::new("refuter answer")),
+        ]);
+        let mut turns = TestTurns::default();
+        let mut resends_in_run = 0;
+        for expected_total in [2, 3] {
+            let outcome = ready(run(
+                &provider,
+                &ProviderCtx::new(),
+                &Request::new("review"),
+                &RetryLimits::default(),
+                true,
+                resends_in_run,
+                &mut turns,
+            ));
+            let PassOutcome::Accepted {
+                resends_in_run: total,
+                ..
+            } = outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(total, expected_total);
+            resends_in_run = total;
+        }
+        // The jitter is 1.0, so each wait is the full ceiling: the second pass continues at 4 s.
+        assert_eq!(turns.sleeps, [1, 2, 4].map(Duration::from_secs));
+    }
+
+    #[test]
     fn second_bad_result_moves_to_next_model() {
         let provider = Scripted::new(vec![
             Ok(Response::new("still bad 1")),

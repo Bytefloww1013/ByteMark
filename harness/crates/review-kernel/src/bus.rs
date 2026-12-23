@@ -285,6 +285,7 @@ mod tests {
             let mut dropped = std::collections::BTreeMap::new();
             let mut attempts = Vec::new();
             let mut requests = 0u64;
+            let mut resends_in_run = 0u32;
             let mut rng_state = 1u64;
             let mut turns = KernelTurns {
                 bus: &mut bus,
@@ -325,7 +326,7 @@ mod tests {
                 max_tool_output_bytes_per_pass: review_core::MAX_TOOL_OUTPUT_BYTES_PER_PASS,
                 token_limit: None,
                 turns_completed: 0,
-                resends_in_run: 0,
+                resends_in_run: &mut resends_in_run,
                 rng_state: &mut rng_state,
                 accepted_review: None,
                 last_run_error: None,
