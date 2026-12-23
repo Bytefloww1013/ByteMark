@@ -1008,6 +1008,15 @@ def normalize_harness_result(
     return run_opencode.validate_and_normalize_result(block, door=door, shell_state=shell_state)
 
 
+def _attempt_summary_size(path: Path) -> int:
+    """Return the size of the attempt summary at `path`, or 0 when it is not a regular file."""
+    try:
+        st = os.lstat(path)
+    except OSError:  # quiet-ok: the harness creates the file only when it records a model attempt
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
+
+
 def parse_accepted_model(summary_text: str) -> str | None:
     """Extract the last accepted (`ok`) model ID from the kernel-written attempt summary Markdown table."""
     accepted: str | None = None
@@ -3154,6 +3163,7 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
     except OSError:  # quiet-ok: a file that an earlier run left and that stays is not read
         startup_error_file = None
 
+    summary_size_before = _attempt_summary_size(attempt_summary_path)
     try:
         proc = subprocess.run(
             cmd,
@@ -3169,9 +3179,13 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.error(f"Failed to launch pinned harness binary '{binary_path}': {exc}")
         return 1
 
-    # Status 2 means that the harness rejected its input or config before the review started.
-    if proc.returncode != HARNESS_EXIT_INVALID_INPUT:
+    # The harness appends to the attempt summary only when it recorded a model attempt, whatever its exit
+    # status. Status 2 alone proves nothing: a sink that fails after the review also exits with 2.
+    if _attempt_summary_size(attempt_summary_path) > summary_size_before:
         common.set_output("review-started", "true", env=source)
+    elif proc.returncode != HARNESS_EXIT_INVALID_INPUT:
+        # The harness ran and then failed or was killed, so a model call can be missing from the summary.
+        common.set_output("review-started", "unknown", env=source)
 
     if proc.stdout:
         safe_stdout = collect_logs.redact_text(common.sanitize_utf8(proc.stdout), env=source)

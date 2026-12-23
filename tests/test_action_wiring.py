@@ -865,20 +865,23 @@ class TestActionWiring(unittest.TestCase):
             f"action.yml references step outputs never written in any simulated case: {missing_refs}",
         )
 
-    def test_harness_failure_status_names_a_start_failure_or_an_exhausted_chain(self) -> None:
-        """Issue #281: the error status blames the model tiers only when the harness ran the review."""
+    def test_harness_failure_status_follows_the_evidence_of_a_model_attempt(self) -> None:
+        """Issue #281: the error status blames the model tiers only when the harness recorded a model attempt."""
         start_failure = "ByteMark review engine could not start. See the job log."
         chain_failure = "ByteMark review failed across all model tiers."
-        # case: (harness exit status, pinned digest matches, expected launches, expected description)
+        no_attempt = "ByteMark review engine stopped before it recorded a model attempt. See the job log."
+        # case: (harness exit status, attempt recorded, pinned digest matches, expected launches, expected description)
         cases = {
-            "checksum mismatch": (0, False, 0, start_failure),
-            "config error": (2, True, 1, start_failure),
-            "exhausted chain": (1, True, 1, chain_failure),
+            "checksum mismatch": (0, False, False, 0, start_failure),
+            "config error": (2, False, True, 1, start_failure),
+            "config error after an attempt": (2, True, True, 1, chain_failure),
+            "exhausted chain": (1, True, True, 1, chain_failure),
+            "failure before an attempt": (1, False, True, 1, no_attempt),
         }
         target_key = harness.platform_target()
         asset_name = f"bytemark-review-{target_key}"
         tag = "harness-v0.1.0"
-        for case, (exit_code, digest_matches, launches, description) in cases.items():
+        for case, (exit_code, records_attempt, digest_matches, launches, description) in cases.items():
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td)
                 repo = tmp / "repo"
@@ -893,7 +896,10 @@ class TestActionWiring(unittest.TestCase):
 
                 launch_log = tmp / "launches.jsonl"
                 stub_bytes = stub_harness_bytes(
-                    help_text=SUPPORTED_HELP, exit_code=exit_code, launch_log=launch_log
+                    help_text=SUPPORTED_HELP,
+                    exit_code=exit_code,
+                    records_attempt=records_attempt,
+                    launch_log=launch_log,
                 )
                 digest = hashlib.sha256(stub_bytes).hexdigest() if digest_matches else "0" * 64
                 (action_copy / "bytemark" / "harness-pin.json").write_text(
