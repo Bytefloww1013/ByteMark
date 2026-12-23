@@ -732,6 +732,19 @@ def _build_check_action_tag_cmd(check_tag_script_arg: str, action_semver_tag: st
     ]
 
 
+def _build_check_v2_engine_cmd(check_tag_script_arg: str, action_semver_tag: str) -> list[str]:
+    return [
+        "python3",
+        check_tag_script_arg,
+        "--mode",
+        "v2-engine",
+        "--tag",
+        action_semver_tag,
+        "--action-yml",
+        "action.yml",
+    ]
+
+
 def _build_action_tag_cmds(
     action_semver_tag: str,
     action_major_tag: str | None,
@@ -1016,6 +1029,10 @@ def build_release_plan(
         action_commands.append(
             shlex.join(_build_check_action_tag_cmd(check_tag_script_arg, action_semver_tag))
         )
+        if CHECK_TAG.is_v2_action_tag(action_semver_tag):
+            action_commands.append(
+                shlex.join(_build_check_v2_engine_cmd(check_tag_script_arg, action_semver_tag))
+            )
         for tag_cmd in _build_action_tag_cmds(action_semver_tag, action_major_tag):
             action_commands.append(shlex.join(tag_cmd))
         action_commands.append(
@@ -1297,6 +1314,111 @@ def _execute_pin_stage(
         time.sleep(poll_interval)
 
 
+def _parse_action_semver_tag(tag: str) -> tuple[int, int, int] | None:
+    match = CHECK_TAG.ACTION_SEMVER_TAG_RE.fullmatch(tag)
+    if match is None:
+        return None
+    major, minor, patch = (int(part) for part in match.groups())
+    return major, minor, patch
+
+
+def _format_action_tag(version: tuple[int, int, int]) -> str:
+    return "v" + ".".join(str(part) for part in version)
+
+
+def _read_origin_action_releases(repo_root: Path) -> dict[tuple[int, int, int], str]:
+    """Map each `vX.Y.Z` version tagged on origin to the commit it points at."""
+    listing = _run_cmd(["git", "ls-remote", "--tags", "origin"], cwd=repo_root).stdout
+    releases: dict[tuple[int, int, int], str] = {}
+    for line in listing.splitlines():
+        sha, _, ref = line.partition("\t")
+        name = ref.removeprefix("refs/tags/")
+        version = _parse_action_semver_tag(name.removesuffix("^{}"))
+        if version is None:
+            continue
+        # An annotated tag is listed twice; the `^{}` line holds the commit, not the tag object.
+        if name.endswith("^{}") or version not in releases:
+            releases[version] = sha
+    return releases
+
+
+def _fetch_origin_branches(repo_root: Path) -> None:
+    # --prune, so a branch deleted on origin cannot count as pushed.
+    _run_cmd(
+        ["git", "fetch", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+        cwd=repo_root,
+    )
+
+
+def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    cmd = ["git", "merge-base", "--is-ancestor", ancestor, descendant]
+    proc = _run_cmd(cmd, cwd=repo_root, check=False)
+    if proc.returncode not in (0, 1):
+        raise ToolError(f"command failed (exit {proc.returncode}): {shlex.join(cmd)}\n{proc.stderr.strip()}")
+    return proc.returncode == 0
+
+
+def _check_action_version_is_highest(
+    version: tuple[int, int, int],
+    releases: dict[tuple[int, int, int], str],
+) -> None:
+    same_major = [released for released in releases if released[0] == version[0]]
+    if same_major and version <= max(same_major):
+        raise ReleaseError(
+            f"action version {_format_action_tag(version)} is not higher than "
+            f"{_format_action_tag(max(same_major))}, the last v{version[0]} release on origin"
+        )
+
+
+def _check_action_commit_on_release_line(
+    repo_root: Path,
+    version: tuple[int, int, int],
+    releases: dict[tuple[int, int, int], str],
+) -> None:
+    """Newest major: HEAD is on origin/main. Older major: HEAD is pushed and follows its last release."""
+    tag = _format_action_tag(version)
+    major = version[0]
+    _fetch_origin_branches(repo_root)
+    if all(major >= released[0] for released in releases):
+        if not _is_ancestor(repo_root, "HEAD", "refs/remotes/origin/main"):
+            raise ReleaseError(
+                f"cannot release {tag}: HEAD is not on origin/main. "
+                "Merge the commit, then check out origin/main and run --tag-action again"
+            )
+        return
+
+    same_major = [released for released in releases if released[0] == major]
+    if not same_major:
+        raise ReleaseError(
+            f"cannot release {tag}: v{major} is older than the newest major, "
+            f"and origin has no v{major}.x.y release for the commit to follow"
+        )
+    pushed = _run_cmd(
+        ["git", "for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/remotes/origin"],
+        cwd=repo_root,
+    ).stdout.strip()
+    if not pushed:
+        raise ReleaseError(
+            f"cannot release {tag}: HEAD is not on any origin branch. "
+            "Push its branch, then run --tag-action again"
+        )
+    last = max(same_major)
+    last_tag = _format_action_tag(last)
+    # Fetch the objects only: the release may be on no branch, and a local tag may differ from origin's.
+    _run_cmd(["git", "fetch", "--no-tags", "origin", f"refs/tags/{last_tag}"], cwd=repo_root)
+    if not _is_ancestor(repo_root, releases[last], "HEAD"):
+        raise ReleaseError(
+            f"cannot release {tag}: HEAD does not descend from {last_tag}, the last v{major} release on origin"
+        )
+
+
+def _check_v2_engine(repo_root: Path, action_semver_tag: str) -> None:
+    if not CHECK_TAG.is_v2_action_tag(action_semver_tag):
+        return
+    check_tag_script_arg = _helper_script_arg("check_release_tag.py", repo_root)
+    _run_helper_cmd(_build_check_v2_engine_cmd(check_tag_script_arg, action_semver_tag), cwd=repo_root)
+
+
 def _verify_action_release_preconditions(
     repo_root: Path,
     *,
@@ -1352,6 +1474,14 @@ def _verify_action_release_preconditions(
         _build_check_action_tag_cmd(check_tag_script_arg, action_semver_tag),
         cwd=repo_root,
     )
+
+    version = _parse_action_semver_tag(action_semver_tag)
+    if version is None:
+        raise ReleaseError(f"action tag {action_semver_tag!r} is not `vX.Y.Z`")
+    releases = _read_origin_action_releases(repo_root)
+    _check_action_version_is_highest(version, releases)
+    _check_action_commit_on_release_line(repo_root, version, releases)
+    _check_v2_engine(repo_root, action_semver_tag)
 
 
 def _execute_action_release(

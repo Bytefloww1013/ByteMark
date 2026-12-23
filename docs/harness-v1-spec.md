@@ -406,7 +406,14 @@ The [#50 decision](https://github.com/Bytefloww1013/ByteMark/issues/50#issuecomm
 
 Each pin bump ships in an Action release. Before `v3.0.0`, while `opencode` was the default engine, a pin bump was a patch release ([#51 decision](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7641540278)). From `v3.0.0`, where `harness` is the default, the release follows the harness change: a patch for fixes only, a minor for features and a major for a breaking change ([maintainer's answer on #51](https://github.com/Bytefloww1013/ByteMark/issues/51#issuecomment-7642009310)).
 
-A `v2` tag must keep `opencode` as the `engine` default, because the `harness` default ships only in `v3.0.0` ([maintainer's answer on #224](https://github.com/Bytefloww1013/ByteMark/pull/224#issuecomment-7927272243)). When a tag that is `v2` or starts with `v2.` is pushed, `.github/workflows/action-tag-check.yml` runs `harness/scripts/check_release_tag.py --mode v2-engine`. The check fails when the tag's `action.yml` defaults `engine` to anything but `opencode`. It runs after the tag exists, so it reports the mistake and cannot block the tag. When it fails:
+`harness/scripts/release_harness.py --tag-action` publishes an Action release from the checked-out commit. It creates or pushes a tag only after these checks pass:
+
+- The new version is higher than every release of its major on `origin`.
+- For the newest major, or a new one, the commit is on a freshly fetched `origin/main`.
+- For an older major, the commit is on an `origin` branch and descends from the last release of that major. It does not have to be on `origin/main`, because `v2` fixes come from a commit that keeps `default: "opencode"`.
+- A `v2` release passes the `v2` engine check described in the next paragraph.
+
+A `v2` tag must keep `opencode` as the `engine` default, because the `harness` default ships only in `v3.0.0` ([maintainer's answer on #224](https://github.com/Bytefloww1013/ByteMark/pull/224#issuecomment-7927272243)). When a tag that is `v2` or starts with `v2.` is pushed, `.github/workflows/action-tag-check.yml` runs `harness/scripts/check_release_tag.py --mode v2-engine`. The check fails when the tag's `action.yml` defaults `engine` to anything but `opencode`. The workflow runs after the tag exists, so it reports the mistake and cannot block a tag that someone pushed by hand. When it fails:
 
 1. Point the moving `v2` tag back at the last good `v2.x.y` tag, so `@v2` callers keep OpenCode.
 2. Publish the `v2` fix again as a new `v2.x.y` from a commit whose `action.yml` keeps `default: "opencode"`, and point `v2` at it.
