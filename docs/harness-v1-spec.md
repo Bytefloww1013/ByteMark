@@ -414,13 +414,13 @@ Each pin bump ships in an Action release. Before `v3.0.0`, while `opencode` was 
 - If the version tag exists, in the clone or on `origin`, it points at the checked-out commit.
 - GitHub has no draft release for the version.
 - The major tag on `origin` is missing, or points at the checked-out commit or one of its ancestors. If a higher version of the same major is tagged, the major tag can point anywhere, and the script leaves it in place unless it can move it forward.
-- For the newest major, or a new one, the commit is on a freshly fetched `origin/main`. For the newest major, it also descends from the last release of that major, so a release cannot move the major tag back to older code.
-- For an older major, the commit is on an `origin` branch and descends from the last release of that major. It does not have to be on `origin/main`, because `v2` fixes come from a commit that keeps `default: "opencode"`.
+- For the newest major, or a new one, the commit is on a freshly fetched `origin/main`. If `origin` has a lower version of that major, the commit also descends from the highest of them, so a release cannot move the major tag back to older code.
+- For an older major, the commit is on an `origin` branch and descends from the highest lower version of that major on `origin`. It does not have to be on `origin/main`, because `v2` fixes come from a commit that keeps `default: "opencode"`. One case differs: to finish the first release of a major after a newer major shipped, the commit must be on `origin/main`.
 - A `v2` release passes the `v2` engine check (`check_release_tag.py --mode v2-engine`).
 
 The script then pushes the version tag, creates the GitHub release, and moves the major tag. The major tag moves last, so `@v3` never points at a version that has no release.
 
-If a step fails, check out the same commit and run the same command again. The script reads the tags on `origin` and the releases on GitHub, and runs only the missing steps. When no step is missing, it changes nothing and exits with 0, even if the release branch is gone from `origin`.
+If a step fails, check out the same commit and run the same command again. The script reads the tags on `origin` and the releases on GitHub, and runs only the missing steps. When no step is missing, it changes nothing and exits with 0, even if the release branch is gone from `origin`. The check on the major tag still applies to a finished release. If someone moved that tag to a commit that the check refuses, the script changes nothing and exits with an error.
 
 A new release takes the "Latest" mark, also for an older major. A release whose version tag was already on `origin` does not take the mark when a higher version of any major is tagged there.
 
