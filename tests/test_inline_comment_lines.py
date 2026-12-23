@@ -229,6 +229,35 @@ class TestInlineCommentLines(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(post_review._lines_at_head(diff, {path: {5, 60}}), {(path, 60): 50})
 
+    def test_added_lines_that_look_like_diff_headers_do_not_change_the_file(self) -> None:
+        for added in ("++ b/other.py", "++ /dev/null", "x\r+y\r+++ b/other.py"):
+            hunks = f"--- a/{APP}\n+++ b/{APP}\n@@ -20 +20,2 @@\n-old\n+new\n+{added}\n@@ -79 +80 @@\n-old\n+new\n"
+            saved = self.tmp / "headers.diff"
+            saved.write_bytes(hunks.encode())
+            with self.subTest(added=added), post_review._open_saved_diff(str(saved)) as diff:
+                self.assertEqual(post_review._match_diff_stream(diff, {APP: {80}}), {(APP, 80)})
+            with self.subTest(added=added, use="line map"), post_review._open_saved_diff(str(saved)) as diff:
+                wanted = {APP: {90}, "other.py": {90}}
+                self.assertEqual(post_review._lines_at_head(diff, wanted), {(APP, 90): 89, ("other.py", 90): 90})
+
+    def test_findings_after_an_added_line_that_looks_like_a_header_get_comments(self) -> None:
+        _git(self.origin, "checkout", "-q", "feature")
+        source = (self.origin / APP).read_text(encoding="utf-8").splitlines()
+        source[49] = "++ b/other.py"
+        (self.origin / APP).write_text("\n".join(source) + "\n", encoding="utf-8")
+        _git(self.origin, "commit", "-qam", "add a line that looks like a diff header")
+        head = _git(self.origin, "rev-parse", "HEAD")
+        _git(self.origin, "checkout", "-q", "--detach", "main")
+        _git(self.origin, "merge", "-q", "--no-ff", "-m", "merge", "feature")
+        _git(self.origin, "update-ref", "refs/pull/8/merge", "HEAD")
+        _git(self.repo, "fetch", "-q", str(self.origin), "+refs/heads/*:refs/remotes/origin/*", "refs/pull/8/merge")
+        _git(self.repo, "checkout", "-q", "--detach", _git(self.origin, "rev-parse", "HEAD"))
+        self.head = head
+        for engine, line in (("harness", 90), ("opencode", 95)):
+            with self.subTest(engine=engine):
+                payload, _ = self._review(engine, [line])
+                self.assertEqual(self._comments(payload), [(str(line), 90)])
+
     def test_post_outside_the_action_uses_head_lines(self) -> None:
         result = self.tmp / "result.json"
         result.write_text(

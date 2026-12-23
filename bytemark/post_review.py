@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -21,7 +21,6 @@ FIELD_TRUNCATION_MARKER = "... [truncated]"
 HUNK_RANGES_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 GIT_QUOTED_CHAR_RE = re.compile(rb"\\([0-7]{3}|.)")
 GIT_QUOTED_CHARS = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r"}
-HUNK_NEW_RANGE_RE = re.compile(r"\+(\d+)(?:,(\d+))?")
 # Files that prepare saves beside OpenCode's diff: the diff that ends at the PR head, and head-to-checkout hunks.
 HEAD_DIFF_SUFFIX = ".head"
 LINE_MAP_SUFFIX = ".lines"
@@ -439,33 +438,34 @@ def _diff_header_path(raw_line: str) -> str | None:
     return name[2:]
 
 
+def _diff_hunks(lines: Iterable[str]) -> Iterator[tuple[str, tuple[int, int, int, int]]]:
+    """Yield (new path, (old start, old count, new start, new count)) for each hunk of a unified diff.
+
+    The counts say where a hunk ends, so an added source line such as `++ b/x.py` is not read as a file header.
+    """
+    current_file = ""
+    old_left = new_left = 0
+    for raw_line in lines:
+        if old_left > 0 or new_left > 0:
+            old_left -= raw_line.startswith(("-", " "))
+            new_left -= raw_line.startswith(("+", " "))
+        elif (header_path := _diff_header_path(raw_line)) is not None:
+            current_file = header_path
+        elif match := HUNK_RANGES_RE.match(raw_line):
+            old_start, old_left, new_start, new_left = (int(group or 1) for group in match.groups())
+            yield current_file, (old_start, old_left, new_start, new_left)
+
+
 def _match_diff_stream(
     lines: Iterable[str],
     wanted_by_file: Mapping[str, set[int]],
 ) -> set[tuple[str, int]]:
     """Stream unified diff lines and return the subset of wanted (file, line) pairs on added/modified lines."""
     matched: set[tuple[str, int]] = set()
-    current_file = ""
-    wanted_lines: set[int] | None = None
-
-    for raw_line in lines:
-        header_path = _diff_header_path(raw_line)
-        if header_path is not None:
-            current_file = header_path
-            wanted_lines = wanted_by_file.get(current_file)
-            continue
-        if wanted_lines and raw_line.startswith("@@ "):
-            match = HUNK_NEW_RANGE_RE.search(raw_line)
-            if not match:
-                continue
-            start = int(match.group(1))
-            count = int(match.group(2)) if match.group(2) is not None else 1
-            if count <= 0:
-                continue
-            end = start + count
-            for line_no in wanted_lines:
-                if start <= line_no < end:
-                    matched.add((current_file, line_no))
+    for path, (_, _, start, count) in _diff_hunks(lines):
+        for line_no in wanted_by_file.get(path, ()):
+            if start <= line_no < start + count:
+                matched.add((path, line_no))
     return matched
 
 
@@ -486,14 +486,9 @@ def _head_line(line_no: int, hunks: Iterable[tuple[int, int, int, int]]) -> int 
 def _lines_at_head(lines: Iterable[str], wanted_by_file: Mapping[str, set[int]]) -> dict[tuple[str, int], int]:
     """Map each wanted (file, line) of the checkout to its PR head line, from a zero-context head-to-checkout diff."""
     hunks_by_file: dict[str, list[tuple[int, int, int, int]]] = {}
-    current_file = ""
-    for raw_line in lines:
-        header_path = _diff_header_path(raw_line)
-        if header_path is not None:
-            current_file = header_path
-        elif current_file in wanted_by_file and (match := HUNK_RANGES_RE.match(raw_line)):
-            old_start, old_count, new_start, new_count = (int(group or 1) for group in match.groups())
-            hunks_by_file.setdefault(current_file, []).append((old_start, old_count, new_start, new_count))
+    for path, hunk in _diff_hunks(lines):
+        if path in wanted_by_file:
+            hunks_by_file.setdefault(path, []).append(hunk)
     mapped: dict[tuple[str, int], int] = {}
     for path, wanted in wanted_by_file.items():
         for line_no in wanted:
@@ -640,7 +635,8 @@ def _open_saved_diff(path: str) -> TextIO:
     """Open a diff that prepare saved, or raise OSError when it is missing or not a regular file."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"{os.path.basename(path)} is missing or is not a file")
-    return open(path, "r", encoding="utf-8", errors="replace")
+    # Only "\n" ends a diff line. A source line can hold a lone "\r".
+    return open(path, "r", encoding="utf-8", errors="replace", newline="\n")
 
 
 def build_inline_comments(
@@ -702,7 +698,7 @@ def build_inline_comments(
             common.warn(f"Could not read a saved diff ({exc}). Posting the review without inline comments.")
             return []
     elif diff_file and os.path.isfile(diff_file):
-        with open(diff_file, "r", encoding="utf-8", errors="replace") as fh:
+        with _open_saved_diff(diff_file) as fh:
             valid_pairs = _match_diff_stream(fh, wanted_by_file)
     elif common.env_bool(source, "OA_DIFF_REQUIRED", False):
         # The action path: the model shell may have changed the checkout, so never run git in it here.
