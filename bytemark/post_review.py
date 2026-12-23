@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -712,15 +713,14 @@ def build_inline_comments(
             trusted_diff_command(repo_root, f"origin/{base_ref}...{head_sha}"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=common.trusted_git_env(source),
         ) as proc:
             assert proc.stdout is not None
             assert proc.stderr is not None
-            valid_pairs = _match_diff_stream(proc.stdout, wanted_by_file)
-            err_output = proc.stderr.read()
+            # As in `_open_saved_diff`, only "\n" ends a diff line.
+            with io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace", newline="\n") as diff_lines:
+                valid_pairs = _match_diff_stream(diff_lines, wanted_by_file)
+            err_output = proc.stderr.read().decode("utf-8", errors="replace")
             rc = proc.wait()
         if rc != 0:
             err_line = (err_output.strip().splitlines() or [""])[0][:160]

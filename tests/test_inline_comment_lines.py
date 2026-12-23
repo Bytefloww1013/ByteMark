@@ -269,6 +269,17 @@ class TestInlineCommentLines(unittest.TestCase):
         )
         self.assertEqual([c["line"] for c in comments], [50])
 
+    def test_post_outside_the_action_keeps_a_carriage_return_inside_its_line(self) -> None:
+        source = _git(self.repo, "show", f"{self.head}:{APP}").splitlines()
+        source[49] = "x\r+++ b/other.py"
+        _git(self.repo, "checkout", "-q", "--detach", self.head)
+        (self.repo / APP).write_text("\n".join(source) + "\n", encoding="utf-8")
+        _git(self.repo, "commit", "-qam", "add a carriage return and text that looks like a diff header")
+        result = self.tmp / "result.json"
+        result.write_text(json.dumps({"findings": [{"file": APP, "line": 90, "title": "90"}]}), encoding="utf-8")
+        comments = post_review.build_inline_comments(result, "main", str(self.repo), env={"PATH": os.environ["PATH"]})
+        self.assertEqual([c["line"] for c in comments], [90])
+
 
 if __name__ == "__main__":
     unittest.main()
