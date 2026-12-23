@@ -1426,6 +1426,25 @@ class TestHarnessContract(unittest.TestCase):
 
     def test_fallback_attempt_summary_preserves_accepted_model_through_post_review(self) -> None:
         """Finding 7: parse accepted model from trusted kernel attempt-summary.md and pass to post_review."""
+        self._assert_model_reaches_post_review(self.raw_fixture, refuter_row="", expected="opencode/gpt-5")
+
+    def test_accepted_model_field_wins_over_a_later_refuter_row_through_post_review(self) -> None:
+        """The refuter's `ok` row comes last in the table, but the review names the model in `accepted_model`."""
+        self._assert_model_reaches_post_review(
+            {**self.raw_fixture, "accepted_model": "opencode/gpt-5"},
+            refuter_row="| 1 | `anthropic/claude-sonnet-5-5#high` | 1 | ok | - | - | 90 in / 9 out, 20ms |\n",
+            expected="opencode/gpt-5",
+        )
+
+    def test_invalid_accepted_model_field_names_no_model(self) -> None:
+        for value in (None, "", 7, ["opencode/gpt-5"], "opencode/gpt-5\n", "bad model`"):
+            with self.subTest(value=value):
+                self._assert_model_reaches_post_review(
+                    {**self.raw_fixture, "accepted_model": value}, refuter_row="", expected="harness"
+                )
+
+    def _assert_model_reaches_post_review(self, raw_result: dict[str, Any], *, refuter_row: str, expected: str) -> None:
+        """Normalize `raw_result`, post it, and check the output, the review body, its state and the step summary."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             out_dir = tmp / "out"
@@ -1433,14 +1452,15 @@ class TestHarnessContract(unittest.TestCase):
             run_dir = tmp / "run"
             run_dir.mkdir()
 
-            (out_dir / "result.json").write_text(json.dumps(self.raw_fixture), encoding="utf-8")
+            (out_dir / "result.json").write_text(json.dumps(raw_result), encoding="utf-8")
             (out_dir / "review-body.md").write_text(self.body_fixture, encoding="utf-8")
             (run_dir / "attempt-summary.md").write_text(
                 "### Model attempts\n\n"
                 "| Attempt | Model | Turn | Outcome | HTTP status | Detail / Moved to | Tokens / Duration |\n"
                 "| --- | --- | --- | --- | --- | --- | --- |\n"
                 "| 1 | `anthropic/claude-sonnet-5-5#high` | 1 | auth | 401 | moved to `opencode/gpt-5` | 12ms |\n"
-                "| 1 | `opencode/gpt-5` | 1 | ok | - | - | 100 in / 25 out, 34ms |\n",
+                "| 1 | `opencode/gpt-5` | 1 | ok | - | - | 100 in / 25 out, 34ms |\n"
+                + refuter_row,
                 encoding="utf-8",
             )
 
@@ -1459,7 +1479,9 @@ class TestHarnessContract(unittest.TestCase):
             from tests.test_action_wiring import _parse_github_output
 
             outputs = _parse_github_output(norm_out)
-            self.assertEqual(outputs["model-used"], "opencode/gpt-5")
+            self.assertEqual(outputs["model-used"], expected)
+            normalized = json.loads(Path(outputs["result-file"]).read_text(encoding="utf-8"))
+            self.assertNotIn("accepted_model", normalized)
 
             # Verify post_review embeds the accepted fallback model into the persisted review state and summary.
             stub_bin = tmp / "bin"
@@ -1484,8 +1506,9 @@ class TestHarnessContract(unittest.TestCase):
             )
             self.assertEqual(post_rc, 0)
             posted = json.loads(logs["reviews"].read_text(encoding="utf-8").splitlines()[0])
-            self.assertIn('"model":"opencode/gpt-5"', posted["body"].replace(" ", ""))
-            self.assertIn("opencode/gpt-5", summary_file.read_text(encoding="utf-8"))
+            self.assertIn(f'"model":"{expected}"', posted["body"].replace(" ", ""))
+            self.assertIn(f"`{expected}`", posted["body"])
+            self.assertIn(f"`{expected}`", summary_file.read_text(encoding="utf-8"))
 
     def test_main_normalize_rejects_malformed_route_missing_or_invalid_door(self) -> None:
         """Finding 8: malformed route files missing or having an invalid `door` fail cleanly."""
