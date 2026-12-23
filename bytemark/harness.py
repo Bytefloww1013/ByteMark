@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import hmac
+import io
 import json
 import os
 import platform
@@ -20,7 +22,7 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TextIO
 
 from bytemark import collect_logs, common, run_opencode, sandbox, scans
 
@@ -31,6 +33,8 @@ DEFAULT_ENGINE = "opencode"
 PIN_RELATIVE_PATH: tuple[str, ...] = ("bytemark", "harness-pin.json")
 RELEASE_BASE_URL = "https://github.com/Bytefloww1013/ByteMark/releases/download"
 TEST_RELEASE_BASE_URL_ENV = "BYTEMARK_HARNESS_RELEASE_BASE_URL"
+HARNESS_LOG_READ_BYTES = 1 << 20
+HARNESS_LOG_POLL_SECONDS = 0.5
 SUPPORTED_SCHEMA_VERSION = 1
 KERNEL_WARNING_PREFIX = "bytemark-review: warning:"
 # The harness prints this only when it recorded a model attempt.
@@ -1436,6 +1440,9 @@ def _validate_run_output_tree(
         (validated_stage / "action-inputs-catalog.yaml", "generated action-inputs catalog file"),
         (validated_root / "attempt-summary.md", "attempt summary file"),
         (validated_root / "harness.err", "harness stderr log file"),
+        (validated_root / "harness.out", "harness stdout log file"),
+        (validated_root / "harness.err.raw", "unredacted harness stderr log file"),
+        (validated_root / "harness.out.raw", "unredacted harness stdout log file"),
         (validated_root / "out" / "result.json", "harness result file"),
         (validated_root / "out" / "review-body.md", "harness review body file"),
     )
@@ -2971,6 +2978,100 @@ def main_warnings(env: Mapping[str, str] | None = None) -> int:
     return 0
 
 
+class _HarnessLog:
+    """One output stream of the harness, on its way to a log file and to the job log.
+
+    The harness writes straight to a private raw file, so the output survives a cancel that kills this
+    process. `pump` prints the new output, redacted, and holds back an end that may be part of a secret.
+    """
+
+    def __init__(self, path: Path, job_log: TextIO, env: Mapping[str, str]) -> None:
+        self.path = path
+        self.raw_path = path.with_name(path.name + collect_logs.RAW_LOG_SUFFIX)
+        self._received: list[str] = []
+        self._printed: list[str] = []
+        self._job_log = job_log
+        self._redactor = collect_logs.LogRedactor(env)
+        # Decodes as `subprocess` does in text mode, across the edges of the reads.
+        self._decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")("replace"), translate=True)
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        self.raw_path.unlink(missing_ok=True)
+        self.write_fd = os.open(self.raw_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | no_follow, 0o600)
+        try:
+            self._read_fd = os.open(self.raw_path, os.O_RDONLY | no_follow)
+        except OSError:
+            os.close(self.write_fd)
+            raise
+
+    @property
+    def text(self) -> str:
+        """All output so far, unredacted."""
+        return "".join(self._received)
+
+    def pump(self) -> bool:
+        """Print the output that arrived since the last call. Return whether more may be waiting."""
+        data = os.read(self._read_fd, HARNESS_LOG_READ_BYTES)
+        if data:
+            self._take(self._decoder.decode(data))
+        return len(data) == HARNESS_LOG_READ_BYTES
+
+    def finish(self) -> str:
+        """Print the rest, replace the raw file with the redacted log, and return the redacted text.
+
+        A signal or a full disk can cut the output partway through a secret, and the exit status does not always
+        show it. So every log loses an end that may hold one.
+        """
+        self._take(self._decoder.decode(b"", final=True))
+        self._print(self._redactor.finish())
+        safe_text = "".join(self._printed)
+        if safe_text:
+            _write_text_nofollow(self.path, safe_text)
+        try:
+            self.raw_path.unlink(missing_ok=True)
+        except OSError as exc:
+            common.warn(f"Could not remove '{self.raw_path}': {exc}")
+        return safe_text
+
+    def close(self) -> None:
+        os.close(self.write_fd)
+        os.close(self._read_fd)
+
+    def _take(self, text: str) -> None:
+        self._received.append(text)
+        self._print(self._redactor.feed(text))
+
+    def _print(self, safe_text: str) -> None:
+        if safe_text:
+            self._printed.append(safe_text)
+            self._job_log.write(safe_text)
+            self._job_log.flush()
+
+
+def _run_harness(cmd: list[str], sub_env: Mapping[str, str], stdout: _HarnessLog, stderr: _HarnessLog) -> int:
+    """Run the harness, print its output as it arrives, and return its exit status."""
+    try:
+        started = subprocess.Popen(cmd, stdout=stdout.write_fd, stderr=stderr.write_fd, env=sub_env)
+    except OSError as exc:
+        raise HarnessError(f"Failed to launch pinned harness binary '{cmd[0]}': {exc}") from exc
+    with started as proc:
+        try:
+            while True:
+                # Checked before the read, so the last read sees everything the harness wrote.
+                ended = proc.poll() is not None
+                more = [log.pump() for log in (stdout, stderr)]
+                if any(more):
+                    continue
+                if ended:
+                    return proc.returncode
+                try:
+                    proc.wait(timeout=HARNESS_LOG_POLL_SECONDS)
+                except subprocess.TimeoutExpired:  # quiet-ok: the harness still runs
+                    pass
+        except BaseException:
+            proc.kill()
+            raise
+
+
 def main_run(env: Mapping[str, str] | None = None) -> int:
     """CLI entry point for `harness-run`: fetch verified binary, write action-inputs, and launch."""
     source = os.environ if env is None else env
@@ -3142,7 +3243,6 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
 
     out_dir = Path(run_output_dir) / "out"
     attempt_summary_path = Path(run_output_dir) / "attempt-summary.md"
-    stderr_log_path = Path(run_output_dir) / "harness.err"
 
     cmd, pass_github_token = build_harness_command(
         binary_path,
@@ -3167,46 +3267,44 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
 
     summary_size_before = _attempt_summary_size(attempt_summary_path)
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=sub_env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        stdout_log = _HarnessLog(run_output_path / "harness.out", sys.stdout, source)
     except OSError as exc:
-        common.error(f"Failed to launch pinned harness binary '{binary_path}': {exc}")
+        common.error(f"Failed to create the harness log file: {exc}")
         return 1
+    try:
+        stderr_log = _HarnessLog(run_output_path / "harness.err", sys.stderr, source)
+    except OSError as exc:
+        stdout_log.close()
+        common.error(f"Failed to create the harness log file: {exc}")
+        return 1
+    try:
+        returncode = _run_harness(cmd, sub_env, stdout_log, stderr_log)
+    except HarnessError as exc:
+        common.error(str(exc))
+        return 1
+    finally:
+        stdout_log.close()
+        stderr_log.close()
 
     # The harness appends to the attempt summary, or warns that it could not, only when it recorded a model
     # attempt, whatever its exit status. Status 2 alone proves nothing: a sink that fails after the review
     # also exits with 2.
     if (
         _attempt_summary_size(attempt_summary_path) > summary_size_before
-        or SUMMARY_NOT_WRITTEN_WARNING in proc.stderr
+        or SUMMARY_NOT_WRITTEN_WARNING in stderr_log.text
     ):
         common.set_output("review-started", "true", env=source)
-    elif proc.returncode != HARNESS_EXIT_INVALID_INPUT:
+    elif returncode != HARNESS_EXIT_INVALID_INPUT:
         # The harness ran and then failed or was killed, so a model call can be missing from the summary.
         common.set_output("review-started", "unknown", env=source)
 
-    if proc.stdout:
-        safe_stdout = collect_logs.redact_text(common.sanitize_utf8(proc.stdout), env=source)
-        sys.stdout.write(safe_stdout)
-        sys.stdout.flush()
-    if proc.stderr:
-        safe_stderr = collect_logs.redact_text(common.sanitize_utf8(proc.stderr), env=source)
-        try:
-            _write_text_nofollow(stderr_log_path, safe_stderr)
-        except HarnessError as exc:
-            common.error(str(exc))
-            return 1
-        sys.stderr.write(safe_stderr)
-        sys.stderr.flush()
-        forward_kernel_warnings(safe_stderr, env=source)
+    try:
+        stdout_log.finish()
+        safe_stderr = stderr_log.finish()
+    except HarnessError as exc:
+        common.error(str(exc))
+        return 1
+    forward_kernel_warnings(safe_stderr, env=source)
 
     if attempt_summary_path.is_file() and not attempt_summary_path.is_symlink():
         summary_md = collect_logs.redact_text(
@@ -3216,10 +3314,10 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         if summary_md.strip():
             common.append_step_summary(summary_md if summary_md.endswith("\n") else summary_md + "\n", env=source)
 
-    if proc.returncode != 0:
-        failure = f"Harness binary exited with status {proc.returncode}; writing no result and posting no review."
+    if returncode != 0:
+        failure = f"Harness binary exited with status {returncode}; writing no result and posting no review."
         # One annotation: the job summary shows the failure and its fix together.
-        guidance = harness_start_guidance(proc.returncode, startup_error_file, model_inputs)
+        guidance = harness_start_guidance(returncode, startup_error_file, model_inputs)
         common.error(f"{failure} {guidance}" if guidance else failure)
         return 1
 

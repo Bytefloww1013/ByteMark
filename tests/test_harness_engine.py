@@ -82,6 +82,12 @@ REVIEWED_ACTION_STEPS: tuple[dict[str, str], ...] = (
     {"id": "finalize", "name": "Finalize commit status if review did not finish", "kind": "dispatch", "cmd": "finalize"},
     {"id": "collect-logs", "name": "Collect and redact OpenCode logs", "kind": "dispatch", "cmd": "collect-logs"},
     {"id": "upload-logs", "name": "Upload OpenCode logs artifact", "kind": "uses", "uses": "actions/upload-artifact@v7"},
+    {
+        "id": "remove-raw-logs",
+        "name": "Remove unredacted harness logs",
+        "kind": "run",
+        "run": 'rm -f -- "${RUN_OUTPUT_DIR}/harness.err.raw" "${RUN_OUTPUT_DIR}/harness.out.raw"',
+    },
     {"id": "", "name": "Clean up isolated OpenCode home", "kind": "run", "run": 'rm -rf -- "${ISOLATED_HOME}"'},
 )
 
@@ -551,6 +557,15 @@ def _check_step_exec_allowlist(
                 continue
         elif step_id == "collect-logs":
             if is_python_exe(ev.path) and ev.argv[1:] == ("-I", bytemark_script, "collect-logs"):
+                continue
+        elif step_id == "remove-raw-logs":
+            names = ("harness.err.raw", "harness.out.raw")
+            if (
+                base == "rm"
+                and ev.argv[1:3] == ("-f", "--")
+                and tuple(os.path.basename(arg) for arg in ev.argv[3:]) == names
+                and all(arg.startswith(temp_str) for arg in ev.argv[3:])
+            ):
                 continue
         elif step_id == "cleanup":
             if base == "rm" and len(ev.argv) == 4 and ev.argv[1:3] == ("-rf", "--") and ev.argv[3].startswith(temp_str):
