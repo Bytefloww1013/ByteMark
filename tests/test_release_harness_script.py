@@ -224,6 +224,7 @@ class VersionAndDryRunTests(unittest.TestCase):
         self.assertEqual(plan["plugins"]["excluded"], ["grep", "telemetry-log"])
         self.assertEqual(plan["action_release"]["semver_tag"], "v2.1.0")
         self.assertEqual(plan["action_release"]["major_tag"], "v2")
+        self.assertTrue(any("--mode v2-engine" in cmd for cmd in plan["action_release"]["commands"]))
         dispatch_step = next(s for s in plan["steps"] if s["stage"] == "dispatch")
         self.assertIn(f"-f tag={plan['tag']}", dispatch_step["commands"][0])
         self.assertIn(f"-f plugins={plan['plugins']['workflow_input']}", dispatch_step["commands"][0])
@@ -567,10 +568,153 @@ class ExecutionTests(unittest.TestCase):
                 },
             }
         pin_file.write_text(json.dumps(pin_data, indent=2) + "\n", encoding="utf-8")
+        self._write_action_yml(repo, "opencode")
         subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
         subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
         return repo, origin, workspace_cargo, pin_file
+
+    def _git(self, cwd: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def _write_action_yml(self, repo: Path, engine: str) -> None:
+        (repo / "action.yml").write_text(
+            f'name: test\ninputs:\n  engine:\n    default: "{engine}"\n', encoding="utf-8"
+        )
+
+    def _commit_file(self, repo: Path, name: str) -> None:
+        (repo / name).write_text(f"{name}\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", f"add {name}")
+
+    def _init_release_lines(self, tmp_path: Path) -> tuple[Path, Path]:
+        """Release v2.9.0 and v2.10.0 on `v2`, then v3.0.0 on `main` with the harness engine."""
+        repo, origin, _cargo, _pin = self._init_git_repo_with_origin(tmp_path)
+        self._git(repo, "tag", "-a", "v2.9.0", "-m", "v2.9.0")
+        self._commit_file(repo, "second.txt")
+        self._git(repo, "tag", "-a", "v2.10.0", "-m", "v2.10.0")
+        self._git(repo, "tag", "v2", "v2.10.0^{}")
+        self._git(repo, "branch", "v2-fixes")
+        self._write_action_yml(repo, "harness")
+        self._git(repo, "commit", "-am", "default to harness")
+        self._git(repo, "tag", "-a", "v3.0.0", "-m", "v3.0.0")
+        self._git(repo, "tag", "v3", "v3.0.0^{}")
+        self._git(repo, "push", "origin", "main", "v2-fixes", "--tags")
+        return repo, origin
+
+    def _tag_action(self, tmp_path: Path, repo: Path, action_version: str) -> subprocess.CompletedProcess[str]:
+        fake_bin = tmp_path / "bin"
+        self._make_stub_gh(fake_bin, tmp_path / "gh.jsonl")
+        return run_cli(
+            "--repo-root", str(repo),
+            "--cargo-toml", str(repo / "harness" / "Cargo.toml"),
+            "--crate-manifest", str(CRATE_CARGO),
+            "--pin-file", str(repo / "bytemark" / "harness-pin.json"),
+            "--stage", "action",
+            "--version", "0.2.0",
+            "--action-version", action_version,
+            "--tag-action",
+            env={**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+        )
+
+    def _assert_refused(self, tmp_path: Path, repo: Path, origin: Path, action_version: str, error: str) -> None:
+        origin_tags = self._git(origin, "show-ref", "--tags")
+        local_tags = self._git(repo, "show-ref", "--tags")
+        proc = self._tag_action(tmp_path, repo, action_version)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(error, proc.stderr)
+        self.assertEqual(self._git(origin, "show-ref", "--tags"), origin_tags)
+        self.assertEqual(self._git(repo, "show-ref", "--tags"), local_tags)
+        self.assertFalse((tmp_path / "gh.jsonl").exists())
+
+    def _assert_released(self, tmp_path: Path, repo: Path, origin: Path, action_version: str) -> None:
+        proc = self._tag_action(tmp_path, repo, action_version)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        head = self._git(repo, "rev-parse", "HEAD")
+        major_tag = "v" + action_version.split(".")[0]
+        self.assertEqual(self._git(origin, "rev-parse", f"v{action_version}^{{}}"), head)
+        self.assertEqual(self._git(origin, "rev-parse", f"{major_tag}^{{}}"), head)
+
+    def test_tag_action_refuses_commit_off_the_release_line(self) -> None:
+        def unmerged_pushed_branch(repo: Path, _origin: Path) -> None:
+            self._git(repo, "checkout", "-b", "feature")
+            self._commit_file(repo, "feature.txt")
+            self._git(repo, "push", "origin", "feature")
+
+        def stale_origin_main(repo: Path, origin: Path) -> None:
+            # The local origin/main still holds a commit that origin has since dropped.
+            old_main = self._git(origin, "rev-parse", "main")
+            self._commit_file(repo, "dropped.txt")
+            self._git(repo, "push", "origin", "main")
+            self._git(origin, "update-ref", "refs/heads/main", old_main)
+
+        def unpushed_v2_fix(repo: Path, _origin: Path) -> None:
+            self._git(repo, "checkout", "v2-fixes")
+            self._commit_file(repo, "fix.txt")
+
+        def v2_fix_on_deleted_branch(repo: Path, origin: Path) -> None:
+            self._git(repo, "checkout", "-b", "gone", "v2-fixes")
+            self._commit_file(repo, "fix.txt")
+            self._git(repo, "push", "origin", "gone")
+            self._git(origin, "update-ref", "-d", "refs/heads/gone")
+
+        def v2_fix_from_older_release(repo: Path, _origin: Path) -> None:
+            self._git(repo, "checkout", "-b", "old-v2", "v2.9.0")
+            self._commit_file(repo, "fix.txt")
+            self._git(repo, "push", "origin", "old-v2")
+
+        def main_commit_before_last_release(repo: Path, _origin: Path) -> None:
+            self._git(repo, "checkout", "--detach", "v3.0.0~1")
+
+        cases = [
+            (main_commit_before_last_release, "3.0.1", "does not descend from v3.0.0"),
+            (unmerged_pushed_branch, "3.0.1", "HEAD is not on origin/main"),
+            (unmerged_pushed_branch, "4.0.0", "HEAD is not on origin/main"),
+            (stale_origin_main, "3.0.1", "HEAD is not on origin/main"),
+            (unpushed_v2_fix, "2.10.1", "HEAD is not on any origin branch"),
+            (v2_fix_on_deleted_branch, "2.10.1", "HEAD is not on any origin branch"),
+            (v2_fix_from_older_release, "2.10.1", "does not descend from v2.10.0"),
+            (lambda _repo, _origin: None, "1.0.0", "no v1.x.y release"),
+        ]
+        for arrange, action_version, error in cases:
+            with (
+                self.subTest(case=arrange.__name__, version=action_version),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                arrange(repo, origin)
+                self._assert_refused(tmp_path, repo, origin, action_version, error)
+
+    def test_tag_action_refuses_v2_release_from_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, origin = self._init_release_lines(tmp_path)
+            self._assert_refused(tmp_path, repo, origin, "2.10.1", "v2 engine check")
+
+    def test_tag_action_refuses_version_below_last_release_of_its_major(self) -> None:
+        # 2.9.1 sorts above 2.10.0 as a string, so this also covers the numeric comparison.
+        for branch, action_version in (("v2-fixes", "2.9.1"), ("main", "2.9.1")):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                self._git(repo, "checkout", branch)
+                # The version comes from origin, so a clone without the tags is refused too.
+                self._git(repo, "tag", "-d", "v2.10.0")
+                self._assert_refused(tmp_path, repo, origin, action_version, "is not higher than v2.10.0")
+
+    def test_tag_action_releases_from_the_right_line(self) -> None:
+        for branch, action_version in (("main", "3.0.1"), ("main", "4.0.0"), ("v2-fixes", "2.10.1")):
+            with self.subTest(version=action_version), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                self._git(repo, "checkout", branch)
+                self._commit_file(repo, "fix.txt")
+                self._git(repo, "push", "origin", branch)
+                untouched = "v2" if branch == "main" else "v3"
+                before = self._git(origin, "rev-parse", untouched)
+                self._assert_released(tmp_path, repo, origin, action_version)
+                self.assertEqual(self._git(origin, "rev-parse", untouched), before)
 
     def _make_stub_gh(self, fake_bin: Path, gh_log: Path, *, open_pin_pr: bool = False) -> None:
         fake_bin.mkdir(parents=True, exist_ok=True)
