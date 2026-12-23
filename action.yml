@@ -533,6 +533,14 @@ runs:
         retention-days: ${{ inputs.log-retention-days }}
         if-no-files-found: ignore
 
+    - name: Remove unredacted harness logs
+      id: remove-raw-logs
+      if: always() && steps.harness-run.outputs.run-output-dir != ''
+      shell: bash -euo pipefail {0}
+      env:
+        RUN_OUTPUT_DIR: ${{ steps.harness-run.outputs.run-output-dir }}
+      run: rm -f -- "${RUN_OUTPUT_DIR}/harness.err.raw" "${RUN_OUTPUT_DIR}/harness.out.raw"
+
     - name: Clean up isolated OpenCode home
       if: always() && steps.prepare.outputs.isolated-home != ''
       shell: bash -euo pipefail {0}

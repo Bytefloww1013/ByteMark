@@ -2988,11 +2988,10 @@ class _HarnessLog:
     def __init__(self, path: Path, job_log: TextIO, env: Mapping[str, str]) -> None:
         self.path = path
         self.raw_path = path.with_name(path.name + collect_logs.RAW_LOG_SUFFIX)
-        self.text = ""  # all output so far, unredacted
+        self._received: list[str] = []
         self._printed: list[str] = []
-        self._held = ""
         self._job_log = job_log
-        self._env = env
+        self._redactor = collect_logs.LogRedactor(env)
         # Decodes as `subprocess` does in text mode, across the edges of the reads.
         self._decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")("replace"), translate=True)
         no_follow = getattr(os, "O_NOFOLLOW", 0)
@@ -3004,25 +3003,26 @@ class _HarnessLog:
             os.close(self.write_fd)
             raise
 
+    @property
+    def text(self) -> str:
+        """All output so far, unredacted."""
+        return "".join(self._received)
+
     def pump(self) -> bool:
         """Print the output that arrived since the last call. Return whether more may be waiting."""
         data = os.read(self._read_fd, HARNESS_LOG_READ_BYTES)
         if data:
             self._take(self._decoder.decode(data))
-            self._print(collect_logs.settled_length(self._held, self._env))
         return len(data) == HARNESS_LOG_READ_BYTES
 
-    def finish(self, *, killed: bool = False) -> str:
+    def finish(self) -> str:
         """Print the rest, replace the raw file with the redacted log, and return the redacted text.
 
-        A signal can stop the harness partway through a secret, so a killed harness loses an end that may hold one.
+        A signal or a full disk can cut the output partway through a secret, and the exit status does not always
+        show it. So every log loses an end that may hold one.
         """
         self._take(self._decoder.decode(b"", final=True))
-        if killed:
-            self._print(collect_logs.settled_length(self._held, self._env))
-            if self._held:
-                self._held = collect_logs.UNSETTLED_END_MARKER
-        self._print(len(self._held))
+        self._print(self._redactor.finish())
         safe_text = "".join(self._printed)
         if safe_text:
             _write_text_nofollow(self.path, safe_text)
@@ -3037,13 +3037,11 @@ class _HarnessLog:
         os.close(self._read_fd)
 
     def _take(self, text: str) -> None:
-        self.text += text
-        self._held += text
+        self._received.append(text)
+        self._print(self._redactor.feed(text))
 
-    def _print(self, length: int) -> None:
-        if length:
-            safe_text = collect_logs.redact_text(self._held[:length], env=self._env)
-            self._held = self._held[length:]
+    def _print(self, safe_text: str) -> None:
+        if safe_text:
             self._printed.append(safe_text)
             self._job_log.write(safe_text)
             self._job_log.flush()
@@ -3301,8 +3299,8 @@ def main_run(env: Mapping[str, str] | None = None) -> int:
         common.set_output("review-started", "unknown", env=source)
 
     try:
-        stdout_log.finish(killed=returncode < 0)
-        safe_stderr = stderr_log.finish(killed=returncode < 0)
+        stdout_log.finish()
+        safe_stderr = stderr_log.finish()
     except HarnessError as exc:
         common.error(str(exc))
         return 1

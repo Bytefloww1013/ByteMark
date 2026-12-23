@@ -40,8 +40,10 @@ MAX_LOG_FILE_BYTES = 20 * 1024 * 1024
 MAX_ARTIFACT_NAME_LEN = 120
 MAX_JOB_SEGMENT_LEN = 40
 UNSETTLED_END_MARKER = "[bytemark: incomplete end of log removed]\n"
-# On a line after a private key label, either of these ends the key scan of `token_shapes`.
-_KEY_SCAN_STOP_RE = re.compile(r"-----END |\nbytemark-review:")
+# What ends the scan for key text in `token_shapes`, and the runs that can extend it. Both may keep a key open
+# for longer than that scan does, never for less.
+_KEY_STOP_RE = re.compile(r"-----BEGIN |-----END |(?<![A-Za-z0-9+/=\\])bytemark-review:")
+_KEY_RUN_RE = re.compile(rf"[A-Za-z0-9+/=\\]{{{token_shapes._SHORT},}}")
 TELEMETRY_TRUNCATION_MARKER = '{"bytemark_log_truncated": true}\n'
 
 
@@ -119,7 +121,8 @@ def _newlines(text: str) -> str:
 def _encoded_forms(value: str) -> set[str]:
     """Return the forms a secret value can take in a log: raw, JSON-escaped, URL-encoded and base64."""
     # A log is read with `\n` line ends, so a value with other line ends must match in that form too.
-    forms = {value, _newlines(value).strip()}
+    stripped = _newlines(value).strip()
+    forms = {value}
     json_form = json.dumps(value)[1:-1]
     forms.add(json_form)
     forms.add(json_form.replace("/", "\\/"))
@@ -136,58 +139,148 @@ def _encoded_forms(value: str) -> set[str]:
     for line in value.splitlines():
         if len(line.strip()) >= MIN_SECRET_VALUE_LEN:
             forms.add(line.strip())
-    return {form for form in forms if len(form) >= MIN_SECRET_VALUE_LEN}
+    forms = {form for form in forms if len(form) >= MIN_SECRET_VALUE_LEN}
+    # Kept at any length: the blank lines around a value can reach the log before the rest of it.
+    return forms | {stripped} if stripped else forms
+
+
+def _all_forms(env: Mapping[str, str]) -> list[str]:
+    """Return every form of every secret value in `env`, longest first."""
+    forms = {form for value in _secret_values_for_redaction(env) for form in _encoded_forms(value)}
+    return sorted(forms, key=len, reverse=True)
+
+
+def _redact_forms(text: str, forms: list[str]) -> str:
+    for form in forms:
+        if form in text:
+            text = text.replace(form, "***")
+    return text
 
 
 def redact_text(text: str, env: Mapping[str, str] | None = None) -> str:
     """Replace secret env var values (raw and encoded forms), then secrets in a known token shape, with `***`."""
     source = os.environ if env is None else env
-    forms: set[str] = set()
-    for secret_val in _secret_values_for_redaction(source):
-        forms |= _encoded_forms(secret_val)
-    redacted = text
-    for form in sorted(forms, key=len, reverse=True):
-        if form in redacted:
-            redacted = redacted.replace(form, "***")
-    return token_shapes.redact(redacted, "***", log=True)
+    return token_shapes.redact(_redact_forms(text, _all_forms(source)), "***", log=True)
 
 
-def settled_length(text: str, env: Mapping[str, str] | None = None) -> int:
-    """Return the length of the start of `text` that redacts the same whatever text comes after it.
+def _scan_key(text: str, start: int, limit: int) -> tuple[int | None, int]:
+    """Look from `start` for the end of a private key whose text must start before `limit`.
 
-    That start ends at a line end. It leaves out an unfinished line, the first lines of a secret value that
-    holds a line break, and a private key whose end has not arrived, because each may be part of a secret
-    that `redact_text` cannot see yet.
+    Returns where the key is over, or None when more text can still belong to it, and the new limit.
     """
-    source = os.environ if env is None else env
-    forms = {form for value in _secret_values_for_redaction(source) for form in _encoded_forms(value)}
-    first_lines = {
-        form[: end.end()]
-        for form in forms
-        for end in re.finditer("\n", form)
-        if end.end() < len(form) and form[: end.end()].strip()
-    }
-    cut = text.rfind("\n") + 1
-    while cut:
-        open_from = cut
-        key = text.rfind("-----BEGIN ", 0, cut)
-        if key >= 0 and not _KEY_SCAN_STOP_RE.search(text, text.find("\n", key), cut):
-            open_from = key
-        for lines in first_lines:
-            if text.endswith(lines, 0, cut):
-                open_from = min(open_from, cut - len(lines))
-        if open_from == cut:
-            break
-        cut = text.rfind("\n", 0, open_from) + 1
-    return cut
+    stop = _KEY_STOP_RE.search(text, start)
+    end = stop.start() if stop else len(text)
+    for run in _KEY_RUN_RE.finditer(text, start, end):
+        if run.start() >= limit:
+            return limit, limit
+        limit = run.end() + token_shapes._REACH
+    if limit <= end:
+        return limit, limit
+    if stop is None:
+        return None, limit
+    # The key needs its END label. Any other stop is not part of it.
+    return (stop.end() if stop[0] == "-----END " else stop.start()), limit
+
+
+class LogRedactor:
+    """Redact a log that arrives in pieces as `redact_text` redacts the whole text.
+
+    `feed` returns only text that no later text can change. It holds back an unfinished line, the first lines
+    of a secret value that holds a line break, and a private key that can go on. Blank first lines of a value
+    are not held back, so the result can differ from the whole text in white space around a `***`.
+    """
+
+    def __init__(self, env: Mapping[str, str]) -> None:
+        self._forms = _all_forms(env)
+        self._multiline = [form for form in self._forms if "\n" in form]
+        # Longest first. The rest of a value after blank lines alone is redacted by its stripped form.
+        self._first_lines = sorted(
+            {
+                form[: end.end()]
+                for form in self._multiline
+                for end in re.finditer("\n", form)
+                if end.end() < len(form) and form[: end.end()].strip()
+            },
+            key=len,
+            reverse=True,
+        )
+        self._line: list[str] = []  # pieces of the unfinished line
+        self._lines = ""  # whole lines that can be the start of a value
+        self._key: list[str] = []  # text from an open private key on, with the values redacted
+        self._key_room = 0  # how many more characters can pass before the open key is over
+
+    def feed(self, text: str) -> str:
+        """Take the next piece of the log and return the redacted text that is now final."""
+        end = text.rfind("\n") + 1
+        if not end:
+            self._line.append(text)
+            return ""
+        lines = "".join([self._lines, *self._line, text[:end]])
+        self._line = [text[end:]]
+        cut = self._value_cut(lines)
+        self._lines = lines[cut:]
+        return self._feed_shapes(_redact_forms(lines[:cut], self._forms))
+
+    def finish(self) -> str:
+        """Return the marker when the log ends in text that may hold part of a secret, and drop that text."""
+        dropped = self._lines or self._key or any(self._line)
+        self._line, self._lines, self._key = [], "", []
+        return UNSETTLED_END_MARKER if dropped else ""
+
+    def _value_cut(self, text: str) -> int:
+        """The last line start in `text` that no secret value crosses or can still cross."""
+        cut = len(text)
+        for first_lines in self._first_lines:
+            if text.endswith(first_lines):
+                cut = text.rfind("\n", 0, cut - len(first_lines)) + 1
+                break
+        moved = cut < len(text)
+        while moved and cut:
+            moved = False
+            for form in self._multiline:
+                start = text.find(form, max(0, cut - len(form) + 1), cut + len(form) - 1)
+                if 0 <= start < cut:
+                    cut = text.rfind("\n", 0, start) + 1
+                    moved = True
+        return cut
+
+    def _feed_shapes(self, text: str) -> str:
+        if self._key:
+            over, limit = _scan_key(text, 0, self._key_room)
+            self._key.append(text)
+            if over is None:
+                self._key_room = limit - len(text)
+                return ""
+            text = "".join(self._key)
+            self._key = []
+        cut = len(text)
+        keys: list[tuple[int, int]] = []  # the BEGIN label and the end of each private key that is over
+        begin = text.find("-----BEGIN ")
+        while begin >= 0:
+            label_end = token_shapes._private_label_end(text, begin + 11, True)
+            if label_end is not None:
+                over, limit = _scan_key(text, label_end, label_end + token_shapes._REACH)
+                if over is None:
+                    cut = text.rfind("\n", 0, begin) + 1
+                    self._key_room = limit - len(text)
+                    break
+                keys.append((begin, over))
+            begin = text.find("-----BEGIN ", begin + 1)
+        if cut < len(text):
+            # The line of the open key can also hold the end of an earlier one.
+            for begin, over in reversed(keys):
+                if begin < cut < over:
+                    cut = text.rfind("\n", 0, begin) + 1
+            self._key = [text[cut:]]
+        return token_shapes.redact(text[:cut], "***", log=True)
 
 
 def _read_regular_fd(
-    fd: int, label: str, *, keep_tail_jsonl: bool = False, trim: Callable[[str], str] | None = None
+    fd: int, label: str, *, keep_tail_jsonl: bool = False, convert: Callable[[str], str] | None = None
 ) -> str:
     """Read a bounded regular-file descriptor, refusing non-regular or hard-linked files.
 
-    `trim` changes the text before the truncation marker is added.
+    `convert` changes the text before the truncation marker is added.
     """
     try:
         info = os.fstat(fd)
@@ -216,8 +309,8 @@ def _read_regular_fd(
             data = data[newline + 1 :] if newline != -1 else b""
         return TELEMETRY_TRUNCATION_MARKER + data.decode("utf-8", errors="replace")
     text = data[:MAX_LOG_FILE_BYTES].decode("utf-8", errors="replace")
-    if trim is not None:
-        text = trim(text)
+    if convert is not None:
+        text = convert(text)
     if len(data) > MAX_LOG_FILE_BYTES:
         text += "\n[bytemark: log truncated]\n"
     return text
@@ -230,15 +323,14 @@ def _read_regular_file(path: Path) -> str:
 
 
 def _read_raw_harness_log(path: Path, env: Mapping[str, str]) -> str:
-    """Read a log that the harness did not finish, without an end that may hold part of a secret."""
+    """Read and redact a log that the harness did not finish, without an end that may hold part of a secret."""
 
-    def trim(raw: str) -> str:
-        text = _newlines(raw)
-        settled = settled_length(text, env)
-        return text if settled == len(text) else text[:settled] + UNSETTLED_END_MARKER
+    def redact(raw: str) -> str:
+        redactor = LogRedactor(env)
+        return redactor.feed(_newlines(raw)) + redactor.finish()
 
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    return _read_regular_fd(fd, path.name, trim=trim)
+    return _read_regular_fd(fd, path.name, convert=redact)
 
 
 def _read_output_log_file(out_dir: Path, name: str) -> str:
@@ -323,18 +415,24 @@ def collect_logs(
     copied: list[str] = []
     for dest_name, src_file in candidates.items():
         try:
-            if src_file.parent == nested_out:
-                raw_text = _read_output_log_file(nested_out, dest_name)
-            elif src_file.name in RAW_HARNESS_LOGS:
-                raw_text = _read_raw_harness_log(src_file, source_env)
+            is_raw = src_file.name in RAW_HARNESS_LOGS
+            if is_raw:
+                redacted_text = _read_raw_harness_log(src_file, source_env)
+            elif src_file.parent == nested_out:
+                redacted_text = redact_text(_read_output_log_file(nested_out, dest_name), env=source_env)
             else:
-                raw_text = _read_regular_file(src_file)
-            redacted_text = redact_text(raw_text, env=source_env)
+                redacted_text = redact_text(_read_regular_file(src_file), env=source_env)
             with open(out_dir / dest_name, "w", encoding="utf-8", errors="replace") as fh:
                 fh.write(redacted_text)
             copied.append(dest_name)
         except OSError as exc:
             common.warn(f"Could not copy log file '{dest_name}': {exc}")
+            continue
+        if is_raw:
+            try:
+                src_file.unlink(missing_ok=True)
+            except OSError as exc:
+                common.warn(f"Could not remove unredacted log file '{src_file.name}': {exc}")
 
     if not copied:
         return "", []
