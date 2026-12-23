@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from bytemark import common, harness, scans
+from bytemark import common, harness, route as routing, scans
 
 MAX_REVIEW_BODY_CHARS = 65536
 TRUNCATION_NOTICE = "\n\n*(Review body truncated to fit GitHub's 65,536-character limit.)*"
@@ -62,6 +62,9 @@ RISK_LABELS: dict[int, str] = {
     4: "4/5 (High)",
     5: "5/5 (Critical)",
 }
+
+# The review state that GitHub records for each event that stays in force until it is replaced or dismissed.
+DECISION_STATES: dict[str, str] = {"REQUEST_CHANGES": "CHANGES_REQUESTED", "APPROVE": "APPROVED"}
 
 
 def _bound_field(
@@ -795,6 +798,124 @@ def _post_gh_review(
     return True, proc.stdout.decode("utf-8", errors="replace")
 
 
+def _gh_api_json(
+    args: Sequence[str],
+    env: Mapping[str, str],
+    payload: Mapping[str, Any] | None = None,
+) -> list[Any]:
+    """Run gh api and return each JSON value it prints. Raise ValueError when the call or the parse fails."""
+    sub_env = dict(env)
+    token = common.github_token(env)
+    if token:
+        sub_env["GH_TOKEN"] = token
+    command = ["gh", "api", *args]
+    if payload is not None:
+        command += ["--input", "-"]
+    try:
+        proc = subprocess.run(
+            command,
+            input=b"" if payload is None else json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=sub_env,
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"could not run gh: {exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(f"gh exited with code {proc.returncode}{common.format_stderr_detail(proc.stderr)}")
+    return common.decode_json_stream(proc.stdout.decode("utf-8", errors="replace"))
+
+
+def _review_login(review: Mapping[str, Any]) -> str:
+    """Return the login of the review's author, or an empty string when GitHub gives none."""
+    user = review.get("user")
+    return str(user.get("login") or "") if isinstance(user, Mapping) else ""
+
+
+def _ends_with_state_comment(body: Any) -> bool:
+    """Return True when the last line is ByteMark's state comment, so a body that only quotes one does not count."""
+    lines = str(body or "").rstrip().splitlines()
+    return bool(lines) and routing.STATE_COMMENT_RE.fullmatch(lines[-1].strip()) is not None
+
+
+def _replaced_decisions(reviews: Iterable[Any], posted: Mapping[str, Any], review_event: str) -> list[dict[str, Any]]:
+    """Return ByteMark's own decisions that are older than the posted review and differ from review_event."""
+    stale_states = set(DECISION_STATES.values()) - {DECISION_STATES.get(review_event)}
+    login = _review_login(posted)
+    return [
+        review
+        for review in reviews
+        if isinstance(review, dict)
+        and review.get("state") in stale_states
+        and isinstance(review.get("id"), int)
+        and review["id"] < posted["id"]
+        and _review_login(review) == login
+        and _ends_with_state_comment(review.get("body"))
+    ]
+
+
+def dismiss_replaced_decisions(
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    posted: Mapping[str, Any],
+    review_event: str,
+    env: Mapping[str, str],
+) -> None:
+    """Dismiss ByteMark's earlier decisions that the posted review would not repeat. A failure only warns.
+
+    GitHub keeps an approval or a change request in force after a later COMMENT review. review_event is the event
+    that the Merge Risk calls for, even when GitHub rejected it and the review was posted as a COMMENT.
+    """
+    if not _review_login(posted) or not isinstance(posted.get("id"), int):
+        common.warn(
+            "GitHub's response did not name the author and id of the new review, so ByteMark did not look for "
+            "its earlier approvals or change requests. Dismiss any that no longer apply by hand."
+        )
+        return
+    pull = f"repos/{repo}/pulls/{pr_number}"
+    try:
+        pages = _gh_api_json(["--paginate", f"{pull}/reviews?per_page=100"], env)
+        reviews = [review for page in pages for review in (page if isinstance(page, list) else [page])]
+        replaced = _replaced_decisions(reviews, posted, review_event)
+        if not replaced:
+            return
+        # Read the head after the list: if it is still head_sha, no listed decision is about a newer push.
+        current = _gh_api_json([pull], env)
+        current_head = current[0]["head"]["sha"]
+    except (ValueError, LookupError, TypeError) as exc:
+        common.warn(
+            f"Could not check for earlier ByteMark decisions on {repo}#{pr_number} ({exc}). An approval or change "
+            "request that no longer applies may still be in force. Dismiss it by hand."
+        )
+        return
+    if current_head != head_sha:
+        common.notice(
+            f"The pull request has a newer push than {head_sha[:12]}, so this run left earlier ByteMark decisions "
+            "in place."
+        )
+        return
+
+    message = f"A newer ByteMark review of {head_sha[:12]} replaces this decision: {posted.get('html_url') or ''}"
+    failures: list[str] = []
+    for review in replaced:
+        try:
+            _gh_api_json(
+                ["--method", "PUT", f"{pull}/reviews/{review['id']}/dismissals"],
+                env,
+                {"message": message, "event": "DISMISS"},
+            )
+        except ValueError as exc:  # quiet-ok: one warning after the loop lists every failure
+            failures.append(f"{review.get('html_url') or review['id']} ({exc})")
+    if failures:
+        common.warn(
+            f"Could not dismiss {len(failures)} earlier ByteMark decision(s), which may still be in force: "
+            f"{', '.join(failures)}. Check that the token has `pull-requests: write` and that branch protection "
+            "lets it dismiss reviews, or dismiss them by hand."
+        )
+
+
 def post_review(
     route_file: str,
     result_file: str,
@@ -852,6 +973,7 @@ def post_review(
 
     review_event = determine_review_event(merge_risk, fail_on_risk, review_event_mode)
     review_url = ""
+    posted: dict[str, Any] | None = None
 
     if post_pr_review:
         if common.env_bool(source, "OA_DRY_RUN", False):
@@ -889,10 +1011,12 @@ def post_review(
                         common.error(f"Failed to publish PR review to {repo}#{pr_number}.")
                         return False
 
+            posted = {}
             if response_text.strip():
                 try:
                     resp_obj = json.loads(response_text)
                     if isinstance(resp_obj, dict):
+                        posted = resp_obj
                         review_url = str(resp_obj.get("html_url") or "")
                 except json.JSONDecodeError as exc:
                     common.warn(f"Could not parse review response JSON for html_url: {exc}")
@@ -903,6 +1027,8 @@ def post_review(
     status_ok = common.set_commit_status(
         status_state, status_desc, status_context, review_url, head_sha, repo, env=source
     )
+    if posted is not None:
+        dismiss_replaced_decisions(repo, pr_number, head_sha, posted, review_event, source)
 
     common.set_output("merge-risk", str(merge_risk), env=source)
     common.set_output("max-severity", max_sev, env=source)
