@@ -1,0 +1,27 @@
+# Scratch test for issue 269. Never merged.
+name: probe-dismissal
+on:
+  pull_request:
+    types: [opened]
+permissions: {}
+jobs:
+  write:
+    if: github.head_ref == 'ci/probe-issue269-older-decision'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set +e
+          state() { gh pr view "$NUMBER" -R "$GITHUB_REPOSITORY" --json reviewDecision,latestReviews,reviews -q '{reviewDecision, latest: [.latestReviews[].state], all: [.reviews[].state]}'; }
+          post() { gh api "$PR/reviews" -f event="$1" -f body="$2" -q .id; }
+          dismiss() { gh api -X PUT "$PR/reviews/$1/dismissals" -f message=probe -f event=DISMISS -q .state; }
+          first=$(post REQUEST_CHANGES "probe older"); echo "-- one change request: $(state)"
+          second=$(post REQUEST_CHANGES "probe newer"); echo "-- two change requests: $(state)"
+          echo "-- dismiss the newer: $(dismiss "$second")"; sleep 5; echo "-- after: $(state)"
+          echo "-- post a comment: $(post COMMENT "probe comment")"; sleep 5; echo "-- after: $(state)"
+          echo "-- dismiss the older: $(dismiss "$first")"; sleep 5; echo "-- after: $(state)"
