@@ -1,6 +1,6 @@
 //! The `json-file` sink. It writes `result.json`, the result block's keys plus
-//! `schema_version: 1` and the kernel's `shell` state, and `review-body.md`, the model's Markdown
-//! without the result block.
+//! `schema_version: 1`, the kernel's `shell` state and its `accepted_model`, and
+//! `review-body.md`, the model's Markdown without the result block.
 //!
 //! The sink never replaces a file: an output directory that already holds either name is
 //! refused, so each review needs a fresh one. An existing empty directory is fine, and other
@@ -24,6 +24,9 @@ pub const SCHEMA_VERSION: u64 = 1;
 /// The `result.json` key that holds the kernel's shell state. The shared block schema does not
 /// list it, because the model never writes it.
 pub const SHELL_KEY: &str = "shell";
+/// The `result.json` key that names the model that wrote the accepted review. It is absent when
+/// the run has no catalog model.
+pub const ACCEPTED_MODEL_KEY: &str = "accepted_model";
 
 pub struct JsonFileSink {
     manifest: Manifest,
@@ -59,9 +62,9 @@ pub fn shell_value(shell: ShellState) -> Value {
     Value::Object(object)
 }
 
-/// The JSON object that `result.json` holds. The kernel's `shell` state replaces any key of that
-/// name in the result, so the model's output never sets it.
-pub fn result_document(review: &Review, shell: ShellState) -> Result<Value, PluginError> {
+/// The JSON object that `result.json` holds. The keys that the kernel sets come only from `ctx`,
+/// so the model's output never sets them.
+pub fn result_document(review: &Review, ctx: &SinkCtx) -> Result<Value, PluginError> {
     let mut value = serde_json::to_value(&review.result)
         .map_err(|e| PluginError::BadResult(format!("cannot encode the review result: {e}")))?;
     let Some(object) = value.as_object_mut() else {
@@ -70,7 +73,10 @@ pub fn result_document(review: &Review, shell: ShellState) -> Result<Value, Plug
         ));
     };
     object.insert("schema_version".to_string(), Value::from(SCHEMA_VERSION));
-    object.insert(SHELL_KEY.to_string(), shell_value(shell));
+    object.insert(SHELL_KEY.to_string(), shell_value(ctx.shell()));
+    if let Some(model) = ctx.accepted_model() {
+        object.insert(ACCEPTED_MODEL_KEY.to_string(), Value::from(model));
+    }
     Ok(value)
 }
 
@@ -131,7 +137,7 @@ fn write_files_with(
     mut publish_fn: impl FnMut(NamedTempFile, &Path) -> Result<(), PluginError>,
 ) -> Result<(), PluginError> {
     let out_dir = ctx.out_dir();
-    let document = result_document(review, ctx.shell())?;
+    let document = result_document(review, ctx)?;
     let mut json = serde_json::to_string(&document)
         .map_err(|e| PluginError::BadResult(format!("cannot encode the review result: {e}")))?;
     json.push('\n');
@@ -302,10 +308,21 @@ mod tests {
             ),
         ];
         for (shell, expected) in cases {
-            let document = result_document(&review(), shell).unwrap();
+            let document = result_document(&review(), &SinkCtx::new("unused", shell)).unwrap();
             assert_eq!(document["schema_version"], json!(SCHEMA_VERSION));
             assert_eq!(document[SHELL_KEY], expected, "{shell:?}");
         }
+    }
+
+    #[test]
+    fn the_accepted_model_is_written_only_when_the_kernel_names_one() {
+        let ctx = SinkCtx::new("unused", ShellState::On);
+        let document = result_document(&review(), &ctx).unwrap();
+        assert!(document.get(ACCEPTED_MODEL_KEY).is_none(), "{document}");
+
+        let ctx = ctx.with_accepted_model(Some("opencode/glm-5.3".to_string()));
+        let document = result_document(&review(), &ctx).unwrap();
+        assert_eq!(document[ACCEPTED_MODEL_KEY], "opencode/glm-5.3");
     }
 
     #[test]

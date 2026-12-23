@@ -1360,7 +1360,8 @@ impl Host {
                 self.finish_subagent_pass(bus, tally, prior_review, next, sub, clock.deadline)?;
         }
 
-        self.publish_and_write(bus, review, out_dir, clock.deadline)
+        let model = self.default_model.as_ref().map(|row| row.model.as_str());
+        self.publish_and_write(bus, review, model, out_dir, clock.deadline)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1541,7 +1542,7 @@ impl Host {
             &self.tool_denylist,
         );
         let primary_runs_all_filters = subagents.iter().all(|sub| candidate_rule(sub).is_some());
-        let mut review = self.run_chain_pass(
+        let (mut review, mut accepted_model) = self.run_chain_pass(
             bus,
             tally,
             clock,
@@ -1597,20 +1598,28 @@ impl Host {
                 &mut resends_in_run,
                 &mut rng_state,
             );
+            let next = next.map(|(next_review, model)| {
+                // A pass that refutes candidates keeps the primary review. Any other pass
+                // replaces it, so that pass's model wrote the accepted review.
+                if candidate_rule(sub).is_none() {
+                    accepted_model = model;
+                }
+                next_review
+            });
             review =
                 self.finish_subagent_pass(bus, tally, prior_review, next, sub, clock.deadline)?;
         }
 
-        self.publish_and_write(bus, review, out_dir, clock.deadline)
+        self.publish_and_write(bus, review, Some(accepted_model), out_dir, clock.deadline)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_chain_pass<'a>(
+    fn run_chain_pass<'a, 'c>(
         &'a self,
         bus: &mut Bus<'a>,
         tally: &mut Tally,
         clock: RunClock,
-        chain: &[CatalogRow],
+        chain: &'c [CatalogRow],
         provider_override: Option<&str>,
         packed_request: &Request,
         tool_allowlist: Option<&BTreeSet<String>>,
@@ -1623,7 +1632,7 @@ impl Host {
         requests: &mut u64,
         resends_in_run: &mut u32,
         rng_state: &mut u64,
-    ) -> Result<Review, RunError> {
+    ) -> Result<(Review, &'c str), RunError> {
         let RunClock {
             start: run_start,
             deadline,
@@ -1729,7 +1738,11 @@ impl Host {
                             "run-time budget exceeded before writing review".to_string(),
                         ));
                     }
-                    return turns.accepted_review.take().ok_or(RunError::NoResult);
+                    return turns
+                        .accepted_review
+                        .take()
+                        .map(|review| (review, row.model.as_str()))
+                        .ok_or(RunError::NoResult);
                 }
                 PassOutcome::Move { error, .. } => {
                     last_error = turns
@@ -1803,6 +1816,7 @@ impl Host {
         &self,
         bus: &mut Bus<'_>,
         review: Review,
+        accepted_model: Option<&str>,
         out_dir: &Path,
         deadline: Option<Instant>,
     ) -> Result<ReviewResult, RunError> {
@@ -1819,7 +1833,11 @@ impl Host {
                 ));
             }
         }
-        let ctx = SinkCtx::new(out_dir, self.shell_state()).with_deadline(deadline);
+        let ctx = SinkCtx::new(out_dir, self.shell_state())
+            .with_accepted_model(
+                accepted_model.map(|model| self.secrets.redact(model).into_owned()),
+            )
+            .with_deadline(deadline);
         for sink in &self.sinks {
             if deadline_expired(deadline) {
                 return Err(RunError::BudgetSpent(format!(

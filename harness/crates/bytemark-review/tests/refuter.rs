@@ -112,6 +112,20 @@ fn review_profile(
     turns: Vec<Value>,
     operator: Option<&str>,
 ) -> Run {
+    let script = json!({ "turns": turns });
+    review_script(root, name, bundle, workflow, tier, &script, operator)
+}
+
+/// Runs the binary as [`review_profile`] does, on the whole fake script `script`.
+fn review_script(
+    root: &Path,
+    name: &str,
+    bundle: &Path,
+    workflow: &str,
+    tier: &str,
+    script_json: &Value,
+    operator: Option<&str>,
+) -> Run {
     let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
     let route = dir.join("route.json");
@@ -127,7 +141,7 @@ fn review_profile(
     )
     .unwrap();
     let script = dir.join("script.json");
-    fs::write(&script, json!({ "turns": turns }).to_string()).unwrap();
+    fs::write(&script, script_json.to_string()).unwrap();
     let out_dir = dir.join("out");
     let events = dir.join("events.jsonl");
     let requests = dir.join("requests.jsonl");
@@ -1137,6 +1151,92 @@ fn refuter_drops_and_logs_on_the_model_chain_path() {
     assert_eq!(dropped[0]["filter"], "refuter");
     assert_eq!(dropped[0]["finding"], "F2");
     assert_eq!(run.run_finished()["findings_dropped"]["refuter"], 1);
+}
+
+/// The operator config [`CHAIN_OPERATOR_ON`] with a second model after the first one.
+fn two_model_operator() -> String {
+    CHAIN_OPERATOR_ON
+        .replace(
+            "models:\n",
+            "  - id: opencode-go\n    origin: https://opencode.ai/inference/go\n    credential-env: OPENCODE_API_KEY\nmodels:\n",
+        )
+        .replace(
+            "default: [opencode/glm-5.3]",
+            "default: [opencode/glm-5.3, opencode-go/glm-5.3]",
+        )
+}
+
+/// Runs a chain whose first model fails, so the second writes `PRIMARY`. A later pass runs on
+/// the first model again and answers `REFUTER`.
+fn review_after_first_model_fails(root: &Path, name: &str, bundle: &Path, operator: &str) -> Run {
+    let run = review_script(
+        root,
+        name,
+        bundle,
+        "default",
+        "default",
+        &json!({"models": {
+            "opencode/glm-5.3": [
+                {"error": {"class": "auth", "message": "bad key", "status": 401}},
+                {"text": REFUTER},
+            ],
+            "opencode-go/glm-5.3": [{"text": PRIMARY}],
+        }}),
+        Some(operator),
+    );
+    assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr);
+    run
+}
+
+fn sent_models(run: &Run) -> Vec<&str> {
+    run.events_named("request_sent")
+        .into_iter()
+        .map(|event| event["model"].as_str().unwrap())
+        .collect()
+}
+
+/// `accepted_model` names the model of the primary review, not of the last `ok` attempt.
+#[test]
+fn accepted_model_names_the_primary_model_with_the_refuter_on_or_off() {
+    let (_tmp, root) = tmp_root();
+    let on = two_model_operator();
+    let off = on.replace("refuter: true", "refuter: false");
+
+    let run = review_after_first_model_fails(&root, "model-on", &repo_root(), &on);
+    assert_eq!(
+        sent_models(&run),
+        [
+            "opencode/glm-5.3",
+            "opencode-go/glm-5.3",
+            "opencode/glm-5.3"
+        ]
+    );
+    assert_eq!(run.result()["accepted_model"], "opencode-go/glm-5.3");
+
+    let run = review_after_first_model_fails(&root, "model-off", &repo_root(), &off);
+    assert_eq!(
+        sent_models(&run),
+        ["opencode/glm-5.3", "opencode-go/glm-5.3"]
+    );
+    assert_eq!(run.result()["accepted_model"], "opencode-go/glm-5.3");
+}
+
+/// A bundle subagent whose answer replaces the primary review is the pass that wrote it.
+#[test]
+fn accepted_model_names_the_model_of_a_pass_that_replaces_the_review() {
+    let (_tmp, root) = tmp_root();
+    let bundle = bundle_with_own_refuter(&root);
+    let off = two_model_operator().replace("refuter: true", "refuter: false");
+    let run = review_after_first_model_fails(&root, "model-replace", &bundle, &off);
+    assert_eq!(
+        sent_models(&run),
+        [
+            "opencode/glm-5.3",
+            "opencode-go/glm-5.3",
+            "opencode/glm-5.3"
+        ]
+    );
+    assert_eq!(run.result()["accepted_model"], "opencode/glm-5.3");
 }
 
 /// Titles and paths in the note come from a model, so each one is a code span on one line, with

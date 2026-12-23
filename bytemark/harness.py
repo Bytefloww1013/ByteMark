@@ -81,6 +81,7 @@ SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 TAG_RE = re.compile(r"^harness-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/#-]*$")
+ACCEPTED_MODEL_KEY = "accepted_model"
 ATTEMPT_SUMMARY_OK_ROW_RE = re.compile(r"^\|\s*\d+\s*\|\s*`([^`]+)`\s*\|\s*\d+\s*\|\s*ok\s*\|")
 
 TARGET_MAP: dict[tuple[str, str], str] = {
@@ -997,7 +998,7 @@ def normalize_harness_result(
     *,
     door: str = "unspecified",
 ) -> dict[str, Any]:
-    """Validate `schema_version` and `shell`, strip them, and normalize via `validate_and_normalize_result`."""
+    """Validate `schema_version` and `shell`, strip the kernel's keys, and normalize via `validate_and_normalize_result`."""
     if not isinstance(raw_result, Mapping):
         raise ValueError("Harness result must be a JSON object.")
     schema_version = raw_result.get("schema_version")
@@ -1010,7 +1011,7 @@ def normalize_harness_result(
         raise ValueError("Harness result is missing required 'shell' state object.")
     shell_state = shell_state_from_result(raw_result["shell"])
 
-    block = {k: v for k, v in raw_result.items() if k not in ("schema_version", "shell")}
+    block = {k: v for k, v in raw_result.items() if k not in ("schema_version", "shell", ACCEPTED_MODEL_KEY)}
     return run_opencode.validate_and_normalize_result(block, door=door, shell_state=shell_state)
 
 
@@ -1035,8 +1036,22 @@ def parse_accepted_model(summary_text: str) -> str | None:
     return accepted
 
 
-def _read_accepted_model(run_output_dir: str, env: Mapping[str, str]) -> str:
-    """Read the accepted model from trusted kernel metadata, falling back to 'harness'."""
+def _accepted_model(raw_result: Mapping[str, Any], run_output_dir: str, env: Mapping[str, str]) -> str:
+    """Return the model that wrote the accepted review, or 'harness' when the harness does not name a valid one.
+
+    A harness release that writes no `accepted_model` key is read through its attempt summary table instead.
+    """
+    if ACCEPTED_MODEL_KEY not in raw_result:
+        return _read_model_from_attempt_summary(run_output_dir, env)
+    model = raw_result[ACCEPTED_MODEL_KEY]
+    if isinstance(model, str) and MODEL_ID_RE.fullmatch(model):
+        return model
+    common.warn(f"The harness result has an invalid '{ACCEPTED_MODEL_KEY}' value, so `model-used` is 'harness'.")
+    return "harness"
+
+
+def _read_model_from_attempt_summary(run_output_dir: str, env: Mapping[str, str]) -> str:
+    """Read the last `ok` model from the kernel's attempt summary table, falling back to 'harness'."""
     explicit = common.env_str(env, "ATTEMPT_SUMMARY_FILE")
     summary_path: Path | None = None
     if explicit:
@@ -3392,7 +3407,7 @@ def main_normalize(env: Mapping[str, str] | None = None) -> int:
     else:
         normalized_path = out_dir / "normalized-result.json"
 
-    model_used = _read_accepted_model(run_output_dir, source)
+    model_used = _accepted_model(raw_result, run_output_dir, source)
     common.write_json_file(normalized_path, normalized, compact=True)
     common.set_output("result-file", str(normalized_path), env=source)
     common.set_output("review-body-file", str(body_path), env=source)

@@ -3595,12 +3595,13 @@ impl ShellState {
 }
 
 /// The context of a sink call: the output directory that the kernel was given, the run's shell
-/// state and the run's deadline. It never holds a token value.
+/// state, the model that wrote the accepted review and the run's deadline. It never holds a token value.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct SinkCtx {
     out_dir: PathBuf,
     shell: ShellState,
+    accepted_model: Option<String>,
     deadline: Option<Instant>,
 }
 
@@ -3609,8 +3610,15 @@ impl SinkCtx {
         SinkCtx {
             out_dir: out_dir.into(),
             shell,
+            accepted_model: None,
             deadline: None,
         }
+    }
+
+    /// Sets the model that wrote the accepted review. `None` means the run has no catalog model.
+    pub fn with_accepted_model(mut self, model: Option<String>) -> Self {
+        self.accepted_model = model;
+        self
     }
 
     /// Sets the run's deadline. `None` means the run has no deadline.
@@ -3634,6 +3642,11 @@ impl SinkCtx {
     /// The run's shell state, as the kernel recorded it.
     pub fn shell(&self) -> ShellState {
         self.shell
+    }
+
+    /// The model that wrote the accepted review, as the kernel recorded it.
+    pub fn accepted_model(&self) -> Option<&str> {
+        self.accepted_model.as_deref()
     }
 }
 
