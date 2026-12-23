@@ -394,7 +394,6 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 
       - name: Stop if main pins a newer harness release
-        if: ${{ inputs.pin_bump_only }}
         env:
           RELEASE_VERSION: ${{ needs.check-tag.outputs.version }}
         run: |

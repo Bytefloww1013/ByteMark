@@ -936,17 +936,19 @@ class HarnessReleaseRecoveryTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("harness-v9.9.9 does not exist", proc.stdout)
 
-    def test_pin_bump_only_does_not_downgrade_the_pin(self) -> None:
+    def test_pin_bump_does_not_downgrade_the_pin(self) -> None:
         self.add_release()
         pin_file = self.dev / "bytemark/harness-pin.json"
         pin = json.loads(pin_file.read_text(encoding="utf-8"))
         # 9.9.10 is newer than 9.9.9 but sorts before it as text.
         pin_file.write_text(json.dumps({**pin, "version": "9.9.10", "tag": "harness-v9.9.10"}), encoding="utf-8")
         self.push("main")
-        proc = self.dispatch_pin_bump_only()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("9.9.10", proc.stdout)
-        self.assertEqual((self.branch_head(), self.prs()), ("", []))
+        for mode, run in (("normal", self.pin_bump), ("pin_bump_only", self.dispatch_pin_bump_only)):
+            with self.subTest(mode=mode):
+                proc = run()
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("main already pins harness 9.9.10", proc.stdout)
+                self.assertEqual((self.branch_head(), self.prs()), ("", []))
 
     def test_normal_mode_still_refuses_an_existing_tag(self) -> None:
         cargo = (ROOT / "harness/Cargo.toml").read_text(encoding="utf-8")
