@@ -1,0 +1,52 @@
+# Scratch test for issue 269. Never merged.
+name: probe-dismissal
+on:
+  pull_request:
+    types: [opened, edited]
+permissions: {}
+jobs:
+  write:
+    if: github.head_ref == 'ci/probe-issue269-dismissal'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    outputs:
+      left: ${{ steps.probe.outputs.left }}
+    steps:
+      - id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+          BASE: ${{ github.base_ref }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set +e
+          echo "== base $BASE, pull-requests: write"
+          call() { gh api -i "$@" > out.txt 2>&1; head -1 out.txt; sed -n '/^\r*$/,$p' out.txt | jq -c '{id, state, login: .user.login, type: .user.type, author_association, message}' 2>/dev/null; }
+          id() { sed -n '/^\r*$/,$p' out.txt | jq -r .id; }
+          decision() { gh pr view "$NUMBER" -R "$GITHUB_REPOSITORY" --json reviewDecision -q .reviewDecision; }
+          echo "-- GET /user"; call user
+          echo "-- post REQUEST_CHANGES"; call "$PR/reviews" -f event=REQUEST_CHANGES -f body="probe 1"; first=$(id)
+          echo "-- post APPROVE"; call "$PR/reviews" -f event=APPROVE -f body="probe approve"
+          echo "-- post COMMENT"; call "$PR/reviews" -f event=COMMENT -f body="probe 2"; comment=$(id)
+          echo "-- state of the first review after the COMMENT"; call "$PR/reviews/$first"
+          echo "-- decision: $(decision)"
+          echo "-- dismiss the REQUEST_CHANGES"; call -X PUT "$PR/reviews/$first/dismissals" -f message="probe" -f event=DISMISS
+          echo "-- dismiss it again"; call -X PUT "$PR/reviews/$first/dismissals" -f message="probe" -f event=DISMISS
+          echo "-- dismiss the COMMENT"; call -X PUT "$PR/reviews/$comment/dismissals" -f message="probe" -f event=DISMISS
+          echo "-- decision: $(decision)"
+          echo "-- post a second REQUEST_CHANGES for the read-only job"; call "$PR/reviews" -f event=REQUEST_CHANGES -f body="probe 3"
+          echo "left=$(id)" >> "$GITHUB_OUTPUT"
+  read:
+    needs: write
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews/${{ needs.write.outputs.left }}
+        run: |
+          echo "== pull-requests: read"
+          gh api -i -X PUT "$REVIEW/dismissals" -f message="probe" -f event=DISMISS > out.txt 2>&1 || true
+          head -1 out.txt; sed -n '/^\r*$/,$p' out.txt | jq -c '{message}' || true
