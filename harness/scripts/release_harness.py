@@ -745,18 +745,32 @@ def _build_check_v2_engine_cmd(check_tag_script_arg: str, action_semver_tag: str
     ]
 
 
-def _build_action_tag_cmds(
-    action_semver_tag: str,
-    action_major_tag: str | None,
-) -> list[list[str]]:
-    cmds: list[list[str]] = [
-        ["git", "tag", "-a", action_semver_tag, "-m", f"Release {action_semver_tag}"],
-        ["git", "push", "origin", action_semver_tag],
+def _build_action_tag_create_cmd(action_semver_tag: str) -> list[str]:
+    return ["git", "tag", "-a", action_semver_tag, "-m", f"Release {action_semver_tag}"]
+
+
+def _build_action_tag_push_cmd(action_semver_tag: str) -> list[str]:
+    return ["git", "push", "origin", action_semver_tag]
+
+
+def _build_action_major_tag_cmds(action_semver_tag: str, action_major_tag: str) -> list[list[str]]:
+    return [
+        ["git", "tag", "-f", action_major_tag, action_semver_tag],
+        ["git", "push", "--force", "origin", action_major_tag],
     ]
-    if action_major_tag is not None:
-        cmds.append(["git", "tag", "-f", action_major_tag, action_semver_tag])
-        cmds.append(["git", "push", "--force", "origin", action_major_tag])
-    return cmds
+
+
+def _build_action_release_list_cmd(repo_slug: str | None) -> list[str]:
+    return [
+        "gh",
+        "release",
+        "list",
+        *_gh_repo_args(repo_slug),
+        "--limit",
+        "1000",
+        "--json",
+        "tagName,isDraft",
+    ]
 
 
 def _build_action_release_create_cmd(
@@ -765,6 +779,7 @@ def _build_action_release_create_cmd(
     repo_slug: str | None,
     tag: str,
     selection: PluginSelection,
+    latest: bool = True,
 ) -> list[str]:
     return [
         "gh",
@@ -772,7 +787,7 @@ def _build_action_release_create_cmd(
         "create",
         action_semver_tag,
         *_gh_repo_args(repo_slug),
-        "--latest=true",
+        f"--latest={'true' if latest else 'false'}",
         "--title",
         action_semver_tag,
         "--notes",
@@ -1033,8 +1048,8 @@ def build_release_plan(
             action_commands.append(
                 shlex.join(_build_check_v2_engine_cmd(check_tag_script_arg, action_semver_tag))
             )
-        for tag_cmd in _build_action_tag_cmds(action_semver_tag, action_major_tag):
-            action_commands.append(shlex.join(tag_cmd))
+        action_commands.append(shlex.join(_build_action_tag_create_cmd(action_semver_tag)))
+        action_commands.append(shlex.join(_build_action_tag_push_cmd(action_semver_tag)))
         action_commands.append(
             shlex.join(
                 _build_action_release_create_cmd(
@@ -1045,6 +1060,10 @@ def build_release_plan(
                 )
             )
         )
+        # The major tag moves last, so it never points at a version that has no release.
+        if action_major_tag is not None:
+            for tag_cmd in _build_action_major_tag_cmds(action_semver_tag, action_major_tag):
+                action_commands.append(shlex.join(tag_cmd))
         steps.append(
             {
                 "stage": "action-release",
@@ -1326,20 +1345,67 @@ def _format_action_tag(version: tuple[int, int, int]) -> str:
     return "v" + ".".join(str(part) for part in version)
 
 
-def _read_origin_action_releases(repo_root: Path) -> dict[tuple[int, int, int], str]:
-    """Map each `vX.Y.Z` version tagged on origin to the commit it points at."""
+def _read_origin_tags(repo_root: Path) -> dict[str, str]:
+    """Map each tag on origin to the commit it points at."""
     listing = _run_cmd(["git", "ls-remote", "--tags", "origin"], cwd=repo_root).stdout
-    releases: dict[tuple[int, int, int], str] = {}
+    tags: dict[str, str] = {}
     for line in listing.splitlines():
         sha, _, ref = line.partition("\t")
-        name = ref.removeprefix("refs/tags/")
-        version = _parse_action_semver_tag(name.removesuffix("^{}"))
-        if version is None:
-            continue
+        listed = ref.removeprefix("refs/tags/")
+        name = listed.removesuffix("^{}")
         # An annotated tag is listed twice; the `^{}` line holds the commit, not the tag object.
-        if name.endswith("^{}") or version not in releases:
-            releases[version] = sha
-    return releases
+        if listed != name or name not in tags:
+            tags[name] = sha
+    return tags
+
+
+def _action_releases(origin_tags: dict[str, str]) -> dict[tuple[int, int, int], str]:
+    """Keep the `vX.Y.Z` tags, keyed by version."""
+    versions = {_parse_action_semver_tag(name): sha for name, sha in origin_tags.items()}
+    return {version: sha for version, sha in versions.items() if version is not None}
+
+
+def _read_local_tag(repo_root: Path, tag: str) -> str | None:
+    """The commit a local tag points at, or None when there is no such tag."""
+    proc = _run_cmd(
+        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"],
+        cwd=repo_root,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _is_action_release_published(repo_root: Path, action_semver_tag: str, repo_slug: str | None) -> bool:
+    proc = _run_cmd(_build_action_release_list_cmd(repo_slug), cwd=repo_root)
+    try:
+        releases = json.loads(proc.stdout)
+        if not isinstance(releases, list):
+            raise TypeError("expected a list")
+        drafts = {release["tagName"]: release["isDraft"] for release in releases}
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ToolError(f"gh release list returned unexpected JSON: {exc!r}") from exc
+    if drafts.get(action_semver_tag):
+        raise ReleaseError(
+            f"GitHub has a draft release for {action_semver_tag}. "
+            "Publish or delete the draft, then run --tag-action again"
+        )
+    return action_semver_tag in drafts
+
+
+def _should_move_major_tag(
+    repo_root: Path,
+    *,
+    action_major_tag: str,
+    major_commit: str | None,
+    head: str,
+) -> bool:
+    """Whether HEAD is ahead of the major tag on origin. The tag moves only forward."""
+    if major_commit is None:
+        return True
+    if major_commit == head:
+        return False
+    _run_cmd(["git", "fetch", "--no-tags", "origin", f"refs/tags/{action_major_tag}"], cwd=repo_root)
+    return _is_ancestor(repo_root, major_commit, head)
 
 
 def _fetch_origin_branches(repo_root: Path) -> None:
@@ -1375,12 +1441,17 @@ def _check_action_commit_on_release_line(
     version: tuple[int, int, int],
     releases: dict[tuple[int, int, int], str],
 ) -> None:
-    """HEAD follows the last release of its major, and is on origin/main (newest major) or pushed (older major)."""
+    """HEAD follows the release before it in its major, and is on origin/main (newest major) or pushed (older major).
+
+    `releases` holds `version` itself, and maybe higher ones, when an earlier run already pushed the tag.
+    """
     tag = _format_action_tag(version)
     major = version[0]
     _fetch_origin_branches(repo_root)
-    same_major = [released for released in releases if released[0] == major]
-    if all(major >= released[0] for released in releases):
+    same_major = [released for released in releases if released[0] == major and released < version]
+    # The first release of a major came from origin/main, even if a newer major has shipped since.
+    resumed_first_of_major = version in releases and not same_major
+    if resumed_first_of_major or all(major >= released[0] for released in releases):
         if not _is_ancestor(repo_root, "HEAD", "refs/remotes/origin/main"):
             raise ReleaseError(
                 f"cannot release {tag}: HEAD is not on origin/main. "
@@ -1409,7 +1480,8 @@ def _check_action_commit_on_release_line(
     _run_cmd(["git", "fetch", "--no-tags", "origin", f"refs/tags/{last_tag}"], cwd=repo_root)
     if not _is_ancestor(repo_root, releases[last], "HEAD"):
         raise ReleaseError(
-            f"cannot release {tag}: HEAD does not descend from {last_tag}, the last v{major} release on origin"
+            f"cannot release {tag}: HEAD does not descend from {last_tag}, "
+            f"the last v{major} release before it on origin"
         )
 
 
@@ -1420,35 +1492,53 @@ def _check_v2_engine(repo_root: Path, action_semver_tag: str) -> None:
     _run_helper_cmd(_build_check_v2_engine_cmd(check_tag_script_arg, action_semver_tag), cwd=repo_root)
 
 
+@dataclass(frozen=True)
+class ActionReleaseState:
+    """What an earlier run left behind, read from the clone, origin and GitHub before any step runs."""
+
+    tag_is_local: bool
+    tag_on_origin: bool
+    release_published: bool
+    mark_latest: bool
+    move_major_tag: bool
+
+    @property
+    def is_complete(self) -> bool:
+        return self.tag_on_origin and self.release_published and not self.move_major_tag
+
+
 def _verify_action_release_preconditions(
     repo_root: Path,
     *,
     action_semver_tag: str,
+    action_major_tag: str | None,
     target_version: str,
     tag: str,
     pin_file: Path,
-) -> None:
-    """Enforce F4 integrity checks before tagging or publishing an Action release."""
+    repo_slug: str | None,
+) -> ActionReleaseState:
+    """Enforce F4 integrity checks before tagging or publishing, and return the steps already done."""
     status = _run_cmd(["git", "status", "--porcelain"], cwd=repo_root).stdout.strip()
     if status:
         raise ReleaseError(
             "working tree has uncommitted changes; commit or stash them before running --tag-action"
         )
 
-    local_tag = _run_cmd(
-        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{action_semver_tag}"],
-        cwd=repo_root,
-        check=False,
-    )
-    if local_tag.returncode == 0:
-        raise ReleaseError(f"action tag {action_semver_tag!r} already exists locally")
-
-    remote_tag = _run_cmd(
-        ["git", "ls-remote", "--tags", "origin", f"refs/tags/{action_semver_tag}"],
-        cwd=repo_root,
-    )
-    if remote_tag.stdout.strip():
-        raise ReleaseError(f"action tag {action_semver_tag!r} already exists on origin")
+    head = _run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
+    origin_tags = _read_origin_tags(repo_root)
+    origin_commit = origin_tags.get(action_semver_tag)
+    if origin_commit not in (None, head):
+        raise ReleaseError(
+            f"action tag {action_semver_tag!r} already exists on origin at {origin_commit}, but HEAD is {head}. "
+            "To finish that release, check out its commit and run --tag-action again. "
+            "To release HEAD, use a higher version"
+        )
+    local_commit = _read_local_tag(repo_root, action_semver_tag)
+    if local_commit not in (None, head):
+        raise ReleaseError(
+            f"action tag {action_semver_tag!r} already exists locally at {local_commit}, but HEAD is {head}. "
+            "Check out the tagged commit, or delete the local tag if it is wrong, then run --tag-action again"
+        )
 
     if not pin_file.is_file():
         raise ReleaseError(f"pin file {pin_file} does not exist")
@@ -1479,10 +1569,39 @@ def _verify_action_release_preconditions(
     version = _parse_action_semver_tag(action_semver_tag)
     if version is None:
         raise ReleaseError(f"action tag {action_semver_tag!r} is not `vX.Y.Z`")
-    releases = _read_origin_action_releases(repo_root)
-    _check_action_version_is_highest(version, releases)
-    _check_action_commit_on_release_line(repo_root, version, releases)
+    releases = _action_releases(origin_tags)
+    if origin_commit is None:
+        _check_action_version_is_highest(version, releases)
     _check_v2_engine(repo_root, action_semver_tag)
+
+    major_commit = origin_tags.get(action_major_tag) if action_major_tag is not None else None
+    state = ActionReleaseState(
+        tag_is_local=local_commit is not None,
+        tag_on_origin=origin_commit is not None,
+        release_published=_is_action_release_published(repo_root, action_semver_tag, repo_slug),
+        # "Latest" covers every major, so a resumed release must not take it from a higher version.
+        mark_latest=origin_commit is None or version == max(releases),
+        move_major_tag=action_major_tag is not None
+        and _should_move_major_tag(
+            repo_root,
+            action_major_tag=action_major_tag,
+            major_commit=major_commit,
+            head=head,
+        ),
+    )
+    # A finished release has nothing left to guard, and its branch may be gone.
+    if not state.is_complete:
+        _check_action_commit_on_release_line(repo_root, version, releases)
+
+    has_higher_in_major = any(released[0] == version[0] and released > version for released in releases)
+    if major_commit not in (None, head) and not state.move_major_tag and not has_higher_in_major:
+        raise ReleaseError(
+            f"the major tag {action_major_tag!r} on origin points at {major_commit}, "
+            f"which is not an ancestor of HEAD ({head}), so the script cannot move it forward. "
+            f"Release a commit that descends from {major_commit}, "
+            f"or point {action_major_tag!r} back at the last good release, then run --tag-action again"
+        )
+    return state
 
 
 def _execute_action_release(
@@ -1496,24 +1615,42 @@ def _execute_action_release(
     selection: PluginSelection,
     repo_slug: str | None,
 ) -> None:
-    _verify_action_release_preconditions(
+    """Run the steps that are still missing, so a run after a failure completes the release."""
+    state = _verify_action_release_preconditions(
         repo_root,
         action_semver_tag=action_semver_tag,
+        action_major_tag=action_major_tag,
         target_version=target_version,
         tag=tag,
         pin_file=pin_file,
+        repo_slug=repo_slug,
     )
-    for tag_cmd in _build_action_tag_cmds(action_semver_tag, action_major_tag):
-        _run_cmd(tag_cmd, cwd=repo_root)
-    _run_cmd(
-        _build_action_release_create_cmd(
-            action_semver_tag=action_semver_tag,
-            repo_slug=repo_slug,
-            tag=tag,
-            selection=selection,
-        ),
-        cwd=repo_root,
-    )
+    if state.is_complete:
+        print(f"Action release {action_semver_tag} is already complete. Nothing changed.")
+        return
+
+    if not state.tag_on_origin:
+        if not state.tag_is_local:
+            _run_cmd(_build_action_tag_create_cmd(action_semver_tag), cwd=repo_root)
+        _run_cmd(_build_action_tag_push_cmd(action_semver_tag), cwd=repo_root)
+    if not state.release_published:
+        _run_cmd(
+            _build_action_release_create_cmd(
+                action_semver_tag=action_semver_tag,
+                repo_slug=repo_slug,
+                tag=tag,
+                selection=selection,
+                latest=state.mark_latest,
+            ),
+            cwd=repo_root,
+        )
+    # The major tag moves last, so it never points at a version that has no release.
+    if action_major_tag is not None and state.move_major_tag:
+        if state.tag_on_origin and not state.tag_is_local:
+            tag_ref = f"refs/tags/{action_semver_tag}"
+            _run_cmd(["git", "fetch", "--no-tags", "origin", f"{tag_ref}:{tag_ref}"], cwd=repo_root)
+        for tag_cmd in _build_action_major_tag_cmds(action_semver_tag, action_major_tag):
+            _run_cmd(tag_cmd, cwd=repo_root)
     print(f"Published Action release {action_semver_tag}.")
 
 
@@ -1671,7 +1808,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tag-action",
         action="store_true",
-        help="execute the Action release tag/publish commands when --action-version is set",
+        help="publish the Action release set by --action-version, or finish one that failed partway",
     )
     parser.add_argument(
         "--dry-run",

@@ -225,6 +225,12 @@ class VersionAndDryRunTests(unittest.TestCase):
         self.assertEqual(plan["action_release"]["semver_tag"], "v2.1.0")
         self.assertEqual(plan["action_release"]["major_tag"], "v2")
         self.assertTrue(any("--mode v2-engine" in cmd for cmd in plan["action_release"]["commands"]))
+        steps = [cmd.split()[:3] for cmd in plan["action_release"]["commands"] if not cmd.startswith("python3")]
+        self.assertEqual(
+            steps,
+            [["git", "tag", "-a"], ["git", "push", "origin"], ["gh", "release", "create"],
+             ["git", "tag", "-f"], ["git", "push", "--force"]],
+        )
         dispatch_step = next(s for s in plan["steps"] if s["stage"] == "dispatch")
         self.assertIn(f"-f tag={plan['tag']}", dispatch_step["commands"][0])
         self.assertIn(f"-f plugins={plan['plugins']['workflow_input']}", dispatch_step["commands"][0])
@@ -625,7 +631,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn(error, proc.stderr)
         self.assertEqual(self._git(origin, "show-ref", "--tags"), origin_tags)
         self.assertEqual(self._git(repo, "show-ref", "--tags"), local_tags)
-        self.assertFalse((tmp_path / "gh.jsonl").exists())
+        self.assertEqual(self._gh_creates(tmp_path), [])
 
     def _assert_released(self, tmp_path: Path, repo: Path, origin: Path, action_version: str) -> None:
         proc = self._tag_action(tmp_path, repo, action_version)
@@ -732,10 +738,232 @@ class ExecutionTests(unittest.TestCase):
             "if sys.argv[1:3] == ['pr', 'list']:\n"
             f"    print(json.dumps({pr_payload!r}))\n"
             "    raise SystemExit(0)\n"
+            f"releases = pathlib.Path({str(gh_log.with_name('releases.json'))!r})\n"
+            f"fail_create = pathlib.Path({str(gh_log.with_name('fail-create'))!r})\n"
+            "published = json.loads(releases.read_text()) if releases.exists() else []\n"
+            f"list_output = pathlib.Path({str(gh_log.with_name('list-output'))!r})\n"
+            "if sys.argv[1:3] == ['release', 'list']:\n"
+            "    sys.stdout.write(list_output.read_text() if list_output.exists() else json.dumps(published))\n"
+            "    raise SystemExit(0)\n"
             "if sys.argv[1:3] == ['release', 'create']:\n"
+            "    if fail_create.exists():\n"
+            "        fail_create.unlink()\n"
+            "        raise SystemExit('HTTP 502')\n"
+            "    if any(release['tagName'] == sys.argv[3] for release in published):\n"
+            "        raise SystemExit('a release with the same tag name already exists')\n"
+            "    releases.write_text(json.dumps([*published, {'tagName': sys.argv[3], 'isDraft': False}]))\n"
             "    raise SystemExit(0)\n"
             "raise SystemExit(1)\n",
         )
+
+    def _gh_creates(self, tmp_path: Path) -> list[list[str]]:
+        gh_log = tmp_path / "gh.jsonl"
+        if not gh_log.exists():
+            return []
+        calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+        return [call for call in calls if call[:2] == ["release", "create"]]
+
+    def _reject_next_push(self, origin: Path, tag: str) -> None:
+        marker = origin / "reject-once"
+        marker.write_text("", encoding="utf-8")
+        write_exec(
+            origin / "hooks" / "update",
+            f'#!/bin/sh\n[ "$1" = "refs/tags/{tag}" ] && [ -e "{marker}" ] && rm "{marker}" && exit 1\nexit 0\n',
+        )
+
+    def _assert_already_complete(self, tmp_path: Path, repo: Path, origin: Path, action_version: str) -> None:
+        def state() -> tuple[str, str, str]:
+            return (
+                self._git(origin, "show-ref"),
+                self._git(repo, "show-ref", "--tags"),
+                (tmp_path / "releases.json").read_text(encoding="utf-8"),
+            )
+
+        before, creates = state(), self._gh_creates(tmp_path)
+        proc = self._tag_action(tmp_path, repo, action_version)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("already complete", proc.stdout)
+        self.assertEqual(state(), before)
+        self.assertEqual(self._gh_creates(tmp_path), creates)
+
+    def test_tag_action_run_again_completes_a_release_that_failed_at_any_step(self) -> None:
+        def fail_version_push(_tmp_path: Path, origin: Path) -> None:
+            self._reject_next_push(origin, "v3.0.1")
+
+        def fail_release_create(tmp_path: Path, _origin: Path) -> None:
+            (tmp_path / "fail-create").write_text("", encoding="utf-8")
+
+        def fail_major_push(_tmp_path: Path, origin: Path) -> None:
+            self._reject_next_push(origin, "v3")
+
+        cases = [
+            # (failure, version tag on origin afterwards, release published afterwards)
+            (fail_version_push, False, False),
+            (fail_release_create, True, False),
+            (fail_major_push, True, True),
+        ]
+        for fail, tagged, published in cases:
+            for fresh_clone in (False, True):
+                with (
+                    self.subTest(failure=fail.__name__, fresh_clone=fresh_clone),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    tmp_path = Path(tmp)
+                    repo, origin = self._init_release_lines(tmp_path)
+                    self._commit_file(repo, "fix.txt")
+                    self._git(repo, "push", "origin", "main")
+                    released = self._git(repo, "rev-parse", "HEAD")
+                    old_major = self._git(origin, "rev-parse", "v3^{}")
+                    fail(tmp_path, origin)
+
+                    proc = self._tag_action(tmp_path, repo, "3.0.1")
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertEqual("v3.0.1" in self._git(origin, "tag", "--list").splitlines(), tagged)
+                    self.assertEqual((tmp_path / "releases.json").exists(), published)
+                    self.assertEqual(self._git(origin, "rev-parse", "v3^{}"), old_major)
+
+                    # origin/main moves on before the second run, which starts from the same commit.
+                    self._commit_file(repo, "later.txt")
+                    self._git(repo, "push", "origin", "main")
+                    self._git(repo, "checkout", "--detach", released)
+                    if fresh_clone:
+                        self._git(repo, "tag", "-d", "v3.0.1")
+                    self._assert_released(tmp_path, repo, origin, "3.0.1")
+                    releases = json.loads((tmp_path / "releases.json").read_text(encoding="utf-8"))
+                    self.assertEqual([release["tagName"] for release in releases], ["v3.0.1"])
+                    self._assert_already_complete(tmp_path, repo, origin, "3.0.1")
+
+    def test_tag_action_resumes_first_release_of_a_major_after_a_newer_major(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, origin = self._init_release_lines(tmp_path)
+            self._commit_file(repo, "four.txt")
+            self._git(repo, "tag", "-a", "v4.0.0", "-m", "v4.0.0")
+            self._git(repo, "push", "origin", "main", "v4.0.0")
+            self._git(repo, "checkout", "--detach", "v3.0.0")
+            self._assert_released(tmp_path, repo, origin, "3.0.0")
+
+    def test_tag_action_never_moves_the_major_tag_backwards(self) -> None:
+        # v3.0.1 failed before its release existed, then v3.0.2 was tagged.
+        for major_at, expected in (("v3.0.2", "v3.0.2"), ("v3.0.0", "v3.0.1")):
+            with self.subTest(major_at=major_at), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                for version in ("v3.0.1", "v3.0.2"):
+                    self._commit_file(repo, f"{version}.txt")
+                    self._git(repo, "tag", "-a", version, "-m", version)
+                self._git(repo, "push", "origin", "main", "v3.0.1", "v3.0.2")
+                self._git(origin, "tag", "-f", "v3", major_at)
+                self._git(repo, "checkout", "--detach", "v3.0.1")
+
+                proc = self._tag_action(tmp_path, repo, "3.0.1")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(
+                    self._git(origin, "rev-parse", "v3^{}"), self._git(origin, "rev-parse", f"{expected}^{{}}")
+                )
+                (create,) = self._gh_creates(tmp_path)
+                self.assertEqual(create[2], "v3.0.1")
+                self.assertIn("--latest=false", create)
+                self._assert_already_complete(tmp_path, repo, origin, "3.0.1")
+
+    def test_tag_action_refuses_a_major_tag_that_is_not_behind_head(self) -> None:
+        def ahead(repo: Path) -> str:
+            self._commit_file(repo, "ahead.txt")
+            self._git(repo, "push", "origin", "main")
+            return self._git(repo, "rev-parse", "HEAD")
+
+        def unrelated(repo: Path) -> str:
+            tree = self._git(repo, "rev-parse", "HEAD^{tree}")
+            return self._git(repo, "commit-tree", tree, "-m", "unrelated")
+
+        for place in (ahead, unrelated):
+            for resumed in (False, True):
+                with self.subTest(place=place.__name__, resumed=resumed), tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    repo, origin = self._init_release_lines(tmp_path)
+                    self._commit_file(repo, "fix.txt")
+                    self._git(repo, "push", "origin", "main")
+                    released = self._git(repo, "rev-parse", "HEAD")
+                    if resumed:
+                        self._git(repo, "tag", "-a", "v3.0.1", "-m", "v3.0.1")
+                        self._git(repo, "push", "origin", "v3.0.1")
+                    major_commit = place(repo)
+                    self._git(repo, "push", "--force", "origin", f"{major_commit}:refs/tags/v3")
+                    self._git(repo, "checkout", "--detach", released)
+                    self._assert_refused(
+                        tmp_path, repo, origin, "3.0.1", f"the major tag 'v3' on origin points at {major_commit}"
+                    )
+
+    def test_tag_action_marks_latest_unless_a_resumed_release_has_a_higher_version(self) -> None:
+        for resumed, latest in ((True, "--latest=false"), (False, "--latest=true")):
+            with self.subTest(resumed=resumed), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                self._git(repo, "checkout", "v2-fixes")
+                self._commit_file(repo, "fix.txt")
+                self._git(repo, "push", "origin", "v2-fixes")
+                if resumed:
+                    self._git(repo, "tag", "-a", "v2.10.1", "-m", "v2.10.1")
+                    self._git(repo, "push", "origin", "v2.10.1")
+                self._assert_released(tmp_path, repo, origin, "2.10.1")
+                (create,) = self._gh_creates(tmp_path)
+                self.assertIn(latest, create)
+
+    def test_tag_action_finished_release_is_complete_after_its_branch_is_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, origin = self._init_release_lines(tmp_path)
+            self._git(repo, "checkout", "v2-fixes")
+            self._commit_file(repo, "fix.txt")
+            self._git(repo, "push", "origin", "v2-fixes")
+            self._assert_released(tmp_path, repo, origin, "2.10.1")
+            self._git(origin, "update-ref", "-d", "refs/heads/v2-fixes")
+            self._assert_already_complete(tmp_path, repo, origin, "2.10.1")
+
+            # Another commit is still refused, although the release is finished.
+            self._commit_file(repo, "later.txt")
+            before = self._git(origin, "show-ref", "--tags")
+            proc = self._tag_action(tmp_path, repo, "2.10.1")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("already exists on origin at", proc.stderr)
+            self.assertEqual(self._git(origin, "show-ref", "--tags"), before)
+
+    def test_tag_action_stops_when_the_release_list_is_not_a_json_list(self) -> None:
+        for output in ("", "{}"):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                (tmp_path / "list-output").write_text(output, encoding="utf-8")
+                before = self._git(origin, "show-ref", "--tags")
+                proc = self._tag_action(tmp_path, repo, "3.0.1")
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("gh release list returned unexpected JSON", proc.stderr)
+                self.assertEqual(self._git(origin, "show-ref", "--tags"), before)
+                self.assertEqual(self._gh_creates(tmp_path), [])
+
+    def test_tag_action_refuses_resuming_a_tag_off_the_release_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, origin = self._init_release_lines(tmp_path)
+            self._git(repo, "checkout", "-b", "feature")
+            self._commit_file(repo, "feature.txt")
+            self._git(repo, "tag", "-a", "v3.0.1", "-m", "v3.0.1")
+            self._git(repo, "push", "origin", "feature", "v3.0.1")
+            self._assert_refused(tmp_path, repo, origin, "3.0.1", "HEAD is not on origin/main")
+
+    def test_tag_action_refuses_a_draft_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, origin = self._init_release_lines(tmp_path)
+            (tmp_path / "releases.json").write_text(
+                json.dumps([{"tagName": "v3.0.1", "isDraft": True}]), encoding="utf-8"
+            )
+            origin_tags = self._git(origin, "show-ref", "--tags")
+            proc = self._tag_action(tmp_path, repo, "3.0.1")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("draft release for v3.0.1", proc.stderr)
+            self.assertEqual(self._git(origin, "show-ref", "--tags"), origin_tags)
+            self.assertEqual(self._gh_creates(tmp_path), [])
 
     def test_tag_action_refuses_dirty_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -763,47 +991,17 @@ class ExecutionTests(unittest.TestCase):
             self.assertFalse(gh_log.exists())
 
     def test_tag_action_refuses_existing_local_and_origin_tags(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo, _origin, workspace_cargo, pin_file = self._init_git_repo_with_origin(tmp_path)
-            fake_bin = tmp_path / "bin"
-            gh_log = tmp_path / "gh.jsonl"
-            self._make_stub_gh(fake_bin, gh_log)
-            env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
-
-            # Existing local tag
-            subprocess.run(["git", "tag", "-a", "v2.1.0", "-m", "existing"], cwd=repo, check=True)
-            proc = run_cli(
-                "--repo-root", str(repo),
-                "--cargo-toml", str(workspace_cargo),
-                "--crate-manifest", str(CRATE_CARGO),
-                "--pin-file", str(pin_file),
-                "--stage", "action",
-                "--version", "0.2.0",
-                "--action-version", "2.1.0",
-                "--tag-action",
-                env=env,
-            )
-            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            self.assertIn("already exists locally", proc.stderr)
-
-            # Push tag to origin, delete locally -> refused by origin check
-            subprocess.run(["git", "push", "origin", "v2.1.0"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "tag", "-d", "v2.1.0"], cwd=repo, check=True, capture_output=True)
-            proc = run_cli(
-                "--repo-root", str(repo),
-                "--cargo-toml", str(workspace_cargo),
-                "--crate-manifest", str(CRATE_CARGO),
-                "--pin-file", str(pin_file),
-                "--stage", "action",
-                "--version", "0.2.0",
-                "--action-version", "2.1.0",
-                "--tag-action",
-                env=env,
-            )
-            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            self.assertIn("already exists on origin", proc.stderr)
-            self.assertFalse(gh_log.exists())
+        for on_origin, error in ((False, "already exists locally at"), (True, "already exists on origin at")):
+            with self.subTest(on_origin=on_origin), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                repo, origin = self._init_release_lines(tmp_path)
+                self._git(repo, "tag", "-a", "v3.0.1", "-m", "existing")
+                if on_origin:
+                    self._git(repo, "push", "origin", "v3.0.1")
+                    self._git(repo, "tag", "-d", "v3.0.1")
+                self._commit_file(repo, "later.txt")
+                self._git(repo, "push", "origin", "main")
+                self._assert_refused(tmp_path, repo, origin, "3.0.1", error)
 
     def test_tag_action_refuses_stale_or_placeholder_pin(self) -> None:
         cases = [
@@ -918,10 +1116,9 @@ class ExecutionTests(unittest.TestCase):
             ).stdout.splitlines()
             self.assertIn("v2.1.0", origin_tags)
             self.assertIn("v2", origin_tags)
-            gh_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(gh_calls), 1)
-            self.assertEqual(gh_calls[0][:3], ["release", "create", "v2.1.0"])
-            self.assertIn("--latest=true", gh_calls[0])
+            (create,) = self._gh_creates(tmp_path)
+            self.assertEqual(create[:3], ["release", "create", "v2.1.0"])
+            self.assertIn("--latest=true", create)
 
 
 class HardeningPolishTests(unittest.TestCase):
