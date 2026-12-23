@@ -346,6 +346,9 @@ def render_review_markdown(
         max_item_chars=MAX_WORKFLOW_NAME_CHARS,
         max_total_chars=MAX_MATCHED_WORKFLOWS_DISPLAY_CHARS,
     )
+    # Repo config can set these names.
+    workflow_cell = common.code_span(workflow, table_cell=True)
+    matched_cell = common.code_span(matched, table_cell=True)
     door = _bound_field(route.get("door") or "", MAX_SHORT_FIELD_CHARS)
     mode = _bound_field(route.get("review_mode") or "", MAX_SHORT_FIELD_CHARS)
     bounded_model = _bound_field(model_used, MAX_MODEL_NAME_CHARS)
@@ -421,7 +424,7 @@ def render_review_markdown(
         f"| **Merge Risk** | **{r_label}** |\n"
         f"| **Verdict** | `{verdict}` (max severity: `{max_sev}`) |\n"
         f"{scores_row}"
-        f"| **Workflow** | `{workflow}` (matched: `{matched}`) |\n"
+        f"| **Workflow** | {workflow_cell} (matched: {matched_cell}) |\n"
         f"| **Door** | `{door}` |\n"
         f"| **Review mode** | `{mode}` |\n"
         f"| **Blast Radius** | reach: `{br_reach}`, safety fact: {br_proven} (step {br_step}/5) |\n"
@@ -770,7 +773,10 @@ def build_inline_comments(
 
 
 def determine_review_event(merge_risk: int, fail_on_risk: int = 4, event_mode: str = "auto") -> str:
-    """Choose the GitHub PR review event (COMMENT, REQUEST_CHANGES, or APPROVE)."""
+    """Choose the GitHub PR review event (COMMENT, REQUEST_CHANGES, or APPROVE).
+
+    The route step checks `review-event-mode`. It warns about an unknown value and passes `comment` instead.
+    """
     if event_mode == "comment":
         return "COMMENT"
     if event_mode == "auto":

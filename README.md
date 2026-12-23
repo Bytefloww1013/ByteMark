@@ -141,6 +141,8 @@ Add an optional `.github/bytemark.json` in a target repository to extend or over
 }
 ```
 
+Each key under `workflows` names a workflow. If a new workflow has no `name`, or its `name` is blank or not a string, ByteMark uses its key as the name.
+
 ByteMark reads this file, or the file that `repo-config-path` names, from the commit that the `repo-config-source` input selects:
 
 - `base` (the default): ByteMark reads the pull request's base commit, so a pull request that edits the file is routed with the copy it merges into. The checkout must contain the base commit, as `fetch-depth: 0` in the quick start does. With the `actions/checkout` default of `fetch-depth: 1`, the checkout lacks the base commit, and ByteMark routes the run without repo config. It prints a warning that says to set `fetch-depth: 0`, and prints nothing when the checkout has no file at that path either. Under `engine: harness`, the job then fails, with or without that file, because the harness needs the base commit too.
@@ -161,6 +163,20 @@ Pass additional options directly under `with:` in your workflow (see [action.yml
 - `workflow`, `model`, `bot-name`, `bot-avatar-url`, and `post-inline-comments`.
 
 Under `engine: harness`, the harness ignores OpenCode-only inputs and warns about each one, as [Per-engine input warnings](#per-engine-input-warnings) describes.
+
+### Invalid review settings
+
+The route step checks three inputs. For each invalid value, ByteMark writes one warning to the job log and the step summary. The warning gives the input, the value, the allowed values, and what ByteMark does instead.
+
+| Input | Allowed values | What ByteMark does with any other value |
+| --- | --- | --- |
+| `workflow` | A [built-in workflow](#built-in-workflows) or a workflow that repo config adds | Ignores it and chooses the workflow from the labels and the PR title |
+| `review-event-mode` | `auto`, `comment`, `approve-clean` | Uses `comment`, so it never requests changes |
+| `fail-on-risk` | A whole number from `1` to `5` | Uses the number as it is. Above `5`, no Merge Risk reaches it. Below `1`, every Merge Risk does. If the value is not a whole number, the job fails and posts no review |
+
+Values are case-sensitive, so `Auto` is invalid. An empty value is valid and means the default. If ByteMark skips the PR before it reads repo config, for example because the PR is a draft, it does not check these inputs.
+
+The next major release will make each of these invalid values an error. To prepare, fix every value that a warning names.
 
 ## Review engines (`opencode` and `harness`)
 
