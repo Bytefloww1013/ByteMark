@@ -1,0 +1,14 @@
+{
+  "extraKnownMarketplaces": {
+    "josh-skills": {
+      "source": {
+        "source": "github",
+        "repo": "Bytefloww1013/josh-skills"
+      },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "arch-skills@josh-skills": true
+  }
+}
