@@ -92,6 +92,8 @@ class HarnessReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("plugins", inputs)
         self.assertFalse(inputs["plugins"].get("required", False))
         self.assertEqual(inputs["plugins"].get("default"), "default")
+        self.assertEqual(inputs["pin_bump_only"].get("type"), "boolean")
+        self.assertIs(inputs["pin_bump_only"].get("default"), False)
 
     def test_job_dependency_order(self) -> None:
         jobs = self.workflow["jobs"]
@@ -587,7 +589,18 @@ if args[:2] == ["release", "download"]:
 elif args[0] == "api":
     show(load("releases.json"))
 elif args[:2] == ["release", "view"]:
-    show(dict(isDraft=load("releases.json")[0]["draft"]))
+    found = [r for r in load("releases.json") if r["tag_name"] == args[2]]
+    if not found:
+        raise SystemExit("release not found")
+    release = dict(
+        isDraft=found[0]["draft"],
+        isPrerelease=found[0].get("prerelease", False),
+        assets=[dict(name=name) for name in found[0].get("assets", [])],
+        body=found[0].get("body", ""),
+    )
+    if "--jq" in args:
+        show(release)
+    print(json.dumps(release))
 elif args[:2] == ["release", "edit"]:
     fail_once("fail-edit-before-publish")
     releases = load("releases.json")
@@ -604,6 +617,28 @@ elif args[:2] == ["pr", "create"]:
 else:
     raise SystemExit("unexpected gh call: " + repr(args))
 """
+
+
+def evaluate(expression: str, context: dict) -> object:
+    """Evaluate the small part of GitHub's expression syntax that this workflow uses."""
+
+    def lookup(match: re.Match) -> str:
+        if match[0].startswith("'"):
+            return match[0]
+        value: object = context
+        for key in match[0].split("."):
+            value = value.get(key, "") if isinstance(value, dict) else ""
+        return repr(value)
+
+    source = expression.strip().removeprefix("${{").removesuffix("}}")
+    source = source.replace("cancelled()", "False").replace("&&", " and ").replace("||", " or ")
+    source = re.sub(r"!(?!=)", " not ", source)
+    source = re.sub(r"'[^']*'|[a-z][\w-]*(?:\.[\w-]+)+", lookup, source)
+    return eval(source.strip(), {"__builtins__": {}})
+
+
+def render(value: object, context: dict) -> str:
+    return re.sub(r"\$\{\{.*?\}\}", lambda m: str(evaluate(m[0], context)), str(value))
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
@@ -646,6 +681,13 @@ class HarnessReleaseRecoveryTests(unittest.TestCase):
         for name in ("bytemark/harness-pin.json", "harness/scripts/update_harness_pin.py"):
             (self.dev / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / name, self.dev / name)
+        for name in ("harness/scripts", "harness/Cargo.toml", "harness/crates/bytemark-review/Cargo.toml"):
+            source, target = ROOT / name, self.dev / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copy(source, target)
         self.push("main")
 
     def git(self, cwd: Path, *args: str) -> str:
@@ -690,7 +732,66 @@ class HarnessReleaseRecoveryTests(unittest.TestCase):
         work = Path(tempfile.mkdtemp(dir=self.tmp))
         clone_args = ["--depth", str(depth)] if depth else []
         self.git(self.tmp, "clone", "-q", *clone_args, "-b", checkout["ref"], self.origin.as_uri(), str(work))
-        return self.run_steps([s for s in steps if "run" in s], work)
+        normal_mode = {"inputs": {"pin_bump_only": False}}
+        return self.run_steps([s for s in steps if "run" in s and evaluate(s.get("if", "True"), normal_mode)], work)
+
+    def jobs_that_run(self, pin_bump_only: bool, failed: str = "") -> set[str]:
+        """Apply GitHub's `needs` and `if` rules, with every job but `failed` succeeding."""
+        results: dict[str, dict] = {}
+        for name, job in self.jobs.items():
+            needs = [job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", [])
+            condition = str(job.get("if", "True"))
+            runs = bool(evaluate(condition, {"inputs": {"pin_bump_only": pin_bump_only}, "needs": results}))
+            if "cancelled()" not in condition:
+                runs = runs and all(results[need]["result"] == "success" for need in needs)
+            results[name] = {"result": ("failure" if name == failed else "success") if runs else "skipped"}
+        return {name for name, state in results.items() if state["result"] != "skipped"}
+
+    def run_job(self, name: str, context: dict) -> tuple[subprocess.CompletedProcess, dict]:
+        """Run a job's shell steps in a full clone of main, with each step's own `if`, env and outputs."""
+        work = Path(tempfile.mkdtemp(dir=self.tmp))
+        self.git(self.tmp, "clone", "-q", self.origin.as_uri(), str(work))
+        runner_temp = Path(tempfile.mkdtemp(dir=self.tmp))
+        context = {**context, "steps": {}}
+        base_env = {k: v for k, v in self.env.items() if not k.startswith(("RELEASE_", "PLUGINS_", "EXCLUDED_"))}
+        for index, step in enumerate(self.jobs[name]["steps"]):
+            if "run" not in step or not evaluate(step.get("if", "True"), context):
+                continue
+            output = runner_temp / f"output-{index}"
+            output.touch()
+            step_env = {key: render(value, context) for key, value in step.get("env", {}).items()}
+            proc = subprocess.run(
+                ["bash", "-e", "-c", step["run"]],
+                cwd=work,
+                env={**base_env, **step_env, "RUNNER_TEMP": str(runner_temp), "GITHUB_OUTPUT": str(output)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            lines = output.read_text(encoding="utf-8").splitlines()
+            context["steps"][step.get("id", str(index))] = {"outputs": dict(line.split("=", 1) for line in lines)}
+            if proc.returncode:
+                return proc, {}
+        return proc, {key: render(value, context) for key, value in self.jobs[name].get("outputs", {}).items()}
+
+    def dispatch_pin_bump_only(self) -> subprocess.CompletedProcess:
+        inputs = {"tag": "harness-v9.9.9", "plugins": "default", "pin_bump_only": True}
+        proc, outputs = self.run_job("check-tag", {"inputs": inputs})
+        if proc.returncode:
+            return proc
+        return self.run_job("pin-bump", {"inputs": inputs, "needs": {"check-tag": {"outputs": outputs}}})[0]
+
+    def add_release(self, **changes: object) -> None:
+        self.git(self.dev, "tag", "-f", "harness-v9.9.9")
+        self.git(self.dev, "push", "-q", "-f", "origin", "refs/tags/harness-v9.9.9")
+        release = {
+            "tag_name": "harness-v9.9.9",
+            "draft": False,
+            "prerelease": False,
+            "assets": ["SHA256SUMS"],
+            "body": "ByteMark review harness release. Compiled plugins: `custom (read, jq; excluded: grep)`.",
+        }
+        self.save("releases.json", [{**release, **changes}])
 
     def assert_ok(self, proc: subprocess.CompletedProcess) -> None:
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -783,6 +884,82 @@ class HarnessReleaseRecoveryTests(unittest.TestCase):
 
         self.save("releases.json", [other])
         self.assert_ok(self.run_steps([check], ROOT))
+
+    def test_jobs_that_run_in_each_mode(self) -> None:
+        every_job = {"check-tag", "build", "publish", "verify-latest", "pin-bump"}
+        for pin_bump_only, failed, expected in (
+            (False, "", every_job),
+            (False, "verify-latest", every_job),
+            (False, "publish", {"check-tag", "build", "publish"}),
+            (False, "build", {"check-tag", "build"}),
+            (False, "check-tag", {"check-tag"}),
+            (True, "", {"check-tag", "pin-bump"}),
+            (True, "check-tag", {"check-tag"}),
+        ):
+            with self.subTest(pin_bump_only=pin_bump_only, failed=failed):
+                self.assertEqual(self.jobs_that_run(pin_bump_only, failed), expected)
+
+    def test_pin_bump_only_opens_pull_request_for_a_published_release(self) -> None:
+        self.add_release()
+        self.assert_ok(self.dispatch_pin_bump_only())
+        pin = json.loads(self.git(self.origin, "show", f"{PIN_BRANCH}:bytemark/harness-pin.json"))
+        self.assertEqual((pin["tag"], pin["targets"]["linux-x64"]["sha256"]), ("harness-v9.9.9", X64_SHA))
+        (pr,) = self.prs()
+        self.assertIn("- Plugins: `custom (read, jq; excluded: grep)`", pr["body"])
+        self.assertNotIn("- Mode:", pr["body"])
+        self.assertNotIn("- Excluded:", pr["body"])
+
+    def test_pin_bump_only_leaves_out_plugins_that_the_release_does_not_record(self) -> None:
+        self.add_release(body="Edited notes.")
+        self.assert_ok(self.dispatch_pin_bump_only())
+        (pr,) = self.prs()
+        self.assertNotIn("Plugins", pr["body"])
+        self.assertIn(X64_SHA, pr["body"])
+
+    def test_pin_bump_only_stops_without_a_usable_release(self) -> None:
+        for label, changes, message in (
+            ("draft", {"draft": True}, "is a draft"),
+            ("prerelease", {"prerelease": True}, "is a prerelease"),
+            ("missing asset", {"assets": ["review.schema.json"]}, "has no SHA256SUMS asset"),
+            ("missing release", {"tag_name": "harness-v9.9.8"}, "Could not read a published release"),
+        ):
+            with self.subTest(label=label):
+                self.add_release(**changes)
+                proc = self.dispatch_pin_bump_only()
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(message, proc.stdout)
+                self.assertEqual((self.branch_head(), self.prs()), ("", []))
+
+    def test_pin_bump_only_stops_when_the_tag_does_not_exist(self) -> None:
+        self.save("releases.json", [])
+        proc = self.dispatch_pin_bump_only()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("harness-v9.9.9 does not exist", proc.stdout)
+
+    def test_pin_bump_only_does_not_downgrade_the_pin(self) -> None:
+        self.add_release()
+        pin_file = self.dev / "bytemark/harness-pin.json"
+        pin = json.loads(pin_file.read_text(encoding="utf-8"))
+        # 9.9.10 is newer than 9.9.9 but sorts before it as text.
+        pin_file.write_text(json.dumps({**pin, "version": "9.9.10", "tag": "harness-v9.9.10"}), encoding="utf-8")
+        self.push("main")
+        proc = self.dispatch_pin_bump_only()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("9.9.10", proc.stdout)
+        self.assertEqual((self.branch_head(), self.prs()), ("", []))
+
+    def test_normal_mode_still_refuses_an_existing_tag(self) -> None:
+        cargo = (ROOT / "harness/Cargo.toml").read_text(encoding="utf-8")
+        version = re.search(r'^version = "([^"]+)"', cargo, re.M)[1]
+        inputs = {"tag": f"harness-v{version}", "plugins": "default", "pin_bump_only": False}
+        proc, outputs = self.run_job("check-tag", {"inputs": inputs})
+        self.assert_ok(proc)
+        self.assertEqual((outputs["version"], outputs["plugins_mode"]), (version, "default"))
+
+        self.git(self.dev, "push", "-q", "origin", f"HEAD:refs/tags/harness-v{version}")
+        proc, _ = self.run_job("check-tag", {"inputs": inputs})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("already exists", proc.stdout)
 
     def test_publish_step_trusts_the_release_state_over_a_failed_request(self) -> None:
         step = next(s for s in self.jobs["publish"]["steps"] if "gh release edit" in s.get("run", ""))

@@ -12,6 +12,11 @@ on:
         required: false
         default: "default"
         type: string
+      pin_bump_only:
+        description: "Open only the pin-bump pull request for a harness release that is already published"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -22,11 +27,11 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     outputs:
-      tag: ${{ steps.tag.outputs.tag }}
-      version: ${{ steps.tag.outputs.version }}
+      tag: ${{ steps.tag.outputs.tag || steps.release.outputs.tag }}
+      version: ${{ steps.tag.outputs.version || steps.release.outputs.version }}
       plugins_mode: ${{ steps.plugins.outputs.plugins_mode }}
       plugins_csv: ${{ steps.plugins.outputs.plugins_csv }}
-      plugins_summary: ${{ steps.plugins.outputs.plugins_summary }}
+      plugins_summary: ${{ steps.plugins.outputs.plugins_summary || steps.release.outputs.plugins_summary }}
       excluded_plugins: ${{ steps.plugins.outputs.excluded_plugins }}
       no_default_features: ${{ steps.plugins.outputs.no_default_features }}
       cargo_features: ${{ steps.plugins.outputs.cargo_features }}
@@ -40,6 +45,7 @@ jobs:
 
       - name: Validate release tag shape and Cargo workspace version (FF-0002-3)
         id: tag
+        if: ${{ !inputs.pin_bump_only }}
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
@@ -54,8 +60,43 @@ jobs:
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=${RELEASE_TAG#harness-v}" >> "$GITHUB_OUTPUT"
 
+      - name: Check the published release for a pin bump only
+        id: release
+        if: ${{ inputs.pin_bump_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 harness/scripts/check_release_tag.py --mode harness --tag "$RELEASE_TAG"
+          if ! git rev-parse -q --verify "refs/tags/$RELEASE_TAG" >/dev/null; then
+            echo "::error::Tag $RELEASE_TAG does not exist. A pin bump alone needs a published release."
+            exit 1
+          fi
+          # This job's token cannot see drafts, so a draft can also show up here as a missing release.
+          RELEASE_JSON="$RUNNER_TEMP/release.json"
+          if ! gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,assets,body > "$RELEASE_JSON"; then
+            echo "::error::Could not read a published release for $RELEASE_TAG. Check that the release exists and is not a draft."
+            exit 1
+          fi
+          PROBLEM=$(jq -r 'if .isDraft then "is a draft"
+            elif .isPrerelease then "is a prerelease"
+            elif any(.assets[]; .name == "SHA256SUMS") then ""
+            else "has no SHA256SUMS asset" end' "$RELEASE_JSON")
+          if [[ -n "$PROBLEM" ]]; then
+            echo "::error::Release $RELEASE_TAG $PROBLEM, so the pin cannot be bumped to it."
+            exit 1
+          fi
+          # The publish job records the compiled plugins in the release notes. Leave them out if the notes do not hold them.
+          PLUGINS_SUMMARY=$(jq -r '.body | capture("Compiled plugins: `(?<plugins>[A-Za-z0-9 ,;:()_-]+)`") | .plugins' "$RELEASE_JSON")
+          {
+            echo "tag=$RELEASE_TAG"
+            echo "version=${RELEASE_TAG#harness-v}"
+            echo "plugins_summary=$PLUGINS_SUMMARY"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Validate and resolve selectable plugins
         id: plugins
+        if: ${{ !inputs.pin_bump_only }}
         env:
           RELEASE_PLUGINS: ${{ inputs.plugins }}
         run: |
@@ -69,6 +110,7 @@ jobs:
   build:
     name: Build static musl binary (${{ matrix.asset }})
     needs: check-tag
+    if: ${{ !inputs.pin_bump_only }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -180,6 +222,7 @@ jobs:
   publish:
     name: Draft, attest, and publish
     needs: [check-tag, build]
+    if: ${{ !inputs.pin_bump_only }}
     timeout-minutes: 30
     runs-on: ubuntu-24.04
     concurrency:
@@ -330,6 +373,8 @@ jobs:
   pin-bump:
     name: Open harness pin-bump pull request
     needs: [check-tag, publish]
+    # Without a status function such as cancelled(), GitHub skips this job whenever publish is skipped.
+    if: ${{ !cancelled() && needs.check-tag.result == 'success' && (inputs.pin_bump_only || needs.publish.result == 'success') }}
     timeout-minutes: 30
     runs-on: ubuntu-24.04
     permissions:
@@ -347,6 +392,18 @@ jobs:
           ref: main
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
+
+      - name: Stop if main pins a newer harness release
+        if: ${{ inputs.pin_bump_only }}
+        env:
+          RELEASE_VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          MAIN_VERSION=$(jq -r .version bytemark/harness-pin.json)
+          HIGHEST=$(printf '%s\n' "$MAIN_VERSION" "$RELEASE_VERSION" | sort -V | tail -n 1)
+          if [[ "$HIGHEST" != "$RELEASE_VERSION" ]]; then
+            echo "::error::main already pins harness $MAIN_VERSION, which is newer than $RELEASE_VERSION. This run does not downgrade the pin."
+            exit 1
+          fi
 
       - name: Download SHA256SUMS from the release
         env:
@@ -413,12 +470,14 @@ jobs:
             echo ""
             echo 'Digests were generated directly from the release `SHA256SUMS` asset by `harness/scripts/update_harness_pin.py`.'
             echo ""
-            echo "## Compiled Plugins"
-            echo ""
-            printf -- '- Mode: `%s`\n' "$PLUGINS_MODE"
-            printf -- '- Plugins: `%s`\n' "$PLUGINS_SUMMARY"
-            printf -- '- Excluded: `%s`\n' "$EXCLUDED_PLUGINS"
-            echo ""
+            if [[ -n "$PLUGINS_SUMMARY" ]]; then
+              echo "## Compiled Plugins"
+              echo ""
+              if [[ -n "$PLUGINS_MODE" ]]; then printf -- '- Mode: `%s`\n' "$PLUGINS_MODE"; fi
+              printf -- '- Plugins: `%s`\n' "$PLUGINS_SUMMARY"
+              if [[ -n "$EXCLUDED_PLUGINS" ]]; then printf -- '- Excluded: `%s`\n' "$EXCLUDED_PLUGINS"; fi
+              echo ""
+            fi
             echo "## Verified SHA-256 Digests"
             echo ""
             cat "$RUNNER_TEMP/pin-table.md"
