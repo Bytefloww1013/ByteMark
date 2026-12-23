@@ -11,14 +11,16 @@ import sys
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
-from bytemark import common, scans
+from bytemark import common, harness, scans
 
 MAX_REVIEW_BODY_CHARS = 65536
 TRUNCATION_NOTICE = "\n\n*(Review body truncated to fit GitHub's 65,536-character limit.)*"
 FIELD_TRUNCATION_MARKER = "... [truncated]"
 HUNK_RANGES_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+GIT_QUOTED_CHAR_RE = re.compile(rb"\\([0-7]{3}|.)")
+GIT_QUOTED_CHARS = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r"}
 HUNK_NEW_RANGE_RE = re.compile(r"\+(\d+)(?:,(\d+))?")
 # Files that prepare saves beside OpenCode's diff: the diff that ends at the PR head, and head-to-checkout hunks.
 HEAD_DIFF_SUFFIX = ".head"
@@ -418,6 +420,25 @@ def render_review_markdown(
     return fit_review_body(header_section, model_body, footer_section, max_chars=max_chars)
 
 
+def _diff_header_path(raw_line: str) -> str | None:
+    """Return the new path of a `+++` diff header, "" for a deleted file, or None when the line is not such a header."""
+    if raw_line.startswith("+++ /dev/null"):
+        return ""
+    if not raw_line.startswith(("+++ b/", '+++ "b/')):
+        return None
+    # Git ends the header with a tab when the path has a space.
+    name = raw_line[4:].rstrip("\r\n").removesuffix("\t")
+    if name.startswith('"'):
+
+        def unquote(match: re.Match[bytes]) -> bytes:
+            char = match.group(1)
+            return bytes([int(char, 8) & 0xFF]) if len(char) == 3 else GIT_QUOTED_CHARS.get(char, char)
+
+        quoted = name[1:].removesuffix('"').encode("utf-8", errors="replace")
+        name = GIT_QUOTED_CHAR_RE.sub(unquote, quoted).decode("utf-8", errors="replace")
+    return name[2:]
+
+
 def _match_diff_stream(
     lines: Iterable[str],
     wanted_by_file: Mapping[str, set[int]],
@@ -428,13 +449,10 @@ def _match_diff_stream(
     wanted_lines: set[int] | None = None
 
     for raw_line in lines:
-        if raw_line.startswith("+++ b/"):
-            current_file = raw_line[6:].rstrip("\r\n")
+        header_path = _diff_header_path(raw_line)
+        if header_path is not None:
+            current_file = header_path
             wanted_lines = wanted_by_file.get(current_file)
-            continue
-        if raw_line.startswith("+++ /dev/null"):
-            current_file = ""
-            wanted_lines = None
             continue
         if wanted_lines and raw_line.startswith("@@ "):
             match = HUNK_NEW_RANGE_RE.search(raw_line)
@@ -470,8 +488,9 @@ def _lines_at_head(lines: Iterable[str], wanted_by_file: Mapping[str, set[int]])
     hunks_by_file: dict[str, list[tuple[int, int, int, int]]] = {}
     current_file = ""
     for raw_line in lines:
-        if raw_line.startswith("+++ "):
-            current_file = raw_line[6:].rstrip("\r\n") if raw_line.startswith("+++ b/") else ""
+        header_path = _diff_header_path(raw_line)
+        if header_path is not None:
+            current_file = header_path
         elif current_file in wanted_by_file and (match := HUNK_RANGES_RE.match(raw_line)):
             old_start, old_count, new_start, new_count = (int(group or 1) for group in match.groups())
             hunks_by_file.setdefault(current_file, []).append((old_start, old_count, new_start, new_count))
@@ -554,12 +573,18 @@ def precompute_diff(
             return _save_diff(repo_root, [head_range], out_path, source)
         Path(out_path).write_bytes(b"")
         return True
-    if not _save_diff(repo_root, [f"origin/{base_ref}...HEAD"], out_path, source):
-        return False
     head_diff = out_path + HEAD_DIFF_SUFFIX
+    checkout_range = f"origin/{base_ref}...HEAD"
+    if not _has_commit(repo_root, head_sha, source):
+        # A review without bash still reads out_path as its patch. _has_commit already gave the one warning.
+        if not _save_diff(repo_root, [checkout_range], out_path, source, quiet=True):
+            Path(out_path).write_bytes(b"")
+        Path(head_diff).write_bytes(b"")
+        return True
+    if not _save_diff(repo_root, [checkout_range], out_path, source):
+        return False
     if not (
-        _has_commit(repo_root, head_sha, source)
-        and _save_diff(repo_root, ["--no-renames", head_sha, "HEAD"], out_path + LINE_MAP_SUFFIX, source)
+        _save_diff(repo_root, ["--no-renames", head_sha, "HEAD"], out_path + LINE_MAP_SUFFIX, source)
         and _save_diff(repo_root, [head_range], head_diff, source)
     ):
         # OpenCode still gets its patch from out_path.
@@ -567,8 +592,10 @@ def precompute_diff(
     return True
 
 
-def _save_diff(repo_root: str, revisions: Sequence[str], out_path: str, source: Mapping[str, str]) -> bool:
-    """Write one trusted diff to out_path, or warn and return False."""
+def _save_diff(
+    repo_root: str, revisions: Sequence[str], out_path: str, source: Mapping[str, str], *, quiet: bool = False
+) -> bool:
+    """Write one trusted diff to out_path, or return False after a warning, which quiet leaves out."""
     tmp_path = f"{out_path}.partial"
     try:
         with open(tmp_path, "wb") as out_fh:
@@ -580,18 +607,40 @@ def _save_diff(repo_root: str, revisions: Sequence[str], out_path: str, source: 
                 check=False,
             )
     except OSError as exc:
-        common.warn(f"Could not save the diff for inline comments ({exc}), so the review will have no inline comments.")
+        if not quiet:
+            common.warn(
+                f"Could not save the diff for inline comments ({exc}), so the review will have no inline comments."
+            )
         return False
     if proc.returncode != 0:
-        detail = common.format_stderr_detail(proc.stderr)
-        common.warn(
-            f"git diff failed while saving the diff for inline comments (exit {proc.returncode}{detail}), "
-            "so the review will have no inline comments."
-        )
+        if not quiet:
+            detail = common.format_stderr_detail(proc.stderr)
+            common.warn(
+                f"git diff failed while saving the diff for inline comments (exit {proc.returncode}{detail}), "
+                "so the review will have no inline comments."
+            )
         os.unlink(tmp_path)
         return False
     os.replace(tmp_path, out_path)
     return True
+
+
+def _reports_checkout_lines(source: Mapping[str, str]) -> bool:
+    """Return True when findings carry line numbers of the checked-out files, as OpenCode's do.
+
+    The engine decides, not the saved files, because the model's shell could delete those. The action always passes
+    ENGINE. A direct caller that passes neither ENGINE nor OA_DIFF_REQUIRED reports lines of its own diff.
+    """
+    if "ENGINE" not in source and not common.env_bool(source, "OA_DIFF_REQUIRED", False):
+        return False
+    return harness.engine_from_env(source) == "opencode"
+
+
+def _open_saved_diff(path: str) -> TextIO:
+    """Open a diff that prepare saved, or raise OSError when it is missing or not a regular file."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"{os.path.basename(path)} is missing or is not a file")
+    return open(path, "r", encoding="utf-8", errors="replace")
 
 
 def build_inline_comments(
@@ -632,22 +681,27 @@ def build_inline_comments(
         return []
 
     diff_file = common.env_str(source, "OA_DIFF_FILE", "")
-    if diff_file and os.path.isfile(diff_file + HEAD_DIFF_SUFFIX):
-        if not os.path.getsize(diff_file + HEAD_DIFF_SUFFIX):
+    if diff_file and _reports_checkout_lines(source):
+        # Move the checkout lines to the PR head, the review's commit_id. Never post a line that was not moved.
+        try:
+            with _open_saved_diff(diff_file + HEAD_DIFF_SUFFIX) as head_fh:
+                if not os.fstat(head_fh.fileno()).st_size:
+                    return []
+                with _open_saved_diff(diff_file + LINE_MAP_SUFFIX) as map_fh:
+                    head_lines = _lines_at_head(map_fh, wanted_by_file)
+                candidates = [
+                    (path, head_lines[(path, line_no)], finding)
+                    for path, line_no, finding in candidates
+                    if (path, line_no) in head_lines
+                ]
+                wanted_by_file = {}
+                for path, line_no, _ in candidates:
+                    wanted_by_file.setdefault(path, set()).add(line_no)
+                valid_pairs = _match_diff_stream(head_fh, wanted_by_file)
+        except OSError as exc:
+            common.warn(f"Could not read a saved diff ({exc}). Posting the review without inline comments.")
             return []
-        # OpenCode reports lines of the checked-out files. Move them to the PR head, the review's commit_id.
-        with open(diff_file + LINE_MAP_SUFFIX, "r", encoding="utf-8", errors="replace") as fh:
-            head_lines = _lines_at_head(fh, wanted_by_file)
-        diff_file += HEAD_DIFF_SUFFIX
-        candidates = [
-            (path, head_lines[(path, line_no)], finding)
-            for path, line_no, finding in candidates
-            if (path, line_no) in head_lines
-        ]
-        wanted_by_file = {}
-        for path, line_no, _ in candidates:
-            wanted_by_file.setdefault(path, set()).add(line_no)
-    if diff_file and os.path.isfile(diff_file):
+    elif diff_file and os.path.isfile(diff_file):
         with open(diff_file, "r", encoding="utf-8", errors="replace") as fh:
             valid_pairs = _match_diff_stream(fh, wanted_by_file)
     elif common.env_bool(source, "OA_DIFF_REQUIRED", False):

@@ -31,8 +31,12 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+APP = "app.py"
+ODD_PATHS = ("my app.py", 'weird"name.py', "caf\u00e9.py", 'my "caf\u00e9" app.py')
+
+
 class TestInlineCommentLines(unittest.TestCase):
-    """The PR changes lines 50 and 90 of app.py.
+    """The PR changes lines 50 and 90 of app.py, and of files with the same content whose paths git quotes.
 
     After it branched, main inserted 10 lines at the top and deleted old lines 70 to 74. The merge commit holds the
     PR's two lines at 60 and 95.
@@ -44,25 +48,25 @@ class TestInlineCommentLines(unittest.TestCase):
         self.tmp = Path(td.name)
         origin = self.tmp / "origin"
         origin.mkdir()
-        app = origin / "app.py"
         base = [f"line {n}" for n in range(1, 101)]
         _git(origin, "init", "-q", "-b", "main")
-        app.write_text("\n".join(base) + "\n", encoding="utf-8")
-        _git(origin, "add", "app.py")
+        self._write(origin, base)
+        _git(origin, "add", ".")
         _git(origin, "commit", "-qm", "base")
         _git(origin, "checkout", "-q", "-b", "feature")
         changed = list(base)
         changed[49], changed[89] = "PR change A", "PR change B"
-        app.write_text("\n".join(changed) + "\n", encoding="utf-8")
+        self._write(origin, changed)
         _git(origin, "commit", "-qam", "feature")
         self.head = _git(origin, "rev-parse", "HEAD")
         _git(origin, "checkout", "-q", "main")
         moved = [f"new {n}" for n in range(10)] + base[:69] + base[74:]
-        app.write_text("\n".join(moved) + "\n", encoding="utf-8")
+        self._write(origin, moved)
         _git(origin, "commit", "-qam", "main moves on")
         _git(origin, "checkout", "-q", "--detach")
         _git(origin, "merge", "-q", "--no-ff", "-m", "merge", "feature")
         _git(origin, "update-ref", "refs/pull/7/merge", "HEAD")
+        self.origin = origin
 
         # What actions/checkout does for a pull_request event with `fetch-depth: 0`.
         self.repo = self.tmp / "checkout"
@@ -74,8 +78,13 @@ class TestInlineCommentLines(unittest.TestCase):
         merged = (self.repo / "app.py").read_text(encoding="utf-8").splitlines()
         self.assertEqual((merged[59], merged[94]), ("PR change A", "PR change B"))
 
+    @staticmethod
+    def _write(repo: Path, lines: list[str]) -> None:
+        for name in (APP, *ODD_PATHS):
+            (repo / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
     def _review(
-        self, engine: str, lines: list[int], head_sha: str = "", break_line_map: str = ""
+        self, engine: str, lines: list[int], head_sha: str = "", broken: tuple[str, ...] = (), how: str = "", path: str = APP
     ) -> tuple[dict[str, object], str]:
         """Run prepare and post for one engine; return the review payload that GitHub receives and the log."""
         run = Path(tempfile.mkdtemp(dir=self.tmp))
@@ -85,7 +94,7 @@ class TestInlineCommentLines(unittest.TestCase):
             "max_severity": "low",
             "verdict": "comment",
             "findings": [
-                {"id": f"F{n}", "severity": "low", "file": "app.py", "line": n, "title": str(n), "summary": "s"}
+                {"id": f"F{n}", "severity": "low", "file": path, "line": n, "title": str(n), "summary": "s"}
                 for n in lines
             ],
         }
@@ -114,11 +123,14 @@ class TestInlineCommentLines(unittest.TestCase):
         with redirect_stdout(log), redirect_stderr(log):
             self.assertEqual(prepare_config.main(env), 0)
             diff_file = run / "iso" / prepare_config.TRUSTED_DIFF_FILENAME
-            if break_line_map:
-                line_map = Path(f"{diff_file}{post_review.LINE_MAP_SUFFIX}")
-                line_map.unlink()
-                if break_line_map == "unreadable":
-                    line_map.mkdir()  # A folder fails to open for every user, root included.
+            for suffix in broken:
+                saved = Path(f"{diff_file}{suffix}")
+                if how == "unreadable":
+                    saved.chmod(0)
+                else:
+                    saved.unlink()
+                if how == "folder":
+                    saved.mkdir()
             post_env = {
                 **env,
                 "RESULT_FILE": str(run / "result.json"),
@@ -160,27 +172,62 @@ class TestInlineCommentLines(unittest.TestCase):
                 payload, _ = self._review(engine, [50, 60, 90])
                 self.assertEqual(self._comments(payload), [("50", 50), ("90", 90)])
 
-    def _assert_missing_head_warns_once(self, engine: str) -> None:
-        payload, log = self._review(engine, [50, 60], head_sha="f" * 40)
-        self.assertEqual(payload["commit_id"], "f" * 40)
+    def _assert_one_warning_and_no_comments(self, payload: dict[str, object], log: str, expected: str) -> None:
         self.assertNotIn("comments", payload)
         warnings = [line for line in log.splitlines() if line.startswith("::warning::") and "inline comments" in line]
         self.assertEqual(len(warnings), 1, log)
-        self.assertIn("head commit", warnings[0])
+        self.assertIn(expected, warnings[0])
 
     def test_harness_missing_head_commit_warns_once_and_posts_without_inline_comments(self) -> None:
-        self._assert_missing_head_warns_once("harness")
+        payload, log = self._review("harness", [50, 60], head_sha="f" * 40)
+        self.assertEqual(payload["commit_id"], "f" * 40)
+        self._assert_one_warning_and_no_comments(payload, log, "fetch-depth: 0")
 
-    def test_opencode_missing_head_commit_warns_once_and_posts_without_inline_comments(self) -> None:
-        self._assert_missing_head_warns_once("opencode")
+    def test_opencode_missing_head_commit_warns_once_and_keeps_the_patch(self) -> None:
+        payload, log = self._review("opencode", [50, 60], head_sha="f" * 40)
+        self.assertEqual(payload["commit_id"], "f" * 40)
+        self._assert_one_warning_and_no_comments(payload, log, "fetch-depth: 0")
+        patch = Path(sandbox.review_patch_path(str(self.skills_dir))).read_text(encoding="utf-8")
+        self.assertIn("+PR change A", patch)
 
-    def test_missing_or_unreadable_line_map_still_posts_the_review(self) -> None:
-        for case in ("missing", "unreadable"):
-            with self.subTest(case=case):
-                payload, log = self._review("opencode", [60], break_line_map=case)
-                self.assertEqual(payload["commit_id"], self.head)
-                self.assertNotIn("comments", payload)
-                self.assertRegex(log, r"::warning::.*without inline comments")
+    def test_shallow_clone_of_the_merge_commit_warns_once(self) -> None:
+        _git(self.origin, "branch", "merged", "refs/pull/7/merge")
+        for with_base in (False, True):
+            self.repo = self.tmp / f"shallow-{with_base}"
+            _git(self.tmp, "clone", "-q", "--depth", "1", "--branch", "merged", f"file://{self.origin}", str(self.repo))
+            if with_base:
+                _git(self.repo, "fetch", "-q", "--depth", "1", "origin", "+refs/heads/main:refs/remotes/origin/main")
+            for engine in ("harness", "opencode"):
+                with self.subTest(engine=engine, with_base=with_base):
+                    payload, log = self._review(engine, [50, 60])
+                    self.assertEqual(payload["commit_id"], self.head)
+                    self._assert_one_warning_and_no_comments(payload, log, "fetch-depth: 0")
+
+    def test_opencode_never_posts_an_unmoved_line_when_saved_diffs_are_broken(self) -> None:
+        # The main file holds the checkout's diff, so line 60 would match there without a move.
+        head, lines = post_review.HEAD_DIFF_SUFFIX, post_review.LINE_MAP_SUFFIX
+        for broken in ((head,), (lines,), (head, lines), ("", head, lines)):
+            for how in ("missing", "folder", "unreadable"):
+                if how == "unreadable" and os.geteuid() == 0:
+                    continue  # Root can read a file with mode 0.
+                with self.subTest(broken=broken, how=how):
+                    payload, log = self._review("opencode", [60], broken=broken, how=how)
+                    self.assertEqual(payload["commit_id"], self.head)
+                    self._assert_one_warning_and_no_comments(payload, log, "without inline comments")
+
+    def test_paths_that_git_quotes_get_comments_on_head_lines(self) -> None:
+        for path in ODD_PATHS:
+            for engine, reported in (("harness", 50), ("opencode", 60)):
+                with self.subTest(path=path, engine=engine):
+                    payload, _ = self._review(engine, [reported], path=path)
+                    self.assertEqual(self._comments(payload), [(str(reported), 50)])
+                    self.assertEqual([c["path"] for c in payload["comments"]], [path])  # type: ignore[attr-defined]
+
+    def test_line_map_reads_quoted_paths(self) -> None:
+        diff = _git(self.repo, "diff", "-U0", "--no-renames", self.head, "HEAD").splitlines(keepends=True)
+        for path in ODD_PATHS:
+            with self.subTest(path=path):
+                self.assertEqual(post_review._lines_at_head(diff, {path: {5, 60}}), {(path, 60): 50})
 
     def test_post_outside_the_action_uses_head_lines(self) -> None:
         result = self.tmp / "result.json"

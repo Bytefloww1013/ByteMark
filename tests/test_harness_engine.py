@@ -754,7 +754,7 @@ class TestFF0002_5HarnessRun(unittest.TestCase):
 
     def test_every_engine_reading_step_passes_engine(self) -> None:
         """Each step that reads `ENGINE` gets it from the `engine` input, so none falls back to `DEFAULT_ENGINE`."""
-        engine_readers = ("harness-warnings", "prepare", "route")
+        engine_readers = ("harness-warnings", "post", "prepare", "route")
         found: list[tuple[str, dict[str, Any]]] = []
         for step in self.action_doc["runs"]["steps"]:
             words = str(step.get("run", "")).split()
