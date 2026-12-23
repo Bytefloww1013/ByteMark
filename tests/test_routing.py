@@ -785,6 +785,22 @@ print(json.dumps(reviews))
             with self.assertRaisesRegex(AssertionError, "RUNNER_TEMP"):
                 route.route_pr(event, str(REPO_ROOT), str(tmp), env=env)
 
+    def test_allow_bots_trusts_only_same_repo_bot_accounts(self) -> None:
+        """#271: `allow-bots` lets a same-repo bot through and leaves the fork and author checks as they were."""
+        # (name, event arguments, skip code)
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("same-repo bot", {"user_type": "Bot", "assoc": "CONTRIBUTOR"}, ""),
+            ("same-repo bot with no association", {"user_type": "Bot", "assoc": "NONE"}, ""),
+            ("fork bot", {"user_type": "Bot", "assoc": "CONTRIBUTOR", "fork": True}, "fork"),
+            ("person", {"user_type": "User", "assoc": "CONTRIBUTOR"}, "untrusted-author"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for name, event_args, code in cases:
+                with self.subTest(name=name):
+                    path = _make_event(Path(td) / "ev.json", "chore: deps", **event_args)
+                    event = json.loads(Path(path).read_text(encoding="utf-8"))
+                    self.assertEqual(route.check_skip(event, allow_bots=True)[0], code)
+
     def test_route_overrides_bot_skip_and_repo_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -793,8 +809,8 @@ print(json.dumps(reviews))
             prior_file.write_text("[]", encoding="utf-8")
             issues_file.write_text("[]", encoding="utf-8")
 
-            # Bot PR skipped unless ALLOW_BOTS=true
-            ev_bot = _make_event(tmp / "ev-bot.json", "chore: deps", user_type="Bot")
+            # Bot PR skipped unless ALLOW_BOTS=true. GitHub reports bots such as Dependabot as CONTRIBUTOR.
+            ev_bot = _make_event(tmp / "ev-bot.json", "chore: deps", user_type="Bot", assoc="CONTRIBUTOR")
             base_env = {
                 "PATH": os.environ.get("PATH", ""),
                 "OA_PRIOR_REVIEWS_FILE": str(prior_file),
