@@ -109,7 +109,7 @@ inputs:
     required: false
     default: "4"
   fail-job-on-risk:
-    description: Whether the GitHub Actions job itself exits non-zero when Merge Risk >= fail-on-risk.
+    description: Whether the GitHub Actions job itself exits non-zero when Merge Risk >= fail-on-risk. It also applies to the stored Merge Risk when ByteMark skips a commit that it already reviewed.
     required: false
     default: "true"
   status-context:
@@ -137,11 +137,11 @@ inputs:
     required: false
     default: "true"
   skip-clean-rereview:
-    description: Skip re-review on synchronize pushes when the prior review had Merge Risk <= 2 and low/no findings.
+    description: Skip re-review on synchronize pushes when the prior review had Merge Risk <= 2, below fail-on-risk, and low/no findings. The new commit gets a commit status with the earlier verdict.
     required: false
     default: "false"
   force-rereview:
-    description: Force a review even if HEAD SHA matches the last reviewed SHA.
+    description: Force a review even if HEAD SHA matches the last reviewed SHA or skip-clean-rereview would skip it.
     required: false
     default: "false"
   large-diff-lines:
@@ -230,7 +230,7 @@ outputs:
     description: Review mode selected ("initial", "full-rereview", "delta-rereview", or "quick-rereview"). Empty when skipped is "true".
     value: ${{ steps.route.outputs.review-mode }}
   merge-risk:
-    description: Final Merge Risk score (1-5).
+    description: Final Merge Risk score (1-5). Empty when skipped is "true".
     value: ${{ steps.post.outputs.merge-risk }}
   max-severity:
     description: Highest confirmed finding severity (none, low, medium, high, critical).
@@ -330,6 +330,19 @@ runs:
         INPUT_TRUST_PR_OPENCODE_CONFIG: ${{ inputs.trust-pr-opencode-config }}
         INPUT_OPERATOR_CONFIG_FILE: ${{ inputs.operator-config-file }}
       run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" harness-warnings
+
+    - name: Report the stored verdict of a skipped review
+      id: skip-status
+      if: steps.route.outputs.skip-code == 'same-sha' || steps.route.outputs.skip-code == 'clean-rereview'
+      shell: bash -euo pipefail {0}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.github-token }}
+        ROUTE_FILE: ${{ steps.route.outputs.route-file }}
+        FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
+        FAIL_JOB_ON_RISK: ${{ inputs.fail-job-on-risk }}
+        STATUS_CONTEXT: ${{ inputs.status-context }}
+      run: python3 -I "${ACTION_PATH}/scripts/bytemark.py" skip-status
 
     - name: Ensure ripgrep (rg) is installed for the harness grep tool
       id: ensure-rg

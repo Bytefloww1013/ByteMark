@@ -42,6 +42,7 @@ COMMANDS = {
     "harness-run": harness.main_run,
     "harness-normalize": harness.main_normalize,
     "post": post_review.main,
+    "skip-status": post_review.main_skip_status,
     "finalize": finalize.main,
     "pending": finalize.set_pending_status,
     "collect-logs": collect_logs.main,

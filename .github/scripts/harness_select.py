@@ -28,6 +28,8 @@ SHARED_FILES = (
     b"tests/harness_stubs.py",
     b"action.yml",
     b"bytemark/post_review.py",
+    # post_review.py reads and calls gh through this module (#268).
+    b"bytemark/own_reviews.py",
     b"bytemark/run_opencode.py",
     # The telemetry end-to-end test scores a fresh trace with this module (#203).
     b"bytemark/run_trace.py",

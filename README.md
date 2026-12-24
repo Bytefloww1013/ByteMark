@@ -120,11 +120,35 @@ GitHub keeps an approval or a change request in force until the same author post
 
 Each published PR review embeds a hidden `<!-- bytemark-state: {...} -->` JSON block containing the reviewed SHA, Merge Risk, max severity, and open findings. ByteMark reads prior state only from PR reviews authored by a Bot or by an `OWNER`, `MEMBER`, or `COLLABORATOR`. Issue comments are ignored.
 
+Only ByteMark's own review can skip or narrow the next one. The login that ByteMark's token posts as must have posted that review, and the review must end with the hidden block. ByteMark uses the latest review that meets both conditions. If there is prior state but no such review, ByteMark runs `full-rereview`. This has three effects:
+
+- **Changed token identity.** If ByteMark starts to post under another login, for example a GitHub App instead of `github-actions[bot]`, the next run on each open pull request that ByteMark already reviewed is one full review.
+- **Unknown login or author.** If ByteMark cannot read its own login or the author of a review that ends with the block, it shows a warning and reviews the whole pull request.
+- **Shared login.** Every workflow in the repository that uses the default `GITHUB_TOKEN` posts as `github-actions[bot]`. If another of these workflows posts a review that ends with a copied or forged block, ByteMark accepts that block as its own. To prevent this, give ByteMark its own GitHub App token, as [Bot identity and avatar](#bot-identity-and-avatar) describes.
+
 On `synchronize` pushes:
 
 - Prior Merge Risk `4` to `5`, `high` or `critical` findings, or `one-way-door`: runs `full-rereview` over `origin/<base>...HEAD` and checks every open finding.
 - Prior Merge Risk `3` or `medium` findings: runs `delta-rereview` over `<prev_sha>..HEAD` and verifies prior medium findings.
-- Prior Merge Risk `1` to `2` with `low` or no findings: runs `quick-rereview` over `<prev_sha>..HEAD` on the `light` tier, or skips when `skip-clean-rereview` is `"true"`.
+- Prior Merge Risk `1` to `2` with `low` or no findings: runs `quick-rereview` over `<prev_sha>..HEAD` on the `light` tier. When `skip-clean-rereview` is `"true"`, ByteMark skips the review instead, but only if the prior Merge Risk is below `fail-on-risk`.
+- Prior state without a readable Merge Risk: runs `full-rereview`.
+
+### What a skip does to the commit status and the job
+
+When ByteMark skips a pull request because of its own earlier review, it calls no model and posts no review. It reports the stored verdict against the current `fail-on-risk` and `fail-job-on-risk`:
+
+| `skip-code` | Commit status on the head commit | Job result |
+| --- | --- | --- |
+| `same-sha` | `failure` when the stored Merge Risk is at or above `fail-on-risk`, otherwise `success`. The description starts with "From the earlier review of this commit". | Fails when the status is `failure` and `fail-job-on-risk` is `"true"` |
+| `clean-rereview` | `success`. The description starts with "Carried over from" and the reviewed commit. | Passes |
+| `draft`, `fork`, `bot`, `untrusted-author` | None, because no verdict exists | Passes |
+
+- **Re-runs.** If you re-run a job that failed because of Merge Risk, it fails again. To get a new review of the same commit, set `force-rereview` to `"true"`. ByteMark then runs `full-rereview`.
+- **Lost statuses.** If the first run posted its review but could not set the final commit status, a re-run sets it.
+- **Refused statuses.** If the token cannot write commit statuses, ByteMark shows a warning. The job result still follows the stored Merge Risk.
+- **Links.** The status links to the pull request, not to the earlier review.
+- **Outputs.** `merge-risk`, `max-severity`, `verdict`, and `review-url` stay empty, because the run produced no review.
+- **Invalid threshold.** If `fail-on-risk` is not a whole number, the commit status is `error` and the job fails.
 
 ## Per-repo customization
 

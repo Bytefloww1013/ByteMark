@@ -303,13 +303,13 @@ class TestSizeStressFF2(unittest.TestCase):
                 f"with open({str(payload_file)!r}, 'r', encoding='utf-8') as fh:\n"
                 f"    sys.stdout.write(fh.read())\n",
             )
-            bodies = route.fetch_prior_bodies(
+            reviews = route.fetch_prior_reviews(
                 "o/r",
                 9,
                 env={"PATH": str(shim_dir), "GH_TOKEN": "tok", "RUNNER_TEMP": str(tmp)},
             )
-            self.assertEqual(len(bodies), 5)
-            state = route.extract_prior_state(bodies)
+            self.assertEqual(len(reviews), 5)
+            state = route.extract_prior_state([review["body"] for review in reviews])
             self.assertIsNotNone(state)
             assert state is not None
             self.assertEqual(state["reviewed_sha"], "prevsha1")
@@ -578,7 +578,8 @@ class TestSizeStressFF2(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            bodies = route.fetch_prior_bodies("o/r", 1, env={"OA_PRIOR_REVIEWS_FILE": str(reviews_file)})
+            reviews = route.fetch_prior_reviews("o/r", 1, env={"OA_PRIOR_REVIEWS_FILE": str(reviews_file)})
+            bodies = [review["body"] for review in reviews]
             state = route.extract_prior_state(bodies)
             self.assertIsNotNone(state)
             assert state is not None

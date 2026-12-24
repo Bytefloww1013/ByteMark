@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from bytemark import collect_logs, common, harness, route as routing, scans
+from bytemark import common, harness, own_reviews, scans
 
 MAX_REVIEW_BODY_CHARS = 65536
 TRUNCATION_NOTICE = "\n\n*(Review body truncated to fit GitHub's 65,536-character limit.)*"
@@ -65,23 +65,6 @@ RISK_LABELS: dict[int, str] = {
 
 # The review state that GitHub records for each event that stays in force until it is replaced or dismissed.
 DECISION_STATES: dict[str, str] = {"REQUEST_CHANGES": "CHANGES_REQUESTED", "APPROVE": "APPROVED"}
-# The keys that build_state_json, and every earlier release, always writes.
-REVIEW_STATE_KEYS = frozenset(
-    {
-        "version",
-        "reviewed_sha",
-        "workflow",
-        "matched_workflows",
-        "door",
-        "review_mode",
-        "model",
-        "merge_risk",
-        "max_severity",
-        "verdict",
-        "blast_radius_proven",
-        "open_findings",
-    }
-)
 
 
 def _bound_field(
@@ -790,10 +773,13 @@ def determine_review_event(merge_risk: int, fail_on_risk: int = 4, event_mode: s
     return "COMMENT"
 
 
-def _gh_error_detail(stderr: bytes, env: Mapping[str, str]) -> str:
-    """Return the first line of gh's stderr with secrets removed. Redact first, so the cut cannot split a secret."""
-    text = stderr.decode("utf-8", errors="replace")
-    return common.format_stderr_detail(collect_logs.redact_text(text, env=env))
+def risk_outcome(merge_risk: int, fail_on_risk: int, fail_job_on_risk: bool) -> tuple[str, bool]:
+    """Return the commit status state for a Merge Risk, and True when the job must fail.
+
+    A review and a skip that reports a stored verdict both use this rule, so they cannot disagree.
+    """
+    reached = merge_risk >= fail_on_risk
+    return ("failure" if reached else "success"), reached and fail_job_on_risk
 
 
 def _post_gh_review(
@@ -821,63 +807,15 @@ def _post_gh_review(
         common.warn(f"Failed to invoke gh api for PR review: {exc}")
         return False, ""
     if proc.returncode != 0:
-        detail = _gh_error_detail(proc.stderr, env)
+        detail = own_reviews.gh_error_detail(proc.stderr, env)
         common.warn(f"gh api POST repos/{repo}/pulls/{pr_number}/reviews failed (exit {proc.returncode}{detail}).")
         return False, ""
     return True, proc.stdout.decode("utf-8", errors="replace")
 
 
-def _gh_api_json(
-    args: Sequence[str],
-    env: Mapping[str, str],
-    payload: Mapping[str, Any] | None = None,
-) -> list[Any]:
-    """Run gh api and return each JSON value it prints. Raise ValueError when the call or the parse fails."""
-    sub_env = dict(env)
-    token = common.github_token(env)
-    if token:
-        sub_env["GH_TOKEN"] = token
-    command = ["gh", "api", *args]
-    if payload is not None:
-        command += ["--input", "-"]
-    try:
-        proc = subprocess.run(
-            command,
-            input=b"" if payload is None else json.dumps(payload).encode("utf-8"),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=sub_env,
-            check=False,
-        )
-    except OSError as exc:
-        raise ValueError(f"could not run gh: {exc}") from exc
-    if proc.returncode != 0:
-        raise ValueError(f"gh exited with code {proc.returncode}{_gh_error_detail(proc.stderr, env)}")
-    return common.decode_json_stream(proc.stdout.decode("utf-8", errors="replace"))
-
-
-def _review_login(review: Mapping[str, Any]) -> str:
-    """Return the login of the review's author, or an empty string when GitHub gives none."""
-    user = review.get("user")
-    return str(user.get("login") or "") if isinstance(user, Mapping) else ""
-
-
-def _ends_with_review_state(body: Any) -> bool:
-    """Return True when the last line is a complete ByteMark review state."""
-    lines = str(body or "").rstrip().splitlines()
-    match = routing.STATE_COMMENT_RE.fullmatch(lines[-1].strip()) if lines else None
-    if match is None:
-        return False
-    try:
-        state = json.loads(match.group(1))
-    except (ValueError, RecursionError):  # quiet-ok: another action's review can end with a broken copy
-        return False
-    return isinstance(state, dict) and REVIEW_STATE_KEYS <= state.keys()
-
-
 def _list_own_reviews(pull: str, login: str, env: Mapping[str, str]) -> list[dict[str, Any]]:
     """Return the pull request's reviews by login that end with a review state. Raise ValueError on a bad read."""
-    pages = _gh_api_json(["--paginate", f"{pull}/reviews?per_page=100"], env)
+    pages = own_reviews.gh_api_json(["--paginate", f"{pull}/reviews?per_page=100"], env)
     if not pages or not all(isinstance(page, list) and all(isinstance(r, dict) for r in page) for page in pages):
         raise ValueError("GitHub's response is not a list of reviews")
     return [
@@ -886,24 +824,8 @@ def _list_own_reviews(pull: str, login: str, env: Mapping[str, str]) -> list[dic
         for review in page
         if isinstance(review.get("id"), int)
         and isinstance(review.get("state"), str)
-        and _review_login(review) == login
-        and _ends_with_review_state(review.get("body"))
+        and own_reviews.own_state(review, login) is not None
     ]
-
-
-def _read_field(
-    args: Sequence[str],
-    env: Mapping[str, str],
-    *keys: str,
-    payload: Mapping[str, Any] | None = None,
-) -> str:
-    """Return one text field of a gh api response. Raise ValueError when the call fails or the field is missing."""
-    value: Any = next(iter(_gh_api_json(args, env, payload)), None)
-    for key in keys:
-        value = value.get(key) if isinstance(value, Mapping) else None
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"GitHub's response has no {'.'.join(keys)}")
-    return value
 
 
 def choose_event_for_head(
@@ -924,7 +846,7 @@ def choose_event_for_head(
     pull = f"repos/{repo}/pulls/{pr_number}"
     approving = review_event == "APPROVE"
     try:
-        current_head = _read_field([pull], env, "head", "sha")
+        current_head = own_reviews.read_field([pull], env, "head", "sha")
     except ValueError as exc:
         action = "a comment, not an approval" if approving else "a change request"
         common.warn(f"Could not read the head of {repo}#{pr_number} ({exc}). Posting the review as {action}.")
@@ -937,11 +859,7 @@ def choose_event_for_head(
         common.notice(f"{newer_push}. Posting the review as a comment, not an approval.")
         return "COMMENT", True
     try:
-        # GET /user refuses a workflow token, so ask GraphQL who the token posts as.
-        login = _read_field(
-            ["graphql"], env, "data", "viewer", "login", payload={"query": "query { viewer { login } }"}
-        )
-        own = _list_own_reviews(pull, login, env)
+        own = _list_own_reviews(pull, own_reviews.token_login(env), env)
     except ValueError as exc:
         common.warn(
             f"{newer_push}, and ByteMark could not check for its own review of that push ({exc}). Posting the "
@@ -966,7 +884,7 @@ def _dismiss_review(pull: str, review: Mapping[str, Any], message: str, env: Map
     """Dismiss the review. Return an empty string, or the reason when it may still be in force."""
     path = f"{pull}/reviews/{review['id']}"
     try:
-        _gh_api_json(
+        own_reviews.gh_api_json(
             ["--method", "PUT", f"{path}/dismissals"],
             env,
             {"message": message, "event": "DISMISS"},
@@ -976,7 +894,7 @@ def _dismiss_review(pull: str, review: Mapping[str, Any], message: str, env: Map
         reason = str(exc)
     try:
         # A concurrent run may have dismissed it first, and GitHub rejects a second dismissal.
-        if _read_field([path], env, "state") == "DISMISSED":
+        if own_reviews.read_field([path], env, "state") == "DISMISSED":
             return ""
     except ValueError:  # quiet-ok: the caller warns with the first failure
         pass
@@ -997,7 +915,7 @@ def dismiss_replaced_decisions(
     alone when the pull request has a newer push than head_sha. review_event is the event that the Merge Risk calls
     for, even when the review was posted as a COMMENT.
     """
-    login = _review_login(posted)
+    login = own_reviews.review_login(posted)
     if not login or not isinstance(posted.get("id"), int):
         common.warn(
             "GitHub's response did not name the author and id of the new review, so ByteMark did not look for "
@@ -1015,7 +933,7 @@ def dismiss_replaced_decisions(
         if not stale:
             return
         # Read the head after the list: if it is still head_sha, no listed decision is about a newer push.
-        current_head = _read_field([pull], env, "head", "sha")
+        current_head = own_reviews.read_field([pull], env, "head", "sha")
     except ValueError as exc:
         common.warn(
             f"Could not check for replaced ByteMark decisions on {repo}#{pr_number} ({exc}). An approval or change "
@@ -1154,7 +1072,7 @@ def post_review(
                     common.warn(f"Could not parse review response JSON for html_url: {exc}")
 
     r_label = risk_label(merge_risk)
-    status_state = "failure" if merge_risk >= fail_on_risk else "success"
+    status_state, job_fails = risk_outcome(merge_risk, fail_on_risk, fail_job_on_risk)
     status_desc = f"Merge Risk {r_label} ({verdict}, max severity: {max_sev})"
     status_ok = common.set_commit_status(
         status_state, status_desc, status_context, review_url, head_sha, repo, env=source
@@ -1186,10 +1104,84 @@ def post_review(
     summary_lines.append("")
     common.append_step_summary("\n".join(summary_lines), env=source)
 
-    if fail_job_on_risk and merge_risk >= fail_on_risk:
+    if job_fails:
         common.error(f"Merge Risk {merge_risk}/5 meets or exceeds fail-on-risk threshold ({fail_on_risk}).")
         return False
     return True
+
+
+def publish_stored_verdict(route: Mapping[str, Any], *, env: Mapping[str, str]) -> bool:
+    """Set the commit status of a skipped review from the stored verdict. Return False when the job must fail.
+
+    Like a review, it reports on the head commit that the route step saw, even after a newer push, and a status
+    that GitHub refuses gives a warning and does not change the job result.
+    """
+    stored = route["stored_verdict"]
+    merge_risk = int(stored["merge_risk"])
+    max_sev = str(stored["max_severity"])
+    verdict = _bound_field(stored["verdict"], MAX_VERDICT_CHARS)
+    reviewed_sha = str(stored["reviewed_sha"])
+    status_context = common.env_str(env, "STATUS_CONTEXT", "bytemark/review")
+    repo, head_sha, pr_url = str(route["repository"]), str(route["head_sha"]), str(route["pr_url"])
+
+    try:
+        fail_on_risk = common.env_int(env, "FAIL_ON_RISK", 4)
+    except ValueError:
+        problem = "ByteMark cannot read fail-on-risk as a whole number, so it cannot report the earlier verdict."
+        common.set_commit_status("error", problem, status_context, pr_url, head_sha, repo, env=env)
+        common.error(problem)
+        return False
+
+    r_label = risk_label(merge_risk)
+    if route["skip_code"] == "same-sha":
+        origin = "From the earlier review of this commit"
+    else:
+        origin = f"Carried over from {reviewed_sha[:7] or 'an earlier commit'}"
+    status_state, job_fails = risk_outcome(
+        merge_risk, fail_on_risk, common.env_bool(env, "FAIL_JOB_ON_RISK", True)
+    )
+    shown_verdict = "".join(char if char.isprintable() else "?" for char in verdict)
+    common.set_commit_status(
+        status_state,
+        f"{origin}: Merge Risk {r_label} ({shown_verdict}, max severity: {max_sev})",
+        status_context,
+        pr_url,
+        head_sha,
+        repo,
+        env=env,
+    )
+    common.append_step_summary(
+        "\n".join(
+            [
+                "### Verdict of an earlier review",
+                "",
+                f"{origin}. ByteMark did not review the pull request in this run.",
+                "",
+                f"- **Merge Risk:** {r_label}",
+                f"- **Verdict:** {common.code_span(verdict)} (max severity: `{max_sev}`)",
+                f"- **Status ({status_context}):** `{status_state}`",
+                "",
+                "",
+            ]
+        ),
+        env=env,
+    )
+    if job_fails:
+        common.error(
+            f"{origin}: Merge Risk {merge_risk}/5 meets or exceeds fail-on-risk threshold ({fail_on_risk}). "
+            "To review this commit again, set force-rereview to true."
+        )
+    return not job_fails
+
+
+def main_skip_status(env: Mapping[str, str] | None = None) -> int:
+    """CLI entry point for the skip-status command."""
+    source = os.environ if env is None else env
+    route_file = common.env_str(source, "ROUTE_FILE")
+    if not route_file:
+        common.error("ROUTE_FILE is required.")
+        return 1
+    return 0 if publish_stored_verdict(common.read_json_file(route_file), env=source) else 1
 
 
 def main(env: Mapping[str, str] | None = None) -> int:
