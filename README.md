@@ -124,7 +124,25 @@ On `synchronize` pushes:
 
 - Prior Merge Risk `4` to `5`, `high` or `critical` findings, or `one-way-door`: runs `full-rereview` over `origin/<base>...HEAD` and checks every open finding.
 - Prior Merge Risk `3` or `medium` findings: runs `delta-rereview` over `<prev_sha>..HEAD` and verifies prior medium findings.
-- Prior Merge Risk `1` to `2` with `low` or no findings: runs `quick-rereview` over `<prev_sha>..HEAD` on the `light` tier, or skips when `skip-clean-rereview` is `"true"`.
+- Prior Merge Risk `1` to `2` with `low` or no findings: runs `quick-rereview` over `<prev_sha>..HEAD` on the `light` tier. When `skip-clean-rereview` is `"true"`, ByteMark skips the review instead, but only if the prior Merge Risk is below `fail-on-risk`.
+- Prior state without a readable Merge Risk: runs `full-rereview`.
+
+### What a skip does to the commit status and the job
+
+When ByteMark skips a pull request that it already reviewed, it calls no model and posts no review. It reports the stored verdict against the current `fail-on-risk` and `fail-job-on-risk`:
+
+| `skip-code` | Commit status on the head commit | Job result |
+| --- | --- | --- |
+| `same-sha` | `failure` when the stored Merge Risk is at or above `fail-on-risk`, otherwise `success`. The description starts with "From the earlier review of this commit". | Fails when the status is `failure` and `fail-job-on-risk` is `"true"` |
+| `clean-rereview` | `success`. The description starts with "Carried over from" and the reviewed commit. | Passes |
+| `draft`, `fork`, `bot`, `untrusted-author` | None, because no verdict exists | Passes |
+
+- **Re-runs.** If you re-run a job that failed because of Merge Risk, it fails again. To get a new review of the same commit, set `force-rereview` to `"true"`. ByteMark then runs `full-rereview`.
+- **Lost statuses.** If the first run posted its review but could not set the final commit status, a re-run sets it.
+- **Refused statuses.** If the token cannot write commit statuses, ByteMark shows a warning. The job result still follows the stored Merge Risk.
+- **Links.** The status links to the pull request, not to the earlier review.
+- **Outputs.** `merge-risk`, `max-severity`, `verdict`, and `review-url` stay empty, because the run produced no review.
+- **Invalid threshold.** If `fail-on-risk` is not a whole number, the commit status is `error` and the job fails.
 
 ## Per-repo customization
 

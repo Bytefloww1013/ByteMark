@@ -68,6 +68,7 @@ REVIEWED_ACTION_STEPS: tuple[dict[str, str], ...] = (
     {"id": "app-token", "name": "Mint GitHub App token (optional)", "kind": "uses", "uses": "actions/create-github-app-token@v3"},
     {"id": "route", "name": "Route PR workflow, door, and re-review mode", "kind": "dispatch", "cmd": "route"},
     {"id": "engine-warnings", "name": "Check engine-specific inputs", "kind": "dispatch", "cmd": "harness-warnings"},
+    {"id": "skip-status", "name": "Report the stored verdict of a skipped review", "kind": "dispatch", "cmd": "skip-status"},
     {"id": "ensure-rg", "name": "Ensure ripgrep (rg) is installed for the harness grep tool", "kind": "dispatch", "cmd": "ensure-rg"},
     {"id": "version", "name": "Resolve OpenCode version", "kind": "dispatch", "cmd": "version"},
     {"id": "cache", "name": "Cache OpenCode installation", "kind": "uses", "uses": "actions/cache@v6"},

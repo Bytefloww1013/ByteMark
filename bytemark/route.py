@@ -17,6 +17,7 @@ from bytemark import common, harness, scans
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 # Every skip code that the skip-code output can hold. The skip-code description in action.yml lists the same codes.
 SKIP_CODES = frozenset({"draft", "fork", "bot", "untrusted-author", "same-sha", "clean-rereview"})
+SEVERITIES = frozenset({"none", "low", "medium", "high", "critical"})
 VALID_REPO_CONFIG_SOURCES: tuple[str, ...] = ("head", "base")
 # An unset or empty `REPO_CONFIG_SOURCE` means this default, for callers that do not pass the input.
 DEFAULT_REPO_CONFIG_SOURCE = "base"
@@ -71,10 +72,39 @@ def extract_prior_state(bodies: Iterable[str]) -> dict[str, Any] | None:
         return None
     try:
         parsed = json.loads(last_token)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:  # json also raises it for a number with too many digits
         common.warn(f"Ignoring malformed bytemark-state JSON in prior review: {exc}")
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def read_stored_verdict(prior_state: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return the verdict that a skip can report, or None when the state has no Merge Risk from 1 to 5.
+
+    The state is text from a review body, and older releases may have left a field out. An unknown severity becomes
+    "unknown", and a reviewed SHA that is not a full Git object ID becomes "".
+    """
+    merge_risk = prior_state.get("merge_risk")
+    if type(merge_risk) is not int or not 1 <= merge_risk <= 5:
+        return None
+    severity = str(prior_state.get("max_severity") or "").lower()
+    reviewed_sha = str(prior_state.get("reviewed_sha") or "")
+    return {
+        "merge_risk": merge_risk,
+        "max_severity": severity if severity in SEVERITIES else "unknown",
+        "verdict": str(prior_state.get("verdict") or "unknown"),
+        "reviewed_sha": reviewed_sha if common.GIT_OID_HEX_RE.fullmatch(reviewed_sha) else "",
+    }
+
+
+def _can_carry_over(stored: Mapping[str, Any], source: Mapping[str, str]) -> bool:
+    """Return True when a new commit can keep the stored verdict: low or no findings, and below `fail-on-risk`."""
+    if stored["max_severity"] not in ("none", "low"):
+        return False
+    try:
+        return stored["merge_risk"] < common.env_int(source, "FAIL_ON_RISK", 4)
+    except ValueError:  # quiet-ok: the skip-status step fails the job for this value, so no review has to run first
+        return True
 
 
 def fetch_linked_issues(
@@ -799,6 +829,7 @@ def route_pr(
             "review_mode": "",
             "review_event_mode": "",
             "prior_state": None,
+            "stored_verdict": None,
         }
 
     pr = event.get("pull_request") or {}
@@ -960,21 +991,31 @@ def route_pr(
     review_mode = "initial"
     effective_tier = tier
 
+    stored_verdict = None
+
     if prior_state is not None:
-        prior_risk = int(prior_state.get("merge_risk") or 0)
-        prior_sev = str(prior_state.get("max_severity") or "none").lower()
+        stored_verdict = read_stored_verdict(prior_state)
         prior_sha = str(prior_state.get("reviewed_sha") or "")
         force_rereview = common.env_bool(source, "FORCE_REREVIEW", False)
         skip_clean = common.env_bool(source, "SKIP_CLEAN_REREVIEW", False)
 
-        if prior_sha == pr_head_sha and not force_rereview:
+        if stored_verdict is None:
+            # Nothing to report and nothing to compare with, so review the whole pull request.
+            review_mode = "full-rereview"
+        elif prior_sha == pr_head_sha and not force_rereview:
             skip_code = "same-sha"
             skip_reason = f"HEAD {pr_head_sha[:7]} was already reviewed"
-        elif door == "one-way-door" or prior_risk >= 4 or prior_sev in ("high", "critical"):
+        elif (
+            door == "one-way-door"
+            or stored_verdict["merge_risk"] >= 4
+            or stored_verdict["max_severity"] in ("high", "critical")
+            # A forced review of the same commit: the other modes would inspect an empty diff.
+            or prior_sha == pr_head_sha
+        ):
             review_mode = "full-rereview"
-        elif prior_risk == 3 or prior_sev == "medium":
+        elif stored_verdict["merge_risk"] == 3 or stored_verdict["max_severity"] == "medium":
             review_mode = "delta-rereview"
-        elif skip_clean:
+        elif skip_clean and not force_rereview and _can_carry_over(stored_verdict, source):
             skip_code = "clean-rereview"
             skip_reason = "prior review was low risk and skip-clean-rereview is enabled"
         else:
@@ -1076,6 +1117,7 @@ def route_pr(
         "repository": repo,
         "pr_number": pr_number,
         "pr_title": pr_title,
+        "pr_url": str(pr.get("html_url") or ""),
         "head_sha": pr_head_sha,
         "base_ref": pr_base_ref,
         "base_sha": pr_base_sha,
@@ -1099,6 +1141,7 @@ def route_pr(
         "review_mode": review_mode,
         "review_event_mode": review_event_mode,
         "prior_state": prior_state,
+        "stored_verdict": stored_verdict,
         "scans_dir": scans_dir,
     }
 

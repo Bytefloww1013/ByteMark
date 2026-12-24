@@ -790,6 +790,15 @@ def determine_review_event(merge_risk: int, fail_on_risk: int = 4, event_mode: s
     return "COMMENT"
 
 
+def risk_outcome(merge_risk: int, fail_on_risk: int, fail_job_on_risk: bool) -> tuple[str, bool]:
+    """Return the commit status state for a Merge Risk, and True when the job must fail.
+
+    A review and a skip that reports a stored verdict both use this rule, so they cannot disagree.
+    """
+    reached = merge_risk >= fail_on_risk
+    return ("failure" if reached else "success"), reached and fail_job_on_risk
+
+
 def _gh_error_detail(stderr: bytes, env: Mapping[str, str]) -> str:
     """Return the first line of gh's stderr with secrets removed. Redact first, so the cut cannot split a secret."""
     text = stderr.decode("utf-8", errors="replace")
@@ -1154,7 +1163,7 @@ def post_review(
                     common.warn(f"Could not parse review response JSON for html_url: {exc}")
 
     r_label = risk_label(merge_risk)
-    status_state = "failure" if merge_risk >= fail_on_risk else "success"
+    status_state, job_fails = risk_outcome(merge_risk, fail_on_risk, fail_job_on_risk)
     status_desc = f"Merge Risk {r_label} ({verdict}, max severity: {max_sev})"
     status_ok = common.set_commit_status(
         status_state, status_desc, status_context, review_url, head_sha, repo, env=source
@@ -1186,10 +1195,84 @@ def post_review(
     summary_lines.append("")
     common.append_step_summary("\n".join(summary_lines), env=source)
 
-    if fail_job_on_risk and merge_risk >= fail_on_risk:
+    if job_fails:
         common.error(f"Merge Risk {merge_risk}/5 meets or exceeds fail-on-risk threshold ({fail_on_risk}).")
         return False
     return True
+
+
+def publish_stored_verdict(route: Mapping[str, Any], *, env: Mapping[str, str]) -> bool:
+    """Set the commit status of a skipped review from the stored verdict. Return False when the job must fail.
+
+    Like a review, it reports on the head commit that the route step saw, even after a newer push, and a status
+    that GitHub refuses gives a warning and does not change the job result.
+    """
+    stored = route["stored_verdict"]
+    merge_risk = int(stored["merge_risk"])
+    max_sev = str(stored["max_severity"])
+    verdict = _bound_field(stored["verdict"], MAX_VERDICT_CHARS)
+    reviewed_sha = str(stored["reviewed_sha"])
+    status_context = common.env_str(env, "STATUS_CONTEXT", "bytemark/review")
+    repo, head_sha, pr_url = str(route["repository"]), str(route["head_sha"]), str(route["pr_url"])
+
+    try:
+        fail_on_risk = common.env_int(env, "FAIL_ON_RISK", 4)
+    except ValueError:
+        problem = "ByteMark cannot read fail-on-risk as a whole number, so it cannot report the earlier verdict."
+        common.set_commit_status("error", problem, status_context, pr_url, head_sha, repo, env=env)
+        common.error(problem)
+        return False
+
+    r_label = risk_label(merge_risk)
+    if route["skip_code"] == "same-sha":
+        origin = "From the earlier review of this commit"
+    else:
+        origin = f"Carried over from {reviewed_sha[:7] or 'an earlier commit'}"
+    status_state, job_fails = risk_outcome(
+        merge_risk, fail_on_risk, common.env_bool(env, "FAIL_JOB_ON_RISK", True)
+    )
+    shown_verdict = "".join(char if char.isprintable() else "?" for char in verdict)
+    common.set_commit_status(
+        status_state,
+        f"{origin}: Merge Risk {r_label} ({shown_verdict}, max severity: {max_sev})",
+        status_context,
+        pr_url,
+        head_sha,
+        repo,
+        env=env,
+    )
+    common.append_step_summary(
+        "\n".join(
+            [
+                "### Verdict of an earlier review",
+                "",
+                f"{origin}. ByteMark did not review the pull request in this run.",
+                "",
+                f"- **Merge Risk:** {r_label}",
+                f"- **Verdict:** {common.code_span(verdict)} (max severity: `{max_sev}`)",
+                f"- **Status ({status_context}):** `{status_state}`",
+                "",
+                "",
+            ]
+        ),
+        env=env,
+    )
+    if job_fails:
+        common.error(
+            f"{origin}: Merge Risk {merge_risk}/5 meets or exceeds fail-on-risk threshold ({fail_on_risk}). "
+            "To review this commit again, set force-rereview to true."
+        )
+    return not job_fails
+
+
+def main_skip_status(env: Mapping[str, str] | None = None) -> int:
+    """CLI entry point for the skip-status command."""
+    source = os.environ if env is None else env
+    route_file = common.env_str(source, "ROUTE_FILE")
+    if not route_file:
+        common.error("ROUTE_FILE is required.")
+        return 1
+    return 0 if publish_stored_verdict(common.read_json_file(route_file), env=source) else 1
 
 
 def main(env: Mapping[str, str] | None = None) -> int:
