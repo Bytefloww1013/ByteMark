@@ -120,10 +120,11 @@ GitHub keeps an approval or a change request in force until the same author post
 
 Each published PR review embeds a hidden `<!-- bytemark-state: {...} -->` JSON block containing the reviewed SHA, Merge Risk, max severity, and open findings. ByteMark reads prior state only from PR reviews authored by a Bot or by an `OWNER`, `MEMBER`, or `COLLABORATOR`. Issue comments are ignored.
 
-Only ByteMark's own review can skip or narrow the next one. The login that ByteMark's token posts as must have posted that review, and the review must end with the hidden block. ByteMark uses the latest review that meets both conditions. If there is prior state but no such review, ByteMark runs `full-rereview`. This has two effects:
+Only ByteMark's own review can skip or narrow the next one. The login that ByteMark's token posts as must have posted that review, and the review must end with the hidden block. ByteMark uses the latest review that meets both conditions. If there is prior state but no such review, ByteMark runs `full-rereview`. This has three effects:
 
 - **Changed token identity.** If ByteMark starts to post under another login, for example a GitHub App instead of `github-actions[bot]`, the next run on each open pull request that ByteMark already reviewed is one full review.
 - **Unknown login or author.** If ByteMark cannot read its own login or the author of a review that ends with the block, it shows a warning and reviews the whole pull request.
+- **Shared login.** Every workflow in the repository that uses the default `GITHUB_TOKEN` posts as `github-actions[bot]`. If another of these workflows posts a review that ends with a copied or forged block, ByteMark accepts that block as its own. To prevent this, give ByteMark its own GitHub App token, as [Bot identity and avatar](#bot-identity-and-avatar) describes.
 
 On `synchronize` pushes:
 

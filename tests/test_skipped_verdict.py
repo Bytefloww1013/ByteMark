@@ -369,6 +369,16 @@ class TestSkippedVerdict(unittest.TestCase):
         self.assertNotIn("::error::", got["log"])
         self.assertIn("- **Verdict:** `` `</b>@team ::error::verdict?[31m", got["summary"])
 
+    def test_an_unknown_stored_severity_is_never_printed(self) -> None:
+        self._store_state(max_severity="none\n::error::sev`</b>@team")
+        got = self._run()
+        self._assert_skipped(got, "same-sha")
+        [status] = got["statuses"]
+        self.assertIn("max severity: unknown", status["description"])
+        self.assertIn("(max severity: `unknown`)", got["summary"])
+        for text in (status["description"], got["summary"], got["log"]):
+            self.assertNotIn("@team", text)
+
 
 if __name__ == "__main__":
     unittest.main()
