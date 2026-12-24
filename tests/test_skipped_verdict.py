@@ -223,11 +223,14 @@ class TestSkippedVerdict(unittest.TestCase):
                     self._assert_reviewed(self._run(skip_clean_rereview="true"), "full-rereview")
 
     def test_force_rereview_runs_a_full_review_of_the_same_commit(self) -> None:
-        self._store_state()
         for inputs in ({}, {"skip_clean_rereview": "true"}):
             with self.subTest(inputs=inputs):
                 self._store_state()
                 self._assert_reviewed(self._run(force_rereview="true", **inputs), "full-rereview")
+
+    def test_force_rereview_beats_a_clean_skip_on_a_new_commit(self) -> None:
+        self._store_state(reviewed_sha=OTHER_SHA)
+        self._assert_reviewed(self._run(force_rereview="true", skip_clean_rereview="true"), "quick-rereview")
 
     def test_state_from_an_untrusted_author_gives_no_verdict(self) -> None:
         self._store_state(user_type="User")
