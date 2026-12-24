@@ -121,7 +121,7 @@ The scope of an active review pass on a pull request: initial, full re-review, d
 _Avoid_: pass type, skip reason
 
 **Review state**:
-The persisted summary of the last trusted review on a pull request, recording the reviewed commit, **Merge Risk**, and **open findings** to choose the next **review mode**.
+The persisted summary at the end of a ByteMark review, recording the reviewed commit, **Merge Risk**, and **open findings**. Only the latest one that ByteMark's own login posted can skip a review or choose a **review mode** narrower than a full review.
 _Avoid_: checkpoint, review cache, state comment
 
 ### Measurement
@@ -141,7 +141,7 @@ The repository owner or workflow maintainer who configures ByteMark, owns its se
 _Avoid_: admin, end user, repo user
 
 **Trusted author**:
-A repository owner, member, or collaborator whose pull requests are reviewed by default, and whose prior reviews (along with bot-authored reviews) can supply **review state**.
+A repository owner, member, or collaborator whose pull requests are reviewed by default, and whose prior reviews (along with bot-authored reviews) can supply **open findings** to check again.
 _Avoid_: maintainer, internal user
 
 **Bundled**:

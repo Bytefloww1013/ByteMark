@@ -205,3 +205,30 @@ def expected_scan_review_line(fixture: dict[str, Any], case_id: str) -> str:
     return fixture["review_comment"]["status_line_format"].format(
         skill=case["skill"], scan=case["scan"], detail=case["expected_detail"]
     )
+
+
+BYTEMARK_LOGIN = "github-actions[bot]"
+
+
+def stored_review(name: str = "bytemark", *, login: str = BYTEMARK_LOGIN, **fields: Any) -> dict[str, Any]:
+    """Return a ByteMark review as the reviews API lists it. `fields` replace fields of its review state."""
+    state = {
+        "version": 1,
+        "reviewed_sha": "aaaa1111",
+        "workflow": "feature",
+        "matched_workflows": ["feature"],
+        "door": "two-way-door",
+        "review_mode": "initial",
+        "model": "opencode/test",
+        "merge_risk": 1,
+        "max_severity": "none",
+        "verdict": "CLEAN",
+        "blast_radius_proven": True,
+        "open_findings": [],
+        **fields,
+    }
+    return {
+        "body": f"Review body\n\n<!-- {name}-state: {json.dumps(state)} -->\n",
+        "user": {"login": login, "type": "Bot"},
+        "author_association": "NONE",
+    }

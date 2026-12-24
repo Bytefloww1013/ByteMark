@@ -120,6 +120,11 @@ GitHub keeps an approval or a change request in force until the same author post
 
 Each published PR review embeds a hidden `<!-- bytemark-state: {...} -->` JSON block containing the reviewed SHA, Merge Risk, max severity, and open findings. ByteMark reads prior state only from PR reviews authored by a Bot or by an `OWNER`, `MEMBER`, or `COLLABORATOR`. Issue comments are ignored.
 
+Only ByteMark's own review can skip or narrow the next one. The login that ByteMark's token posts as must have posted that review, and the review must end with the hidden block. ByteMark uses the latest review that meets both conditions. If there is prior state but no such review, ByteMark runs `full-rereview`. This has two effects:
+
+- **Changed token identity.** If ByteMark starts to post under another login, for example a GitHub App instead of `github-actions[bot]`, the next run on each open pull request that ByteMark already reviewed is one full review.
+- **Unknown login or author.** If ByteMark cannot read its own login or the author of a review that ends with the block, it shows a warning and reviews the whole pull request.
+
 On `synchronize` pushes:
 
 - Prior Merge Risk `4` to `5`, `high` or `critical` findings, or `one-way-door`: runs `full-rereview` over `origin/<base>...HEAD` and checks every open finding.
@@ -129,7 +134,7 @@ On `synchronize` pushes:
 
 ### What a skip does to the commit status and the job
 
-When ByteMark skips a pull request that it already reviewed, it calls no model and posts no review. It reports the stored verdict against the current `fail-on-risk` and `fail-job-on-risk`:
+When ByteMark skips a pull request because of its own earlier review, it calls no model and posts no review. It reports the stored verdict against the current `fail-on-risk` and `fail-job-on-risk`:
 
 | `skip-code` | Commit status on the head commit | Job result |
 | --- | --- | --- |

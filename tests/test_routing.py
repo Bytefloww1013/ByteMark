@@ -18,6 +18,7 @@ from unittest import mock
 import yaml
 
 from bytemark import route, scans
+from tests import BYTEMARK_LOGIN, stored_review
 from tests.harness_stubs import write_exec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -69,13 +70,15 @@ class TestRoutingPortedScenarios(unittest.TestCase):
         self.issues_file = self.tmp / "issues.json"
         self.prior_file.write_text("[]", encoding="utf-8")
         self.issues_file.write_text("[]", encoding="utf-8")
+        viewer = json.dumps({"data": {"viewer": {"login": BYTEMARK_LOGIN}}})
+        write_exec(self.tmp / "bin" / "gh", f"#!/usr/bin/env bash\necho '{viewer}'\n")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
     def _base_env(self, **extra: str) -> dict[str, str]:
         env = {
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": f"{self.tmp / 'bin'}:{os.environ.get('PATH', '')}",
             "OA_PRIOR_REVIEWS_FILE": str(self.prior_file),
             "OA_LINKED_ISSUES_FILE": str(self.issues_file),
             "RUNNER_TEMP": str(self.tmp / "runner"),
@@ -258,12 +261,7 @@ class TestRoutingPortedScenarios(unittest.TestCase):
 
     def test_05_every_skip_cause_sets_its_skip_code_and_no_review_mode(self) -> None:
         env = self._base_env(OPENCODE_API_KEY="oc-key")
-        low_risk_state = json.dumps(
-            [
-                'Review body\n<!-- bytemark-state: {"reviewed_sha":"aaaa1111","merge_risk":1,'
-                '"max_severity":"none","open_findings":[]} -->'
-            ]
-        )
+        low_risk_state = json.dumps([stored_review()])
         # (code, event arguments, prior reviews, extra env, exact skip-reason)
         cases: list[tuple[str, dict[str, Any], str, dict[str, str], str]] = [
             ("draft", {"draft": True}, "[]", {}, "draft PR"),
@@ -311,42 +309,22 @@ class TestRoutingPortedScenarios(unittest.TestCase):
         ev_re = _make_event(self.tmp / "ev-re.json", "feat: api change", ["feature"], sha="bbbb2222")
 
         # Risk 4 -> full-rereview
+        finding = {"id": "F1", "severity": "high", "file": "src/a.ts", "line": 10, "title": "bug"}
         self.prior_file.write_text(
-            json.dumps(
-                [
-                    'Review body\n<!-- bytemark-state: {"reviewed_sha":"aaaa1111","merge_risk":4,'
-                    '"max_severity":"high","open_findings":[{"id":"F1","severity":"high",'
-                    '"file":"src/a.ts","line":10,"title":"bug"}]} -->'
-                ]
-            ),
-            encoding="utf-8",
+            json.dumps([stored_review(merge_risk=4, max_severity="high", open_findings=[finding])]), encoding="utf-8"
         )
         out = route.route_pr(ev_re, str(REPO_ROOT), str(self.tmp), env=env)
         self.assertEqual(out["review_mode"], "full-rereview")
 
         # Legacy opencode-action-state risk 3 -> delta-rereview
         self.prior_file.write_text(
-            json.dumps(
-                [
-                    'Review body\n<!-- opencode-action-state: {"reviewed_sha":"aaaa1111","merge_risk":3,'
-                    '"max_severity":"medium","open_findings":[]} -->'
-                ]
-            ),
-            encoding="utf-8",
+            json.dumps([stored_review("opencode-action", merge_risk=3, max_severity="medium")]), encoding="utf-8"
         )
         out = route.route_pr(ev_re, str(REPO_ROOT), str(self.tmp), env=env)
         self.assertEqual(out["review_mode"], "delta-rereview")
 
         # Risk 1 -> quick-rereview and light downgrade
-        self.prior_file.write_text(
-            json.dumps(
-                [
-                    'Review body\n<!-- bytemark-state: {"reviewed_sha":"aaaa1111","merge_risk":1,'
-                    '"max_severity":"none","open_findings":[]} -->'
-                ]
-            ),
-            encoding="utf-8",
-        )
+        self.prior_file.write_text(json.dumps([stored_review()]), encoding="utf-8")
         outputs, data = self._run_cli(ev_re, env)
         self.assertEqual(outputs["skip"], "false")
         self.assertEqual(outputs["skip-code"], "")
@@ -430,7 +408,7 @@ print(json.dumps(reviews))
 """,
             )
             env = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "GH_TOKEN": "tok", "RUNNER_TEMP": td}
-            bodies = route.fetch_prior_bodies("o/r", 1, env=env)
+            bodies = [review["body"] for review in route.fetch_prior_reviews("o/r", 1, env=env)]
             self.assertEqual(len(bodies), 3)
             self.assertGreater(sum(len(b) for b in bodies), 180000)
             state = route.extract_prior_state(bodies)
@@ -447,8 +425,8 @@ print(json.dumps(reviews))
             env = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "GH_TOKEN": "tok", "RUNNER_TEMP": td}
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                bodies = route.fetch_prior_bodies("o/r", 7, env=env)
-            self.assertEqual(bodies, [])
+                reviews = route.fetch_prior_reviews("o/r", 7, env=env)
+            self.assertEqual(reviews, [])
             self.assertIn("::warning::", err_buf.getvalue())
             self.assertIn("Could not fetch prior PR reviews", err_buf.getvalue())
 
