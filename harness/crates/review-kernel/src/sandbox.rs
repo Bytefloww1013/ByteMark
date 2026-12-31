@@ -14,7 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use crate::config::{
     DEFAULT_OUTPUT_BOUND, DEFAULT_SHELL_COMMAND_TIMEOUT, DEFAULT_SHELL_MAX_COMMAND_TIMEOUT,
 };
 use crate::git::{HardenedGit, is_executable};
+pub use crate::path::{is_within, resolve_lenient_path as resolve_path};
 use crate::secrets::{Secrets, StreamEnd};
 
 /// Absolute path of the bubblewrap binary in production. Never looked up via `PATH`.
@@ -1049,88 +1050,6 @@ fn whole_millis(limit: Duration) -> Duration {
 
 // ---------------------------------------------------------------------------
 // Path resolution and protected-path checks
-
-/// Most symlinks followed while resolving one path, matching Linux's `MAXSYMLINKS`.
-const MAX_SYMLINK_HOPS: u32 = 40;
-
-/// Resolves `path` the way the kernel does when it opens it: each component in order, following
-/// every symlink before the `..` that comes after it. A dangling symlink resolves to its target,
-/// where a file created through it would land, and the components after a missing one are
-/// applied as plain names, as Python's non-strict `os.path.realpath` does.
-///
-/// A symlink loop leaves the looping name as a plain component. The kernel refuses to open a path
-/// through a loop (`ELOOP`), so no file is reachable through that name.
-pub fn resolve_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let start = if path.is_absolute() {
-        PathBuf::from("/")
-    } else {
-        std::env::current_dir()
-            .and_then(fs::canonicalize)
-            .unwrap_or_else(|_| PathBuf::from("/"))
-    };
-    let mut hops = MAX_SYMLINK_HOPS;
-    resolve_from(start, path, &mut hops)
-}
-
-/// Resolves `path` component by component, starting from the resolved directory `out`.
-fn resolve_from(mut out: PathBuf, path: &Path, hops: &mut u32) -> PathBuf {
-    let mut missing = false;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(prefix) => out = PathBuf::from(prefix.as_os_str()),
-            Component::RootDir => {
-                out = PathBuf::from("/");
-                missing = false;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-                missing = fs::symlink_metadata(&out).is_err();
-            }
-            Component::Normal(name) => {
-                let candidate = out.join(name);
-                if missing {
-                    out = candidate;
-                    continue;
-                }
-                match fs::symlink_metadata(&candidate) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        let target = if *hops > 0 {
-                            fs::read_link(&candidate).ok()
-                        } else {
-                            None
-                        };
-                        match target {
-                            Some(target) => {
-                                *hops -= 1;
-                                out = resolve_from(out, &target, hops);
-                                missing = fs::symlink_metadata(&out).is_err();
-                            }
-                            None => {
-                                out = candidate;
-                                missing = true;
-                            }
-                        }
-                    }
-                    Ok(_) => out = candidate,
-                    Err(_) => {
-                        out = candidate;
-                        missing = true;
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Returns true when `path` equals `root` or lies under `root` (both resolved).
-pub fn is_within(path: &Path, root: &Path) -> bool {
-    path == root || path.starts_with(root)
-}
 
 /// Returns the resolved host paths that must never be visible inside the sandbox.
 ///
