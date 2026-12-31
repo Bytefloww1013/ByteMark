@@ -1321,9 +1321,10 @@ impl Host {
         }
 
         Self::emit_skills(bus, request);
-        if let ReviewRoute::Provider(provider_id) = &route {
-            self.find_provider(provider_id)?;
-        }
+        let single_provider = match &route {
+            ReviewRoute::Provider(provider_id) => Some(self.find_provider(provider_id)?),
+            ReviewRoute::Chain { .. } => None,
+        };
         let mut requests = 0u64;
         let mut resends_in_run = 0u32;
         let mut rng_state = seed_rng();
@@ -1345,6 +1346,7 @@ impl Host {
             tally,
             clock,
             &route,
+            single_provider,
             &packed_request,
             self.tool_allowlist.as_ref(),
             &self.tool_denylist,
@@ -1383,6 +1385,7 @@ impl Host {
                 tally,
                 prepared.clock,
                 &route,
+                single_provider,
                 &prepared.request,
                 prepared.allowlist.as_ref(),
                 &prepared.denylist,
@@ -1438,6 +1441,7 @@ impl Host {
         tally: &mut Tally,
         clock: RunClock,
         route: &ReviewRoute<'_>,
+        single_provider: Option<&'a LoadedProvider>,
         packed_request: &Request,
         tool_allowlist: Option<&BTreeSet<String>>,
         tool_denylist: &BTreeSet<String>,
@@ -1461,7 +1465,8 @@ impl Host {
             let (provider, row, wire_format, next_model, quota_codes, has_next_model) = match route
             {
                 ReviewRoute::Provider(provider_id) => {
-                    let provider = self.find_provider(provider_id)?;
+                    let provider = single_provider
+                        .ok_or_else(|| RunError::UnknownProvider((*provider_id).to_string()))?;
                     stop_if_expired(deadline, "sending the first request")?;
                     (
                         provider,
