@@ -534,6 +534,21 @@ pub struct Host {
     last_attempts: Mutex<Vec<AttemptRecord>>,
 }
 
+/// Which provider or model chain a review pass runs on.
+enum ReviewRoute<'a> {
+    Provider(&'a str),
+    Chain {
+        rows: &'a [CatalogRow],
+        provider_override: Option<&'a str>,
+    },
+}
+
+impl ReviewRoute<'_> {
+    fn is_chain(&self) -> bool {
+        matches!(self, Self::Chain { .. })
+    }
+}
+
 /// When a review's run clock started and when its budget runs out. `deadline` is `None` only when
 /// the budget is too large to add to the clock.
 #[derive(Clone, Copy, Debug)]
@@ -1004,8 +1019,14 @@ impl Host {
         let clock = self.run_clock();
         let mut bus = self.start_bus();
         let mut tally = Tally::default();
-        let outcome = self.run_single(
-            &mut bus, &mut tally, clock, provider, request, subagents, out_dir,
+        let outcome = self.run_pipeline(
+            &mut bus,
+            &mut tally,
+            clock,
+            ReviewRoute::Provider(provider),
+            request,
+            subagents,
+            out_dir,
         );
         *self.last_attempts.lock().unwrap_or_else(|p| p.into_inner()) = tally.attempts.clone();
         self.finish_bus(&mut bus, tally, &outcome);
@@ -1041,12 +1062,14 @@ impl Host {
         let clock = self.run_clock();
         let mut bus = self.start_bus();
         let mut tally = Tally::default();
-        let outcome = self.run_chain(
+        let outcome = self.run_pipeline(
             &mut bus,
             &mut tally,
             clock,
-            chain,
-            provider_override,
+            ReviewRoute::Chain {
+                rows: chain,
+                provider_override,
+            },
             request,
             subagents,
             out_dir,
@@ -1278,263 +1301,33 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_single<'a>(
+    fn run_pipeline<'a>(
         &'a self,
         bus: &mut Bus<'a>,
         tally: &mut Tally,
         clock: RunClock,
-        provider_id: &str,
+        route: ReviewRoute<'_>,
         request: &Request,
         subagents: &[ReviewPass],
         out_dir: &Path,
     ) -> Result<ReviewResult, RunError> {
-        Self::emit_skills(bus, request);
-        let provider = self.find_provider(provider_id)?;
-        let mut requests = 0u64;
-        let mut resends_in_run = 0u32;
-        let mut rng_state = seed_rng();
-        let github_pr = self.build_github_pr();
-        stop_if_expired(clock.deadline, "collecting context")?;
-        let pack_texts = self.collect_context_packs(github_pr.as_ref(), clock.deadline)?;
-        let diff_lines = self.compute_diff_lines();
-        let packed_request = self.prepare_pass_request(
-            request,
-            &pack_texts,
-            self.tool_allowlist.as_ref(),
-            &self.tool_denylist,
-        );
-        let primary_runs_all_filters = subagents.iter().all(|sub| candidate_rule(sub).is_some());
-        let mut review = self.run_single_pass(
-            bus,
-            tally,
-            clock,
-            provider,
-            &packed_request,
-            self.tool_allowlist.as_ref(),
-            &self.tool_denylist,
-            self.token_limit,
-            diff_lines.as_ref(),
-            github_pr.as_ref(),
-            primary_runs_all_filters,
-            &mut requests,
-            &mut resends_in_run,
-            &mut rng_state,
-        )?;
-        for (idx, sub) in subagents.iter().enumerate() {
-            if let Some(rule) = candidate_rule(sub)
-                && !result_has_candidates(rule, &review.result)
-            {
-                continue;
-            }
-            let run_all_filters = subagent_runs_all_filters(sub, &subagents[idx + 1..]);
-            let prior_review = review;
-            let Some(prepared) = self.prepare_subagent_pass(
-                bus,
-                clock,
-                sub,
-                &prior_review,
-                &pack_texts,
-                run_all_filters,
-            )?
-            else {
-                review = self.keep_prior_over_payload_limit(prior_review, sub);
-                continue;
-            };
-            let next = self.run_single_pass(
-                bus,
-                tally,
-                prepared.clock,
-                provider,
-                &prepared.request,
-                prepared.allowlist.as_ref(),
-                &prepared.denylist,
-                prepared.token_limit,
-                diff_lines.as_ref(),
-                github_pr.as_ref(),
-                prepared.run_all_filters,
-                &mut requests,
-                &mut resends_in_run,
-                &mut rng_state,
-            );
-            review =
-                self.finish_subagent_pass(bus, tally, prior_review, next, sub, clock.deadline)?;
-        }
-
-        let model = self.default_model.as_ref().map(|row| row.model.as_str());
-        self.publish_and_write(bus, review, model, out_dir, clock.deadline)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_single_pass<'a>(
-        &'a self,
-        bus: &mut Bus<'a>,
-        tally: &mut Tally,
-        clock: RunClock,
-        provider: &'a LoadedProvider,
-        packed_request: &Request,
-        tool_allowlist: Option<&BTreeSet<String>>,
-        tool_denylist: &BTreeSet<String>,
-        token_limit: Option<u64>,
-        diff_lines: Option<&DiffLines>,
-        github_pr: Option<&Arc<dyn GitHubPrReader>>,
-        run_all_filters: bool,
-        requests: &mut u64,
-        resends_in_run: &mut u32,
-        rng_state: &mut u64,
-    ) -> Result<Review, RunError> {
-        let RunClock {
-            start: run_start,
-            deadline,
-        } = clock;
-        stop_if_expired(deadline, "sending the first request")?;
-        let mut ctx = ProviderCtx::new()
-            .with_remaining_budget(remaining_until(deadline, run_start, self.run_time_limit))
-            .with_session_id(make_session_id());
-        if let Some(row) = &self.default_model {
-            ctx = ctx.with_model(row.clone());
-        }
-        if let Some(transport) = &self.http_transport {
-            ctx = ctx.with_transport(Arc::clone(transport));
-        } else if let Some(row) = &self.default_model
-            && provider.provider.wire_format().is_some()
+        if let ReviewRoute::Chain { rows, .. } = &route
+            && rows.is_empty()
         {
-            let transport = KernelHttpTransport::new(&row.origin, &self.secrets, deadline)
-                .map_err(|error| RunError::Plugin {
-                    plugin: provider.id.clone(),
-                    error,
-                })?;
-            ctx = ctx.with_transport(Arc::new(transport));
-        }
-
-        let resends_before_pass = *resends_in_run;
-        let mut turns = KernelTurns {
-            bus,
-            usage: &mut tally.usage,
-            dropped: &mut tally.dropped,
-            attempts: &mut tally.attempts,
-            secrets: &self.secrets,
-            output_redactor: &self.output_redactor,
-            guards: &self.guards,
-            filters: &self.filters,
-            filter_rules: &self.filter_rules,
-            diff_lines,
-            run_all_filters,
-            provider: &provider.id,
-            tools: &self.tools,
-            tool_allowlist,
-            tool_denylist,
-            output_bounds: &self.output_bounds,
-            repo: self.repo.as_ref(),
-            history: self.history.as_ref(),
-            github_pr,
-            sandbox: self.sandbox.as_ref(),
-            search: self.search.as_ref(),
-            scan_files: self.scan_files.as_ref(),
-            model: None,
-            wire_format: None,
-            next_model: None,
-            quota_codes: &[],
-            requests,
-            started: None,
-            in_flight_started: None,
-            current_turn: 0,
-            current_attempt: 0,
-            run_start,
-            deadline,
-            run_time_limit: self.run_time_limit,
-            max_turns: self.max_turns,
-            max_tool_output_bytes_per_pass: self.max_tool_output_bytes_per_pass,
-            token_limit,
-            turns_completed: 0,
-            resends_in_run,
-            rng_state,
-            accepted_review: None,
-            last_run_error: None,
-            budget_exceeded: None,
-            identical_calls: BTreeMap::new(),
-        };
-        let Some(outcome) = block_on_until(
-            review_core::run(
-                provider.provider.as_ref(),
-                &ctx,
-                packed_request,
-                &self.retry_limits,
-                false,
-                resends_before_pass,
-                &mut turns,
-            ),
-            deadline,
-        ) else {
-            turns.record_deadline_timeout();
-            return Err(RunError::BudgetSpent(
-                "run-time budget exceeded while awaiting provider response".to_string(),
-            ));
-        };
-        if let Some(reason) = turns.budget_exceeded.take() {
-            return Err(RunError::BudgetSpent(reason));
-        }
-        match outcome {
-            PassOutcome::Accepted { .. } => {
-                if deadline_expired(deadline) {
-                    return Err(RunError::BudgetSpent(
-                        "run-time budget exceeded before writing review".to_string(),
-                    ));
-                }
-                turns.accepted_review.take().ok_or(RunError::NoResult)
-            }
-            PassOutcome::BudgetRefused { guard, reason, .. } => Err(RunError::BudgetSpent(
-                format!("guard `{guard}` refused the call: {reason}"),
-            )),
-            PassOutcome::Stop {
-                reason: StopReason::BudgetSpent,
-                error,
-                ..
-            } => Err(RunError::BudgetSpent(error.error.to_string())),
-            PassOutcome::Fatal { .. } => {
-                Err(turns.last_run_error.take().unwrap_or(RunError::NoResult))
-            }
-            PassOutcome::Stop { error, .. } | PassOutcome::Move { error, .. } => {
-                if let Some(err) = turns.last_run_error.take() {
-                    Err(err)
-                } else {
-                    Err(RunError::Plugin {
-                        plugin: provider.id.clone(),
-                        error: error.error,
-                    })
-                }
-            }
-        }
-    }
-
-    // The run clock joins the run's state here, so it starts before `start_bus`.
-    #[allow(clippy::too_many_arguments)]
-    fn run_chain<'a>(
-        &'a self,
-        bus: &mut Bus<'a>,
-        tally: &mut Tally,
-        clock: RunClock,
-        chain: &[CatalogRow],
-        provider_override: Option<&str>,
-        request: &Request,
-        subagents: &[ReviewPass],
-        out_dir: &Path,
-    ) -> Result<ReviewResult, RunError> {
-        if chain.is_empty() {
             return Err(RunError::Plugin {
                 plugin: "config".to_string(),
                 error: PluginError::Config("the model chain is empty".to_string()),
             });
         }
+
         Self::emit_skills(bus, request);
         let mut requests = 0u64;
         let mut resends_in_run = 0u32;
+        let mut rng_state = seed_rng();
         let github_pr = self.build_github_pr();
         stop_if_expired(clock.deadline, "collecting context")?;
         let pack_texts = self.collect_context_packs(github_pr.as_ref(), clock.deadline)?;
         let diff_lines = self.compute_diff_lines();
-        let mut rng_state = seed_rng();
-        let session_id = make_session_id();
-
         let packed_request = self.prepare_pass_request(
             request,
             &pack_texts,
@@ -1542,12 +1335,13 @@ impl Host {
             &self.tool_denylist,
         );
         let primary_runs_all_filters = subagents.iter().all(|sub| candidate_rule(sub).is_some());
-        let (mut review, mut accepted_model) = self.run_chain_pass(
+        let chain_session_id = route.is_chain().then(make_session_id);
+
+        let (mut review, mut accepted_model) = self.run_pass(
             bus,
             tally,
             clock,
-            chain,
-            provider_override,
+            &route,
             &packed_request,
             self.tool_allowlist.as_ref(),
             &self.tool_denylist,
@@ -1555,11 +1349,12 @@ impl Host {
             diff_lines.as_ref(),
             github_pr.as_ref(),
             primary_runs_all_filters,
-            &session_id,
+            chain_session_id.as_deref(),
             &mut requests,
             &mut resends_in_run,
             &mut rng_state,
         )?;
+
         for (idx, sub) in subagents.iter().enumerate() {
             if let Some(rule) = candidate_rule(sub)
                 && !result_has_candidates(rule, &review.result)
@@ -1580,12 +1375,11 @@ impl Host {
                 review = self.keep_prior_over_payload_limit(prior_review, sub);
                 continue;
             };
-            let next = self.run_chain_pass(
+            let next = self.run_pass(
                 bus,
                 tally,
                 prepared.clock,
-                chain,
-                provider_override,
+                &route,
                 &prepared.request,
                 prepared.allowlist.as_ref(),
                 &prepared.denylist,
@@ -1593,34 +1387,54 @@ impl Host {
                 diff_lines.as_ref(),
                 github_pr.as_ref(),
                 prepared.run_all_filters,
-                &session_id,
+                chain_session_id.as_deref(),
                 &mut requests,
                 &mut resends_in_run,
                 &mut rng_state,
             );
-            let next = next.map(|(next_review, model)| {
-                // A pass that refutes candidates keeps the primary review. Any other pass
-                // replaces it, so that pass's model wrote the accepted review.
-                if candidate_rule(sub).is_none() {
-                    accepted_model = model;
+            match next {
+                Ok((next_review, model)) => {
+                    if candidate_rule(sub).is_none() {
+                        accepted_model = model;
+                    }
+                    review = self.finish_subagent_pass(
+                        bus,
+                        tally,
+                        prior_review,
+                        Ok(next_review),
+                        sub,
+                        clock.deadline,
+                    )?;
                 }
-                next_review
-            });
-            review =
-                self.finish_subagent_pass(bus, tally, prior_review, next, sub, clock.deadline)?;
+                Err(error) => {
+                    review = self.finish_subagent_pass(
+                        bus,
+                        tally,
+                        prior_review,
+                        Err(error),
+                        sub,
+                        clock.deadline,
+                    )?;
+                }
+            }
         }
 
-        self.publish_and_write(bus, review, Some(accepted_model), out_dir, clock.deadline)
+        self.publish_and_write(
+            bus,
+            review,
+            accepted_model.as_deref(),
+            out_dir,
+            clock.deadline,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_chain_pass<'a, 'c>(
+    fn run_pass<'a>(
         &'a self,
         bus: &mut Bus<'a>,
         tally: &mut Tally,
         clock: RunClock,
-        chain: &'c [CatalogRow],
-        provider_override: Option<&str>,
+        route: &ReviewRoute<'_>,
         packed_request: &Request,
         tool_allowlist: Option<&BTreeSet<String>>,
         tool_denylist: &BTreeSet<String>,
@@ -1628,30 +1442,73 @@ impl Host {
         diff_lines: Option<&DiffLines>,
         github_pr: Option<&Arc<dyn GitHubPrReader>>,
         run_all_filters: bool,
-        session_id: &str,
+        chain_session_id: Option<&str>,
         requests: &mut u64,
         resends_in_run: &mut u32,
         rng_state: &mut u64,
-    ) -> Result<(Review, &'c str), RunError> {
+    ) -> Result<(Review, Option<String>), RunError> {
         let RunClock {
             start: run_start,
             deadline,
         } = clock;
         let mut last_error = String::new();
+        let mut index = 0usize;
 
-        for (index, row) in chain.iter().enumerate() {
-            stop_if_expired(deadline, &format!("starting model `{}`", row.model))?;
-            let remaining = remaining_until(deadline, run_start, self.run_time_limit);
-            let provider = self.find_provider_for_row(row, provider_override)?;
-            let has_next_model = index + 1 < chain.len();
-            let next_model = chain.get(index + 1).map(|r| r.model.as_str());
-            let mut ctx = ProviderCtx::new()
-                .with_model(row.clone())
-                .with_remaining_budget(remaining)
-                .with_session_id(session_id.to_string());
+        loop {
+            let (provider, row, wire_format, next_model, quota_codes, has_next_model) = match route
+            {
+                ReviewRoute::Provider(provider_id) => {
+                    let provider = self.find_provider(provider_id)?;
+                    stop_if_expired(deadline, "sending the first request")?;
+                    (
+                        provider,
+                        self.default_model.as_ref(),
+                        None,
+                        None,
+                        &[][..],
+                        false,
+                    )
+                }
+                ReviewRoute::Chain {
+                    rows,
+                    provider_override,
+                } => {
+                    let Some(row) = rows.get(index) else {
+                        return Err(RunError::AllModelsFailed {
+                            tried: rows.len(),
+                            last_error,
+                        });
+                    };
+                    stop_if_expired(deadline, &format!("starting model `{}`", row.model))?;
+                    let provider = self.find_provider_for_row(row, *provider_override)?;
+                    let next_model = rows.get(index + 1).map(|row| row.model.as_str());
+                    (
+                        provider,
+                        Some(row),
+                        Some(row.wire_format.as_str()),
+                        next_model,
+                        row.quota_codes.as_slice(),
+                        next_model.is_some(),
+                    )
+                }
+            };
+
+            let mut ctx = ProviderCtx::new();
+            if let Some(row) = row {
+                ctx = ctx.with_model(row.clone());
+            }
+            let pass_session_id = match chain_session_id {
+                Some(id) => id.to_string(),
+                None => make_session_id(),
+            };
+            let mut ctx = ctx
+                .with_remaining_budget(remaining_until(deadline, run_start, self.run_time_limit))
+                .with_session_id(pass_session_id);
             if let Some(transport) = &self.http_transport {
                 ctx = ctx.with_transport(Arc::clone(transport));
-            } else if provider.provider.wire_format().is_some() {
+            } else if let Some(row) = row
+                && provider.provider.wire_format().is_some()
+            {
                 let transport = KernelHttpTransport::new(&row.origin, &self.secrets, deadline)
                     .map_err(|error| RunError::Plugin {
                         plugin: provider.id.clone(),
@@ -1659,8 +1516,12 @@ impl Host {
                     })?;
                 ctx = ctx.with_transport(Arc::new(transport));
             }
-            let wire_format = row.wire_format.as_str();
 
+            let event_model = if route.is_chain() {
+                row.map(|row| row.model.as_str())
+            } else {
+                None
+            };
             let resends_before_pass = *resends_in_run;
             let mut turns = KernelTurns {
                 bus,
@@ -1685,10 +1546,10 @@ impl Host {
                 sandbox: self.sandbox.as_ref(),
                 search: self.search.as_ref(),
                 scan_files: self.scan_files.as_ref(),
-                model: Some(&row.model),
-                wire_format: Some(wire_format),
+                model: event_model,
+                wire_format,
                 next_model,
-                quota_codes: &row.quota_codes,
+                quota_codes,
                 requests,
                 started: None,
                 in_flight_started: None,
@@ -1708,8 +1569,6 @@ impl Host {
                 budget_exceeded: None,
                 identical_calls: BTreeMap::new(),
             };
-
-            // Each model starts fresh from turn 1 with no transcript from any failed model.
             let Some(outcome) = block_on_until(
                 review_core::run(
                     provider.provider.as_ref(),
@@ -1738,26 +1597,41 @@ impl Host {
                             "run-time budget exceeded before writing review".to_string(),
                         ));
                     }
-                    return turns
-                        .accepted_review
-                        .take()
-                        .map(|review| (review, row.model.as_str()))
-                        .ok_or(RunError::NoResult);
+                    let review = turns.accepted_review.take().ok_or(RunError::NoResult)?;
+                    let accepted_model = match route {
+                        ReviewRoute::Provider(_) => {
+                            self.default_model.as_ref().map(|row| row.model.clone())
+                        }
+                        ReviewRoute::Chain { .. } => row.map(|row| row.model.clone()),
+                    };
+                    return Ok((review, accepted_model));
                 }
                 PassOutcome::Move { error, .. } => {
-                    last_error = turns
-                        .last_run_error
-                        .take()
-                        .map_or_else(|| error.error.to_string(), |e| e.to_string());
-                    if let Some(next) = next_model {
-                        log_warning(
-                            &self.secrets,
-                            &format!(
-                                "moving from model `{}` to `{next}` after {} failure",
-                                row.model,
-                                error.error.class()
-                            ),
-                        );
+                    if route.is_chain() {
+                        last_error = turns
+                            .last_run_error
+                            .take()
+                            .map_or_else(|| error.error.to_string(), |e| e.to_string());
+                        if let Some(next) = next_model
+                            && let Some(row) = row
+                        {
+                            log_warning(
+                                &self.secrets,
+                                &format!(
+                                    "moving from model `{}` to `{next}` after {} failure",
+                                    row.model,
+                                    error.error.class()
+                                ),
+                            );
+                        }
+                        index += 1;
+                    } else if let Some(err) = turns.last_run_error.take() {
+                        return Err(err);
+                    } else {
+                        return Err(RunError::Plugin {
+                            plugin: provider.id.clone(),
+                            error: error.error,
+                        });
                     }
                 }
                 PassOutcome::BudgetRefused { guard, reason, .. } => {
@@ -1776,18 +1650,13 @@ impl Host {
                     reason: StopReason::ConfigError,
                     error,
                     ..
-                } => {
+                } if route.is_chain() => {
                     return Err(RunError::Plugin {
                         plugin: provider.id.clone(),
                         error: error.error,
                     });
                 }
-                PassOutcome::Stop {
-                    reason: StopReason::ChainExhausted,
-                    error,
-                    ..
-                }
-                | PassOutcome::Stop { error, .. } => {
+                PassOutcome::Stop { error, .. } if route.is_chain() => {
                     last_error = turns
                         .last_run_error
                         .take()
@@ -1797,19 +1666,26 @@ impl Host {
                         last_error,
                     });
                 }
+                PassOutcome::Stop { error, .. } => {
+                    if let Some(err) = turns.last_run_error.take() {
+                        return Err(err);
+                    }
+                    return Err(RunError::Plugin {
+                        plugin: provider.id.clone(),
+                        error: error.error,
+                    });
+                }
                 PassOutcome::Fatal { reason, .. } => {
-                    return Err(turns
-                        .last_run_error
-                        .take()
-                        .unwrap_or(RunError::Contract(reason)));
+                    if route.is_chain() {
+                        return Err(turns
+                            .last_run_error
+                            .take()
+                            .unwrap_or(RunError::Contract(reason)));
+                    }
+                    return Err(turns.last_run_error.take().unwrap_or(RunError::NoResult));
                 }
             }
         }
-
-        Err(RunError::AllModelsFailed {
-            tried: chain.len(),
-            last_error,
-        })
     }
 
     fn publish_and_write(
