@@ -23,7 +23,12 @@ use plugin_api::{
 use serde_json::Value;
 
 use frontmatter::parse_markdown_front_matter;
-pub use prompt::{door_guidance, render_result_block_section};
+pub use prompt::{
+    DENIED_ONE_WAY_DOOR_FLOOR, DENIED_PROOF_STEP_CEILING, ONE_WAY_DOOR_FLOOR,
+    OUTPUT_FORMAT_SECTION, REQUIRED_PROCESS_SHARED_RULES, WRITING_STYLE_SECTION, door_guidance,
+    door_guidance_for_shell, render_result_block_section, required_process_section,
+    shell_denied_floor_text, shell_on_floor_text,
+};
 
 /// Plugin id of the built-in `markdown` profile plugin.
 pub const ID: &str = "markdown";
