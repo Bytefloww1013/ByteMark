@@ -40,7 +40,10 @@ use review_kernel::config::{
 };
 use review_kernel::git::RepoPath;
 #[cfg(feature = "telemetry-log")]
-use review_kernel::path::{PathGuard, resolve_posix_path};
+use review_kernel::path::resolve_posix_path;
+use review_kernel::path::{
+    PathGuard, ResolvedPosixPath, resolve_lenient_path, resolve_posix_path_until,
+};
 use review_kernel::sandbox::{is_within, resolve_path};
 use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitErrorKind, GitHubPrConfig, GitHubRepo, Host, PluginSlot,
@@ -1229,52 +1232,6 @@ fn bind_origin_credentials(secrets: &Secrets, config: &Config, models: &ModelCat
     bound
 }
 
-/// Normalizes `.` and `..` components lexically without touching the file system.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut out = PathBuf::new();
-    for component in abs.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Whether `path` lies inside `dir` (lexically or through a resolved parent directory).
-fn is_within_dir(path: &Path, dir: &Path) -> bool {
-    let norm_path = normalize_lexical(path);
-    let norm_dir = normalize_lexical(dir);
-    if norm_path.starts_with(&norm_dir) {
-        return true;
-    }
-    if let Ok(canon_dir) = fs::canonicalize(dir)
-        && let Some(parent) = path.parent()
-    {
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(canon_parent) = fs::canonicalize(parent)
-            && canon_parent.starts_with(&canon_dir)
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Appends the redacted attempt summary table to `path`, refusing symlinks and other files that
 /// are not regular files at `path`, refusing review output files in `out_dir`, and refusing any
 /// write inside `out_dir` on a failed run. It never waits on a named pipe.
@@ -1287,7 +1244,7 @@ fn append_attempt_summary(
     let name = path
         .file_name()
         .ok_or_else(|| "the attempt summary path names no file".to_string())?;
-    let in_out_dir = is_within_dir(path, out_dir);
+    let in_out_dir = is_within(&resolve_lenient_path(path), &resolve_lenient_path(out_dir));
     if !run_succeeded && in_out_dir {
         return Err("refusing to write attempt summary into `--out-dir` on a failed run".into());
     }
@@ -1977,152 +1934,67 @@ fn read_scan_metadata_file(
 }
 
 /// Loads the trusted Action bundle for a review run. When `--bundle-dir` (or any external
-/// symlink leading to it) enters the reviewed `--repo` checkout, resolves symlinks one hop at
-/// a time and stops the instant the path hits `canon_repo` so checkout-controlled deletions or
-/// directory symlinks never redirect a bundle (ADR-0003 invariant 7).
+/// symlink leading to it) enters the reviewed `--repo` checkout, resolves symlinks one hop at a
+/// time through the kernel path seam and stops the instant the path hits the checkout, so
+/// checkout-controlled deletions or directory symlinks never redirect a bundle (ADR-0003
+/// invariant 7).
 fn load_bundle_for_run(
     bundle_dir: &Path,
     repo: Option<(&Repo, &Path)>,
 ) -> Result<(plugin_markdown::Bundle, Vec<String>), String> {
-    const MAX_SYMLINK_HOPS: usize = 40;
-
     if let Some((repo, repo_dir)) = repo {
         let canon_repo = fs::canonicalize(repo_dir)
             .map_err(|e| format!("cannot resolve repo dir {}: {e}", repo_dir.display()))?;
-        let abs_bundle = if bundle_dir.is_absolute() {
-            bundle_dir.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| format!("cannot read current directory: {e}"))?
-                .join(bundle_dir)
+        let guard = PathGuard {
+            subject: "bundle path",
+            forbidden_dir: None,
+            allow_missing_parents: false,
         };
-
-        let mut cur = PathBuf::new();
-        let mut hops = 0usize;
-
-        enum Step {
-            Root(std::ffi::OsString),
-            Parent,
-            Normal(std::ffi::OsString),
-        }
-
-        let push_path_front = |queue: &mut std::collections::VecDeque<Step>, path: &Path| {
-            let steps: Vec<Step> = path
-                .components()
-                .filter_map(|c| match c {
-                    Component::Prefix(p) => Some(Step::Root(p.as_os_str().to_os_string())),
-                    Component::RootDir => Some(Step::Root(c.as_os_str().to_os_string())),
-                    Component::CurDir => None,
-                    Component::ParentDir => Some(Step::Parent),
-                    Component::Normal(n) => Some(Step::Normal(n.to_os_string())),
-                })
-                .collect();
-            for step in steps.into_iter().rev() {
-                queue.push_front(step);
-            }
-        };
-
-        let mut queue: std::collections::VecDeque<Step> = std::collections::VecDeque::new();
-        push_path_front(&mut queue, &abs_bundle);
-
-        while let Some(step) = queue.pop_front() {
-            match step {
-                Step::Root(root) => {
-                    cur.push(root);
-                }
-                Step::Parent => {
-                    if cur == canon_repo {
-                        return Err(format!(
-                            "bundle path {} traverses out of the reviewed repository {}",
-                            bundle_dir.display(),
-                            repo_dir.display()
-                        ));
-                    }
-                    if !cur.pop() {
-                        return Err(format!(
-                            "bundle path {} cannot be resolved",
-                            bundle_dir.display()
-                        ));
-                    }
-                }
-                Step::Normal(part) => {
-                    cur.push(&part);
-                    if cur == canon_repo {
-                        // Stop touching the working tree immediately: every remaining step is
-                        // resolved strictly against the pinned base commit.
-                        let mut repo_rel_parts = Vec::new();
-                        while let Some(rest) = queue.pop_front() {
-                            match rest {
-                                Step::Normal(seg) => {
-                                    let s = seg.to_str().ok_or_else(|| {
-                                        format!(
-                                            "bundle path {} contains non-UTF-8 component",
-                                            bundle_dir.display()
-                                        )
-                                    })?;
-                                    repo_rel_parts.push(s.to_string());
-                                }
-                                Step::Parent | Step::Root(_) => {
-                                    return Err(format!(
-                                        "bundle path {} must not traverse inside the reviewed repository {}",
-                                        bundle_dir.display(),
-                                        repo_dir.display()
-                                    ));
-                                }
-                            }
+        match resolve_posix_path_until(bundle_dir, &guard, &canon_repo)? {
+            ResolvedPosixPath::At { rest, .. } => {
+                let mut parts = Vec::new();
+                for component in rest.components() {
+                    match component {
+                        Component::Normal(part) => {
+                            let part = part.to_str().ok_or_else(|| {
+                                format!(
+                                    "bundle path {} contains non-UTF-8 component",
+                                    bundle_dir.display()
+                                )
+                            })?;
+                            parts.push(part.to_string());
                         }
-                        let prefix = repo_rel_parts.join("/");
-                        return load_bundle_from_base_commit(repo, &prefix);
-                    }
-
-                    let meta = fs::symlink_metadata(&cur).map_err(|e| {
-                        format!("cannot resolve bundle dir {}: {e}", bundle_dir.display())
-                    })?;
-                    if meta.file_type().is_symlink() {
-                        hops += 1;
-                        if hops > MAX_SYMLINK_HOPS {
+                        _ => {
                             return Err(format!(
-                                "bundle dir {} exceeded symlink hop limit",
-                                bundle_dir.display()
+                                "bundle path {} must not traverse inside the reviewed repository {}",
+                                bundle_dir.display(),
+                                repo_dir.display()
                             ));
                         }
-                        let target = fs::read_link(&cur).map_err(|e| {
-                            format!(
-                                "cannot read symlink in bundle dir {}: {e}",
-                                bundle_dir.display()
-                            )
-                        })?;
-                        if target.is_absolute() {
-                            cur.clear();
-                        } else {
-                            cur.pop();
-                        }
-                        push_path_front(&mut queue, &target);
                     }
                 }
+                return load_bundle_from_base_commit(repo, &parts.join("/"));
+            }
+            ResolvedPosixPath::Complete(resolved) => {
+                if resolved.starts_with(&canon_repo) {
+                    return Err(format!(
+                        "bundle dir {} resolves inside the reviewed repository {}",
+                        bundle_dir.display(),
+                        repo_dir.display()
+                    ));
+                }
+                if canon_repo.starts_with(&resolved) {
+                    return Err(format!(
+                        "bundle dir {} must not be an ancestor of the reviewed repository {}",
+                        bundle_dir.display(),
+                        repo_dir.display()
+                    ));
+                }
+                return plugin_markdown::load_all_bundled(&resolved)
+                    .map(|bundle| (bundle, Vec::new()))
+                    .map_err(|e| e.to_string());
             }
         }
-
-        if cur == canon_repo {
-            return load_bundle_from_base_commit(repo, "");
-        }
-        if cur.starts_with(&canon_repo) {
-            return Err(format!(
-                "bundle dir {} resolves inside the reviewed repository {}",
-                bundle_dir.display(),
-                repo_dir.display()
-            ));
-        }
-        if canon_repo.starts_with(&cur) {
-            return Err(format!(
-                "bundle dir {} must not be an ancestor of the reviewed repository {}",
-                bundle_dir.display(),
-                repo_dir.display()
-            ));
-        }
-        return plugin_markdown::load_all_bundled(&cur)
-            .map(|bundle| (bundle, Vec::new()))
-            .map_err(|e| e.to_string());
     }
     plugin_markdown::load_all_bundled(bundle_dir)
         .map(|bundle| (bundle, Vec::new()))

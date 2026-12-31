@@ -2875,6 +2875,43 @@ fn setup_that_spends_the_run_time_stops_the_review_before_its_context_or_request
     }
 }
 
+#[test]
+fn an_unknown_single_provider_fails_before_context_packs_run() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let host = Host::load(vec![
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::Provider(Box::new(CountingProvider {
+                manifest: Manifest::new("counting", API_VERSION, []),
+                sent: Arc::clone(&sent),
+            })),
+        ),
+        Registered::new(
+            Form::BuiltIn,
+            PluginSlot::ContextPack(Box::new(SlowPack {
+                manifest: Manifest::new("pr-context", API_VERSION, []),
+                delay: Duration::ZERO,
+                calls: Arc::clone(&calls),
+            })),
+        ),
+    ])
+    .unwrap();
+
+    let err = host
+        .review(
+            "no-such-provider",
+            &Request::new("Review this PR."),
+            Path::new("unused"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, RunError::UnknownProvider(_)), "{err:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+}
+
 /// Runs `review` on its own thread, so a wait that ignores the run deadline fails the test in
 /// bounded time instead of hanging it. Returns the result and how long the review took.
 fn within_limit<T: Send + 'static>(
