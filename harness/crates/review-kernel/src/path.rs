@@ -422,6 +422,59 @@ mod tests {
     }
 
     #[test]
+    fn stop_mode_preserves_a_non_utf8_suffix() {
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            let temp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(temp.path()).unwrap();
+            let repo = root.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let guard = PathGuard {
+                subject: "test path",
+                forbidden_dir: None,
+                allow_missing_parents: false,
+            };
+            let bad = OsString::from_vec(vec![b'b', b'a', b'd', 0xff]);
+            match resolve_posix_path_until(&repo.join(&bad), &guard, &repo).unwrap() {
+                ResolvedPosixPath::At { root, rest } => {
+                    assert_eq!(root, repo);
+                    assert_eq!(rest, PathBuf::from(bad));
+                }
+                other => panic!("expected At, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn stop_mode_rejects_a_symlink_chain_past_the_hop_limit() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let temp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(temp.path()).unwrap();
+            let repo = root.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let guard = PathGuard {
+                subject: "test path",
+                forbidden_dir: None,
+                allow_missing_parents: false,
+            };
+            let mut target = repo.clone();
+            for index in 0..=MAX_SYMLINK_HOPS {
+                let link = root.join(format!("hop-{index}"));
+                symlink(&target, &link).unwrap();
+                target = link;
+            }
+            let err = resolve_posix_path_until(&target.join("bundle"), &guard, &repo).unwrap_err();
+            assert!(err.contains("exceeded symlink hop limit"), "{err}");
+        }
+    }
+
+    #[test]
     fn lenient_resolution_follows_a_dangling_symlink() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
