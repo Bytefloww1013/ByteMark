@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 
-use crate::json::parse_posted_review;
+use crate::json::{decode_json_stream, parse_own_review_pages, parse_posted_review};
 use crate::policy::{can_hold_prior_state, own_state, resolve_commit_status_target};
 use crate::redact::redacted_stderr_detail;
 use crate::seam::GitHubAccess;
@@ -30,6 +30,7 @@ struct MemoryState {
     linked_issues_failure: Option<GhError>,
     prior_reviews_failure: Option<GhError>,
     list_failure: Option<GhError>,
+    list_response_override: Option<String>,
     head_failure: Option<(GhError, Option<usize>)>,
     post_error: String,
     deny_post: bool,
@@ -61,6 +62,7 @@ impl Default for MemoryState {
             linked_issues_failure: None,
             prior_reviews_failure: None,
             list_failure: None,
+            list_response_override: None,
             head_failure: None,
             post_error: "Unprocessable Entity (HTTP 422)".to_string(),
             deny_post: false,
@@ -136,6 +138,11 @@ impl InMemoryGitHub {
 
     pub fn set_list_failure(&self, error: Option<GhError>) {
         self.state.borrow_mut().list_failure = error;
+    }
+
+    /// Replace the raw paginated review-list response with this text.
+    pub fn set_list_response_override(&self, raw: Option<&str>) {
+        self.state.borrow_mut().list_response_override = raw.map(str::to_string);
     }
 
     pub fn set_viewer_failure(&self, error: Option<GhError>) {
@@ -312,6 +319,10 @@ impl GitHubAccess for InMemoryGitHub {
         ));
         if let Some(error) = &state.list_failure {
             return Err(error.clone());
+        }
+        if let Some(raw) = &state.list_response_override {
+            let pages = decode_json_stream(raw)?;
+            return parse_own_review_pages(&pages, login);
         }
         let mut own = Vec::new();
         for review in &state.reviews {

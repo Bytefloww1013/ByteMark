@@ -13,8 +13,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::CLOSING_ISSUES_QUERY;
-use crate::json::{decode_json_stream, parse_posted_review};
-use crate::policy::{can_hold_prior_state, own_state, resolve_commit_status_target};
+use crate::json::{decode_json_stream, parse_own_review_pages, parse_posted_review};
+use crate::policy::{can_hold_prior_state, resolve_commit_status_target};
 use crate::redact::redacted_stderr_detail;
 use crate::seam::GitHubAccess;
 use crate::types::{
@@ -408,37 +408,7 @@ impl GitHubAccess for GhCli {
         let path = format!("repos/{repo}/pulls/{pr_number}/reviews?per_page=100");
         let args = Self::string_args(&["--paginate", &path]);
         let pages = self.api_json_values(&args, None)?;
-        let valid = !pages.is_empty()
-            && pages.iter().all(|page| {
-                page.as_array()
-                    .is_some_and(|items| items.iter().all(Value::is_object))
-            });
-        if !valid {
-            return Err(GhError::invalid_response(
-                "GitHub's response is not a list of reviews",
-            ));
-        }
-        let mut own = Vec::new();
-        for page in pages {
-            if let Value::Array(items) = page {
-                for item in items {
-                    let review = Review::from_value(&item);
-                    let (Some(id), Some(state)) = (review.id, review.state.as_ref()) else {
-                        continue;
-                    };
-                    if own_state(&review, login).is_some() {
-                        own.push(OwnReview {
-                            id,
-                            state: state.clone(),
-                            body: review.body,
-                            commit_id: review.commit_id,
-                            html_url: review.html_url,
-                        });
-                    }
-                }
-            }
-        }
-        Ok(own)
+        parse_own_review_pages(&pages, login)
     }
 
     fn post_review(

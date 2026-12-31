@@ -1,7 +1,11 @@
 //! Redaction for `gh` stderr and warning text.
 //!
 //! The Action redacts secret environment values (raw and encoded forms) and known token shapes
-//! before it truncates a stderr line, so a cut can never split a secret.
+//! before it truncates a stderr line, so a cut can never split a secret. Token shapes match the
+//! shared `tests/fixtures/run_trace/redaction-cases.json` table, including its word-start keep
+//! rows. Private keys mask the whole block from their BEGIN label through their END label, as the
+//! table expects; Python's `collect_logs.redact_text` runs token shapes in log mode and keeps the
+//! labels and key runs.
 
 use std::collections::BTreeSet;
 
@@ -112,16 +116,47 @@ fn secret_forms(env: &ActionEnv) -> Vec<String> {
     forms
 }
 
+/// Python `json.dumps(value)[1:-1]` with the default `ensure_ascii=True` escaping.
+fn python_json_escape_interior(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if (c as u32) < 0x7f => out.push(c),
+            c => {
+                let code = c as u32;
+                if code <= 0xffff {
+                    let _ = write!(out, "\\u{code:04x}");
+                } else {
+                    let value = code - 0x10000;
+                    let high = 0xd800 + (value >> 10);
+                    let low = 0xdc00 + (value & 0x3ff);
+                    let _ = write!(out, "\\u{high:04x}\\u{low:04x}");
+                }
+            }
+        }
+    }
+    out
+}
+
 fn encoded_forms(value: &str) -> Vec<String> {
     let mut forms = BTreeSet::new();
     forms.insert(value.to_string());
 
-    let json = serde_json::to_string(value).unwrap_or_default();
-    if json.len() >= 2 {
-        let interior = &json[1..json.len() - 1];
-        forms.insert(interior.to_string());
-        forms.insert(interior.replace('/', "\\/"));
-    }
+    let json = python_json_escape_interior(value);
+    forms.insert(json.clone());
+    forms.insert(json.replace('/', "\\/"));
 
     forms.insert(percent_encode(value, false));
     forms.insert(percent_encode(value, true));
@@ -138,19 +173,20 @@ fn encoded_forms(value: &str) -> Vec<String> {
         }
     }
 
-    for line in value.lines() {
+    for line in split_lines(value) {
         let stripped = line.trim();
         if stripped.chars().count() >= MIN_SECRET_VALUE_LEN {
             forms.insert(stripped.to_string());
         }
     }
 
-    let stripped = value.trim_matches(['\n', '\r']);
+    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = normalized.trim();
     let mut out: Vec<String> = forms
         .into_iter()
         .filter(|form| form.chars().count() >= MIN_SECRET_VALUE_LEN)
         .collect();
-    if !stripped.is_empty() {
+    if !stripped.is_empty() && !out.iter().any(|form| form == stripped) {
         out.push(stripped.to_string());
     }
     out
@@ -274,8 +310,9 @@ fn secret_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
             .unwrap_or(rest.len());
         return Some((i, i + end));
     }
-    // The Action's log redaction hides a GitHub token after any character, such as a color
-    // code or URL-encoded text, so these checks run before the word-start rule.
+    if !starts_word(b, i) {
+        return None;
+    }
     for prefix in [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"] {
         if at(prefix) {
             let n = run(i + 4, &alnum);
@@ -285,9 +322,6 @@ fn secret_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
     if at(b"github_pat_") {
         let n = run(i + 11, &|c| c.is_ascii_alphanumeric() || c == b'_');
         return (n >= 22).then_some((i, i + 11 + n));
-    }
-    if !starts_word(b, i) {
-        return None;
     }
     if at(b"AKIA") || at(b"ASIA") {
         let n = run(i + 4, &|c| c.is_ascii_uppercase() || c.is_ascii_digit());

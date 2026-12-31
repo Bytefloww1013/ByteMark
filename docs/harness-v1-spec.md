@@ -365,7 +365,7 @@ The binary takes the Action's route JSON through `--route <file>` (reading `prim
 
 ### Repo layout
 
-The harness is a Cargo workspace under `harness/`, and every Rust file lives there ([ADR-0002 invariant 2](adr/0002-harness-repo-layout.md#decision)). The crates sit at the paths that [ADR-0003's scope](adr/0003-plugin-kernel-shape.md) plans:
+The harness is a Cargo workspace under `harness/`, and every Rust file lives there ([ADR-0002 invariant 2](adr/0002-harness-repo-layout.md#decision)). The review crates sit at the paths that [ADR-0003's scope](adr/0003-plugin-kernel-shape.md) plans, and `action-github` is the Action-side exception outside the review harness binary and review loop:
 
 | Crate | Holds | Depends on |
 | --- | --- | --- |
@@ -375,8 +375,9 @@ The harness is a Cargo workspace under `harness/`, and every Rust file lives the
 | Plugin crates, under `harness/crates/plugins/` | One crate per plugin | `plugin-api` and shared leaf crates only |
 | Shared leaf crates, under `harness/crates/shared/` | Code that plugins share, with no I/O and no tool, such as the `shared-syntax` parser. Clippy refuses `std::fs`, `std::net` and `std::process` there and in `review-core`, and review checks for other I/O ([ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#what-a-reviewer-still-checks)) | No in-repo crate other than another shared leaf crate ([ADR-0003 amendment](adr/0003-plugin-kernel-shape.md#amendment-2026-12-21-shared-leaf-crates)) |
 | `bytemark-review`, at `harness/crates/bytemark-review/` | The composition root: the registry that names each concrete plugin and its form | `review-kernel` and the plugin crates |
+| `action-github`, at `harness/crates/action-github/` | Action-side GitHub access through the `gh` CLI behind one seam: linked issues, prior reviews, review posting, dismissals and commit statuses. It is not part of `bytemark-review`, `review-kernel`, `review-core` or the plugin crates and stays out of the review loop | No other workspace crate |
 
-The JSON Schema for `review.yaml` is `harness/schemas/review.schema.json`. The dependency arrows point at `plugin-api` and at the shared leaf crates. No plugin crate depends on `review-kernel` or on another plugin crate ([ADR-0003 dependency direction](adr/0003-plugin-kernel-shape.md#dependency-direction)). The first harness pull request also starts ADR-0002 invariants 5 and 6.
+The JSON Schema for `review.yaml` is `harness/schemas/review.schema.json`. The dependency arrows point at `plugin-api` and at the shared leaf crates. No plugin crate depends on `review-kernel` or on another plugin crate ([ADR-0003 dependency direction](adr/0003-plugin-kernel-shape.md#dependency-direction)). `action-github` depends on no workspace crate and no workspace crate depends on it. The first harness pull request also starts ADR-0002 invariants 5 and 6.
 
 ### Sink format and Merge Risk
 

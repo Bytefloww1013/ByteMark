@@ -91,6 +91,13 @@ pub enum MessageKind {
     Plain,
 }
 
+/// Which output stream an Action message goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
 /// One message the Action prints to stderr or stdout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionMessage {
@@ -127,6 +134,15 @@ impl ActionMessage {
         }
     }
 
+    /// The stream that carries this message. Notices go to stdout; warnings, errors and plain
+    /// dry-run lines go to stderr.
+    pub fn stream(&self) -> OutputStream {
+        match self.kind {
+            MessageKind::Notice => OutputStream::Stdout,
+            MessageKind::Warning | MessageKind::Error | MessageKind::Plain => OutputStream::Stderr,
+        }
+    }
+
     /// Render as a GitHub Actions workflow command line (without a trailing newline).
     pub fn render(&self) -> String {
         match self.kind {
@@ -138,12 +154,26 @@ impl ActionMessage {
     }
 }
 
-/// Render messages as log lines, each ending in a newline.
-pub fn render_messages(messages: &[ActionMessage]) -> String {
+/// Render stdout messages as log lines, each ending in a newline.
+pub fn render_stdout(messages: &[ActionMessage]) -> String {
     let mut out = String::new();
     for message in messages {
-        out.push_str(&message.render());
-        out.push('\n');
+        if message.stream() == OutputStream::Stdout {
+            out.push_str(&message.render());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Render stderr messages as log lines, each ending in a newline.
+pub fn render_stderr(messages: &[ActionMessage]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        if message.stream() == OutputStream::Stderr {
+            out.push_str(&message.render());
+            out.push('\n');
+        }
     }
     out
 }
@@ -437,6 +467,8 @@ pub struct PublishRequest {
     pub body: String,
     pub inline_comments: Vec<Value>,
     pub status: Option<CommitStatus>,
+    /// When false, skip event selection, posting and dismissal, as `post-pr-review: false` does.
+    pub post_review: bool,
 }
 
 /// Outcome of [`crate::policy::publish_review`].

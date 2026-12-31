@@ -656,7 +656,8 @@ pub fn set_commit_status(
 }
 
 /// Publish a review decision: choose the event for the current head, post with the fallback
-/// ladder, set the commit status, and dismiss replaced decisions.
+/// ladder, set the commit status, and dismiss replaced decisions. When `post_review` is false,
+/// skip choosing, posting and dismissal while still setting status.
 pub fn publish_review(
     access: &dyn GitHubAccess,
     request: &PublishRequest,
@@ -667,53 +668,55 @@ pub fn publish_review(
     let mut posted: Option<PostedReview> = None;
     let mut head_moved = false;
 
-    if access.env().is_dry_run() {
-        messages.push(ActionMessage::plain(format!(
-            "[dry-run] post PR review ({}, {} inline comments) to {}#{}",
-            request.scored_event,
-            request.inline_comments.len(),
-            request.repo,
-            request.pr_number
-        )));
-        review_url = format!(
-            "https://github.com/{}/pull/{}#dry-run",
-            request.repo, request.pr_number
-        );
-    } else {
-        let (chosen, moved) = choose_event_for_head(
-            access,
-            &request.repo,
-            request.pr_number,
-            &request.head_sha,
-            &request.scored_event,
-            messages,
-        );
-        review_event = chosen;
-        head_moved = moved;
-        let outcome = post_review_with_fallback(
-            access,
-            &request.repo,
-            request.pr_number,
-            &request.head_sha,
-            &review_event,
-            &request.body,
-            &request.inline_comments,
-            messages,
-        );
-        if !outcome.published {
-            return PublishOutcome {
-                published: false,
-                review_event: outcome.event,
-                review_url,
-                posted: None,
-                head_moved,
-                status_ok: None,
-            };
+    if request.post_review {
+        if access.env().is_dry_run() {
+            messages.push(ActionMessage::plain(format!(
+                "[dry-run] post PR review ({}, {} inline comments) to {}#{}",
+                request.scored_event,
+                request.inline_comments.len(),
+                request.repo,
+                request.pr_number
+            )));
+            review_url = format!(
+                "https://github.com/{}/pull/{}#dry-run",
+                request.repo, request.pr_number
+            );
+        } else {
+            let (chosen, moved) = choose_event_for_head(
+                access,
+                &request.repo,
+                request.pr_number,
+                &request.head_sha,
+                &request.scored_event,
+                messages,
+            );
+            review_event = chosen;
+            head_moved = moved;
+            let outcome = post_review_with_fallback(
+                access,
+                &request.repo,
+                request.pr_number,
+                &request.head_sha,
+                &review_event,
+                &request.body,
+                &request.inline_comments,
+                messages,
+            );
+            if !outcome.published {
+                return PublishOutcome {
+                    published: false,
+                    review_event: outcome.event,
+                    review_url,
+                    posted: None,
+                    head_moved,
+                    status_ok: None,
+                };
+            }
+            review_event = outcome.event;
+            let published = outcome.posted;
+            review_url = published.html_url.clone().unwrap_or_default();
+            posted = Some(published);
         }
-        review_event = outcome.event;
-        let published = outcome.posted;
-        review_url = published.html_url.clone().unwrap_or_default();
-        posted = Some(published);
     }
 
     let mut status_ok = None;

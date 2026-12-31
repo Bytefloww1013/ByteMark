@@ -2,7 +2,8 @@
 
 use serde_json::Value;
 
-use crate::types::{GhError, PostedReview};
+use crate::policy::own_state;
+use crate::types::{GhError, OwnReview, PostedReview, Review};
 
 /// Decode one or more concatenated JSON values (for example `gh --paginate` output).
 pub fn decode_json_stream(text: &str) -> Result<Vec<Value>, GhError> {
@@ -15,6 +16,41 @@ pub fn decode_json_stream(text: &str) -> Result<Vec<Value>, GhError> {
         values.push(item.map_err(|error| GhError::parse(error.to_string()))?);
     }
     Ok(values)
+}
+
+/// Validate paginated own-review pages and keep the reviews by `login` that end with a state.
+pub fn parse_own_review_pages(pages: &[Value], login: &str) -> Result<Vec<OwnReview>, GhError> {
+    let valid = !pages.is_empty()
+        && pages.iter().all(|page| {
+            page.as_array()
+                .is_some_and(|items| items.iter().all(Value::is_object))
+        });
+    if !valid {
+        return Err(GhError::invalid_response(
+            "GitHub's response is not a list of reviews",
+        ));
+    }
+    let mut own = Vec::new();
+    for page in pages {
+        if let Value::Array(items) = page {
+            for item in items {
+                let review = Review::from_value(item);
+                let (Some(id), Some(state)) = (review.id, review.state.as_ref()) else {
+                    continue;
+                };
+                if own_state(&review, login).is_some() {
+                    own.push(OwnReview {
+                        id,
+                        state: state.clone(),
+                        body: review.body,
+                        commit_id: review.commit_id,
+                        html_url: review.html_url,
+                    });
+                }
+            }
+        }
+    }
+    Ok(own)
 }
 
 /// Parse a review POST response. An empty or non-object response yields empty fields; invalid

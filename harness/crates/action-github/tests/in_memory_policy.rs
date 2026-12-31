@@ -8,7 +8,8 @@ use action_github::policy::{
 };
 use action_github::types::{
     ActionEnv, ActionMessage, CommitStatus, GhError, GhErrorKind, LinkedIssue, MessageKind,
-    PublishOutcome, PublishRequest, Review, StoredVerdict,
+    OutputStream, PublishOutcome, PublishRequest, Review, StoredVerdict, render_stderr,
+    render_stdout,
 };
 use serde_json::{Value, json};
 
@@ -136,6 +137,7 @@ fn publish(
             .with_sha(HEAD)
             .with_repo("o/r"),
         ),
+        post_review: true,
     };
     let mut messages = Vec::new();
     let outcome = publish_review(mem, &request, &mut messages);
@@ -1053,16 +1055,19 @@ fn malformed_review_list_warns_and_removes_no_block() {
     for raw in ["", "null", "{}", "[null]"] {
         let mem = memory();
         mem.set_reviews(vec![old_review(50, "CHANGES_REQUESTED")]);
-        let error = GhError::invalid_response("GitHub's response is not a list of reviews");
-        let _ = raw;
-        mem.set_list_failure(Some(error));
+        mem.set_list_response_override(Some(raw));
         let (outcome, messages) = publish(&mem, "COMMENT", Vec::new());
-        assert!(outcome.published);
+        assert!(outcome.published, "raw {raw:?}");
         assert_eq!(
             mem.review_states().get(&50).map(String::as_str),
-            Some("CHANGES_REQUESTED")
+            Some("CHANGES_REQUESTED"),
+            "raw {raw:?}"
         );
-        assert!(!warnings(&messages).is_empty());
+        let warning = warnings(&messages).join("\n");
+        assert!(
+            warning.contains("GitHub's response is not a list of reviews"),
+            "raw {raw:?}: {warning}"
+        );
     }
 }
 
@@ -1161,6 +1166,7 @@ fn publish_dry_run_skips_choice_and_posting() {
                 .with_sha(HEAD)
                 .with_repo("o/r"),
         ),
+        post_review: true,
     };
     let mut messages = Vec::new();
     let outcome = publish_review(&mem, &request, &mut messages);
@@ -1180,6 +1186,107 @@ fn publish_dry_run_skips_choice_and_posting() {
                 "[dry-run] status success (bytemark/review) on o/r@{HEAD}: ok"
             )),
         ]
+    );
+}
+
+#[test]
+fn post_review_false_sets_only_the_commit_status() {
+    let mem = memory();
+    mem.set_reviews(vec![old_review(50, "CHANGES_REQUESTED")]);
+    let request = PublishRequest {
+        repo: "o/r".to_string(),
+        pr_number: 9,
+        head_sha: HEAD.to_string(),
+        scored_event: "REQUEST_CHANGES".to_string(),
+        body: format!("Body\n\n{}", state_line(4)),
+        inline_comments: vec![json!({"body": "a"})],
+        status: Some(
+            CommitStatus::new("success", "ok", "bytemark/review")
+                .with_target_url("https://example.com/stale")
+                .with_sha(HEAD)
+                .with_repo("o/r"),
+        ),
+        post_review: false,
+    };
+    let mut messages = Vec::new();
+    let outcome = publish_review(&mem, &request, &mut messages);
+    assert!(outcome.published);
+    assert_eq!(outcome.review_event, "REQUEST_CHANGES");
+    assert_eq!(outcome.review_url, "");
+    assert!(outcome.posted.is_none());
+    assert!(!outcome.head_moved);
+    assert_eq!(outcome.status_ok, Some(true));
+    assert!(messages.is_empty());
+    assert!(!mem.review_states().contains_key(&100));
+    assert_eq!(
+        mem.review_states().get(&50).map(String::as_str),
+        Some("CHANGES_REQUESTED")
+    );
+    assert!(mem.dismissals().is_empty());
+    let statuses = mem.statuses();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].state, "success");
+    assert_eq!(statuses[0].target_url, None);
+    assert!(
+        mem.calls()
+            .iter()
+            .all(|call| call == "POST repos/o/r/statuses/cccccccccccccccccccccccccccccccccccccccc")
+    );
+}
+
+#[test]
+fn post_review_false_on_dry_run_prints_only_the_status_line() {
+    let mem = InMemoryGitHub::new(token_env().with("OA_DRY_RUN", "true"));
+    mem.set_head(HEAD);
+    let request = PublishRequest {
+        repo: "o/r".to_string(),
+        pr_number: 9,
+        head_sha: HEAD.to_string(),
+        scored_event: "COMMENT".to_string(),
+        body: "Body".to_string(),
+        inline_comments: vec![json!({"body": "a"})],
+        status: Some(
+            CommitStatus::new("success", "ok", "bytemark/review")
+                .with_sha(HEAD)
+                .with_repo("o/r"),
+        ),
+        post_review: false,
+    };
+    let mut messages = Vec::new();
+    let outcome = publish_review(&mem, &request, &mut messages);
+    assert!(outcome.published);
+    assert_eq!(outcome.review_event, "COMMENT");
+    assert_eq!(outcome.review_url, "");
+    assert!(outcome.posted.is_none());
+    assert!(!outcome.head_moved);
+    assert_eq!(outcome.status_ok, Some(true));
+    assert!(mem.calls().is_empty());
+    assert!(mem.review_states().is_empty());
+    assert!(mem.statuses().is_empty());
+    assert_eq!(
+        messages,
+        vec![ActionMessage::plain(format!(
+            "[dry-run] status success (bytemark/review) on o/r@{HEAD}: ok"
+        ))]
+    );
+}
+
+#[test]
+fn messages_render_to_their_action_streams() {
+    let messages = vec![
+        ActionMessage::notice("all good"),
+        ActionMessage::warning("watch % out"),
+        ActionMessage::error("failed\nnow"),
+        ActionMessage::plain("[dry-run] status success (ctx) on o/r@111: ok"),
+    ];
+    assert_eq!(messages[0].stream(), OutputStream::Stdout);
+    for message in &messages[1..] {
+        assert_eq!(message.stream(), OutputStream::Stderr);
+    }
+    assert_eq!(render_stdout(&messages), "::notice::all good\n");
+    assert_eq!(
+        render_stderr(&messages),
+        "::warning::watch %25 out\n::error::failed%0Anow\n[dry-run] status success (ctx) on o/r@111: ok\n"
     );
 }
 
