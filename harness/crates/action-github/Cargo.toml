@@ -1,0 +1,13 @@
+[package]
+name = "action-github"
+description = "Action-side GitHub access behind one seam: the gh-CLI adapter and an in-memory test adapter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
