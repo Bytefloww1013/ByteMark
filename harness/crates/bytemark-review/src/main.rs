@@ -113,7 +113,17 @@ fn usage() -> String {
          \x20 engine finalize --engine <engine> [--run-outcome <outcome>]\n\
          \x20                 [--review-started <state>] [--post-outcome <outcome>]\n\
          \x20                 [--job-status <status>]\n\
-         \x20 engine prompt --engine <engine> --route <file> [--bundle-dir <dir>]\n\n\
+         \x20 engine prompt --engine <engine> --route <file> [options]\n\
+         \x20   --engine <engine>        opencode or harness; required.\n\
+         \x20   --route <file>           Route JSON file; required.\n\
+         \x20   --bundle-dir <dir>       Action bundle root; required for engine `harness`.\n\
+         \x20   --skills-dir <dir>       Isolated skills directory (default $ISOLATED_HOME/.config/opencode/skills).\n\
+         \x20   --bash-denied            Render the shell-denied prompt.\n\
+         \x20   --custom-prompt <text>   Inline custom instructions for engine `opencode`.\n\
+         \x20   --custom-prompt-file <file>\n\
+         \x20                            Custom instructions file for engine `opencode`.\n\
+         \x20   --scan-section <file>    Pre-rendered scan section file for engine `opencode`.\n\
+         \x20   --patch-path <path>      Shared PR patch path for engine `opencode` (default under --skills-dir).\n\n\
          Options:\n\
          \x20 --out-dir <dir>       Where to write the result and the review body.\n\
          \x20 --provider <id>       The provider plugin to send the review to.\n\

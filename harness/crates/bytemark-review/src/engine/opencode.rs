@@ -5,8 +5,11 @@
 //! shared prompt rules come from `plugin-markdown`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use plugin_api::{Door, LinkedIssue, PriorReviewState};
+use plugin_api::{Door, LinkedIssue, PriorReviewState, RESULT_FENCE_TAG};
+use serde::Deserialize;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 
 use super::{
     EngineError, EngineKind, HARNESS_ONLY_INPUTS, InputSpec, ModelInputs, ModelTier,
@@ -80,8 +83,7 @@ impl Default for OpenCodePromptRequest {
 impl OpenCodeEngine {
     /// Renders the complete OpenCode review prompt from the route and request fields.
     pub fn render_prompt(&self, request: &OpenCodePromptRequest) -> Result<String, EngineError> {
-        let result_section = plugin_markdown::render_result_block_section(&request.schema_text)
-            .map_err(|error| EngineError::Prompt(error.to_string()))?;
+        let result_section = opencode_result_block_section(&request.schema_text)?;
         let base_ref = if request.base_ref.is_empty() {
             "main"
         } else {
@@ -258,6 +260,192 @@ impl OpenCodeEngine {
         prompt.push_str(&result_section);
         Ok(prompt)
     }
+}
+
+/// A JSON value that keeps object keys in input order, matching Python's `json.dumps`.
+#[derive(Debug)]
+enum OrderedJson {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<OrderedJson>),
+    Object(Vec<(String, OrderedJson)>),
+}
+
+impl<'de> Deserialize<'de> for OrderedJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OrderedJsonVisitor;
+
+        impl<'de> Visitor<'de> for OrderedJsonVisitor {
+            type Value = OrderedJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Number(value.into()))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Number(value.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(OrderedJson::Number)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(OrderedJson::String(value.to_string()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(OrderedJson::String(value))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Null)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                OrderedJson::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(OrderedJson::Array(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, OrderedJson>()? {
+                    entries.push((key, value));
+                }
+                Ok(OrderedJson::Object(entries))
+            }
+        }
+
+        deserializer.deserialize_any(OrderedJsonVisitor)
+    }
+}
+
+fn write_json_string(value: &str, out: &mut String) {
+    out.push_str(&serde_json::to_string(value).expect("JSON string serialization cannot fail"));
+}
+
+fn write_pretty_json(value: &OrderedJson, indent: usize, out: &mut String) {
+    match value {
+        OrderedJson::Null => out.push_str("null"),
+        OrderedJson::Bool(true) => out.push_str("true"),
+        OrderedJson::Bool(false) => out.push_str("false"),
+        OrderedJson::Number(number) => out.push_str(&number.to_string()),
+        OrderedJson::String(text) => write_json_string(text, out),
+        OrderedJson::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            for (index, item) in items.iter().enumerate() {
+                for _ in 0..indent + 2 {
+                    out.push(' ');
+                }
+                write_pretty_json(item, indent + 2, out);
+                if index + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push(']');
+        }
+        OrderedJson::Object(entries) => {
+            if entries.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            for (index, (key, item)) in entries.iter().enumerate() {
+                for _ in 0..indent + 2 {
+                    out.push(' ');
+                }
+                write_json_string(key, out);
+                out.push_str(": ");
+                write_pretty_json(item, indent + 2, out);
+                if index + 1 < entries.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn opencode_result_block_example(schema_text: &str) -> Result<String, EngineError> {
+    let schema: OrderedJson = serde_json::from_str(schema_text).map_err(|error| {
+        EngineError::Prompt(format!("invalid result-block JSON schema: {error}"))
+    })?;
+    let OrderedJson::Object(entries) = schema else {
+        return Err(EngineError::Prompt(
+            "invalid result-block JSON schema: top-level value is not an object".to_string(),
+        ));
+    };
+    let examples = entries
+        .iter()
+        .find(|(key, _)| key == "examples")
+        .map(|(_, value)| value);
+    let Some(OrderedJson::Array(items)) = examples else {
+        return Err(EngineError::Prompt(
+            "shared result-block schema lacks `examples[0]`".to_string(),
+        ));
+    };
+    let Some(example) = items.first() else {
+        return Err(EngineError::Prompt(
+            "shared result-block schema lacks `examples[0]`".to_string(),
+        ));
+    };
+    let mut out = String::new();
+    write_pretty_json(example, 0, &mut out);
+    Ok(out)
+}
+
+fn opencode_result_block_section(schema_text: &str) -> Result<String, EngineError> {
+    let example = opencode_result_block_example(schema_text)?;
+    Ok(format!(
+        "Then END your response with EXACTLY one fenced JSON block tagged `{RESULT_FENCE_TAG}` matching this schema:\n\n```{RESULT_FENCE_TAG}\n{example}\n```\n"
+    ))
 }
 
 fn rereview_instructions(

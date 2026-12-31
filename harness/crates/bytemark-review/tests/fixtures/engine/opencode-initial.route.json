@@ -1,0 +1,32 @@
+{
+  "skip": false,
+  "primary_workflow": "default",
+  "door": "one-way-door",
+  "model_tier": "default",
+  "pr_number": 42,
+  "pr_title": "Tighten review prompts",
+  "base_ref": "main",
+  "head_sha": "abc123def456",
+  "labels": [
+    "feature"
+  ],
+  "skills": [
+    "merge-risk",
+    "blast-radius"
+  ],
+  "matched_workflows": [
+    "default"
+  ],
+  "prompt_focus": "Focus on prompt parity.",
+  "review_mode": "initial",
+  "linked_issues": [
+    {
+      "number": 303,
+      "title": "Put review engines behind one seam",
+      "body": "Keep OpenCode prompt output identical to the Python builder.",
+      "labels": [
+        "one-way-door"
+      ]
+    }
+  ]
+}

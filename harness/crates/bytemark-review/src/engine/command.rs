@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
@@ -47,6 +47,8 @@ pub enum EngineCommand {
         skills_dir: String,
         bash_denied: bool,
         custom_prompt: String,
+        custom_prompt_file: Option<PathBuf>,
+        scan_section: Option<PathBuf>,
         patch_path: Option<String>,
     },
 }
@@ -73,6 +75,24 @@ impl FinalizeInputOwned {
 
 fn to_json(value: &Value) -> String {
     format!("{value}\n")
+}
+
+fn utf8_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(
+            |(key, value)| match (key.into_string(), value.into_string()) {
+                (Ok(key), Ok(value)) => Some((key, value)),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+fn read_lossy_file(path: &Path, label: &str) -> Result<String, EngineError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        EngineError::Command(format!("cannot read {label} {}: {error}", path.display()))
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Parses the arguments after `engine`.
@@ -285,6 +305,8 @@ fn parse_prompt_command(args: &[String]) -> Result<EngineCommand, String> {
     let mut skills_dir = None;
     let mut bash_denied = false;
     let mut custom_prompt = None;
+    let mut custom_prompt_file = None;
+    let mut scan_section = None;
     let mut patch_path = None;
     let mut index = 0;
     while index < rest.len() {
@@ -319,6 +341,18 @@ fn parse_prompt_command(args: &[String]) -> Result<EngineCommand, String> {
                     return Err("`--custom-prompt` is given twice".to_string());
                 }
             }
+            "--custom-prompt-file" => {
+                let value = take_value(&rest, &mut index, "--custom-prompt-file")?;
+                if custom_prompt_file.replace(PathBuf::from(value)).is_some() {
+                    return Err("`--custom-prompt-file` is given twice".to_string());
+                }
+            }
+            "--scan-section" => {
+                let value = take_value(&rest, &mut index, "--scan-section")?;
+                if scan_section.replace(PathBuf::from(value)).is_some() {
+                    return Err("`--scan-section` is given twice".to_string());
+                }
+            }
             "--patch-path" => {
                 let value = take_value(&rest, &mut index, "--patch-path")?;
                 if patch_path.replace(value).is_some() {
@@ -338,13 +372,15 @@ fn parse_prompt_command(args: &[String]) -> Result<EngineCommand, String> {
         skills_dir,
         bash_denied,
         custom_prompt: custom_prompt.unwrap_or_default(),
+        custom_prompt_file,
+        scan_section,
         patch_path,
     })
 }
 
 fn default_skills_dir() -> String {
-    match std::env::var("ISOLATED_HOME") {
-        Ok(isolated) if !isolated.is_empty() => {
+    match std::env::var_os("ISOLATED_HOME").and_then(|value| value.into_string().ok()) {
+        Some(isolated) if !isolated.is_empty() => {
             format!("{isolated}/.config/opencode/skills")
         }
         _ => ".config/opencode/skills".to_string(),
@@ -357,16 +393,13 @@ impl EngineCommand {
         match self {
             EngineCommand::Parse { raw } => {
                 let engine = match raw {
-                    None => {
-                        let env: BTreeMap<String, String> = std::env::vars().collect();
-                        super::engine_from_env(&env)?
-                    }
+                    None => super::engine_from_env(&utf8_env())?,
                     Some(value) => EngineKind::parse(&value)?,
                 };
                 Ok(to_json(&json!({ "engine": engine.name() })))
             }
             EngineCommand::Warnings { engine } => {
-                let env: BTreeMap<String, String> = std::env::vars().collect();
+                let env = utf8_env();
                 let warnings = engine.adapter().input_warnings(&env);
                 let annotations = warning_annotations(&warnings);
                 let summary = warnings_step_summary(engine, &warnings);
@@ -421,7 +454,7 @@ impl EngineCommand {
                 })))
             }
             EngineCommand::Chains { engine, tier } => {
-                let env: BTreeMap<String, String> = std::env::vars().collect();
+                let env = utf8_env();
                 let inputs = ModelInputs::from_env(&env);
                 let adapter = engine.adapter();
                 if let Some(tier) = tier {
@@ -466,6 +499,8 @@ impl EngineCommand {
                 skills_dir,
                 bash_denied,
                 custom_prompt,
+                custom_prompt_file,
+                scan_section,
                 patch_path,
             } => match engine {
                 EngineKind::Harness => {
@@ -516,6 +551,33 @@ impl EngineCommand {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let mut custom_parts = Vec::new();
+                    if !custom_prompt.is_empty() {
+                        custom_parts.push(custom_prompt);
+                    }
+                    if let Some(file) = &custom_prompt_file {
+                        let text = read_lossy_file(file, "custom prompt file")?;
+                        if !text.is_empty() {
+                            custom_parts.push(text);
+                        }
+                    }
+                    let custom_prompt = custom_parts.join("\n\n");
+                    let scan_section = match &scan_section {
+                        Some(file) => read_lossy_file(file, "scan section file")?,
+                        None => String::new(),
+                    };
+                    let patch_path = match patch_path {
+                        Some(path) => Some(path),
+                        None if bash_denied => {
+                            let candidate = Path::new(&skills_dir)
+                                .join("bytemark-review-patch")
+                                .join("pr.diff");
+                            candidate
+                                .is_file()
+                                .then(|| candidate.to_string_lossy().into_owned())
+                        }
+                        None => None,
+                    };
                     let request = OpenCodePromptRequest {
                         schema_text: plugin_schema::SCHEMA_TEXT.to_string(),
                         pr_number: object.get("pr_number").and_then(Value::as_u64),
@@ -533,7 +595,7 @@ impl EngineCommand {
                         review_mode: route_input.review_mode,
                         prior_state: route_input.prior_state,
                         custom_prompt,
-                        scan_section: String::new(),
+                        scan_section,
                         bash_denied,
                         patch_path,
                         ..OpenCodePromptRequest::default()

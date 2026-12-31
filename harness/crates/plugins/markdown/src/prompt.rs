@@ -239,6 +239,8 @@ pub const ONE_WAY_DOOR_FLOOR: u8 = 4;
 /// Merge Risk floor for an unproven Blast Radius safety fact on a one-way-door PR when the shell
 /// is denied for any reason.
 pub const DENIED_ONE_WAY_DOOR_FLOOR: u8 = 3;
+/// Highest Blast Radius proof step a review can claim when the shell is denied.
+pub const DENIED_PROOF_STEP_CEILING: u8 = 3;
 
 /// Shared shell-on one-way-door floor sentence for prompts whose floor follows the shell state.
 pub fn shell_on_floor_text() -> String {
@@ -264,7 +266,7 @@ pub fn door_guidance(door: Door) -> String {
         Door::OneWayDoor => format!(
             "## Door classification: ONE-WAY-DOOR (irreversible or hard to roll back)\n\
              - Treat this PR as high-consequence. Scrutinize schemas, migrations, public contracts, auth/security boundaries, state formats, and rollback paths.\n\
-             - When the shell is on, attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). When the shell is denied, the safety fact stays unproven at proof step {DENIED_ONE_WAY_DOOR_FLOOR} or lower and belongs under `not_checked`.\n\
+             - When the shell is on, attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). When the shell is denied, the safety fact stays unproven at proof step {DENIED_PROOF_STEP_CEILING} or lower and belongs under `not_checked`.\n\
              - A `one-way-door` PR whose Blast Radius safety fact is unproven (`proven: false`) sets Merge Risk to at least {ONE_WAY_DOOR_FLOOR} when the shell is on, and at least {DENIED_ONE_WAY_DOOR_FLOOR} when the shell is denied for any reason."
         ),
         Door::TwoWayDoor => {
@@ -295,7 +297,7 @@ pub fn door_guidance_for_shell(door: Door, shell_denied: bool) -> String {
         Door::OneWayDoor => {
             let proof = if shell_denied {
                 format!(
-                    "- Bash is denied for this review, so the Blast Radius safety fact stays unproven, at proof step {DENIED_ONE_WAY_DOOR_FLOOR} or lower. "
+                    "- Bash is denied for this review, so the Blast Radius safety fact stays unproven, at proof step {DENIED_PROOF_STEP_CEILING} or lower. "
                 )
             } else {
                 "- You MUST attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). "

@@ -1,0 +1,5 @@
+## Scan results (ByteMark ran these before you started)
+- docs-drift-review/docs-manifest: complete. Read /tmp/bytemark-engine-prompt-golden/isolated/.config/opencode/skills/docs-drift-review/scan-results/docs-manifest.ndjson
+- correctness-review/test-coverage: failed. Exit code 2. `script failed` Read /tmp/bytemark-engine-prompt-golden/isolated/.config/opencode/skills/correctness-review/scan-results/test-coverage.ndjson
+Each file holds one JSON object per line and fits one read call. Line 1 is the ByteMark header.
+The scans are not in your skill directories. Do not look for scan scripts.
