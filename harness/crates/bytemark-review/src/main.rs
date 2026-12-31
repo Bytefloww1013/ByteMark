@@ -31,7 +31,7 @@ use std::time::Instant;
 use plugin_api::{
     Catalog, CatalogRow, Door, EVENT_TEXT_LIMIT_BYTES, Form, LinkedIssue, PluginError,
     PriorFinding, PriorReviewState, Profile, Request, ReviewPass, RouteInput,
-    STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, SandboxExec, Skill, Source,
+    STRUCTURAL_RULES_SYSTEM_INSTRUCTIONS, SandboxExec, ShellDenial, ShellState, Skill, Source,
     render_structural_rules_block,
 };
 use review_kernel::config::{
@@ -100,7 +100,11 @@ fn usage() -> String {
          \x20                      [--skills-root <dir> --scan-metadata <file>]\n\
          \x20                      [--pr <number> --github-repo <owner/name>\n\
          \x20                       [--github-api-url <https-origin>]]{fake}\n\
-         \x20      bytemark-review --check-bundle --bundle-dir <path>\n\n\
+         \x20      bytemark-review --check-bundle --bundle-dir <path>\n\
+         \x20      bytemark-review --normalize-result --result-kind <opencode|harness>\n\
+         \x20                       --door <one-way-door|two-way-door|unspecified>\n\
+         \x20                       [--shell <on|denied:operator|denied:repo-config|denied:sandbox>]\n\
+         \x20                       --input <file> --output <file>\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
@@ -115,6 +119,16 @@ fn usage() -> String {
          \x20 --bundle-dir <path>   Action bundle root holding `workflows/`, `agents/` and `skills/`.\n\
          \x20 --check-bundle        Validate every bundled profile, reviewer and skill under\n\
          \x20                       `--bundle-dir` and exit.\n\
+         \x20 --normalize-result    Validate one result block and write the compact normalized\n\
+         \x20                       JSON to `--output`.\n\
+         \x20 --result-kind <kind> opencode or harness. A harness result carries its own\n\
+         \x20                       `schema_version` and `shell` envelope.\n\
+         \x20 --door <door>        one-way-door, two-way-door or unspecified. Required.\n\
+         \x20 --shell <state>      on, denied:operator, denied:repo-config or denied:sandbox.\n\
+         \x20                       Required for opencode results. Harness results take the state\n\
+         \x20                       from their own `shell` envelope and reject `--shell`.\n\
+         \x20 --input <file>       The result JSON file to read.\n\
+         \x20 --output <file>      Where to write the normalized result JSON.\n\
          \x20 --operator-config <file>\n\
          \x20                       The operator's review.yaml. It wins over the Action inputs.\n\
          \x20 --action-inputs <file>\n\
@@ -196,7 +210,22 @@ struct FakeArgs {
 enum Parsed {
     Run(Box<Args>),
     CheckBundle(PathBuf),
+    NormalizeResult(Box<NormalizeResultArgs>),
     Help,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultKind {
+    OpenCode,
+    Harness,
+}
+
+struct NormalizeResultArgs {
+    kind: ResultKind,
+    door: Door,
+    shell: ShellState,
+    input: PathBuf,
+    output: PathBuf,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
@@ -206,6 +235,12 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     let mut route = None;
     let mut bundle_dir = None;
     let mut check_bundle = false;
+    let mut normalize_result = false;
+    let mut result_kind = None;
+    let mut door = None;
+    let mut shell = None;
+    let mut input = None;
+    let mut output = None;
     let mut attempt_summary = None;
     #[cfg_attr(not(feature = "telemetry-log"), allow(unused_mut))]
     let mut telemetry_log: Option<OsString> = None;
@@ -241,6 +276,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             check_bundle = true;
             continue;
         }
+        if arg == "--normalize-result" {
+            if normalize_result {
+                return Err("`--normalize-result` is given twice".to_string());
+            }
+            normalize_result = true;
+            continue;
+        }
         let slot = match arg.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
             "--out-dir" => &mut out_dir,
@@ -248,6 +290,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             "--tier" => &mut tier,
             "--route" => &mut route,
             "--bundle-dir" => &mut bundle_dir,
+            "--result-kind" => &mut result_kind,
+            "--door" => &mut door,
+            "--shell" => &mut shell,
+            "--input" => &mut input,
+            "--output" => &mut output,
             "--attempt-summary" => &mut attempt_summary,
             #[cfg(feature = "telemetry-log")]
             "--telemetry-log" => &mut telemetry_log,
@@ -286,9 +333,47 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             return Err(format!("`{arg}` is given twice"));
         }
     }
+    if check_bundle && normalize_result {
+        return Err("give `--check-bundle` or `--normalize-result`, not both".to_string());
+    }
     if check_bundle {
         let dir = bundle_dir.ok_or("`--check-bundle` needs `--bundle-dir`")?;
         return Ok(Parsed::CheckBundle(PathBuf::from(dir)));
+    }
+    if normalize_result {
+        let text = |flag: &str, value: OsString| {
+            value
+                .into_string()
+                .map_err(|_| format!("the value of `{flag}` is not valid UTF-8"))
+        };
+        let kind_raw = text(
+            "--result-kind",
+            result_kind.ok_or("`--normalize-result` needs `--result-kind`")?,
+        )?;
+        let kind = parse_result_kind(&kind_raw)?;
+        let door_raw = text("--door", door.ok_or("`--normalize-result` needs `--door`")?)?;
+        let door = Door::parse(&door_raw).ok_or_else(|| {
+            format!("`--door` takes one-way-door, two-way-door or unspecified, not `{door_raw}`")
+        })?;
+        let shell = match kind {
+            ResultKind::OpenCode => parse_shell_state(&text(
+                "--shell",
+                shell.ok_or("`--normalize-result` needs `--shell`")?,
+            )?)?,
+            ResultKind::Harness if shell.is_some() => {
+                return Err("`--shell` applies only to `--result-kind opencode`".to_string());
+            }
+            ResultKind::Harness => ShellState::On,
+        };
+        let input = PathBuf::from(input.ok_or("`--normalize-result` needs `--input`")?);
+        let output = PathBuf::from(output.ok_or("`--normalize-result` needs `--output`")?);
+        return Ok(Parsed::NormalizeResult(Box::new(NormalizeResultArgs {
+            kind,
+            door,
+            shell,
+            input,
+            output,
+        })));
     }
     let provider = provider
         .map(|p| {
@@ -364,6 +449,146 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         #[cfg(feature = "test-provider")]
         fake,
     })))
+}
+
+fn parse_result_kind(value: &str) -> Result<ResultKind, String> {
+    match value {
+        "opencode" => Ok(ResultKind::OpenCode),
+        "harness" => Ok(ResultKind::Harness),
+        _ => Err(format!(
+            "`--result-kind` takes opencode or harness, not `{value}`"
+        )),
+    }
+}
+
+fn parse_shell_state(value: &str) -> Result<ShellState, String> {
+    match value {
+        "on" => Ok(ShellState::On),
+        "denied:operator" => Ok(ShellState::Denied(ShellDenial::Operator)),
+        "denied:repo-config" => Ok(ShellState::Denied(ShellDenial::RepoConfig)),
+        "denied:sandbox" => Ok(ShellState::Denied(ShellDenial::Sandbox)),
+        _ => Err(format!(
+            "`--shell` takes on, denied:operator, denied:repo-config or denied:sandbox, not `{value}`"
+        )),
+    }
+}
+
+fn parse_harness_shell(value: &Value) -> Result<ShellState, String> {
+    let Some(object) = value.as_object() else {
+        return Err("harness result `shell` must be a JSON object".to_string());
+    };
+    match object.get("state").and_then(Value::as_str) {
+        Some("on") => {
+            let unexpected: Vec<&str> = object
+                .keys()
+                .map(String::as_str)
+                .filter(|key| *key != "state")
+                .collect();
+            if !unexpected.is_empty() {
+                return Err(format!(
+                    "harness result `shell` with state `on` has unexpected keys: {}",
+                    unexpected.join(", ")
+                ));
+            }
+            Ok(ShellState::On)
+        }
+        Some("denied") => {
+            let unexpected: Vec<&str> = object
+                .keys()
+                .map(String::as_str)
+                .filter(|key| !matches!(*key, "state" | "reason"))
+                .collect();
+            if !unexpected.is_empty() {
+                return Err(format!(
+                    "harness result `shell` with state `denied` has unexpected keys: {}",
+                    unexpected.join(", ")
+                ));
+            }
+            let reason = match object.get("reason") {
+                Some(Value::String(reason)) if !reason.is_empty() => reason,
+                _ => {
+                    return Err(
+                        "harness result `shell` with state `denied` needs a non-empty `reason`"
+                            .to_string(),
+                    );
+                }
+            };
+            match reason.as_str() {
+                "operator" => Ok(ShellState::Denied(ShellDenial::Operator)),
+                "repo-config" => Ok(ShellState::Denied(ShellDenial::RepoConfig)),
+                "sandbox" => Ok(ShellState::Denied(ShellDenial::Sandbox)),
+                other => Err(format!(
+                    "unknown harness shell denial reason `{other}`; expected operator, repo-config or sandbox"
+                )),
+            }
+        }
+        Some(other) => Err(format!(
+            "invalid harness result shell state `{other}`; expected `on` or `denied`"
+        )),
+        None => Err("invalid harness result shell state; expected `on` or `denied`".to_string()),
+    }
+}
+
+fn split_harness_result(value: &Value) -> Result<(Value, ShellState), String> {
+    let Some(object) = value.as_object() else {
+        return Err("harness result must be a JSON object".to_string());
+    };
+    let version = object.get("schema_version");
+    if version.and_then(Value::as_i64) != Some(1) {
+        let found = version.map_or_else(|| "missing".to_string(), Value::to_string);
+        return Err(format!(
+            "unsupported or missing harness result schema_version {found}; expected integer 1"
+        ));
+    }
+    let shell_value = object
+        .get("shell")
+        .ok_or("harness result is missing the required `shell` object")?;
+    let shell = parse_harness_shell(shell_value)?;
+    let mut block = object.clone();
+    block.remove("schema_version");
+    block.remove("shell");
+    block.remove("accepted_model");
+    Ok((Value::Object(block), shell))
+}
+
+fn normalize_result_json(
+    kind: ResultKind,
+    door: Door,
+    shell: ShellState,
+    value: &Value,
+) -> Result<Value, String> {
+    let (block, shell) = match kind {
+        ResultKind::OpenCode => (value.clone(), shell),
+        ResultKind::Harness => split_harness_result(value)?,
+    };
+    plugin_schema::validate_block(&block).map_err(|errors| {
+        format!(
+            "the result block breaks the shared result-block schema: {}",
+            errors.join("; ")
+        )
+    })?;
+    plugin_api::normalize_result(&block, door, shell)
+}
+
+fn normalize_result_file(args: &NormalizeResultArgs) -> Result<(), String> {
+    let text = fs::read_to_string(&args.input)
+        .map_err(|e| format!("could not read `{}`: {e}", args.input.display()))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("`{}` is not valid JSON: {e}", args.input.display()))?;
+    let normalized = normalize_result_json(args.kind, args.door, args.shell, &value)?;
+    let compact = serde_json::to_string(&normalized)
+        .map_err(|e| format!("could not encode the normalized result: {e}"))?;
+    if let Some(parent) = args
+        .output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create `{}`: {e}", parent.display()))?;
+    }
+    fs::write(&args.output, format!("{compact}\n"))
+        .map_err(|e| format!("could not write `{}`: {e}", args.output.display()))?;
+    Ok(())
 }
 
 /// Checks the GitHub PR options together. `--pr` and `--github-repo` require each other, and
@@ -2564,6 +2789,23 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Ok(Parsed::NormalizeResult(args)) => {
+            return match normalize_result_file(&args) {
+                Ok(()) => {
+                    say(
+                        &mut io::stdout(),
+                        &early,
+                        "bytemark-review: ",
+                        &format!("wrote {}", args.output.display()),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    say(&mut io::stderr(), &early, "bytemark-review: ", &message);
+                    ExitCode::from(EXIT_INVALID_INPUT)
+                }
+            };
+        }
         Ok(Parsed::Help) => {
             let _ = writeln!(io::stdout(), "{}", usage());
             return ExitCode::SUCCESS;
@@ -3933,6 +4175,387 @@ mod feature_selection_tests {
                     "{key} `{id}`: {err}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod normalize_result_tests {
+    use super::*;
+
+    fn harness_result(extra: Value) -> Value {
+        let mut object = serde_json::json!({
+            "schema_version": 1,
+            "shell": {"state": "on"},
+            "merge_risk": 2,
+            "findings": []
+        });
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                object
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(key.clone(), value.clone());
+            }
+        }
+        object
+    }
+
+    #[test]
+    fn harness_schema_version_must_be_integer_one() {
+        for value in [
+            serde_json::json!({"schema_version": true, "shell": {"state": "on"}, "merge_risk": 1}),
+            serde_json::json!({"schema_version": 1.0, "shell": {"state": "on"}, "merge_risk": 1}),
+            serde_json::json!({"schema_version": 2, "shell": {"state": "on"}, "merge_risk": 1}),
+            serde_json::json!({"schema_version": "1", "shell": {"state": "on"}, "merge_risk": 1}),
+            serde_json::json!({"shell": {"state": "on"}, "merge_risk": 1}),
+        ] {
+            let error = normalize_result_json(
+                ResultKind::Harness,
+                Door::Unspecified,
+                ShellState::On,
+                &value,
+            )
+            .unwrap_err();
+            assert!(error.contains("schema_version"), "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn harness_shell_envelope_is_strict() {
+        for (shell, expected) in [
+            (None, "shell"),
+            (Some(serde_json::json!("on")), "shell"),
+            (
+                Some(serde_json::json!({"state": "on", "reason": "operator"})),
+                "unexpected",
+            ),
+            (Some(serde_json::json!({"state": "denied"})), "reason"),
+            (
+                Some(serde_json::json!({"state": "denied", "reason": ""})),
+                "reason",
+            ),
+            (
+                Some(serde_json::json!({"state": "denied", "reason": "operator", "extra": true})),
+                "unexpected",
+            ),
+            (
+                Some(serde_json::json!({"state": "denied", "reason": "manual"})),
+                "unknown",
+            ),
+            (Some(serde_json::json!({"state": "off"})), "invalid"),
+        ] {
+            let mut value = serde_json::json!({"schema_version": 1, "merge_risk": 1});
+            if let Some(shell) = shell {
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("shell".to_string(), shell);
+            }
+            let error = normalize_result_json(
+                ResultKind::Harness,
+                Door::Unspecified,
+                ShellState::On,
+                &value,
+            )
+            .unwrap_err();
+            assert!(error.contains(expected), "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn harness_result_strips_envelope_and_uses_its_shell_state() {
+        let value = serde_json::json!({
+            "schema_version": 1,
+            "shell": {"state": "denied", "reason": "operator"},
+            "accepted_model": "opencode/test",
+            "merge_risk": 2,
+            "blast_radius": {"proof_step": 5, "proven": true},
+            "findings": []
+        });
+        let normalized = normalize_result_json(
+            ResultKind::Harness,
+            Door::OneWayDoor,
+            ShellState::On,
+            &value,
+        )
+        .unwrap();
+        assert_eq!(normalized["merge_risk"], 3);
+        assert_eq!(normalized["verdict"], "MERGE_WITH_CAUTION");
+        assert_eq!(normalized["blast_radius"]["proof_step"], 3);
+        assert_eq!(normalized["blast_radius"]["proven"], false);
+        assert!(normalized.get("schema_version").is_none());
+        assert!(normalized.get("shell").is_none());
+        assert!(normalized.get("accepted_model").is_none());
+        assert_eq!(
+            normalized["guardrail_notes"],
+            serde_json::json!([
+                "Capped the Blast Radius proof step at 3 because bash was denied for this review.",
+                "Raised Merge Risk to 3 because this one-way-door change has an unproven Blast Radius safety fact. The proof could not run because the operator turned the shell off."
+            ])
+        );
+
+        let with_unknown = harness_result(serde_json::json!({"extra": true}));
+        let error = normalize_result_json(
+            ResultKind::Harness,
+            Door::Unspecified,
+            ShellState::On,
+            &with_unknown,
+        )
+        .unwrap_err();
+        assert!(error.contains("shared result-block schema"), "{error}");
+    }
+
+    #[test]
+    fn opencode_result_validates_the_raw_block_before_normalizing() {
+        let valid = serde_json::json!({
+            "merge_risk": 1,
+            "blast_radius": {"proof_step": 5, "proven": true},
+            "findings": []
+        });
+        let normalized = normalize_result_json(
+            ResultKind::OpenCode,
+            Door::OneWayDoor,
+            ShellState::Denied(ShellDenial::Sandbox),
+            &valid,
+        )
+        .unwrap();
+        assert_eq!(normalized["merge_risk"], 3);
+        assert_eq!(normalized["blast_radius"]["proof_step"], 3);
+        assert_eq!(normalized["blast_radius"]["proven"], false);
+
+        for invalid in [
+            serde_json::json!({"merge_risk": 1, "extra": true}),
+            serde_json::json!({"merge_risk": 1, "findings": [{"id": "F1", "file": "a.rs", "severity": "low", "title": "T"}]}),
+            serde_json::json!({"merge_risk": 1, "findings": [{"id": "F1", "file": "a.rs", "severity": "low", "title": "T", "summary": "S.", "extra": true}]}),
+        ] {
+            let error = normalize_result_json(
+                ResultKind::OpenCode,
+                Door::Unspecified,
+                ShellState::On,
+                &invalid,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("shared result-block schema"),
+                "{invalid}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_args_parse_and_require_every_input() {
+        let parsed = parse_args([
+            OsString::from("--normalize-result"),
+            OsString::from("--result-kind"),
+            OsString::from("opencode"),
+            OsString::from("--door"),
+            OsString::from("one-way-door"),
+            OsString::from("--shell"),
+            OsString::from("denied:repo-config"),
+            OsString::from("--input"),
+            OsString::from("in.json"),
+            OsString::from("--output"),
+            OsString::from("out.json"),
+        ])
+        .unwrap();
+        let Parsed::NormalizeResult(args) = parsed else {
+            panic!("expected normalize-result mode");
+        };
+        assert_eq!(args.kind, ResultKind::OpenCode);
+        assert_eq!(args.door, Door::OneWayDoor);
+        assert_eq!(args.shell, ShellState::Denied(ShellDenial::RepoConfig));
+        assert_eq!(args.input, PathBuf::from("in.json"));
+        assert_eq!(args.output, PathBuf::from("out.json"));
+
+        let parsed = parse_args([
+            OsString::from("--normalize-result"),
+            OsString::from("--result-kind"),
+            OsString::from("harness"),
+            OsString::from("--door"),
+            OsString::from("two-way-door"),
+            OsString::from("--input"),
+            OsString::from("in.json"),
+            OsString::from("--output"),
+            OsString::from("out.json"),
+        ])
+        .unwrap();
+        let Parsed::NormalizeResult(args) = parsed else {
+            panic!("expected normalize-result mode");
+        };
+        assert_eq!(args.kind, ResultKind::Harness);
+        assert_eq!(args.door, Door::TwoWayDoor);
+        assert_eq!(args.shell, ShellState::On);
+        assert_eq!(args.input, PathBuf::from("in.json"));
+
+        for (argv, expected) in [
+            (
+                vec![
+                    "--normalize-result",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--result-kind`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "on",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--input`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                ],
+                "needs `--output`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--door`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "harness",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--door`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--shell`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "harness",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "denied:operator",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "`--shell` applies only to `--result-kind opencode`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "other",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "takes opencode or harness",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "sideways",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "`--door` takes one-way-door",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "denied",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "`--shell` takes on",
+            ),
+            (
+                vec![
+                    "--check-bundle",
+                    "--normalize-result",
+                    "--bundle-dir",
+                    "b",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "not both",
+            ),
+        ] {
+            let error = match parse_args(argv.into_iter().map(OsString::from)) {
+                Ok(_) => panic!("expected an argument error for {expected}"),
+                Err(error) => error,
+            };
+            assert!(error.contains(expected), "{expected}: {error}");
         }
     }
 }

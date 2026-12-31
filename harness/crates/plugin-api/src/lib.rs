@@ -19,10 +19,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 mod events;
+mod result;
 
 pub use events::{
     ConfigSource, EVENT_SCHEMA_VERSION, EVENT_TEXT_LIMIT_BYTES, Event, EventError, Level, Observer,
     Point, RunEvent, RunStatus, Source, ToolStatus,
+};
+pub use result::{
+    DENIED_MAX_PROOF_STEP, DENIED_ONE_WAY_DOOR_FLOOR, ONE_WAY_DOOR_FLOOR, denial_cause,
+    finding_severity_factor, max_finding_severity, max_severity_from_rank, max_severity_name,
+    normalize_result, parse_proof_step, reconcile_review_result, severity_floor, severity_rank,
+    verdict_for,
 };
 
 /// The plugin API version that this crate defines. A manifest must carry the same number.
