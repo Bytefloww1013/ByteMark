@@ -9,6 +9,7 @@
 //! every line it writes to the job log passes the kernel's secret store first: the config, the
 //! warnings, the run error, the observer warnings, the `usage-log` lines and any panic message.
 
+mod engine;
 #[cfg(feature = "test-provider")]
 mod github_fixture;
 mod tools;
@@ -49,7 +50,7 @@ use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitErrorKind, GitHubPrConfig, GitHubRepo, Host, PluginSlot,
     Registered, Repo, RunError, SandboxConfig, Secrets, clean_text,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
 const EXIT_INVALID_INPUT: u8 = 2;
@@ -101,12 +102,36 @@ fn usage() -> String {
          \x20                      [--pr <number> --github-repo <owner/name>\n\
          \x20                       [--github-api-url <https-origin>]]{fake}\n\
          \x20      bytemark-review --check-bundle --bundle-dir <path>\n\
+         \x20      bytemark-review engine <command> [options]\n\
          \x20      bytemark-review --normalize-result --result-kind <opencode|harness>\n\
          \x20                       --door <one-way-door|two-way-door|unspecified>\n\
          \x20                       [--shell <on|denied:operator|denied:repo-config|denied:sandbox>]\n\
          \x20                       --input <file> --output <file>\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
+         Engine policy commands print JSON or a prompt and run no review:\n\
+         \x20 engine parse [--engine <value>] (unset reads ENGINE, default opencode)\n\
+         \x20 engine warnings --engine <engine>\n\
+         \x20 engine policy --engine <engine>\n\
+         \x20 engine chains --engine <engine> [--tier <tier>]\n\
+         \x20 engine repo-config --engine <engine> [--source <source>]\n\
+         \x20                     [--base-sha-override] [--pr-author <trust>]\n\
+         \x20                     [--pr-from <origin>] [--assoc <assoc>]\n\
+         \x20 engine finalize --engine <engine> [--run-outcome <outcome>]\n\
+         \x20                 [--review-started <state>] [--post-outcome <outcome>]\n\
+         \x20                 [--job-status <status>]\n\
+         \x20 engine prompt --engine <engine> --route <file> [options]\n\
+         \x20   --engine <engine>        opencode or harness; required.\n\
+         \x20   --route <file>           Route JSON file; required.\n\
+         \x20   --bundle-dir <dir>       Action bundle root; required for engine `harness`.\n\
+         \x20   --skills-dir <dir>       Isolated skills directory (default $ISOLATED_HOME/.config/opencode/skills).\n\
+         \x20   --repo-root <dir>        Repository root for --custom-prompt-file (default current directory).\n\
+         \x20   --bash-denied            Render the shell-denied prompt.\n\
+         \x20   --custom-prompt <text>   Inline custom instructions for engine `opencode`.\n\
+         \x20   --custom-prompt-file <file>\n\
+         \x20                            Repository-relative custom instructions file for engine `opencode`.\n\
+         \x20   --scan-section <file>    Pre-rendered scan section file for engine `opencode`.\n\
+         \x20   --patch-path <path>      Existing shared PR patch file for engine `opencode` (default under --skills-dir).\n\n\
          Options:\n\
          \x20 --out-dir <dir>       Where to write the result and the review body.\n\
          \x20 --provider <id>       The provider plugin to send the review to.\n\
@@ -210,6 +235,7 @@ struct FakeArgs {
 enum Parsed {
     Run(Box<Args>),
     CheckBundle(PathBuf),
+    Engine(engine::EngineCommand),
     NormalizeResult(Box<NormalizeResultArgs>),
     Help,
 }
@@ -229,6 +255,17 @@ struct NormalizeResultArgs {
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().and_then(|arg| arg.to_str()) == Some("engine") {
+        if args
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|value| value == "-h" || value == "--help")
+        {
+            return Ok(Parsed::Help);
+        }
+        return Ok(Parsed::Engine(engine::parse_engine_command(&args[1..])?));
+    }
     let mut out_dir = None;
     let mut provider = None;
     let mut tier = None;
@@ -1735,13 +1772,20 @@ fn parse_prior_state(
     ))
 }
 
+/// The validated route file read once by the hardened loader.
+struct RouteFile {
+    input: RouteInput,
+    object: Map<String, Value>,
+    warnings: Vec<String>,
+}
+
 /// Reads the Action's route JSON file (`bytemark/route.py`). It carries the profile selection,
 /// requested skills, matched-profile focus, linked closing issues, and re-review state; all other
 /// fields are ignored. `skip`, `primary_workflow`, `door`, and `model_tier` keep strict typing.
 /// Advisory fields (`skills`, `matched_workflows`, `prompt_focus`, `linked_issues`, `review_mode`,
 /// and `prior_state`) are read leniently: malformed entries are dropped or sanitized with a
 /// warning instead of rejecting the route.
-fn read_route_file(path: &Path) -> Result<(RouteInput, Vec<String>), String> {
+fn read_route_file(path: &Path) -> Result<RouteFile, String> {
     use std::io::Read;
 
     let pre_meta = fs::symlink_metadata(path)
@@ -1852,10 +1896,11 @@ fn read_route_file(path: &Path) -> Result<(RouteInput, Vec<String>), String> {
         }
     };
     if skip {
-        return Ok((
-            RouteInput::new("", Door::Unspecified, "").with_skip(true),
-            warnings.into_messages(),
-        ));
+        return Ok(RouteFile {
+            input: RouteInput::new("", Door::Unspecified, "").with_skip(true),
+            object: object.clone(),
+            warnings: warnings.into_messages(),
+        });
     }
     let primary_workflow = primary_workflow_value
         .map(str::trim)
@@ -1901,16 +1946,17 @@ fn read_route_file(path: &Path) -> Result<(RouteInput, Vec<String>), String> {
     .filter(|mode| !mode.is_empty())
     .unwrap_or_else(|| "initial".to_string());
     let prior_state = parse_prior_state(object.get("prior_state"), &mut warnings);
-    Ok((
-        RouteInput::new(primary_workflow, door, model_tier)
+    Ok(RouteFile {
+        input: RouteInput::new(primary_workflow, door, model_tier)
             .with_skills(skills)
             .with_matched_workflows(matched_workflows)
             .with_prompt_focus(prompt_focus)
             .with_linked_issues(linked_issues)
             .with_review_mode(review_mode)
             .with_prior_state(prior_state),
-        warnings.into_messages(),
-    ))
+        object: object.clone(),
+        warnings: warnings.into_messages(),
+    })
 }
 
 /// Reads the staged scan metadata JSON file outside the reviewed checkout.
@@ -2329,9 +2375,9 @@ fn run(
     // chains, or calling any provider.
     let (route, route_warnings) = match args.route.as_deref() {
         Some(path) => {
-            let (route, warnings) =
+            let route_file =
                 read_route_file(path).map_err(|e| invalid(format!("invalid input: {e}")))?;
-            (Some(route), warnings)
+            (Some(route_file.input), route_file.warnings)
         }
         None => (None, Vec::new()),
     };
@@ -2785,6 +2831,20 @@ fn main() -> ExitCode {
                         "bytemark-review: ",
                         &format!("invalid bundle: {message}"),
                     );
+                    ExitCode::from(EXIT_INVALID_INPUT)
+                }
+            };
+        }
+        Ok(Parsed::Engine(command)) => {
+            return match command.execute() {
+                Ok(text) => {
+                    let mut stdout = io::stdout();
+                    let _ = stdout.write_all(text.as_bytes());
+                    let _ = stdout.flush();
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "bytemark-review: {error}");
                     ExitCode::from(EXIT_INVALID_INPUT)
                 }
             };
