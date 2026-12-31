@@ -713,7 +713,7 @@ fn opencode_initial_prompt_matches_python_golden() {
     );
     assert_eq!(
         text_output(&output),
-        read_fixture_text("opencode-initial.golden.md")
+        read_fixture_text("opencode-initial.golden.txt")
     );
 }
 
@@ -741,7 +741,7 @@ fn opencode_bash_denied_prompt_with_shared_patch_matches_python_golden() {
     let _ = fs::remove_dir_all("/tmp/bytemark-engine-prompt-golden");
     assert_eq!(
         text_output(&output),
-        read_fixture_text("opencode-denied.golden.md")
+        read_fixture_text("opencode-denied.golden.txt")
     );
 }
 
@@ -765,7 +765,7 @@ fn opencode_rereview_prompt_with_prior_state_and_scan_section_matches_python_gol
     );
     assert_eq!(
         text_output(&output),
-        read_fixture_text("opencode-rereview.golden.md")
+        read_fixture_text("opencode-rereview.golden.txt")
     );
 }
 
