@@ -41,11 +41,12 @@ use config::{Config, PluginKind};
 use plugin_api::{
     API_VERSION, Answer, Catalog, CatalogRow, ConfigSource, ContextPack, ContextPackCtx, DiffLines,
     Effect, Event, EventError, FilterCtx, FilterRule, Finding, FindingFilter, Form, GitHubPrReader,
-    Guard, HttpTransport, Manifest, MaxSeverity, Observer, OutputRedactor, PlannedCall,
-    PluginError, Point, Profile, Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response,
-    Review, ReviewPass, ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, ScanFiles,
-    SendError, Severity, ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool,
-    ToolCall, ToolCtx, ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat,
+    Guard, HttpTransport, Manifest, Observer, OutputRedactor, PlannedCall, PluginError, Point,
+    Profile, Provider, ProviderCtx, RepoFiles, RepoHistory, Request, Response, Review, ReviewPass,
+    ReviewResult, RouteInput, RunCounters, RunStatus, SandboxExec, ScanFiles, SendError,
+    ShellDenial, ShellState, Sink, SinkCtx, Source, TextSearch, Tool, ToolCall, ToolCtx,
+    ToolOutcome, ToolOutput, ToolStatus, Verdict, WireFormat, reconcile_review_result,
+    severity_rank,
 };
 use review_core::{Decision, FinalCheck, PassOutcome, RetryLimits, StopReason};
 
@@ -1936,16 +1937,6 @@ fn finding_signature(answer: &Answer) -> Vec<(String, u8)> {
     signature
 }
 
-fn severity_rank(severity: Severity) -> u8 {
-    match severity {
-        Severity::Low => 1,
-        Severity::Medium => 2,
-        Severity::High => 3,
-        Severity::Critical => 4,
-        _ => 0,
-    }
-}
-
 /// Recomputes `max_severity`, `risk_breakdown.finding_severity`, and `verdict` after a filter
 /// changes the finding set, so the summary claims never contradict `findings`. This covers a drop
 /// that lowers the count and a same-count replacement or severity change. A filter that leaves
@@ -1962,45 +1953,7 @@ fn reconcile_summary(answer: &mut Answer) {
 /// Recomputes the summary claims of a [`ReviewResult`] from its findings. The candidate-pass
 /// reconciliation uses the same rules as filter reconciliation.
 fn reconcile_summary_result(result: &mut ReviewResult) {
-    let max_severity = result
-        .findings()
-        .iter()
-        .map(|finding| severity_rank(finding.severity))
-        .max()
-        .unwrap_or(0);
-    let (max_severity, finding_factor) = match max_severity {
-        4 => (MaxSeverity::Critical, 5u64),
-        3 => (MaxSeverity::High, 4),
-        2 => (MaxSeverity::Medium, 3),
-        1 => (MaxSeverity::Low, 2),
-        _ => (MaxSeverity::None, 1),
-    };
-    result.max_severity = Some(max_severity);
-    if let Some(risk_breakdown) = result.risk_breakdown.as_mut() {
-        risk_breakdown.insert(
-            "finding_severity".to_string(),
-            serde_json::Value::from(finding_factor),
-        );
-    }
-    let floor = match max_severity {
-        MaxSeverity::Critical => 5,
-        MaxSeverity::High => 4,
-        _ => 1,
-    };
-    let risk = result.merge_risk.max(floor);
-    let has_findings = !result.findings().is_empty();
-    let verdict = if risk >= 5 {
-        "BLOCK"
-    } else if risk >= 4 {
-        "FIX_BEFORE_MERGE"
-    } else if risk == 3 {
-        "MERGE_WITH_CAUTION"
-    } else if has_findings {
-        "MERGE_WITH_NOTES"
-    } else {
-        "CLEAN"
-    };
-    result.verdict = Some(verdict.to_string());
+    reconcile_review_result(result);
 }
 
 fn remaining_until(deadline: Option<Instant>, run_start: Instant, limit: Duration) -> Duration {

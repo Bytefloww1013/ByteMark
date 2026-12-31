@@ -163,6 +163,47 @@ mod tests {
     }
 
     #[test]
+    fn rejects_findings_that_miss_a_required_field() {
+        for field in ["id", "file", "severity", "title", "summary"] {
+            let mut finding = serde_json::json!({
+                "id": "F1",
+                "file": "a.rs",
+                "severity": "low",
+                "title": "T",
+                "summary": "S."
+            });
+            finding.as_object_mut().unwrap().remove(field);
+            let block = serde_json::json!({"merge_risk": 1, "findings": [finding]});
+            let errors = validate_block(&block).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("/findings/0") && error.contains(field)),
+                "missing {field}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_root_and_finding_keys() {
+        assert!(validate_block(&serde_json::json!({"merge_risk": 1, "extra": true})).is_err());
+        let finding = serde_json::json!({
+            "id": "F1",
+            "file": "a.rs",
+            "severity": "low",
+            "title": "T",
+            "summary": "S.",
+            "extra": true
+        });
+        let block = serde_json::json!({"merge_risk": 1, "findings": [finding]});
+        let errors = validate_block(&block).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.contains("/findings/0")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn rejects_a_result_that_did_not_parse() {
         let err = check(&Answer::new("## Summary\nNo block.\n", None)).unwrap_err();
         assert!(
