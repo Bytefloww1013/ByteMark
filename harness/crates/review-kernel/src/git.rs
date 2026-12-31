@@ -44,6 +44,7 @@ use plugin_api::{
     RepoFilesBatchResult, RepoHistory, RepoListing, RepoReadError,
 };
 
+use crate::path::MAX_SYMLINK_HOPS;
 use crate::secrets::{REDACTED, Secrets, StreamEnd};
 
 /// The one environment variable that git inherits from the harness process. Nothing else passes.
@@ -1465,10 +1466,6 @@ impl RepoHistory for HeadHistoryHandle {
     }
 }
 
-/// The most symbolic links [`resolve_outside`] follows for one path, matching Linux's `ELOOP`
-/// limit.
-const MAX_SYMLINKS: usize = 40;
-
 enum PathStep {
     Prefix(OsString),
     RootDir,
@@ -1492,7 +1489,7 @@ fn push_components(pending: &mut Vec<PathStep>, path: &Path) {
 }
 
 /// Resolves `path` one component at a time against the canonical `repo` root. Returns `None` if
-/// `path` is not absolute, fails to resolve, loops past [`MAX_SYMLINKS`], or enters `repo` at
+/// `path` is not absolute, fails to resolve, loops past [`MAX_SYMLINK_HOPS`], or enters `repo` at
 /// any component or intermediate symlink target.
 fn resolve_outside(path: &Path, repo: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
@@ -1530,7 +1527,7 @@ fn resolve_outside(path: &Path, repo: &Path) -> Option<PathBuf> {
                 let meta = std::fs::symlink_metadata(&resolved).ok()?;
                 if meta.file_type().is_symlink() {
                     symlinks += 1;
-                    if symlinks > MAX_SYMLINKS {
+                    if symlinks > MAX_SYMLINK_HOPS {
                         return None;
                     }
                     let target = std::fs::read_link(&resolved).ok()?;
