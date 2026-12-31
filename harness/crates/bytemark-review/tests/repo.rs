@@ -641,6 +641,56 @@ fn ff_0003_5_the_binary_reviews_under_the_base_config() {
         assert!(!sys.contains("ALTERNATE-EXTERNAL-REVIEWER"), "{sys}");
     }
 
+    // A bundle path that is an ancestor of the checkout is refused.
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(prof_root.join("ancestor-bundle-out"))
+        .args(["--provider", "fake", "--fake-answer"])
+        .arg(&answer_file)
+        .arg("--route")
+        .arg(&route_file)
+        .arg("--bundle-dir")
+        .arg(&prof_root)
+        .arg("--repo")
+        .arg(&self_bundle_repo)
+        .args(["--base", &self_base, "--head", &self_head])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "ancestor-bundle: {stderr}");
+    assert!(
+        stderr.contains("must not be an ancestor of the reviewed repository"),
+        "{stderr}"
+    );
+
+    // A bundle path behind a symlink chain past the 40-hop limit is refused.
+    #[cfg(unix)]
+    {
+        let mut target = self_bundle_repo.clone();
+        for index in 0..=40 {
+            let link = prof_root.join(format!("bundle-hop-{index}"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            target = link;
+        }
+        let out = Command::new(BIN)
+            .arg("--out-dir")
+            .arg(prof_root.join("hop-bundle-out"))
+            .args(["--provider", "fake", "--fake-answer"])
+            .arg(&answer_file)
+            .arg("--route")
+            .arg(&route_file)
+            .arg("--bundle-dir")
+            .arg(&target)
+            .arg("--repo")
+            .arg(&self_bundle_repo)
+            .args(["--base", &self_base, "--head", &self_head])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "hop-bundle: {stderr}");
+        assert!(stderr.contains("exceeded symlink hop limit"), "{stderr}");
+    }
+
     // Symlink escaping a separate `--bundle-dir` fails cleanly with exit 2.
     #[cfg(unix)]
     {

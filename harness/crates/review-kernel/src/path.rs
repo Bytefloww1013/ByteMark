@@ -24,6 +24,15 @@ pub struct PathGuard<'a> {
     pub allow_missing_parents: bool,
 }
 
+/// What a POSIX walk found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolvedPosixPath {
+    /// The whole path resolved without reaching a stop directory.
+    Complete(PathBuf),
+    /// The walk reached `root`; `rest` is the suffix below it.
+    At { root: PathBuf, rest: PathBuf },
+}
+
 /// Resolves `path` in true POSIX component order, resolving each symlink before applying a
 /// subsequent `..` component.
 ///
@@ -31,6 +40,30 @@ pub struct PathGuard<'a> {
 /// including steps whose directory does not exist yet and the directory a symlink resolves to.
 /// The final path is returned so the caller can open or inspect the exact path that was checked.
 pub fn resolve_posix_path(path: &Path, guard: &PathGuard<'_>) -> Result<PathBuf, String> {
+    match resolve_posix_path_inner(path, guard, None)? {
+        ResolvedPosixPath::Complete(resolved) => Ok(resolved),
+        ResolvedPosixPath::At { .. } => unreachable!("a walk without a stop directory cannot stop"),
+    }
+}
+
+/// Resolves `path` as [`resolve_posix_path`] does, but stops as soon as the walk reaches
+/// `stop_dir` and returns the unresolved suffix below it.
+///
+/// A `..` step out of `stop_dir`, or a `..` or root step in the suffix once the walk has
+/// stopped, is an error. The suffix is empty when `path` resolves to `stop_dir` itself.
+pub fn resolve_posix_path_until(
+    path: &Path,
+    guard: &PathGuard<'_>,
+    stop_dir: &Path,
+) -> Result<ResolvedPosixPath, String> {
+    resolve_posix_path_inner(path, guard, Some(stop_dir))
+}
+
+fn resolve_posix_path_inner(
+    path: &Path,
+    guard: &PathGuard<'_>,
+    stop_dir: Option<&Path>,
+) -> Result<ResolvedPosixPath, String> {
     let canon_forbidden = match guard.forbidden_dir {
         Some(dir) => Some(fs::canonicalize(dir).map_err(|e| {
             format!(
@@ -38,6 +71,13 @@ pub fn resolve_posix_path(path: &Path, guard: &PathGuard<'_>) -> Result<PathBuf,
                 dir.display()
             )
         })?),
+        None => None,
+    };
+    let canon_stop = match stop_dir {
+        Some(dir) => Some(
+            fs::canonicalize(dir)
+                .map_err(|e| format!("cannot resolve stop directory `{}`: {e}", dir.display()))?,
+        ),
         None => None,
     };
 
@@ -96,17 +136,46 @@ pub fn resolve_posix_path(path: &Path, guard: &PathGuard<'_>) -> Result<PathBuf,
                 check_forbidden(&cur)?;
             }
             Step::Parent => {
+                if let Some(stop) = canon_stop.as_ref()
+                    && &cur == stop
+                {
+                    return Err(format!(
+                        "{} `{}` traverses out of the stop directory `{}`",
+                        guard.subject,
+                        path.display(),
+                        stop.display()
+                    ));
+                }
                 cur.pop();
                 check_forbidden(&cur)?;
             }
             Step::Normal(seg) => {
                 cur.push(&seg);
                 check_forbidden(&cur)?;
+                if let Some(stop) = canon_stop.as_ref()
+                    && &cur == stop
+                {
+                    let mut rest = PathBuf::new();
+                    while let Some(next) = queue.pop_front() {
+                        match next {
+                            Step::Normal(part) => rest.push(part),
+                            _ => {
+                                return Err(format!(
+                                    "{} `{}` must not traverse from the stop directory `{}`",
+                                    guard.subject,
+                                    path.display(),
+                                    stop.display()
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(ResolvedPosixPath::At { root: cur, rest });
+                }
 
                 let is_final = queue.is_empty();
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) if meta.file_type().is_symlink() => {
-                        if is_final {
+                        if is_final && stop_dir.is_none() {
                             return Err(format!(
                                 "refusing to follow symlink at {} `{}`",
                                 guard.subject,
@@ -169,7 +238,94 @@ pub fn resolve_posix_path(path: &Path, guard: &PathGuard<'_>) -> Result<PathBuf,
     }
 
     check_forbidden(&cur)?;
-    Ok(cur)
+    if let Some(stop) = canon_stop.as_ref()
+        && &cur == stop
+    {
+        return Ok(ResolvedPosixPath::At {
+            root: cur,
+            rest: PathBuf::new(),
+        });
+    }
+    Ok(ResolvedPosixPath::Complete(cur))
+}
+
+/// Resolves `path` the way the kernel does when it opens it: each component in order, following
+/// every symlink before the `..` that comes after it. A dangling symlink resolves to its target,
+/// where a file created through it would land, and the components after a missing one are
+/// applied as plain names, as Python's non-strict `os.path.realpath` does.
+///
+/// A symlink loop leaves the looping name as a plain component. The kernel refuses to open a path
+/// through a loop (`ELOOP`), so no file is reachable through that name.
+pub fn resolve_lenient_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let start = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir()
+            .and_then(fs::canonicalize)
+            .unwrap_or_else(|_| PathBuf::from("/"))
+    };
+    let mut hops = MAX_SYMLINK_HOPS;
+    resolve_lenient_from(start, path, &mut hops)
+}
+
+/// Resolves `path` component by component, starting from the resolved directory `out`.
+fn resolve_lenient_from(mut out: PathBuf, path: &Path, hops: &mut usize) -> PathBuf {
+    let mut missing = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out = PathBuf::from(prefix.as_os_str()),
+            Component::RootDir => {
+                out = PathBuf::from("/");
+                missing = false;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+                missing = fs::symlink_metadata(&out).is_err();
+            }
+            Component::Normal(name) => {
+                let candidate = out.join(name);
+                if missing {
+                    out = candidate;
+                    continue;
+                }
+                match fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = if *hops > 0 {
+                            fs::read_link(&candidate).ok()
+                        } else {
+                            None
+                        };
+                        match target {
+                            Some(target) => {
+                                *hops -= 1;
+                                out = resolve_lenient_from(out, &target, hops);
+                                missing = fs::symlink_metadata(&out).is_err();
+                            }
+                            None => {
+                                out = candidate;
+                                missing = true;
+                            }
+                        }
+                    }
+                    Ok(_) => out = candidate,
+                    Err(_) => {
+                        out = candidate;
+                        missing = true;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns true when `path` equals `root` or lies under `root` (both resolved).
+pub fn is_within(path: &Path, root: &Path) -> bool {
+    path == root || path.starts_with(root)
 }
 
 #[cfg(test)]
@@ -226,6 +382,114 @@ mod tests {
         let benign = outside.join("new_sub/../trace.jsonl");
         let resolved = resolve_posix_path(&benign, &guard(&repo)).unwrap();
         assert_eq!(resolved, outside.join("trace.jsonl"));
+    }
+
+    #[test]
+    fn stops_at_the_named_directory_and_returns_the_relative_suffix() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("bundle/agents")).unwrap();
+        let guard = PathGuard {
+            subject: "test path",
+            forbidden_dir: None,
+            allow_missing_parents: false,
+        };
+
+        let stopped = resolve_posix_path_until(&repo.join("bundle/agents"), &guard, &repo).unwrap();
+        assert_eq!(
+            stopped,
+            ResolvedPosixPath::At {
+                root: repo.clone(),
+                rest: PathBuf::from("bundle/agents"),
+            }
+        );
+
+        let empty = resolve_posix_path_until(&repo, &guard, &repo).unwrap();
+        assert_eq!(
+            empty,
+            ResolvedPosixPath::At {
+                root: repo.clone(),
+                rest: PathBuf::new(),
+            }
+        );
+
+        let err = resolve_posix_path_until(&repo.join("bundle/.."), &guard, &repo).unwrap_err();
+        assert!(
+            err.contains("must not traverse from the stop directory"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stop_mode_preserves_a_non_utf8_suffix() {
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            let temp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(temp.path()).unwrap();
+            let repo = root.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let guard = PathGuard {
+                subject: "test path",
+                forbidden_dir: None,
+                allow_missing_parents: false,
+            };
+            let bad = OsString::from_vec(vec![b'b', b'a', b'd', 0xff]);
+            match resolve_posix_path_until(&repo.join(&bad), &guard, &repo).unwrap() {
+                ResolvedPosixPath::At { root, rest } => {
+                    assert_eq!(root, repo);
+                    assert_eq!(rest, PathBuf::from(bad));
+                }
+                other => panic!("expected At, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn stop_mode_rejects_a_symlink_chain_past_the_hop_limit() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let temp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(temp.path()).unwrap();
+            let repo = root.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let guard = PathGuard {
+                subject: "test path",
+                forbidden_dir: None,
+                allow_missing_parents: false,
+            };
+            let mut target = repo.clone();
+            for index in 0..=MAX_SYMLINK_HOPS {
+                let link = root.join(format!("hop-{index}"));
+                symlink(&target, &link).unwrap();
+                target = link;
+            }
+            let err = resolve_posix_path_until(&target.join("bundle"), &guard, &repo).unwrap_err();
+            assert!(err.contains("exceeded symlink hop limit"), "{err}");
+        }
+    }
+
+    #[test]
+    fn lenient_resolution_follows_a_dangling_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = root.join("dangling");
+            std::os::unix::fs::symlink(repo.join("not-yet"), &link).unwrap();
+            assert_eq!(
+                resolve_lenient_path(&link.join("result.json")),
+                repo.join("not-yet/result.json")
+            );
+        }
     }
 
     #[test]
