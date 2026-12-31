@@ -12,6 +12,7 @@ mod catalog;
 mod merge;
 mod render;
 mod rules;
+mod staging;
 mod types;
 mod yaml;
 
@@ -31,6 +32,10 @@ pub use merge::{
 pub use rules::{
     LoadedRulesResult, MAX_CHECK_BYTES, MAX_CHECKS_PER_FILE, MAX_FILTERS_PER_FILE, MAX_GLOB_BYTES,
     MAX_GLOBS_PER_RULE, MAX_ID_BYTES, MAX_RULES_FILES,
+};
+pub use staging::{
+    MAX_EXTERNAL_COMPANION_UP_DEPTH, MAX_OPERATOR_COMPANIONS, OperatorConfigError,
+    resolve_operator_config,
 };
 pub use types::{
     Chain, Duration, EnvName, FilterSets, LoadEntry, ModelId, Origin, PluginId, PluginKind,

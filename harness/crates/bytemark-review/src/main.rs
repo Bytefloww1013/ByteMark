@@ -97,7 +97,9 @@ fn usage() -> String {
          \x20                      [--skills-root <dir> --scan-metadata <file>]\n\
          \x20                      [--pr <number> --github-repo <owner/name>\n\
          \x20                       [--github-api-url <https-origin>]]{fake}\n\
-         \x20      bytemark-review --check-bundle --bundle-dir <path>\n\n\
+         \x20      bytemark-review --check-bundle --bundle-dir <path>\n\
+         \x20      bytemark-review --operator-config-source <path>\n\
+         \x20                      --operator-config-stage-dir <dir> --repo <dir> --base <full-oid>\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
          Options:\n\
@@ -114,6 +116,14 @@ fn usage() -> String {
          \x20                       `--bundle-dir` and exit.\n\
          \x20 --operator-config <file>\n\
          \x20                       The operator's review.yaml. It wins over the Action inputs.\n\
+         \x20 --operator-config-source <path>\n\
+         \x20                       Resolve and stage an operator config and its companions outside\n\
+         \x20                       the checkout, print the staged main path and exit. Needs\n\
+         \x20                       `--operator-config-stage-dir`, `--repo`, `--base` and no provider\n\
+         \x20                       or route.\n\
+         \x20 --operator-config-stage-dir <dir>\n\
+         \x20                       Parent directory outside the checkout for the staged operator\n\
+         \x20                       config.\n\
          \x20 --action-inputs <file>\n\
          \x20                       The review.yaml that the ByteMark Action writes from its inputs.\n\
          \x20 --attempt-summary <file>\n\
@@ -193,7 +203,16 @@ struct FakeArgs {
 enum Parsed {
     Run(Box<Args>),
     CheckBundle(PathBuf),
+    StageOperatorConfig(Box<StagedOperatorArgs>),
     Help,
+}
+
+/// The arguments of the operator-config staging mode.
+struct StagedOperatorArgs {
+    source: String,
+    stage_dir: PathBuf,
+    repo: PathBuf,
+    base: String,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
@@ -207,6 +226,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     #[cfg_attr(not(feature = "telemetry-log"), allow(unused_mut))]
     let mut telemetry_log: Option<OsString> = None;
     let mut operator_config = None;
+    let mut operator_config_source = None;
+    let mut operator_config_stage_dir = None;
     let mut action_inputs = None;
     let mut trusted_skills_dir = None;
     let mut scan_metadata = None;
@@ -256,6 +277,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
                 );
             }
             "--operator-config" => &mut operator_config,
+            "--operator-config-source" => &mut operator_config_source,
+            "--operator-config-stage-dir" => &mut operator_config_stage_dir,
             "--action-inputs" => &mut action_inputs,
             "--skills-root" => &mut trusted_skills_dir,
             "--scan-metadata" => &mut scan_metadata,
@@ -286,6 +309,29 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
     if check_bundle {
         let dir = bundle_dir.ok_or("`--check-bundle` needs `--bundle-dir`")?;
         return Ok(Parsed::CheckBundle(PathBuf::from(dir)));
+    }
+    if operator_config_source.is_some() || operator_config_stage_dir.is_some() {
+        let source = operator_config_source
+            .ok_or("`--operator-config-stage-dir` needs `--operator-config-source`")?;
+        let stage_dir = operator_config_stage_dir
+            .ok_or("`--operator-config-source` needs `--operator-config-stage-dir`")?;
+        if operator_config.is_some() {
+            return Err("give `--operator-config` or `--operator-config-source`, not both".into());
+        }
+        let source = source.into_string().map_err(|_| {
+            "the value of `--operator-config-source` is not valid UTF-8".to_string()
+        })?;
+        let repo = repo.ok_or("`--operator-config-source` needs `--repo`")?;
+        let base = base.ok_or("`--operator-config-source` needs `--base`")?;
+        let base = base
+            .into_string()
+            .map_err(|_| "the value of `--base` is not valid UTF-8".to_string())?;
+        return Ok(Parsed::StageOperatorConfig(Box::new(StagedOperatorArgs {
+            source,
+            stage_dir: PathBuf::from(stage_dir),
+            repo: PathBuf::from(repo),
+            base,
+        })));
     }
     let provider = provider
         .map(|p| {
@@ -2687,6 +2733,37 @@ fn main() -> ExitCode {
                         &early,
                         "bytemark-review: ",
                         &format!("invalid bundle: {message}"),
+                    );
+                    ExitCode::from(EXIT_INVALID_INPUT)
+                }
+            };
+        }
+        Ok(Parsed::StageOperatorConfig(staged)) => {
+            return match config::resolve_operator_config(
+                &staged.source,
+                &staged.repo,
+                &staged.base,
+                &staged.stage_dir,
+            ) {
+                Ok(Some(path)) => {
+                    if let Err(e) = writeln!(io::stdout(), "{}", path.display()) {
+                        say(
+                            &mut io::stderr(),
+                            &early,
+                            "bytemark-review: ",
+                            &format!("cannot write the staged operator-config path: {e}"),
+                        );
+                        return ExitCode::from(EXIT_INVALID_INPUT);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => ExitCode::SUCCESS,
+                Err(e) => {
+                    say(
+                        &mut io::stderr(),
+                        &early,
+                        "bytemark-review: ",
+                        &e.to_string(),
                     );
                     ExitCode::from(EXIT_INVALID_INPUT)
                 }
