@@ -99,7 +99,7 @@ fn usage() -> String {
          \x20                       [--github-api-url <https-origin>]]{fake}\n\
          \x20      bytemark-review --check-bundle --bundle-dir <path>\n\
          \x20      bytemark-review --normalize-result --result-kind <opencode|harness>\n\
-         \x20                       [--door <one-way-door|two-way-door|unspecified>]\n\
+         \x20                       --door <one-way-door|two-way-door|unspecified>\n\
          \x20                       [--shell <on|denied:operator|denied:repo-config|denied:sandbox>]\n\
          \x20                       --input <file> --output <file>\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
@@ -120,11 +120,10 @@ fn usage() -> String {
          \x20                       JSON to `--output`.\n\
          \x20 --result-kind <kind> opencode or harness. A harness result carries its own\n\
          \x20                       `schema_version` and `shell` envelope.\n\
-         \x20 --door <door>        one-way-door, two-way-door or unspecified. Defaults to\n\
-         \x20                       unspecified.\n\
+         \x20 --door <door>        one-way-door, two-way-door or unspecified. Required.\n\
          \x20 --shell <state>      on, denied:operator, denied:repo-config or denied:sandbox.\n\
-         \x20                       Used for opencode results; harness results use their own\n\
-         \x20                       `shell` envelope. Defaults to on.\n\
+         \x20                       Required for opencode results. Harness results take the state\n\
+         \x20                       from their own `shell` envelope and reject `--shell`.\n\
          \x20 --input <file>       The result JSON file to read.\n\
          \x20 --output <file>      Where to write the normalized result JSON.\n\
          \x20 --operator-config <file>\n\
@@ -349,15 +348,19 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
             result_kind.ok_or("`--normalize-result` needs `--result-kind`")?,
         )?;
         let kind = parse_result_kind(&kind_raw)?;
-        let door = match door.map(|value| text("--door", value)).transpose()? {
-            None => Door::Unspecified,
-            Some(raw) => Door::parse(&raw).ok_or_else(|| {
-                format!("`--door` takes one-way-door, two-way-door or unspecified, not `{raw}`")
-            })?,
-        };
-        let shell = match shell.map(|value| text("--shell", value)).transpose()? {
-            None => ShellState::On,
-            Some(raw) => parse_shell_state(&raw)?,
+        let door_raw = text("--door", door.ok_or("`--normalize-result` needs `--door`")?)?;
+        let door = Door::parse(&door_raw).ok_or_else(|| {
+            format!("`--door` takes one-way-door, two-way-door or unspecified, not `{door_raw}`")
+        })?;
+        let shell = match kind {
+            ResultKind::OpenCode => parse_shell_state(&text(
+                "--shell",
+                shell.ok_or("`--normalize-result` needs `--shell`")?,
+            )?)?,
+            ResultKind::Harness if shell.is_some() => {
+                return Err("`--shell` applies only to `--result-kind opencode`".to_string());
+            }
+            ResultKind::Harness => ShellState::On,
         };
         let input = PathBuf::from(input.ok_or("`--normalize-result` needs `--input`")?);
         let output = PathBuf::from(output.ok_or("`--normalize-result` needs `--output`")?);
@@ -4493,77 +4496,194 @@ mod normalize_result_tests {
         assert_eq!(args.input, PathBuf::from("in.json"));
         assert_eq!(args.output, PathBuf::from("out.json"));
 
-        for argv in [
-            vec![
-                "--normalize-result",
-                "--input",
-                "in.json",
-                "--output",
-                "out.json",
-            ],
-            vec![
-                "--normalize-result",
-                "--result-kind",
-                "opencode",
-                "--output",
-                "out.json",
-            ],
-            vec![
-                "--normalize-result",
-                "--result-kind",
-                "opencode",
-                "--input",
-                "in.json",
-            ],
-            vec![
-                "--normalize-result",
-                "--result-kind",
-                "other",
-                "--input",
-                "in.json",
-                "--output",
-                "out.json",
-            ],
-            vec![
-                "--normalize-result",
-                "--result-kind",
-                "opencode",
-                "--door",
-                "sideways",
-                "--input",
-                "in.json",
-                "--output",
-                "out.json",
-            ],
-            vec![
-                "--normalize-result",
-                "--result-kind",
-                "opencode",
-                "--shell",
-                "denied",
-                "--input",
-                "in.json",
-                "--output",
-                "out.json",
-            ],
-            vec![
-                "--check-bundle",
-                "--normalize-result",
-                "--bundle-dir",
-                "b",
-                "--result-kind",
-                "opencode",
-                "--input",
-                "in.json",
-                "--output",
-                "out.json",
-            ],
+        let parsed = parse_args([
+            OsString::from("--normalize-result"),
+            OsString::from("--result-kind"),
+            OsString::from("harness"),
+            OsString::from("--door"),
+            OsString::from("two-way-door"),
+            OsString::from("--input"),
+            OsString::from("in.json"),
+            OsString::from("--output"),
+            OsString::from("out.json"),
+        ])
+        .unwrap();
+        let Parsed::NormalizeResult(args) = parsed else {
+            panic!("expected normalize-result mode");
+        };
+        assert_eq!(args.kind, ResultKind::Harness);
+        assert_eq!(args.door, Door::TwoWayDoor);
+        assert_eq!(args.shell, ShellState::On);
+        assert_eq!(args.input, PathBuf::from("in.json"));
+
+        for (argv, expected) in [
+            (
+                vec![
+                    "--normalize-result",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--result-kind`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "on",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--input`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                ],
+                "needs `--output`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--door`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "harness",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--door`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "needs `--shell`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "harness",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "denied:operator",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "`--shell` applies only to `--result-kind opencode`",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "other",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "takes opencode or harness",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "sideways",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "`--door` takes one-way-door",
+            ),
+            (
+                vec![
+                    "--normalize-result",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "denied",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "`--shell` takes on",
+            ),
+            (
+                vec![
+                    "--check-bundle",
+                    "--normalize-result",
+                    "--bundle-dir",
+                    "b",
+                    "--result-kind",
+                    "opencode",
+                    "--door",
+                    "unspecified",
+                    "--shell",
+                    "on",
+                    "--input",
+                    "in.json",
+                    "--output",
+                    "out.json",
+                ],
+                "not both",
+            ),
         ] {
             let error = match parse_args(argv.into_iter().map(OsString::from)) {
-                Ok(_) => panic!("expected an argument error"),
+                Ok(_) => panic!("expected an argument error for {expected}"),
                 Err(error) => error,
             };
-            assert!(!error.is_empty());
+            assert!(error.contains(expected), "{expected}: {error}");
         }
     }
 }

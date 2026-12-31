@@ -99,7 +99,16 @@ fn opencode_result_normalizes_and_invalid_inputs_fail() {
     )
     .unwrap();
     let result = Command::new(binary())
-        .args(["--normalize-result", "--result-kind", "opencode", "--input"])
+        .args([
+            "--normalize-result",
+            "--result-kind",
+            "opencode",
+            "--door",
+            "unspecified",
+            "--shell",
+            "on",
+            "--input",
+        ])
         .arg(&invalid)
         .arg("--output")
         .arg(&bad_output)
@@ -124,7 +133,14 @@ fn harness_envelope_errors_return_nonzero() {
     ] {
         fs::write(&input, raw).unwrap();
         let result = Command::new(binary())
-            .args(["--normalize-result", "--result-kind", "harness", "--input"])
+            .args([
+                "--normalize-result",
+                "--result-kind",
+                "harness",
+                "--door",
+                "unspecified",
+                "--input",
+            ])
             .arg(&input)
             .arg("--output")
             .arg(&output)
@@ -132,5 +148,65 @@ fn harness_envelope_errors_return_nonzero() {
             .unwrap();
         assert!(!result.status.success(), "{raw}");
         assert!(!output.exists(), "{raw}");
+    }
+}
+
+#[test]
+fn guardrail_inputs_are_required_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.json");
+    let output = dir.path().join("out.json");
+    fs::write(&input, r#"{"merge_risk":1,"findings":[]}"#).unwrap();
+
+    for (args, expected) in [
+        (
+            vec![
+                "--normalize-result",
+                "--result-kind",
+                "opencode",
+                "--shell",
+                "on",
+            ],
+            "--door",
+        ),
+        (
+            vec!["--normalize-result", "--result-kind", "harness"],
+            "--door",
+        ),
+        (
+            vec![
+                "--normalize-result",
+                "--result-kind",
+                "opencode",
+                "--door",
+                "unspecified",
+            ],
+            "--shell",
+        ),
+        (
+            vec![
+                "--normalize-result",
+                "--result-kind",
+                "harness",
+                "--door",
+                "unspecified",
+                "--shell",
+                "denied:operator",
+            ],
+            "`--shell` applies only to `--result-kind opencode`",
+        ),
+    ] {
+        let result = Command::new(binary())
+            .args(&args)
+            .arg("--input")
+            .arg(&input)
+            .arg("--output")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(!output.exists(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
     }
 }
