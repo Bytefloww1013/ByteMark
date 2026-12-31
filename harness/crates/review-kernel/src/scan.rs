@@ -16,6 +16,15 @@ use serde::Deserialize;
 use crate::path::{PathGuard, resolve_posix_path};
 use crate::secrets::{Secrets, bound_text};
 
+mod render;
+
+pub use render::{
+    MAX_SCAN_LABEL_CHARS, MAX_SCAN_STATUS_BLOCK_CHARS, MAX_SCAN_STATUS_LINE_CHARS,
+    MAX_SCAN_STATUS_LINES, SCAN_TRUNCATION_MARKER, derive_grade, format_prompt_line,
+    format_status_detail, render_review_scan_status,
+};
+use render::{SCAN_PHASE_INCOMPLETE_LINE, sanitize_reason};
+
 /// Supported scan metadata format version.
 pub const METADATA_VERSION: u32 = 1;
 
@@ -37,9 +46,6 @@ pub const SCAN_READ_USAGE_LINE: &str =
 
 /// Bytes reserved in the prompt cap for the truncation notice.
 const PROMPT_TRUNCATION_RESERVE: usize = 128;
-
-/// Maximum characters kept from a sanitized scan reason, matching `scans.REASON_MAX_LEN`.
-const MAX_REASON_CHARS: usize = 200;
 
 /// One scan's record counters, matching `scans.summarize_status` output.
 #[non_exhaustive]
@@ -275,16 +281,10 @@ pub fn render_prompt(context: &ScanContext) -> String {
             .join(&status.skill)
             .join("scan-results")
             .join(format!("{}.ndjson", status.scan));
-        lines.push(format!(
-            "- {}/{}: {} Read {}",
-            status.skill,
-            status.scan,
-            format_status_detail(status),
-            path.display()
-        ));
+        lines.push(format_prompt_line(status, &path));
     }
     if metadata.phase != "done" {
-        lines.push("- The scan phase did not finish.".to_string());
+        lines.push(SCAN_PHASE_INCOMPLETE_LINE.to_string());
     }
     lines.push(
         "Each file holds one JSON object per line. Line 1 is the ByteMark header. Page through a file with `offset` and `limit`."
@@ -331,144 +331,6 @@ pub fn render_prompt_bounded(secrets: &Secrets, context: &ScanContext) -> String
         text.push_str(footer);
     }
     text
-}
-
-/// Derives the scan grade (`complete`, `partial` or `failed`) exactly as `scans.derive_grade`.
-pub fn derive_grade(status: &ScanStatus) -> &'static str {
-    let records = status.records;
-    if status.outcome == "ok"
-        && status.reason.is_empty()
-        && records.shortened == 0
-        && records.over_budget == 0
-        && records.oversize == 0
-        && records.invalid == 0
-    {
-        return "complete";
-    }
-    if status.outcome != "ok" && records.kept == 0 {
-        return "failed";
-    }
-    "partial"
-}
-
-/// Formats one status detail sentence exactly as `scans.format_status_detail`.
-pub fn format_status_detail(status: &ScanStatus) -> String {
-    let grade = derive_grade(status);
-    if grade == "complete" {
-        return "complete.".to_string();
-    }
-    let mut parts = vec![format!("{grade}.")];
-    match status.outcome.as_str() {
-        "timeout" => parts.push(format!("Timed out after {}s.", status.seconds)),
-        "overflow" => parts.push("Raw output exceeded 64 MiB cap.".to_string()),
-        "not-run" => parts.push("Not run.".to_string()),
-        "ok" => {}
-        _ => parts.push(format!("Exit code {}.", status.exit_code)),
-    }
-    let records = status.records;
-    if grade == "partial" {
-        if records.emitted > 0
-            && (records.kept < records.emitted
-                || records.shortened > 0
-                || records.over_budget > 0
-                || records.oversize > 0
-                || records.invalid > 0
-                || status.outcome != "ok")
-        {
-            parts.push(format!(
-                "Kept {} of {} records.",
-                format_count(records.kept),
-                format_count(records.emitted)
-            ));
-        }
-        if records.over_budget > 0 {
-            parts.push(format!(
-                "{} did not fit one page.",
-                format_count(records.over_budget)
-            ));
-        }
-        if records.oversize > 0 {
-            parts.push(format!(
-                "Oversize records dropped: {}.",
-                format_count(records.oversize)
-            ));
-        }
-        if records.invalid > 0 {
-            parts.push(format!(
-                "Invalid lines dropped: {}.",
-                format_count(records.invalid)
-            ));
-        }
-        if records.shortened > 0 {
-            parts.push(format!(
-                "Shortened values: {}.",
-                format_count(records.shortened)
-            ));
-        }
-    }
-    if !status.reason.is_empty() {
-        parts.push(format!("`{}`", status.reason));
-    }
-    parts.join(" ")
-}
-
-fn format_count(value: u64) -> String {
-    let raw = value.to_string();
-    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
-    let first = raw.len() % 3;
-    for (idx, ch) in raw.chars().enumerate() {
-        if idx > 0 && (idx % 3 == first) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Returns true for each code point that Python `str.splitlines()` treats as a line break.
-fn is_python_line_break(ch: char) -> bool {
-    matches!(
-        ch,
-        '\n' | '\r'
-            | '\u{000b}'
-            | '\u{000c}'
-            | '\u{001c}'
-            | '\u{001d}'
-            | '\u{001e}'
-            | '\u{0085}'
-            | '\u{2028}'
-            | '\u{2029}'
-    )
-}
-
-/// Sanitizes a scan reason to one bounded line without control characters or angle brackets,
-/// matching `scans.sanitize_reason`.
-///
-/// Splits on the same line breaks as Python `str.splitlines()`: U+000A, U+000B, U+000C,
-/// U+000D, U+001C, U+001D, U+001E, U+0085, U+2028 and U+2029. Trims each line like Python
-/// `str.strip()`, which also strips U+001C..U+001F.
-fn sanitize_reason(raw: &str) -> String {
-    let first_line = raw
-        .split(is_python_line_break)
-        .map(|line| {
-            line.trim_matches(|c: char| c.is_whitespace() || ('\u{001c}'..='\u{001f}').contains(&c))
-        })
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let mut cleaned = String::with_capacity(first_line.len());
-    for ch in first_line.chars() {
-        let code = ch as u32;
-        if ch == '<' || ch == '>' {
-            continue;
-        }
-        if code < 32 || code == 127 {
-            cleaned.push(' ');
-        } else {
-            cleaned.push(ch);
-        }
-    }
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(MAX_REASON_CHARS).collect()
 }
 
 /// Returns true for a short single path segment like `common.is_valid_segment`.
@@ -888,13 +750,285 @@ mod tests {
         })
     }
 
-    #[test]
-    fn grade_detail_and_prompt_line_match_shared_fixture() {
+    fn load_grade_fixture() -> (PathBuf, serde_json::Value) {
         let fixture_path = repo_root().join("tests/fixtures/scan-grade-parity.json");
-        let fixture: serde_json::Value = serde_json::from_str(
+        let fixture = serde_json::from_str(
             &fs::read_to_string(&fixture_path).expect("read scan grade parity fixture"),
         )
         .expect("parse scan grade parity fixture");
+        (fixture_path, fixture)
+    }
+
+    fn fixture_case_status(
+        fixture_path: &Path,
+        index: usize,
+        case: &serde_json::Value,
+    ) -> (String, ScanStatus) {
+        let id = fixture_field(
+            fixture_path,
+            &format!("at index {index}"),
+            case,
+            "id",
+            serde_json::Value::as_str,
+        )
+        .to_string();
+        let records = fixture_field(fixture_path, &id, case, "records", |v| {
+            v.is_object().then_some(v)
+        });
+        // Python also grades a missing key. Rust rejects it at parse time,
+        // so this case uses an empty outcome string.
+        let outcome = case
+            .get("outcome")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let status = ScanStatus {
+            skill: fixture_field(fixture_path, &id, case, "skill", serde_json::Value::as_str)
+                .to_string(),
+            scan: fixture_field(fixture_path, &id, case, "scan", serde_json::Value::as_str)
+                .to_string(),
+            outcome: outcome.to_string(),
+            exit_code: fixture_field(
+                fixture_path,
+                &id,
+                case,
+                "exit_code",
+                serde_json::Value::as_i64,
+            ),
+            seconds: fixture_field(
+                fixture_path,
+                &id,
+                case,
+                "seconds",
+                serde_json::Value::as_i64,
+            ),
+            reason: fixture_field(fixture_path, &id, case, "reason", serde_json::Value::as_str)
+                .to_string(),
+            records: ScanRecords {
+                emitted: fixture_field(
+                    fixture_path,
+                    &id,
+                    records,
+                    "records.emitted",
+                    serde_json::Value::as_u64,
+                ),
+                kept: fixture_field(
+                    fixture_path,
+                    &id,
+                    records,
+                    "records.kept",
+                    serde_json::Value::as_u64,
+                ),
+                shortened: fixture_field(
+                    fixture_path,
+                    &id,
+                    records,
+                    "records.shortened",
+                    serde_json::Value::as_u64,
+                ),
+                over_budget: fixture_field(
+                    fixture_path,
+                    &id,
+                    records,
+                    "records.over_budget",
+                    serde_json::Value::as_u64,
+                ),
+                oversize: fixture_field(
+                    fixture_path,
+                    &id,
+                    records,
+                    "records.oversize",
+                    serde_json::Value::as_u64,
+                ),
+                invalid: fixture_field(
+                    fixture_path,
+                    &id,
+                    records,
+                    "records.invalid",
+                    serde_json::Value::as_u64,
+                ),
+            },
+        };
+        (id, status)
+    }
+
+    fn fixture_case_metadata(
+        fixture_path: &Path,
+        index: usize,
+        case: &serde_json::Value,
+    ) -> (String, ScanMetadata) {
+        let (id, status) = fixture_case_status(fixture_path, index, case);
+        let metadata_json = json!({
+            "version": METADATA_VERSION,
+            "phase": "done",
+            "statuses": [{
+                "skill": status.skill.clone(),
+                "scan": status.scan.clone(),
+                "outcome": status.outcome.clone(),
+                "exit_code": status.exit_code,
+                "seconds": status.seconds,
+                "reason": status.reason.clone(),
+                "records": {
+                    "emitted": status.records.emitted,
+                    "kept": status.records.kept,
+                    "shortened": status.records.shortened,
+                    "over_budget": status.records.over_budget,
+                    "oversize": status.records.oversize,
+                    "invalid": status.records.invalid,
+                },
+            }],
+        });
+        let metadata = parse_metadata(metadata_json.to_string().as_bytes())
+            .unwrap_or_else(|err| panic!("case {id}: metadata rejected: {err}"));
+        (id, metadata)
+    }
+
+    fn expected_review_row(
+        fixture_path: &Path,
+        fixture: &serde_json::Value,
+        complete: usize,
+        partial: usize,
+        failed: usize,
+        phase_incomplete: bool,
+    ) -> String {
+        let wording = &fixture["review_comment"];
+        let labels = &wording["grade_labels"];
+        let row_format = fixture_field(
+            fixture_path,
+            "review_comment",
+            wording,
+            "scans_row_format",
+            serde_json::Value::as_str,
+        );
+        let count_format = fixture_field(
+            fixture_path,
+            "review_comment",
+            wording,
+            "grade_count_format",
+            serde_json::Value::as_str,
+        );
+        let joiner = fixture_field(
+            fixture_path,
+            "review_comment",
+            wording,
+            "count_joiner",
+            serde_json::Value::as_str,
+        );
+        let suffix = fixture_field(
+            fixture_path,
+            "review_comment",
+            wording,
+            "phase_incomplete_suffix",
+            serde_json::Value::as_str,
+        );
+        let only = fixture_field(
+            fixture_path,
+            "review_comment",
+            wording,
+            "phase_incomplete_only",
+            serde_json::Value::as_str,
+        );
+        let mut counts = Vec::new();
+        for (grade, count) in [
+            ("complete", complete),
+            ("partial", partial),
+            ("failed", failed),
+        ] {
+            if count > 0 {
+                let label = fixture_field(
+                    fixture_path,
+                    "review_comment",
+                    labels,
+                    &format!("grade_labels.{grade}"),
+                    serde_json::Value::as_str,
+                );
+                counts.push(
+                    count_format
+                        .replace("{count}", &count.to_string())
+                        .replace("{label}", label),
+                );
+            }
+        }
+        let value = if !counts.is_empty() && phase_incomplete {
+            format!("{}{suffix}", counts.join(joiner))
+        } else if !counts.is_empty() {
+            counts.join(joiner)
+        } else {
+            only.to_string()
+        };
+        row_format.replace("{value}", &value)
+    }
+
+    fn expected_review_line(
+        fixture_path: &Path,
+        fixture: &serde_json::Value,
+        case_id: &str,
+        case: &serde_json::Value,
+    ) -> String {
+        let line_format = fixture_field(
+            fixture_path,
+            "review_comment",
+            &fixture["review_comment"],
+            "status_line_format",
+            serde_json::Value::as_str,
+        );
+        let skill = fixture_field(
+            fixture_path,
+            case_id,
+            case,
+            "skill",
+            serde_json::Value::as_str,
+        );
+        let scan = fixture_field(
+            fixture_path,
+            case_id,
+            case,
+            "scan",
+            serde_json::Value::as_str,
+        );
+        let detail = fixture_field(
+            fixture_path,
+            case_id,
+            case,
+            "expected_detail",
+            serde_json::Value::as_str,
+        );
+        line_format
+            .replace("{skill}", skill)
+            .replace("{scan}", scan)
+            .replace("{detail}", detail)
+    }
+
+    fn review_fixture_header<'a>(fixture_path: &Path, fixture: &'a serde_json::Value) -> &'a str {
+        fixture_field(
+            fixture_path,
+            "review_comment",
+            &fixture["review_comment"],
+            "grades_header",
+            serde_json::Value::as_str,
+        )
+    }
+
+    fn make_status(skill: &str, scan: &str, outcome: &str, reason: &str) -> ScanStatus {
+        ScanStatus {
+            skill: skill.to_string(),
+            scan: scan.to_string(),
+            outcome: outcome.to_string(),
+            exit_code: 0,
+            seconds: 0,
+            reason: reason.to_string(),
+            records: ScanRecords::default(),
+        }
+    }
+
+    fn failed_status(skill: &str, scan: &str, reason: &str) -> ScanStatus {
+        let mut status = make_status(skill, scan, "failed", reason);
+        status.exit_code = 1;
+        status
+    }
+
+    #[test]
+    fn grade_detail_and_prompt_line_match_shared_fixture() {
+        let (fixture_path, fixture) = load_grade_fixture();
         let skills_dir = fixture["skills_dir"]
             .as_str()
             .expect("fixture skills_dir is a string");
@@ -904,116 +1038,13 @@ mod tests {
             .expect("fixture cases are an array");
         assert!(!cases.is_empty());
         for (index, case) in cases.iter().enumerate() {
-            let id = fixture_field(
-                &fixture_path,
-                &format!("at index {index}"),
-                case,
-                "id",
-                serde_json::Value::as_str,
-            );
-            // Python also grades a missing key. Rust rejects it at parse time,
-            // so this case feeds an empty string.
-            let outcome = case
-                .get("outcome")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let records = fixture_field(&fixture_path, id, case, "records", |v| {
-                v.is_object().then_some(v)
-            });
-            let metadata_json = json!({
-                "version": METADATA_VERSION,
-                "phase": "done",
-                "statuses": [{
-                    "skill": fixture_field(
-                        &fixture_path,
-                        id,
-                        case,
-                        "skill",
-                        serde_json::Value::as_str,
-                    ),
-                    "scan": fixture_field(
-                        &fixture_path,
-                        id,
-                        case,
-                        "scan",
-                        serde_json::Value::as_str,
-                    ),
-                    "outcome": outcome,
-                    "exit_code": fixture_field(
-                        &fixture_path,
-                        id,
-                        case,
-                        "exit_code",
-                        serde_json::Value::as_i64,
-                    ),
-                    "seconds": fixture_field(
-                        &fixture_path,
-                        id,
-                        case,
-                        "seconds",
-                        serde_json::Value::as_i64,
-                    ),
-                    "reason": fixture_field(
-                        &fixture_path,
-                        id,
-                        case,
-                        "reason",
-                        serde_json::Value::as_str,
-                    ),
-                    "records": {
-                        "emitted": fixture_field(
-                            &fixture_path,
-                            id,
-                            records,
-                            "records.emitted",
-                            serde_json::Value::as_u64,
-                        ),
-                        "kept": fixture_field(
-                            &fixture_path,
-                            id,
-                            records,
-                            "records.kept",
-                            serde_json::Value::as_u64,
-                        ),
-                        "shortened": fixture_field(
-                            &fixture_path,
-                            id,
-                            records,
-                            "records.shortened",
-                            serde_json::Value::as_u64,
-                        ),
-                        "over_budget": fixture_field(
-                            &fixture_path,
-                            id,
-                            records,
-                            "records.over_budget",
-                            serde_json::Value::as_u64,
-                        ),
-                        "oversize": fixture_field(
-                            &fixture_path,
-                            id,
-                            records,
-                            "records.oversize",
-                            serde_json::Value::as_u64,
-                        ),
-                        "invalid": fixture_field(
-                            &fixture_path,
-                            id,
-                            records,
-                            "records.invalid",
-                            serde_json::Value::as_u64,
-                        ),
-                    },
-                }],
-            });
-            let metadata = parse_metadata(metadata_json.to_string().as_bytes())
-                .unwrap_or_else(|err| panic!("case {id}: metadata rejected: {err}"));
+            let (id, metadata) = fixture_case_metadata(&fixture_path, index, case);
             let status = &metadata.statuses[0];
             assert_eq!(
                 derive_grade(status),
                 fixture_field(
                     &fixture_path,
-                    id,
+                    &id,
                     case,
                     "expected_grade",
                     serde_json::Value::as_str
@@ -1024,27 +1055,404 @@ mod tests {
                 format_status_detail(status),
                 fixture_field(
                     &fixture_path,
-                    id,
+                    &id,
                     case,
                     "expected_detail",
                     serde_json::Value::as_str
                 ),
                 "case {id}"
             );
-            let context = ScanContext::new(metadata, PathBuf::from(skills_dir));
-            let prompt = render_prompt(&context);
             let expected_line = fixture_field(
                 &fixture_path,
-                id,
+                &id,
                 case,
                 "expected_prompt_line",
                 serde_json::Value::as_str,
             );
+            let skill = fixture_field(&fixture_path, &id, case, "skill", serde_json::Value::as_str);
+            let scan = fixture_field(&fixture_path, &id, case, "scan", serde_json::Value::as_str);
+            let result_path = Path::new(skills_dir)
+                .join(skill)
+                .join("scan-results")
+                .join(format!("{scan}.ndjson"));
+            assert_eq!(
+                format_prompt_line(status, &result_path),
+                expected_line,
+                "case {id}"
+            );
+            let context = ScanContext::new(metadata, PathBuf::from(skills_dir));
+            let prompt = render_prompt(&context);
             assert!(
                 prompt.lines().any(|line| line == expected_line),
                 "case {id}: expected status line {expected_line:?} in prompt:\n{prompt}"
             );
         }
+    }
+
+    #[test]
+    fn hand_built_statuses_resanitize_reasons_and_grades_like_fixture() {
+        let (fixture_path, fixture) = load_grade_fixture();
+        let cases = fixture["cases"]
+            .as_array()
+            .expect("fixture cases are an array");
+        for (index, case) in cases.iter().enumerate() {
+            let (id, status) = fixture_case_status(&fixture_path, index, case);
+            assert_eq!(
+                derive_grade(&status),
+                fixture_field(
+                    &fixture_path,
+                    &id,
+                    case,
+                    "expected_grade",
+                    serde_json::Value::as_str
+                ),
+                "case {id}"
+            );
+            assert_eq!(
+                format_status_detail(&status),
+                fixture_field(
+                    &fixture_path,
+                    &id,
+                    case,
+                    "expected_detail",
+                    serde_json::Value::as_str
+                ),
+                "case {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_row_and_block_match_shared_fixture_review_comment_table() {
+        let (fixture_path, fixture) = load_grade_fixture();
+        let header = review_fixture_header(&fixture_path, &fixture);
+        let cases = fixture["cases"]
+            .as_array()
+            .expect("fixture cases are an array");
+        for (index, case) in cases.iter().enumerate() {
+            let (id, status) = fixture_case_status(&fixture_path, index, case);
+            let grade = fixture_field(
+                &fixture_path,
+                &id,
+                case,
+                "expected_grade",
+                serde_json::Value::as_str,
+            );
+            let (complete, partial, failed) = match grade {
+                "complete" => (1, 0, 0),
+                "partial" => (0, 1, 0),
+                "failed" => (0, 0, 1),
+                other => panic!(
+                    "fixture {}: case {id}: unexpected grade {other}",
+                    fixture_path.display()
+                ),
+            };
+            let (row, block) =
+                render_review_scan_status(std::slice::from_ref(&status), Some("done"));
+            let expected_row = format!(
+                "{}\n",
+                expected_review_row(&fixture_path, &fixture, complete, partial, failed, false)
+            );
+            assert_eq!(row, expected_row, "case {id}");
+            if grade == "complete" {
+                assert_eq!(
+                    block, "",
+                    "case {id}: complete entries are omitted from the block"
+                );
+            } else {
+                let line = expected_review_line(&fixture_path, &fixture, &id, case);
+                assert_eq!(block, format!("\n{header}\n{line}\n"), "case {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn review_counts_and_block_lines_follow_input_order() {
+        let (fixture_path, fixture) = load_grade_fixture();
+        let header = review_fixture_header(&fixture_path, &fixture);
+        let statuses = vec![
+            failed_status("fail-first", "scan-a", ""),
+            make_status("complete", "c", "ok", ""),
+            make_status("partial", "p", "ok", "oops"),
+            failed_status("fail-second", "scan-b", "boom <tag>"),
+            make_status("complete-two", "c", "ok", ""),
+        ];
+        let (row, block) = render_review_scan_status(&statuses, Some("done"));
+        assert_eq!(
+            row,
+            format!(
+                "{}\n",
+                expected_review_row(&fixture_path, &fixture, 2, 1, 2, false)
+            )
+        );
+        let expected_lines = [
+            "- `fail-first/scan-a`: failed. Exit code 1.",
+            "- `partial/p`: partial. `oops`",
+            "- `fail-second/scan-b`: failed. Exit code 1. `boom tag`",
+        ];
+        assert_eq!(
+            block,
+            format!("\n{header}\n{}\n", expected_lines.join("\n"))
+        );
+    }
+
+    #[test]
+    fn review_status_handles_empty_statuses_and_phase_states() {
+        let (fixture_path, fixture) = load_grade_fixture();
+        let header = review_fixture_header(&fixture_path, &fixture);
+        let phase_line = fixture["phase_incomplete_line"]
+            .as_str()
+            .expect("fixture phase_incomplete_line is a string");
+
+        for phase in [Some("done"), None] {
+            assert_eq!(
+                render_review_scan_status(&[], phase),
+                (String::new(), String::new()),
+                "phase {phase:?}"
+            );
+        }
+
+        for phase in [Some("failed"), Some("")] {
+            let (row, block) = render_review_scan_status(&[], phase);
+            assert_eq!(
+                row,
+                format!(
+                    "{}\n",
+                    expected_review_row(&fixture_path, &fixture, 0, 0, 0, true)
+                ),
+                "phase {phase:?}"
+            );
+            assert_eq!(
+                block,
+                format!("\n{header}\n{phase_line}\n"),
+                "phase {phase:?}"
+            );
+        }
+
+        let failed = failed_status("skill", "scan", "");
+        let expected_failed_line = "- `skill/scan`: failed. Exit code 1.";
+        for phase in [Some("done"), None] {
+            let (row, block) = render_review_scan_status(std::slice::from_ref(&failed), phase);
+            assert_eq!(
+                row,
+                format!(
+                    "{}\n",
+                    expected_review_row(&fixture_path, &fixture, 0, 0, 1, false)
+                ),
+                "phase {phase:?}"
+            );
+            assert_eq!(
+                block,
+                format!("\n{header}\n{expected_failed_line}\n"),
+                "phase {phase:?}"
+            );
+        }
+
+        let complete = make_status("ok-skill", "ok-scan", "ok", "");
+        let statuses = [complete, failed];
+        let (row, block) = render_review_scan_status(&statuses, Some("failed"));
+        assert_eq!(
+            row,
+            format!(
+                "{}\n",
+                expected_review_row(&fixture_path, &fixture, 1, 0, 1, true)
+            )
+        );
+        assert_eq!(
+            block,
+            format!("\n{header}\n{expected_failed_line}\n{phase_line}\n")
+        );
+
+        let complete_only = make_status("ok-skill", "ok-scan", "ok", "");
+        let (row, block) =
+            render_review_scan_status(std::slice::from_ref(&complete_only), Some("failed"));
+        assert_eq!(
+            row,
+            format!(
+                "{}\n",
+                expected_review_row(&fixture_path, &fixture, 1, 0, 0, true)
+            )
+        );
+        assert_eq!(block, format!("\n{header}\n{phase_line}\n"));
+    }
+
+    #[test]
+    fn review_labels_and_lines_use_character_bounds_with_unicode() {
+        let (fixture_path, fixture) = load_grade_fixture();
+        let header = review_fixture_header(&fixture_path, &fixture);
+        let marker_len = SCAN_TRUNCATION_MARKER.chars().count();
+
+        let exact_label = "é".repeat(MAX_SCAN_LABEL_CHARS);
+        let exact = failed_status(&exact_label, "scan", "");
+        let (_, block) = render_review_scan_status(std::slice::from_ref(&exact), Some("done"));
+        assert_eq!(
+            block,
+            format!("\n{header}\n- `{exact_label}/scan`: failed. Exit code 1.\n")
+        );
+
+        let long_label = "é".repeat(MAX_SCAN_LABEL_CHARS + 1);
+        let bounded_label = format!(
+            "{}{SCAN_TRUNCATION_MARKER}",
+            long_label
+                .chars()
+                .take(MAX_SCAN_LABEL_CHARS - marker_len)
+                .collect::<String>()
+        );
+        assert_eq!(bounded_label.chars().count(), MAX_SCAN_LABEL_CHARS);
+        let long_status = failed_status(&long_label, &long_label, "");
+        let (_, block) =
+            render_review_scan_status(std::slice::from_ref(&long_status), Some("done"));
+        let expected_label_line =
+            format!("- `{bounded_label}/{bounded_label}`: failed. Exit code 1.");
+        assert_eq!(block, format!("\n{header}\n{expected_label_line}\n"));
+
+        let broken_label = failed_status("skill\nwith\r\nbreak", "scan", "");
+        let (_, block) = render_review_scan_status(&[broken_label], Some("done"));
+        assert_eq!(
+            block,
+            format!("\n{header}\n- `skill with break/scan`: failed. Exit code 1.\n")
+        );
+
+        let long_reason = "é".repeat(200);
+        let status = ScanStatus {
+            skill: "é".repeat(MAX_SCAN_LABEL_CHARS + 1),
+            scan: "scan".to_string(),
+            outcome: "timeout".to_string(),
+            exit_code: 124,
+            seconds: 30,
+            reason: long_reason.clone(),
+            records: ScanRecords {
+                emitted: u64::MAX,
+                kept: 1,
+                shortened: u64::MAX,
+                over_budget: u64::MAX,
+                oversize: u64::MAX,
+                invalid: u64::MAX,
+            },
+        };
+        let grouped_max = "18,446,744,073,709,551,615";
+        let expected_detail = format!(
+            "partial. Timed out after 30s. Kept 1 of {grouped_max} records. {grouped_max} did not fit one page. Oversize records dropped: {grouped_max}. Invalid lines dropped: {grouped_max}. Shortened values: {grouped_max}. `{long_reason}`"
+        );
+        assert_eq!(format_status_detail(&status), expected_detail);
+        let raw_line = format!("- `{bounded_label}/scan`: {expected_detail}");
+        assert!(raw_line.chars().count() > MAX_SCAN_STATUS_LINE_CHARS);
+        let expected_line = format!(
+            "{}{SCAN_TRUNCATION_MARKER}",
+            raw_line
+                .chars()
+                .take(MAX_SCAN_STATUS_LINE_CHARS - marker_len)
+                .collect::<String>()
+        );
+        let (row, block) = render_review_scan_status(std::slice::from_ref(&status), Some("done"));
+        assert_eq!(
+            row,
+            format!(
+                "{}\n",
+                expected_review_row(&fixture_path, &fixture, 0, 1, 0, false)
+            )
+        );
+        assert_eq!(block, format!("\n{header}\n{expected_line}\n"));
+        assert_eq!(expected_line.chars().count(), MAX_SCAN_STATUS_LINE_CHARS);
+        assert!(expected_line.ends_with(SCAN_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn review_block_caps_entries_at_twenty_lines_and_omits_the_rest() {
+        let (fixture_path, fixture) = load_grade_fixture();
+        let header = review_fixture_header(&fixture_path, &fixture);
+        let statuses: Vec<ScanStatus> = (0..25)
+            .map(|index| {
+                failed_status(
+                    &format!("skill-{index:02}"),
+                    &format!("scan-{index:02}"),
+                    "",
+                )
+            })
+            .collect();
+        let (row, block) = render_review_scan_status(&statuses, Some("done"));
+        assert_eq!(
+            row,
+            format!(
+                "{}\n",
+                expected_review_row(&fixture_path, &fixture, 0, 0, 25, false)
+            )
+        );
+        let body = block
+            .strip_prefix(&format!("\n{header}\n"))
+            .expect("block starts with the header")
+            .strip_suffix('\n')
+            .expect("block ends with a newline");
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), MAX_SCAN_STATUS_LINES + 1);
+        for (index, line) in lines.iter().take(MAX_SCAN_STATUS_LINES).enumerate() {
+            assert_eq!(
+                *line,
+                format!("- `skill-{index:02}/scan-{index:02}`: failed. Exit code 1.")
+            );
+        }
+        assert_eq!(lines[MAX_SCAN_STATUS_LINES], "- +5 more scan entries.");
+        assert!(!block.contains("skill-20"), "{block}");
+    }
+
+    #[test]
+    fn review_block_caps_characters_with_omission_reserve_and_phase_line() {
+        let (fixture_path, fixture) = load_grade_fixture();
+        let header = review_fixture_header(&fixture_path, &fixture);
+        let phase_line = fixture["phase_incomplete_line"]
+            .as_str()
+            .expect("fixture phase_incomplete_line is a string");
+        let statuses: Vec<ScanStatus> = (0..20)
+            .map(|_| failed_status("s", "s", &"r".repeat(177)))
+            .collect();
+        let (row, block) = render_review_scan_status(&statuses, Some("failed"));
+        assert_eq!(
+            row,
+            format!(
+                "{}\n",
+                expected_review_row(&fixture_path, &fixture, 0, 0, 20, true)
+            )
+        );
+        let body = block
+            .strip_prefix(&format!("\n{header}\n"))
+            .expect("block starts with the header")
+            .strip_suffix('\n')
+            .expect("block ends with a newline");
+        let lines: Vec<&str> = body.split('\n').collect();
+        let entry_lines = lines.iter().filter(|line| line.starts_with("- `")).count();
+        assert_eq!(
+            entry_lines, 18,
+            "omission reserve drops one more line: {lines:?}"
+        );
+        assert_eq!(lines[entry_lines], "- +2 more scan entries.");
+        assert_eq!(lines.last(), Some(&phase_line));
+        assert_eq!(block.chars().count(), 3899);
+        assert!(block.chars().count() <= MAX_SCAN_STATUS_BLOCK_CHARS);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() <= MAX_SCAN_STATUS_LINE_CHARS)
+        );
+    }
+
+    #[test]
+    fn hand_built_reason_cut_to_200_characters_at_render_boundary() {
+        let long = "é".repeat(205);
+        let status = failed_status("skill", "scan", &long);
+        let expected_detail = format!("failed. Exit code 1. `{}`", "é".repeat(200));
+        assert_eq!(derive_grade(&status), "failed");
+        assert_eq!(format_status_detail(&status), expected_detail);
+        assert_eq!(
+            format_prompt_line(
+                &status,
+                Path::new("/run/skills/skill/scan-results/scan.ndjson")
+            ),
+            format!(
+                "- skill/scan: {expected_detail} Read /run/skills/skill/scan-results/scan.ndjson"
+            )
+        );
+        let (_, block) = render_review_scan_status(std::slice::from_ref(&status), Some("done"));
+        assert!(block.contains(&expected_detail));
     }
 
     #[test]
