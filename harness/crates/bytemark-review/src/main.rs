@@ -9,6 +9,7 @@
 //! every line it writes to the job log passes the kernel's secret store first: the config, the
 //! warnings, the run error, the observer warnings, the `usage-log` lines and any panic message.
 
+mod engine;
 #[cfg(feature = "test-provider")]
 mod github_fixture;
 mod tools;
@@ -97,9 +98,22 @@ fn usage() -> String {
          \x20                      [--skills-root <dir> --scan-metadata <file>]\n\
          \x20                      [--pr <number> --github-repo <owner/name>\n\
          \x20                       [--github-api-url <https-origin>]]{fake}\n\
-         \x20      bytemark-review --check-bundle --bundle-dir <path>\n\n\
+         \x20      bytemark-review --check-bundle --bundle-dir <path>\n\
+         \x20      bytemark-review engine <command> [options]\n\n\
          Runs one review and writes <dir>/result.json and <dir>/review-body.md.\n\
          <dir> may exist, but it must not hold either file yet.\n\n\
+         Engine policy commands print JSON or a prompt and run no review:\n\
+         \x20 engine parse [--engine <value>] (unset reads ENGINE, default opencode)\n\
+         \x20 engine warnings --engine <engine>\n\
+         \x20 engine policy --engine <engine>\n\
+         \x20 engine chains --engine <engine> [--tier <tier>]\n\
+         \x20 engine repo-config --engine <engine> [--source <source>]\n\
+         \x20                     [--base-sha-override] [--pr-author <trust>]\n\
+         \x20                     [--pr-from <origin>] [--assoc <assoc>]\n\
+         \x20 engine finalize --engine <engine> [--run-outcome <outcome>]\n\
+         \x20                 [--review-started <state>] [--post-outcome <outcome>]\n\
+         \x20                 [--job-status <status>]\n\
+         \x20 engine prompt --engine <engine> --route <file> [--bundle-dir <dir>]\n\n\
          Options:\n\
          \x20 --out-dir <dir>       Where to write the result and the review body.\n\
          \x20 --provider <id>       The provider plugin to send the review to.\n\
@@ -193,10 +207,22 @@ struct FakeArgs {
 enum Parsed {
     Run(Box<Args>),
     CheckBundle(PathBuf),
+    Engine(engine::EngineCommand),
     Help,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().and_then(|arg| arg.to_str()) == Some("engine") {
+        if args
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|value| value == "-h" || value == "--help")
+        {
+            return Ok(Parsed::Help);
+        }
+        return Ok(Parsed::Engine(engine::parse_engine_command(&args[1..])?));
+    }
     let mut out_dir = None;
     let mut provider = None;
     let mut tier = None;
@@ -2688,6 +2714,20 @@ fn main() -> ExitCode {
                         "bytemark-review: ",
                         &format!("invalid bundle: {message}"),
                     );
+                    ExitCode::from(EXIT_INVALID_INPUT)
+                }
+            };
+        }
+        Ok(Parsed::Engine(command)) => {
+            return match command.execute() {
+                Ok(text) => {
+                    let mut stdout = io::stdout();
+                    let _ = stdout.write_all(text.as_bytes());
+                    let _ = stdout.flush();
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "bytemark-review: {error}");
                     ExitCode::from(EXIT_INVALID_INPUT)
                 }
             };
