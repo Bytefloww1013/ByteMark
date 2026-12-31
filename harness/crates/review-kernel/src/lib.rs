@@ -1321,6 +1321,9 @@ impl Host {
         }
 
         Self::emit_skills(bus, request);
+        if let ReviewRoute::Provider(provider_id) = &route {
+            self.find_provider(provider_id)?;
+        }
         let mut requests = 0u64;
         let mut resends_in_run = 0u32;
         let mut rng_state = seed_rng();
