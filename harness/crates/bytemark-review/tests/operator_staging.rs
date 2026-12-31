@@ -139,11 +139,30 @@ fn staging_mode_snapshots_external_files_and_reports_failures_naming_the_input()
     assert_eq!(empty.status.code(), Some(0));
     assert!(empty.stdout.is_empty(), "{:?}", empty.stdout);
 
-    // Missing in-repo source exits 2 and names operator-config-file and the raw path.
+    // Missing in-repo source exits 2 on the missing-file path and names operator-config-file
+    // and the raw path.
     let repo_git = root.join("git-repo");
     init(&repo_git);
-    commit(&repo_git, &[("op.yaml", Some("version: 1\n"))], "base");
+    let base = commit(&repo_git, &[("op.yaml", Some("version: 1\n"))], "base");
     let missing = run(&[
+        "--operator-config-source",
+        "missing.yaml",
+        "--operator-config-stage-dir",
+        stage_dir.to_str().unwrap(),
+        "--repo",
+        repo_git.to_str().unwrap(),
+        "--base",
+        &base,
+    ]);
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("operator-config-file"), "{stderr}");
+    assert!(stderr.contains("missing.yaml"), "{stderr}");
+    assert!(stderr.contains("file not found at base commit"), "{stderr}");
+    assert!(missing.stdout.is_empty());
+
+    // A mutable ref fails at the base OID check instead.
+    let mutable = run(&[
         "--operator-config-source",
         "missing.yaml",
         "--operator-config-stage-dir",
@@ -153,11 +172,12 @@ fn staging_mode_snapshots_external_files_and_reports_failures_naming_the_input()
         "--base",
         "main",
     ]);
-    assert_eq!(missing.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert_eq!(mutable.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&mutable.stderr);
     assert!(stderr.contains("operator-config-file"), "{stderr}");
     assert!(stderr.contains("missing.yaml"), "{stderr}");
-    assert!(missing.stdout.is_empty());
+    assert!(stderr.contains("full 40- or 64-character hex"), "{stderr}");
+    assert!(mutable.stdout.is_empty());
 
     // The staging flags require their companions.
     let incomplete = run(&["--operator-config-source", outside.to_str().unwrap()]);
@@ -167,4 +187,72 @@ fn staging_mode_snapshots_external_files_and_reports_failures_naming_the_input()
         "{}",
         String::from_utf8_lossy(&incomplete.stderr)
     );
+}
+
+#[test]
+fn staging_mode_rejects_run_only_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let outside = root.join("external.yaml");
+    fs::write(&outside, "version: 1\n").unwrap();
+    let stage_dir = root.join("stage");
+    let source = outside.to_str().unwrap();
+    let stage = stage_dir.to_str().unwrap();
+    let repo = repo_dir.to_str().unwrap();
+    let reject = |flag: &str, value: &str| {
+        let out = run(&[
+            "--operator-config-source",
+            source,
+            "--operator-config-stage-dir",
+            stage,
+            "--repo",
+            repo,
+            "--base",
+            "",
+            flag,
+            value,
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{flag}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "`{flag}` cannot be used with `--operator-config-source`"
+            )),
+            "{flag}: {stderr}"
+        );
+        assert!(out.stdout.is_empty(), "{flag}: {:?}", out.stdout);
+    };
+    for (flag, value) in [
+        ("--provider", "fake"),
+        ("--tier", "default"),
+        ("--route", "route.json"),
+        ("--out-dir", "out"),
+        ("--action-inputs", "inputs.yaml"),
+        ("--bundle-dir", "bundle"),
+        ("--attempt-summary", "summary.md"),
+        ("--repo-config", "review.yaml"),
+        ("--head", "HEAD"),
+        ("--pr-author", "trusted"),
+        ("--pr-from", "same-repo"),
+        ("--pr", "1"),
+        ("--github-repo", "owner/repo"),
+        ("--github-api-url", "https://api.github.com"),
+        ("--skills-root", "skills"),
+        ("--scan-metadata", "scan.json"),
+    ] {
+        reject(flag, value);
+    }
+    #[cfg(feature = "test-provider")]
+    for (flag, value) in [
+        ("--fake-answer", "answer.md"),
+        ("--fake-script", "script.json"),
+        ("--fake-events", "events.jsonl"),
+        ("--fake-requests", "requests.jsonl"),
+        ("--fake-observers", "none"),
+        ("--github-fixture", "fixture"),
+    ] {
+        reject(flag, value);
+    }
 }

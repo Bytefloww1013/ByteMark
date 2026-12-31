@@ -12,8 +12,8 @@ use serde_saphyr::options::DuplicateKeyPolicy;
 
 use super::types::code_kind;
 use super::{
-    ConfigError, ConfigErrorKind, EnvName, MAX_FILE_BYTES, ModelId, Origin, ReviewFile,
-    SUPPORTED_VERSIONS, Source,
+    ConfigError, ConfigErrorKind, EnvName, MAX_DECLARATIVE_BYTES, MAX_FILE_BYTES, ModelId, Origin,
+    ReviewFile, SUPPORTED_VERSIONS, Source,
 };
 
 /// The most parser events in one file. About ten times the full example config.
@@ -26,18 +26,27 @@ pub const BUDGET_MAX_DEPTH: usize = 16;
 pub const BUDGET_MAX_ALIASES: usize = 64;
 
 fn options() -> serde_saphyr::Options {
+    options_with_limit(MAX_FILE_BYTES)
+}
+
+fn declarative_options() -> serde_saphyr::Options {
+    options_with_limit(MAX_DECLARATIVE_BYTES)
+}
+
+fn options_with_limit(limit: u64) -> serde_saphyr::Options {
+    let limit = limit as usize;
     let mut budget = serde_saphyr::Budget::default();
-    budget.max_reader_input_bytes = Some(MAX_FILE_BYTES as usize);
+    budget.max_reader_input_bytes = Some(limit);
     budget.max_events = BUDGET_MAX_EVENTS;
     budget.max_nodes = BUDGET_MAX_NODES;
     budget.max_depth = BUDGET_MAX_DEPTH;
     budget.max_aliases = BUDGET_MAX_ALIASES;
     budget.max_anchors = BUDGET_MAX_ALIASES;
     budget.max_documents = 1;
-    budget.max_total_scalar_bytes = MAX_FILE_BYTES as usize;
+    budget.max_total_scalar_bytes = limit;
     budget.max_merge_keys = 0;
     budget.max_recorded_anchor_events = BUDGET_MAX_EVENTS;
-    budget.max_recorded_anchor_bytes = MAX_FILE_BYTES as usize;
+    budget.max_recorded_anchor_bytes = limit;
 
     let mut options = serde_saphyr::Options::default();
     options.budget = Some(budget);
@@ -71,8 +80,21 @@ impl ParseError {
 /// Parses `text` into `T` and records the key path of any error. Generic, so the contract tests
 /// can use probe types that the schema lacks.
 pub(crate) fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
+    parse_with_options(text, options())
+}
+
+/// Parses declarative text, such as a Markdown profile's front matter, under the 128 KiB
+/// declarative budget instead of the 16 KiB review-file budget.
+pub(crate) fn parse_declarative<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
+    parse_with_options(text, declarative_options())
+}
+
+fn parse_with_options<T: DeserializeOwned>(
+    text: &str,
+    options: serde_saphyr::Options,
+) -> Result<T, ParseError> {
     let mut track = serde_path_to_error::Track::new();
-    let result = serde_saphyr::with_deserializer_from_str_with_options(text, options(), |de| {
+    let result = serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
         T::deserialize(serde_path_to_error::Deserializer::new(de, &mut track))
     });
     result.map_err(|error| ParseError {
@@ -1257,5 +1279,19 @@ mod tests {
         ] {
             assert_eq!(scan_catalog_paths(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn declarative_parse_uses_the_declarative_budget_while_review_parse_stays_at_16_kib() {
+        let declarative = format!("note: \"{}\"\n", "x".repeat(17 * 1024));
+        assert!(parse::<serde_json::Value>(&declarative).is_err());
+        let value: serde_json::Value = match parse_declarative(&declarative) {
+            Ok(value) => value,
+            Err(error) => panic!("{}", error.message),
+        };
+        assert_eq!(value["note"].as_str().unwrap().len(), 17 * 1024);
+        let over = format!("note: \"{}\"\n", "y".repeat(128 * 1024));
+        let error = parse_declarative::<serde_json::Value>(&over).unwrap_err();
+        assert!(error.message.contains("parse budget"), "{}", error.message);
     }
 }

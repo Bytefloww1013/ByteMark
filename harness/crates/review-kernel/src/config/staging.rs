@@ -12,10 +12,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-
 use super::yaml;
-use super::{LoadEntry, MAX_DECLARATIVE_BYTES, MAX_FILE_BYTES};
+use super::{LoadEntry, MAX_DECLARATIVE_BYTES, MAX_FILE_BYTES, ReviewFile, Source};
 use crate::git::{Git, ReadError, Repo, RepoPath};
 use crate::path::MAX_SYMLINK_HOPS;
 
@@ -391,9 +389,9 @@ fn stage_from_base(
     }
 
     let private_dir = create_private_stage_dir(stage_dir, raw_path, bounds)?;
-    let staged_main = write_staged_file_exclusive(&private_dir, &main.path, &main.bytes)?;
+    let staged_main = write_staged_file_exclusive(&private_dir, &main.path, &main.bytes, raw_path)?;
     for (rel_posix, bytes) in companions {
-        write_staged_file_exclusive(&private_dir, &rel_posix, &bytes)?;
+        write_staged_file_exclusive(&private_dir, &rel_posix, &bytes, raw_path)?;
     }
     Ok(staged_main)
 }
@@ -597,42 +595,30 @@ fn stage_external(
     }
 
     let private_dir = create_private_stage_dir(stage_dir, raw_path, bounds)?;
-    let staged_main = write_staged_file_exclusive(&private_dir, &main_rel, &main_bytes)?;
+    let staged_main = write_staged_file_exclusive(&private_dir, &main_rel, &main_bytes, raw_path)?;
     for (rel_posix, bytes) in staged_companions {
-        write_staged_file_exclusive(&private_dir, &rel_posix, &bytes)?;
+        write_staged_file_exclusive(&private_dir, &rel_posix, &bytes, raw_path)?;
     }
     Ok(staged_main)
 }
 
-#[derive(Deserialize)]
-struct OperatorLoadProbe {
-    #[serde(default)]
-    plugins: Option<PluginsLoadProbe>,
-}
-
-#[derive(Deserialize)]
-struct PluginsLoadProbe {
-    #[serde(default)]
-    load: Option<Vec<LoadEntry>>,
-}
-
-/// Reads `plugins.load` entries with the config loader's YAML parser and [`LoadEntry`] table.
+/// Parses the operator config as a [`ReviewFile`] and returns its `plugins.load` entries.
 fn extract_plugins_load_paths(
     bytes: &[u8],
     raw_path: &str,
 ) -> Result<Vec<LoadEntry>, OperatorConfigError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| OperatorConfigError::invalid(raw_path, "the file is not valid UTF-8"))?;
-    let parsed: Option<OperatorLoadProbe> = yaml::parse(text).map_err(|error| {
-        let detail = if error.path.is_empty() {
-            error.message
-        } else {
-            format!("{}: {}", error.path, error.message)
+    let source = Source::OperatorFile(PathBuf::from(raw_path));
+    let file: ReviewFile = yaml::parse_review_file(text, &source).map_err(|error| {
+        let detail = match error.path.as_deref() {
+            Some(path) if !path.is_empty() => format!("{path}: {}", error.message),
+            _ => error.message,
         };
         OperatorConfigError::invalid(raw_path, detail)
     })?;
-    let load = parsed
-        .and_then(|probe| probe.plugins)
+    let load = file
+        .plugins
         .and_then(|plugins| plugins.load)
         .unwrap_or_default();
     if load.len() > MAX_OPERATOR_COMPANIONS {
@@ -706,8 +692,8 @@ fn extract_profile_prompt_path(
             format!("profile '{profile_path}' has unterminated YAML front matter."),
         ));
     }
-    let front_matter: Option<serde_json::Value> =
-        yaml::parse(&fm_lines.join("\n")).map_err(|error| {
+    let front_matter: Option<serde_json::Value> = yaml::parse_declarative(&fm_lines.join("\n"))
+        .map_err(|error| {
             let detail = if error.path.is_empty() {
                 error.message
             } else {
@@ -1257,6 +1243,11 @@ fn create_private_stage_dir(
     let validated = validate_stage_parent_outside_repo(&validated, raw_path, bounds)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix("bytemark-opcfg-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
     let dir = builder.tempdir_in(&validated).map_err(|e| {
         OperatorConfigError::new(format!(
             "Cannot create staging directory for operator-config-file '{raw_path}': {e}"
@@ -1285,6 +1276,7 @@ fn write_staged_file_exclusive(
     private_dir: &Path,
     rel_posix: &str,
     data: &[u8],
+    raw_path: &str,
 ) -> Result<PathBuf, OperatorConfigError> {
     let segments: Vec<&str> = rel_posix
         .split('/')
@@ -1295,50 +1287,55 @@ fn write_staged_file_exclusive(
             .iter()
             .any(|segment| segment.is_empty() || *segment == "..")
     {
-        return Err(OperatorConfigError::new(format!(
-            "Invalid staged relative path '{rel_posix}'."
-        )));
+        return Err(OperatorConfigError::invalid(
+            raw_path,
+            format!("staged target '{rel_posix}' is not a valid relative path."),
+        ));
     }
     let mut cur = private_dir.to_path_buf();
     for segment in &segments[..segments.len() - 1] {
         cur.push(segment);
         match fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(OperatorConfigError::new(format!(
-                    "Unsafe symlink encountered in private staging directory: '{}'.",
-                    cur.display()
-                )));
+                return Err(OperatorConfigError::unsafe_path(
+                    "staging directory",
+                    raw_path,
+                    format!("staged target '{}' is a symlink.", cur.display()),
+                ));
             }
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
-                return Err(OperatorConfigError::new(format!(
-                    "Non-directory encountered in private staging directory: '{}'.",
-                    cur.display()
-                )));
+                return Err(OperatorConfigError::invalid(
+                    raw_path,
+                    format!("staged target '{}' is not a directory.", cur.display()),
+                ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&cur).map_err(|e| {
-                    OperatorConfigError::new(format!(
-                        "Cannot create staged directory '{}': {e}",
-                        cur.display()
-                    ))
+                    OperatorConfigError::failed(
+                        raw_path,
+                        format!("cannot create staged directory '{}': {e}", cur.display()),
+                    )
                 })?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     fs::set_permissions(&cur, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                        OperatorConfigError::new(format!(
-                            "Cannot set staged directory permissions '{}': {e}",
-                            cur.display()
-                        ))
+                        OperatorConfigError::failed(
+                            raw_path,
+                            format!(
+                                "cannot set staged directory permissions '{}': {e}",
+                                cur.display()
+                            ),
+                        )
                     })?;
                 }
             }
             Err(e) => {
-                return Err(OperatorConfigError::new(format!(
-                    "Cannot inspect staged directory '{}': {e}",
-                    cur.display()
-                )));
+                return Err(OperatorConfigError::failed(
+                    raw_path,
+                    format!("cannot inspect staged directory '{}': {e}", cur.display()),
+                ));
             }
         }
     }
@@ -1351,27 +1348,30 @@ fn write_staged_file_exclusive(
         options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     }
     let mut file = options.open(&target).map_err(|e| {
-        OperatorConfigError::new(format!(
-            "Cannot create staged file '{}': {e}",
-            target.display()
-        ))
+        OperatorConfigError::failed(
+            raw_path,
+            format!("cannot create staged file '{}': {e}", target.display()),
+        )
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| {
-                OperatorConfigError::new(format!(
-                    "Cannot set staged file permissions '{}': {e}",
-                    target.display()
-                ))
+                OperatorConfigError::failed(
+                    raw_path,
+                    format!(
+                        "cannot set staged file permissions '{}': {e}",
+                        target.display()
+                    ),
+                )
             })?;
     }
     file.write_all(data).map_err(|e| {
-        OperatorConfigError::new(format!(
-            "Cannot write staged file '{}': {e}",
-            target.display()
-        ))
+        OperatorConfigError::failed(
+            raw_path,
+            format!("cannot write staged file '{}': {e}", target.display()),
+        )
     })?;
     Ok(target)
 }

@@ -926,6 +926,96 @@ fn malformed_yaml_and_bad_load_shapes_fail_closed_naming_the_file() {
 }
 
 #[test]
+fn operator_config_must_be_a_valid_review_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let stage_dir = root.join("stage");
+    let op = root.join("bad-review.yaml");
+    for (label, text, want) in [
+        (
+            "unknown top-level key",
+            "version: 1\nunknown-top-level: true\n",
+            "unknown-top-level",
+        ),
+        (
+            "unsupported version",
+            "version: 2\n",
+            "version 2 is not supported",
+        ),
+        ("missing version", "plugins: {}\n", "`version` is required"),
+        (
+            "invalid plugins value",
+            "version: 1\nplugins: 5\n",
+            "plugins",
+        ),
+        (
+            "invalid plugin set value",
+            "version: 1\nplugins:\n  tools: 5\n",
+            "plugins.tools",
+        ),
+    ] {
+        fs::write(&op, text).unwrap();
+        let err = stage(op.to_str().unwrap(), &repo_dir, "", &stage_dir).unwrap_err();
+        assert_error_naming(&err, op.to_str().unwrap());
+        assert!(err.to_string().contains(want), "{label}: {err}");
+    }
+}
+
+#[test]
+fn markdown_profile_front_matter_uses_the_declarative_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let stage_dir = root.join("stage");
+    let op = root.join("operator.yaml");
+    let profile = root.join("profile.md");
+    let prompt = root.join("prompt.md");
+    fs::write(&prompt, "---\napi: 1\n---\nPrompt body\n").unwrap();
+    let pad = "x".repeat(17 * 1024);
+    let profile_text =
+        format!("---\napi: 1\nname: default\nprompt: prompt.md\nnote: {pad}\n---\nBody\n");
+    assert!(profile_text.len() > MAX_FILE_BYTES as usize);
+    assert!(profile_text.len() < MAX_DECLARATIVE_BYTES as usize);
+    fs::write(&profile, &profile_text).unwrap();
+    fs::write(
+        &op,
+        "version: 1\nplugins:\n  load:\n    - profile: profile.md\n",
+    )
+    .unwrap();
+    let staged = stage(op.to_str().unwrap(), &repo_dir, "", &stage_dir)
+        .unwrap()
+        .expect("a profile with more than 16 KiB of front matter stages");
+    let staged_root = staged.parent().unwrap();
+    assert_eq!(
+        fs::read_to_string(staged_root.join("profile.md")).unwrap(),
+        profile_text
+    );
+    assert_eq!(
+        fs::read_to_string(staged_root.join("prompt.md")).unwrap(),
+        "---\napi: 1\n---\nPrompt body\n"
+    );
+
+    let big_profile = root.join("big-profile.md");
+    let big_text = format!(
+        "---\napi: 1\nname: default\nnote: {}\n---\nBody\n",
+        "y".repeat(MAX_DECLARATIVE_BYTES as usize)
+    );
+    assert!(big_text.len() > MAX_DECLARATIVE_BYTES as usize);
+    fs::write(&big_profile, &big_text).unwrap();
+    fs::write(
+        &op,
+        "version: 1\nplugins:\n  load:\n    - profile: big-profile.md\n",
+    )
+    .unwrap();
+    let err = stage(op.to_str().unwrap(), &repo_dir, "", &stage_dir).unwrap_err();
+    assert_error_naming(&err, op.to_str().unwrap());
+    assert!(err.to_string().contains("131072"), "{err}");
+}
+
+#[test]
 fn absolute_companions_and_prompts_are_validated_without_being_copied() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

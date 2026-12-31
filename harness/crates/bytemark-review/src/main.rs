@@ -318,6 +318,38 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String
         if operator_config.is_some() {
             return Err("give `--operator-config` or `--operator-config-source`, not both".into());
         }
+        let unsupported = [
+            ("--provider", provider.is_some()),
+            ("--tier", tier.is_some()),
+            ("--route", route.is_some()),
+            ("--out-dir", out_dir.is_some()),
+            ("--action-inputs", action_inputs.is_some()),
+            ("--bundle-dir", bundle_dir.is_some()),
+            ("--attempt-summary", attempt_summary.is_some()),
+            ("--repo-config", repo_config.is_some()),
+            ("--head", head.is_some()),
+            ("--pr-author", pr_author.is_some()),
+            ("--pr-from", pr_from.is_some()),
+            ("--pr", pr_number.is_some()),
+            ("--github-repo", github_repo.is_some()),
+            ("--github-api-url", github_api_url.is_some()),
+            ("--skills-root", trusted_skills_dir.is_some()),
+            ("--scan-metadata", scan_metadata.is_some()),
+            ("--telemetry-log", telemetry_log.is_some()),
+            ("--fake-answer", fake_answer.is_some()),
+            ("--fake-script", fake_script.is_some()),
+            ("--fake-events", fake_events.is_some()),
+            ("--fake-requests", fake_requests.is_some()),
+            ("--fake-observers", fake_observers.is_some()),
+            ("--github-fixture", github_fixture.is_some()),
+        ]
+        .into_iter()
+        .find(|(_, present)| *present);
+        if let Some((flag, _)) = unsupported {
+            return Err(format!(
+                "`{flag}` cannot be used with `--operator-config-source`"
+            ));
+        }
         let source = source.into_string().map_err(|_| {
             "the value of `--operator-config-source` is not valid UTF-8".to_string()
         })?;
