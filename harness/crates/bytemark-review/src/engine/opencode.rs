@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 
 use plugin_api::{Door, LinkedIssue, PriorReviewState, RESULT_FENCE_TAG};
 use serde::Deserialize;
@@ -97,7 +98,8 @@ impl OpenCodeEngine {
         let patch_shared = request
             .patch_path
             .as_deref()
-            .is_some_and(|path| !path.is_empty());
+            .filter(|path| !path.is_empty())
+            .is_some_and(|path| Path::new(path).is_file());
 
         let issues_summary = if request.linked_issues.is_empty() {
             "none".to_string()
@@ -476,7 +478,8 @@ fn bash_denied_inspect_step(
     let patch = request
         .patch_path
         .as_deref()
-        .filter(|path| !path.is_empty());
+        .filter(|path| !path.is_empty())
+        .filter(|path| Path::new(path).is_file());
     let max_kib = if request.patch_max_kib == 0 {
         REVIEW_PATCH_MAX_KIB
     } else {

@@ -572,6 +572,10 @@ fn engine_prompt_exposes_shared_rules_and_engine_specific_sections() {
         "{denied_prompt}"
     );
 
+    let patch_dir = tempfile::tempdir().unwrap();
+    let patch_file = patch_dir.path().join("shared-pr.diff");
+    fs::write(&patch_file, "diff --git a/a b/a\n").unwrap();
+    let patch_path = patch_file.to_str().unwrap();
     let output = run_engine(
         &[
             "prompt",
@@ -583,13 +587,15 @@ fn engine_prompt_exposes_shared_rules_and_engine_specific_sections() {
             "/tmp/isolated/.config/opencode/skills",
             "--bash-denied",
             "--patch-path",
-            "/tmp/pr.diff",
+            patch_path,
         ],
         &[],
     );
     let patch_prompt = text_output(&output);
     assert!(
-        patch_prompt.contains("Read the PR patch at `/tmp/pr.diff` with the read tool"),
+        patch_prompt.contains(&format!(
+            "Read the PR patch at `{patch_path}` with the read tool"
+        )),
         "{patch_prompt}"
     );
     assert!(patch_prompt.contains("cut at 512 KiB"), "{patch_prompt}");
@@ -767,7 +773,9 @@ fn opencode_rereview_prompt_with_prior_state_and_scan_section_matches_python_gol
 fn engine_prompt_reads_custom_prompt_file_and_scan_section() {
     let tmp = tempfile::tempdir().unwrap();
     let route = write_route(tmp.path());
-    let custom_file = tmp.path().join("custom.md");
+    let prompts = tmp.path().join("prompts");
+    fs::create_dir_all(&prompts).unwrap();
+    let custom_file = prompts.join("custom.md");
     fs::write(&custom_file, "File instructions.").unwrap();
     let scan_file = tmp.path().join("scan-section.txt");
     fs::write(&scan_file, "## Scan results\n- demo/check: complete.\n").unwrap();
@@ -780,10 +788,12 @@ fn engine_prompt_reads_custom_prompt_file_and_scan_section() {
             route.to_str().unwrap(),
             "--skills-dir",
             "/tmp/isolated/.config/opencode/skills",
+            "--repo-root",
+            tmp.path().to_str().unwrap(),
             "--custom-prompt",
             "Inline instructions.",
             "--custom-prompt-file",
-            custom_file.to_str().unwrap(),
+            "prompts/custom.md",
             "--scan-section",
             scan_file.to_str().unwrap(),
         ],
@@ -794,6 +804,145 @@ fn engine_prompt_reads_custom_prompt_file_and_scan_section() {
         "## Additional repository instructions\nInline instructions.\n\nFile instructions.\n"
     ));
     assert!(prompt.contains("## Scan results\n- demo/check: complete.\n\n## Required process\n"));
+}
+
+#[test]
+fn engine_prompt_normalizes_crlf_and_lone_cr_in_file_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let route = write_route(tmp.path());
+    let custom_file = tmp.path().join("custom.md");
+    fs::write(&custom_file, b"Line one\r\nLine two\rLine three\n").unwrap();
+    let scan_file = tmp.path().join("scan-section.txt");
+    fs::write(
+        &scan_file,
+        b"## Scan results\r\n- demo/check: complete.\r\n",
+    )
+    .unwrap();
+    let output = run_engine(
+        &[
+            "prompt",
+            "--engine",
+            "opencode",
+            "--route",
+            route.to_str().unwrap(),
+            "--skills-dir",
+            "/tmp/isolated/.config/opencode/skills",
+            "--repo-root",
+            tmp.path().to_str().unwrap(),
+            "--custom-prompt",
+            "Inline.",
+            "--custom-prompt-file",
+            "custom.md",
+            "--scan-section",
+            scan_file.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let prompt = text_output(&output);
+    assert!(!prompt.contains('\r'), "{prompt:?}");
+    assert!(prompt.contains(
+        "## Additional repository instructions\nInline.\n\nLine one\nLine two\nLine three\n"
+    ));
+    assert!(prompt.contains("## Scan results\n- demo/check: complete.\n\n## Required process\n"));
+
+    let empty_file = tmp.path().join("empty.md");
+    fs::write(&empty_file, b"").unwrap();
+    let output = run_engine(
+        &[
+            "prompt",
+            "--engine",
+            "opencode",
+            "--route",
+            route.to_str().unwrap(),
+            "--skills-dir",
+            "/tmp/isolated/.config/opencode/skills",
+            "--repo-root",
+            tmp.path().to_str().unwrap(),
+            "--custom-prompt-file",
+            "empty.md",
+        ],
+        &[],
+    );
+    let prompt = text_output(&output);
+    assert!(!prompt.contains("## Additional repository instructions"));
+}
+
+#[test]
+fn engine_prompt_rejects_invalid_custom_prompt_paths() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let route = write_route(&root);
+    let outside = base.path().join("outside.md");
+    fs::write(&outside, "OUTSIDE INSTRUCTIONS").unwrap();
+    let root_str = root.to_str().unwrap();
+
+    let rejected = |path: &str| {
+        let output = run_engine(
+            &[
+                "prompt",
+                "--engine",
+                "opencode",
+                "--route",
+                route.to_str().unwrap(),
+                "--skills-dir",
+                "/tmp/isolated/.config/opencode/skills",
+                "--repo-root",
+                root_str,
+                "--custom-prompt-file",
+                path,
+            ],
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(2), "path={path}");
+        assert!(output.stdout.is_empty(), "path={path}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("custom-prompt-file") && stderr.contains(root_str),
+            "path={path}: {stderr}"
+        );
+    };
+
+    rejected(outside.to_str().unwrap());
+    rejected("../outside.md");
+    rejected("missing.md");
+
+    #[cfg(unix)]
+    {
+        let escaped = root.join("escaped.md");
+        std::os::unix::fs::symlink(&outside, &escaped).unwrap();
+        rejected("escaped.md");
+    }
+}
+
+#[test]
+fn engine_prompt_rejects_missing_explicit_patch_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let route = write_route(tmp.path());
+    let missing = tmp.path().join("missing.diff");
+    let missing_str = missing.to_str().unwrap();
+    let output = run_engine(
+        &[
+            "prompt",
+            "--engine",
+            "opencode",
+            "--route",
+            route.to_str().unwrap(),
+            "--skills-dir",
+            "/tmp/isolated/.config/opencode/skills",
+            "--bash-denied",
+            "--patch-path",
+            missing_str,
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--patch-path") && stderr.contains(missing_str),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -847,6 +996,7 @@ fn engine_help_documents_all_prompt_options_and_harness_bundle_requirement() {
         "--scan-metadata",
         "--bundle-dir <dir>",
         "--skills-dir <dir>",
+        "--repo-root <dir>",
         "--bash-denied",
         "--custom-prompt <text>",
         "--custom-prompt-file <file>",

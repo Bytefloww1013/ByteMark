@@ -47,9 +47,10 @@ pub enum EngineCommand {
         skills_dir: String,
         bash_denied: bool,
         custom_prompt: String,
-        custom_prompt_file: Option<PathBuf>,
+        custom_prompt_file: Option<String>,
         scan_section: Option<PathBuf>,
         patch_path: Option<String>,
+        repo_root: PathBuf,
     },
 }
 
@@ -93,6 +94,50 @@ fn read_lossy_file(path: &Path, label: &str) -> Result<String, EngineError> {
         EngineError::Command(format!("cannot read {label} {}: {error}", path.display()))
     })?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn normalize_line_endings(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            normalized.push('\n');
+        } else {
+            normalized.push(ch);
+        }
+    }
+    normalized
+}
+
+fn resolve_custom_prompt_file(repo_root: &Path, rel_path: &str) -> Result<PathBuf, EngineError> {
+    let not_found = || {
+        EngineError::Command(format!(
+            "custom-prompt-file '{rel_path}' was not found inside repository '{}'.",
+            repo_root.display()
+        ))
+    };
+    if rel_path.is_empty() || rel_path.starts_with('/') || Path::new(rel_path).is_absolute() {
+        return Err(not_found());
+    }
+    let root_real = std::fs::canonicalize(repo_root).map_err(|_| not_found())?;
+    if !root_real.is_dir() {
+        return Err(not_found());
+    }
+    let candidate = root_real.join(rel_path);
+    if !candidate.exists() {
+        return Err(not_found());
+    }
+    let target = std::fs::canonicalize(&candidate).map_err(|_| not_found())?;
+    if !target.starts_with(&root_real) || !target.is_file() {
+        return Err(not_found());
+    }
+    Ok(target)
 }
 
 /// Parses the arguments after `engine`.
@@ -308,6 +353,7 @@ fn parse_prompt_command(args: &[String]) -> Result<EngineCommand, String> {
     let mut custom_prompt_file = None;
     let mut scan_section = None;
     let mut patch_path = None;
+    let mut repo_root = None;
     let mut index = 0;
     while index < rest.len() {
         match rest[index].as_str() {
@@ -329,6 +375,12 @@ fn parse_prompt_command(args: &[String]) -> Result<EngineCommand, String> {
                     return Err("`--skills-dir` is given twice".to_string());
                 }
             }
+            "--repo-root" => {
+                let value = take_value(&rest, &mut index, "--repo-root")?;
+                if repo_root.replace(PathBuf::from(value)).is_some() {
+                    return Err("`--repo-root` is given twice".to_string());
+                }
+            }
             "--bash-denied" => {
                 if bash_denied {
                     return Err("`--bash-denied` is given twice".to_string());
@@ -343,7 +395,7 @@ fn parse_prompt_command(args: &[String]) -> Result<EngineCommand, String> {
             }
             "--custom-prompt-file" => {
                 let value = take_value(&rest, &mut index, "--custom-prompt-file")?;
-                if custom_prompt_file.replace(PathBuf::from(value)).is_some() {
+                if custom_prompt_file.replace(value).is_some() {
                     return Err("`--custom-prompt-file` is given twice".to_string());
                 }
             }
@@ -370,6 +422,7 @@ fn parse_prompt_command(args: &[String]) -> Result<EngineCommand, String> {
         route,
         bundle_dir,
         skills_dir,
+        repo_root: repo_root.unwrap_or_else(|| PathBuf::from(".")),
         bash_denied,
         custom_prompt: custom_prompt.unwrap_or_default(),
         custom_prompt_file,
@@ -497,6 +550,7 @@ impl EngineCommand {
                 route,
                 bundle_dir,
                 skills_dir,
+                repo_root,
                 bash_denied,
                 custom_prompt,
                 custom_prompt_file,
@@ -555,19 +609,30 @@ impl EngineCommand {
                     if !custom_prompt.is_empty() {
                         custom_parts.push(custom_prompt);
                     }
-                    if let Some(file) = &custom_prompt_file {
-                        let text = read_lossy_file(file, "custom prompt file")?;
+                    if let Some(rel_path) = &custom_prompt_file {
+                        let file = resolve_custom_prompt_file(&repo_root, rel_path)?;
+                        let text =
+                            normalize_line_endings(read_lossy_file(&file, "custom prompt file")?);
                         if !text.is_empty() {
                             custom_parts.push(text);
                         }
                     }
                     let custom_prompt = custom_parts.join("\n\n");
                     let scan_section = match &scan_section {
-                        Some(file) => read_lossy_file(file, "scan section file")?,
+                        Some(file) => {
+                            normalize_line_endings(read_lossy_file(file, "scan section file")?)
+                        }
                         None => String::new(),
                     };
                     let patch_path = match patch_path {
-                        Some(path) => Some(path),
+                        Some(path) => {
+                            if !Path::new(&path).is_file() {
+                                return Err(EngineError::Command(format!(
+                                    "--patch-path '{path}' is not a file"
+                                )));
+                            }
+                            Some(path)
+                        }
                         None if bash_denied => {
                             let candidate = Path::new(&skills_dir)
                                 .join("bytemark-review-patch")
