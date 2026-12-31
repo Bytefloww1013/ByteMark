@@ -2,10 +2,10 @@
 //!
 //! The Action redacts secret environment values (raw and encoded forms) and known token shapes
 //! before it truncates a stderr line, so a cut can never split a secret. Token shapes match the
-//! shared `tests/fixtures/run_trace/redaction-cases.json` table, including its word-start keep
-//! rows. Private keys mask the whole block from their BEGIN label through their END label, as the
-//! table expects; Python's `collect_logs.redact_text` runs token shapes in log mode and keeps the
-//! labels and key runs.
+//! shared `tests/fixtures/run_trace/redaction-cases.json` table except where the Action's Python
+//! log redaction differs: `gh[pousr]_` and `github_pat_` tokens are hidden after any character,
+//! as in `bytemark/token_shapes.py` log mode, and private keys mask the whole block from their
+//! BEGIN label through their END label, while Python log mode keeps the labels and key runs.
 
 use std::collections::BTreeSet;
 
@@ -310,9 +310,8 @@ fn secret_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
             .unwrap_or(rest.len());
         return Some((i, i + end));
     }
-    if !starts_word(b, i) {
-        return None;
-    }
+    // The Action's log redaction hides a GitHub token after any character, such as a color
+    // code or URL-encoded text, so these checks run before the word-start rule.
     for prefix in [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"] {
         if at(prefix) {
             let n = run(i + 4, &alnum);
@@ -322,6 +321,9 @@ fn secret_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
     if at(b"github_pat_") {
         let n = run(i + 11, &|c| c.is_ascii_alphanumeric() || c == b'_');
         return (n >= 22).then_some((i, i + 11 + n));
+    }
+    if !starts_word(b, i) {
+        return None;
     }
     if at(b"AKIA") || at(b"ASIA") {
         let n = run(i + 4, &|c| c.is_ascii_uppercase() || c.is_ascii_digit());

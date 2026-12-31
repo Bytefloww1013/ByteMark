@@ -48,10 +48,11 @@ fn shared_redaction_cases_match_the_table_marker() {
         text
     };
 
-    // The shared table expects whole-block masking for private keys, and its keep rows keep
-    // GitHub tokens glued to a word. Python `collect_logs.redact_text` uses token-shape log mode,
-    // which keeps private-key labels around key runs and redacts glued GitHub tokens. This Rust
-    // port intentionally matches the shared table's results for both cases.
+    // The shared table expects whole-block masking for private keys. Python log mode, which the
+    // Action uses, keeps private-key labels and key runs, and hides GitHub tokens glued to a word.
+    // The two glued-token rows override the trace table the way tests/test_log_redaction.py does.
+    // This Rust port keeps the table's whole-block private-key result and follows log mode for
+    // GitHub tokens.
     let env = ActionEnv::default();
     let mut failures = Vec::new();
     let mut count = 0;
@@ -68,6 +69,11 @@ fn shared_redaction_cases_match_the_table_marker() {
                 text.clone()
             }
             kind => panic!("{id}: unknown kind {kind}"),
+        };
+        let want = match id {
+            "ghp-after-a-letter" => "x***".to_string(),
+            "ghp-inside-a-word" => "not***".to_string(),
+            _ => want,
         };
         let got = redact_text(&text, &env);
         if got != want {
@@ -338,6 +344,33 @@ fn environment_secret_forms_are_redacted_through_stderr_detail() {
         detail(&not_secret, "error abcdefghijkl done"),
         ": error abcdefghijkl done"
     );
+}
+
+#[test]
+fn github_tokens_are_hidden_after_any_character_in_stderr() {
+    let env = ActionEnv::default();
+    let token = format!("ghp_{}", "Zq7".repeat(9));
+    let pat = format!("github_pat_{}", "Ab1".repeat(8));
+    let cases = [
+        ("letter", format!("x{token}"), ": x***".to_string()),
+        ("word", format!("not{token}"), ": not***".to_string()),
+        ("url-encoded", format!("%3D{token}"), ": %3D***".to_string()),
+        (
+            "ansi",
+            format!("\u{1b}[32m{token}\u{1b}[0m"),
+            ": \u{1b}[32m***\u{1b}[0m".to_string(),
+        ),
+        ("pat-letter", format!("x{pat}"), ": x***".to_string()),
+    ];
+    for (name, stderr, want) in cases {
+        let got = detail(&env, &stderr);
+        assert_eq!(got, want, "case {name}");
+        assert!(got.contains(REDACTED), "case {name}");
+        assert!(!got.contains("ghp_"), "case {name}: {got}");
+        assert!(!got.contains("github_pat_"), "case {name}: {got}");
+        assert!(!got.contains(&token), "case {name}: {got}");
+        assert!(!got.contains(&pat), "case {name}: {got}");
+    }
 }
 
 #[test]
