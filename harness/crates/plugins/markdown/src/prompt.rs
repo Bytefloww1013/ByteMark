@@ -233,34 +233,126 @@ fn render_rereview_section(mode: &str, prior: Option<&PriorReviewState>) -> Opti
     Some(format!("{header}{findings_block}{tail}"))
 }
 
+/// Merge Risk floor for an unproven Blast Radius safety fact on a one-way-door PR when the shell
+/// is on.
+pub const ONE_WAY_DOOR_FLOOR: u8 = 4;
+/// Merge Risk floor for an unproven Blast Radius safety fact on a one-way-door PR when the shell
+/// is denied for any reason.
+pub const DENIED_ONE_WAY_DOOR_FLOOR: u8 = 3;
+/// Highest Blast Radius proof step a review can claim when the shell is denied.
+pub const DENIED_PROOF_STEP_CEILING: u8 = 3;
+
+/// Shared shell-on one-way-door floor sentence for prompts whose floor follows the shell state.
+pub fn shell_on_floor_text() -> String {
+    format!(
+        "With the shell on, an unproven safety fact on a one-way-door PR automatically sets Merge Risk to at least {ONE_WAY_DOOR_FLOOR}."
+    )
+}
+
+/// Shared shell-denied one-way-door floor sentence for prompts whose floor follows the shell state.
+pub fn shell_denied_floor_text() -> String {
+    format!(
+        "With the shell denied, an unproven safety fact on a one-way-door PR automatically sets Merge Risk to at least {DENIED_ONE_WAY_DOOR_FLOOR}."
+    )
+}
+
 /// Door guidance for `door`.
 ///
 /// The `one-way-door` text states the conditional Merge Risk floor matching
 /// `skills/merge-risk/SKILL.md`: at least 4 when the shell is on, and at least 3 when the shell
 /// is denied for any reason. It never states an unconditional 4.
-pub fn door_guidance(door: Door) -> &'static str {
+pub fn door_guidance(door: Door) -> String {
     match door {
-        Door::OneWayDoor => {
+        Door::OneWayDoor => format!(
             "## Door classification: ONE-WAY-DOOR (irreversible or hard to roll back)\n\
              - Treat this PR as high-consequence. Scrutinize schemas, migrations, public contracts, auth/security boundaries, state formats, and rollback paths.\n\
-             - When the shell is on, attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). When the shell is denied, the safety fact stays unproven at proof step 3 or lower and belongs under `not_checked`.\n\
-             - A `one-way-door` PR whose Blast Radius safety fact is unproven (`proven: false`) sets Merge Risk to at least 4 when the shell is on, and at least 3 when the shell is denied for any reason."
-        }
+             - When the shell is on, attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). When the shell is denied, the safety fact stays unproven at proof step {DENIED_PROOF_STEP_CEILING} or lower and belongs under `not_checked`.\n\
+             - A `one-way-door` PR whose Blast Radius safety fact is unproven (`proven: false`) sets Merge Risk to at least {ONE_WAY_DOOR_FLOOR} when the shell is on, and at least {DENIED_ONE_WAY_DOOR_FLOOR} when the shell is denied for any reason."
+        ),
         Door::TwoWayDoor => {
             "## Door classification: TWO-WAY-DOOR (easy to revert)\n\
              - This change is explicitly marked reversible. Focus on real bugs, regressions, broken contracts, and unverified assumptions rather than nitpicking reversible design choices.\n\
              - If the change is well-scoped, verified, and has no real findings, Merge Risk should be 1 or 2."
+                .to_string()
         }
         Door::Unspecified => {
             "## Door classification: unspecified\n\
              - Assess reversibility directly from the diff (schema migrations, wire/API changes, auth boundaries, or persistent state changes raise reversibility risk)."
+                .to_string()
         }
         _ => {
             "## Door classification: unspecified\n\
              - Assess reversibility directly from the diff (schema migrations, wire/API changes, auth boundaries, or persistent state changes raise reversibility risk)."
+                .to_string()
         }
     }
 }
+
+/// Door guidance for a prompt that knows whether the shell was denied.
+///
+/// The OpenCode prompt varies the one-way-door floor with the shell state. Harness profiles use
+/// [`door_guidance`], which states both floor conditions in one prompt.
+pub fn door_guidance_for_shell(door: Door, shell_denied: bool) -> String {
+    match door {
+        Door::OneWayDoor => {
+            let proof = if shell_denied {
+                format!(
+                    "- Bash is denied for this review, so the Blast Radius safety fact stays unproven, at proof step {DENIED_PROOF_STEP_CEILING} or lower. "
+                )
+            } else {
+                "- You MUST attempt to prove the Blast Radius safety fact by running real code or tests (proof step 4 or 5). "
+                    .to_string()
+            };
+            let floor = if shell_denied {
+                shell_denied_floor_text()
+            } else {
+                shell_on_floor_text()
+            };
+            format!(
+                "## Door classification: ONE-WAY-DOOR (irreversible or hard to roll back)\n\
+                 - Treat this PR as high-consequence. Scrutinize schemas, migrations, public contracts, auth/security boundaries, state formats, and rollback paths.\n\
+                 {proof}{floor}"
+            )
+        }
+        _ => door_guidance(door),
+    }
+}
+
+/// The shared required-process steps 3 and 4 for a review prompt.
+pub const REQUIRED_PROCESS_SHARED_RULES: &str = "3. Cite exact `file:line` evidence from the diff or codebase for every finding. Drop speculative findings that you cannot confirm in the actual code.\n\
+4. Compute the **Merge Risk** score from 1 to 5 using the `merge-risk` skill and `blast-radius` evidence.\n\n";
+
+/// Builds the `## Required process` section from the engine's step 1 and step 2 lines plus the
+/// shared steps 3 and 4.
+pub fn required_process_section(step_one: &str, step_two: &str) -> String {
+    format!("## Required process\n{step_one}\n{step_two}\n{REQUIRED_PROCESS_SHARED_RULES}")
+}
+
+/// The shared writing-style section for a review prompt.
+pub const WRITING_STYLE_SECTION: &str = "## Writing style (ASD-STE100)\n\
+Follow these rules for every line of your review output:\n\
+- Use active voice and present tense. Put one idea in each sentence.\n\
+- Keep action steps to 20 words or fewer, and descriptions to 25 words or fewer.\n\
+- Start each fix step with a direct imperative verb (for example: \"Remove\", \"Return\", \"Update\", \"Add\").\n\
+- Use plain words. Use technical jargon only when it is necessary to name an exact concept, symbol, or failure mode.\n\
+- Cut all filler, preamble, narration, and praise. Do not restate the diff file by file.\n\
+- Start your final response directly with `## Summary`. Put zero text before `## Summary`.\n\n";
+
+/// The shared output-format section for a review prompt.
+pub const OUTPUT_FORMAT_SECTION: &str = "## Output format\n\
+Write a short, direct review in Markdown with ONLY these sections:\n\n\
+## Summary\n\
+One to three short sentences: what changed, overall risk, and whether to merge or fix first.\n\n\
+## Action items\n\
+Numbered list of confirmed findings only, ordered by severity. Write `None.` if there are no findings.\n\
+Format each item as:\n\
+1. **[severity] `file:line` - Short title.** Plain description of impact (max 25 words). **Fix:** Direct imperative step (max 20 words).\n\n\
+## Blast Radius\n\
+- **Reach:** `local` | `cross-module` | `contract-or-data` | `system-wide` (name affected callers or contracts).\n\
+- **Safety fact:** One plain sentence.\n\
+- **Proof:** Step N/5 (`proven` or `unproven`) - exact command or check run.\n\n\
+## Checked\n\
+One short comma-separated line of areas verified clean. Add a single `**Not checked:**` line only if something important was skipped.\n\n";
 
 /// Validates and renders the result-block description and fenced example directly from the shared
 /// JSON Schema text (`schemas/review-result.schema.json`).
@@ -446,7 +538,7 @@ pub(crate) fn build_review_prompt(
         prompt.push_str("\n\n");
     }
 
-    prompt.push_str(door_guidance(route.door));
+    prompt.push_str(&door_guidance(route.door));
     prompt.push_str("\n\n");
 
     let (focus_text, focus_untrusted) = match workflow_focus {
@@ -473,35 +565,12 @@ pub(crate) fn build_review_prompt(
         prompt.push_str("\n\n");
     }
 
-    prompt.push_str(
-        "## Required process\n\
-         1. Inspect the PR diff and changed files using the available read-only tools. Never modify files.\n\
-         2. Follow EVERY active skill loaded for this pass.\n\
-         3. Cite exact `file:line` evidence from the diff or codebase for every finding. Drop speculative findings that you cannot confirm in the actual code.\n\
-         4. Compute the **Merge Risk** score from 1 to 5 using the `merge-risk` skill and `blast-radius` evidence.\n\n\
-         ## Writing style (ASD-STE100)\n\
-         Follow these rules for every line of your review output:\n\
-         - Use active voice and present tense. Put one idea in each sentence.\n\
-         - Keep action steps to 20 words or fewer, and descriptions to 25 words or fewer.\n\
-         - Start each fix step with a direct imperative verb (for example: \"Remove\", \"Return\", \"Update\", \"Add\").\n\
-         - Use plain words. Use technical jargon only when it is necessary to name an exact concept, symbol, or failure mode.\n\
-         - Cut all filler, preamble, narration, and praise. Do not restate the diff file by file.\n\
-         - Start your final response directly with `## Summary`. Put zero text before `## Summary`.\n\n\
-         ## Output format\n\
-         Write a short, direct review in Markdown with ONLY these sections:\n\n\
-         ## Summary\n\
-         One to three short sentences: what changed, overall risk, and whether to merge or fix first.\n\n\
-         ## Action items\n\
-         Numbered list of confirmed findings only, ordered by severity. Write `None.` if there are no findings.\n\
-         Format each item as:\n\
-         1. **[severity] `file:line` - Short title.** Plain description of impact (max 25 words). **Fix:** Direct imperative step (max 20 words).\n\n\
-         ## Blast Radius\n\
-         - **Reach:** `local` | `cross-module` | `contract-or-data` | `system-wide` (name affected callers or contracts).\n\
-         - **Safety fact:** One plain sentence.\n\
-         - **Proof:** Step N/5 (`proven` or `unproven`) - exact command or check run.\n\n\
-         ## Checked\n\
-         One short comma-separated line of areas verified clean. Add a single `**Not checked:**` line only if something important was skipped.\n\n",
-    );
+    prompt.push_str(&required_process_section(
+        "1. Inspect the PR diff and changed files using the available read-only tools. Never modify files.",
+        "2. Follow EVERY active skill loaded for this pass.",
+    ));
+    prompt.push_str(WRITING_STYLE_SECTION);
+    prompt.push_str(OUTPUT_FORMAT_SECTION);
     if let Some(rules_block) = rules_section {
         prompt.push_str(&rules_block);
         prompt.push('\n');
@@ -548,7 +617,7 @@ pub(crate) fn build_subagent_prompt(
     prompt.push_str(&format!("- Profile: {}\n", profile.name));
     prompt.push_str(&format!("- Subagent: {subagent_name}\n\n"));
 
-    prompt.push_str(door_guidance(door));
+    prompt.push_str(&door_guidance(door));
     prompt.push_str("\n\n");
 
     if let Some(brief) = reference_brief
