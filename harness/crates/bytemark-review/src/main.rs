@@ -47,7 +47,7 @@ use review_kernel::{
     DEFAULT_GITHUB_API_ORIGIN, Git, GitErrorKind, GitHubPrConfig, GitHubRepo, Host, PluginSlot,
     Registered, Repo, RunError, SandboxConfig, Secrets, clean_text,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const EXIT_REVIEW_FAILED: u8 = 1;
 const EXIT_INVALID_INPUT: u8 = 2;
@@ -1590,13 +1590,20 @@ fn parse_prior_state(
     ))
 }
 
+/// The validated route file read once by the hardened loader.
+struct RouteFile {
+    input: RouteInput,
+    object: Map<String, Value>,
+    warnings: Vec<String>,
+}
+
 /// Reads the Action's route JSON file (`bytemark/route.py`). It carries the profile selection,
 /// requested skills, matched-profile focus, linked closing issues, and re-review state; all other
 /// fields are ignored. `skip`, `primary_workflow`, `door`, and `model_tier` keep strict typing.
 /// Advisory fields (`skills`, `matched_workflows`, `prompt_focus`, `linked_issues`, `review_mode`,
 /// and `prior_state`) are read leniently: malformed entries are dropped or sanitized with a
 /// warning instead of rejecting the route.
-fn read_route_file(path: &Path) -> Result<(RouteInput, Vec<String>), String> {
+fn read_route_file(path: &Path) -> Result<RouteFile, String> {
     use std::io::Read;
 
     let pre_meta = fs::symlink_metadata(path)
@@ -1707,10 +1714,11 @@ fn read_route_file(path: &Path) -> Result<(RouteInput, Vec<String>), String> {
         }
     };
     if skip {
-        return Ok((
-            RouteInput::new("", Door::Unspecified, "").with_skip(true),
-            warnings.into_messages(),
-        ));
+        return Ok(RouteFile {
+            input: RouteInput::new("", Door::Unspecified, "").with_skip(true),
+            object: object.clone(),
+            warnings: warnings.into_messages(),
+        });
     }
     let primary_workflow = primary_workflow_value
         .map(str::trim)
@@ -1756,16 +1764,17 @@ fn read_route_file(path: &Path) -> Result<(RouteInput, Vec<String>), String> {
     .filter(|mode| !mode.is_empty())
     .unwrap_or_else(|| "initial".to_string());
     let prior_state = parse_prior_state(object.get("prior_state"), &mut warnings);
-    Ok((
-        RouteInput::new(primary_workflow, door, model_tier)
+    Ok(RouteFile {
+        input: RouteInput::new(primary_workflow, door, model_tier)
             .with_skills(skills)
             .with_matched_workflows(matched_workflows)
             .with_prompt_focus(prompt_focus)
             .with_linked_issues(linked_issues)
             .with_review_mode(review_mode)
             .with_prior_state(prior_state),
-        warnings.into_messages(),
-    ))
+        object: object.clone(),
+        warnings: warnings.into_messages(),
+    })
 }
 
 /// Reads the staged scan metadata JSON file outside the reviewed checkout.
@@ -2269,9 +2278,9 @@ fn run(
     // chains, or calling any provider.
     let (route, route_warnings) = match args.route.as_deref() {
         Some(path) => {
-            let (route, warnings) =
+            let route_file =
                 read_route_file(path).map_err(|e| invalid(format!("invalid input: {e}")))?;
-            (Some(route), warnings)
+            (Some(route_file.input), route_file.warnings)
         }
         None => (None, Vec::new()),
     };

@@ -556,118 +556,108 @@ impl EngineCommand {
                 custom_prompt_file,
                 scan_section,
                 patch_path,
-            } => match engine {
-                EngineKind::Harness => {
-                    let bundle_dir = bundle_dir.ok_or_else(|| {
-                        EngineError::Command(
-                            "`--bundle-dir` is required for engine `harness`".to_string(),
+            } => {
+                let route_file = crate::read_route_file(&route).map_err(EngineError::Command)?;
+                match engine {
+                    EngineKind::Harness => {
+                        let bundle_dir = bundle_dir.ok_or_else(|| {
+                            EngineError::Command(
+                                "`--bundle-dir` is required for engine `harness`".to_string(),
+                            )
+                        })?;
+                        HarnessEngine.render_prompt(
+                            &bundle_dir,
+                            &route_file.input,
+                            plugin_schema::SCHEMA_TEXT,
                         )
-                    })?;
-                    let (route_input, _warnings) =
-                        crate::read_route_file(&route).map_err(EngineError::Command)?;
-                    HarnessEngine.render_prompt(
-                        &bundle_dir,
-                        &route_input,
-                        plugin_schema::SCHEMA_TEXT,
-                    )
-                }
-                EngineKind::OpenCode => {
-                    let (route_input, _warnings) =
-                        crate::read_route_file(&route).map_err(EngineError::Command)?;
-                    let text = std::fs::read_to_string(&route).map_err(|error| {
-                        EngineError::Command(format!(
-                            "cannot read route file {}: {error}",
-                            route.display()
-                        ))
-                    })?;
-                    let raw: Value = serde_json::from_str(&text).map_err(|error| {
-                        EngineError::Command(format!(
-                            "route file {} is not valid JSON: {error}",
-                            route.display()
-                        ))
-                    })?;
-                    let object = raw.as_object().cloned().unwrap_or_default();
-                    let field = |name: &str| {
-                        object
-                            .get(name)
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string()
-                    };
-                    let labels = object
-                        .get("labels")
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut custom_parts = Vec::new();
-                    if !custom_prompt.is_empty() {
-                        custom_parts.push(custom_prompt);
                     }
-                    if let Some(rel_path) = &custom_prompt_file {
-                        let file = resolve_custom_prompt_file(&repo_root, rel_path)?;
-                        let text =
-                            normalize_line_endings(read_lossy_file(&file, "custom prompt file")?);
-                        if !text.is_empty() {
-                            custom_parts.push(text);
+                    EngineKind::OpenCode => {
+                        let route_input = route_file.input;
+                        let object = route_file.object;
+                        let field = |name: &str| {
+                            object
+                                .get(name)
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string()
+                        };
+                        let labels = object
+                            .get("labels")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut custom_parts = Vec::new();
+                        if !custom_prompt.is_empty() {
+                            custom_parts.push(custom_prompt);
                         }
-                    }
-                    let custom_prompt = custom_parts.join("\n\n");
-                    let scan_section = match &scan_section {
-                        Some(file) => {
-                            normalize_line_endings(read_lossy_file(file, "scan section file")?)
-                        }
-                        None => String::new(),
-                    };
-                    let patch_path = match patch_path {
-                        Some(path) => {
-                            if !Path::new(&path).is_file() {
-                                return Err(EngineError::Command(format!(
-                                    "--patch-path '{path}' is not a file"
-                                )));
+                        if let Some(rel_path) = &custom_prompt_file {
+                            let file = resolve_custom_prompt_file(&repo_root, rel_path)?;
+                            let text = normalize_line_endings(read_lossy_file(
+                                &file,
+                                "custom prompt file",
+                            )?);
+                            if !text.is_empty() {
+                                custom_parts.push(text);
                             }
-                            Some(path)
                         }
-                        None if bash_denied => {
-                            let candidate = Path::new(&skills_dir)
-                                .join("bytemark-review-patch")
-                                .join("pr.diff");
-                            candidate
-                                .is_file()
-                                .then(|| candidate.to_string_lossy().into_owned())
-                        }
-                        None => None,
-                    };
-                    let request = OpenCodePromptRequest {
-                        schema_text: plugin_schema::SCHEMA_TEXT.to_string(),
-                        pr_number: object.get("pr_number").and_then(Value::as_u64),
-                        pr_title: field("pr_title"),
-                        base_ref: field("base_ref"),
-                        head_sha: field("head_sha"),
-                        linked_issues: route_input.linked_issues,
-                        labels,
-                        primary_workflow: route_input.primary_workflow,
-                        matched_workflows: route_input.matched_workflows,
-                        skills: route_input.skills,
-                        skills_dir,
-                        prompt_focus: route_input.prompt_focus,
-                        door: route_input.door,
-                        review_mode: route_input.review_mode,
-                        prior_state: route_input.prior_state,
-                        custom_prompt,
-                        scan_section,
-                        bash_denied,
-                        patch_path,
-                        ..OpenCodePromptRequest::default()
-                    };
-                    super::OpenCodeEngine.render_prompt(&request)
+                        let custom_prompt = custom_parts.join("\n\n");
+                        let scan_section = match &scan_section {
+                            Some(file) => {
+                                normalize_line_endings(read_lossy_file(file, "scan section file")?)
+                            }
+                            None => String::new(),
+                        };
+                        let patch_path = match patch_path {
+                            Some(path) => {
+                                if !Path::new(&path).is_file() {
+                                    return Err(EngineError::Command(format!(
+                                        "--patch-path '{path}' is not a file"
+                                    )));
+                                }
+                                Some(path)
+                            }
+                            None if bash_denied => {
+                                let candidate = Path::new(&skills_dir)
+                                    .join("bytemark-review-patch")
+                                    .join("pr.diff");
+                                candidate
+                                    .is_file()
+                                    .then(|| candidate.to_string_lossy().into_owned())
+                            }
+                            None => None,
+                        };
+                        let request = OpenCodePromptRequest {
+                            schema_text: plugin_schema::SCHEMA_TEXT.to_string(),
+                            pr_number: object.get("pr_number").and_then(Value::as_u64),
+                            pr_title: field("pr_title"),
+                            base_ref: field("base_ref"),
+                            head_sha: field("head_sha"),
+                            linked_issues: route_input.linked_issues,
+                            labels,
+                            primary_workflow: route_input.primary_workflow,
+                            matched_workflows: route_input.matched_workflows,
+                            skills: route_input.skills,
+                            skills_dir,
+                            prompt_focus: route_input.prompt_focus,
+                            door: route_input.door,
+                            review_mode: route_input.review_mode,
+                            prior_state: route_input.prior_state,
+                            custom_prompt,
+                            scan_section,
+                            bash_denied,
+                            patch_path,
+                            ..OpenCodePromptRequest::default()
+                        };
+                        super::OpenCodeEngine.render_prompt(&request)
+                    }
                 }
-            },
+            }
         }
     }
 }

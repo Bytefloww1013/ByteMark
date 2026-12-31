@@ -1013,6 +1013,42 @@ fn engine_help_documents_all_prompt_options_and_harness_bundle_requirement() {
 
 #[cfg(unix)]
 #[test]
+fn engine_prompt_rejects_symlinked_route_for_both_engines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let route = write_route(tmp.path());
+    let linked = tmp.path().join("linked-route.json");
+    std::os::unix::fs::symlink(&route, &linked).unwrap();
+    let route_str = linked.to_str().unwrap();
+    for (engine, extra) in [
+        ("opencode", None),
+        ("harness", Some(repo_root().to_string_lossy().into_owned())),
+    ] {
+        let mut args = vec![
+            "prompt",
+            "--engine",
+            engine,
+            "--route",
+            route_str,
+            "--skills-dir",
+            "/tmp/isolated/.config/opencode/skills",
+        ];
+        if let Some(bundle_dir) = &extra {
+            args.push("--bundle-dir");
+            args.push(bundle_dir);
+        }
+        let output = run_engine(&args, &[]);
+        assert_eq!(output.status.code(), Some(2), "engine={engine}");
+        assert!(output.stdout.is_empty(), "engine={engine}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("refusing to follow symlink at route path"),
+            "engine={engine}: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn engine_commands_skip_non_utf8_environment_entries() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
